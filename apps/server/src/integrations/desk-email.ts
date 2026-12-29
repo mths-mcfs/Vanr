@@ -5,13 +5,12 @@ import { injectionNotice, injectionSignals } from "@vanr/core/injection";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
-import {
-  type FencedDeliveryResult,
-  InboundDuplicateRollbackError,
-  persistInboundConversationMessage,
-} from "../desk/delivery";
+import { persistAndAdmitInboundMessage } from "../desk/admission";
+import { type FencedDeliveryResult, InboundDuplicateRollbackError } from "../desk/delivery";
+import type { DeskTurnRow } from "../desk/turns";
 import { badRequest, HttpError, notFound } from "../http";
 import { log } from "../logger";
+import { checkOpenSenderRateLimit, evaluateAudienceGate } from "./desk-audience";
 import { fetchImapMessagesChunked, parseFetchedEmail, resolveMailAttachments } from "./desk-email-fetch";
 import { type MailAccountRow, sentOutOf, transmitMail, withImap } from "./mail";
 import {
@@ -68,6 +67,7 @@ export interface EmailPollHooks {
     senderId: string,
     senderAuth: boolean,
     inlineBlobs?: readonly (Uint8Array | null)[],
+    admission?: { mediaAllowed: boolean; turn: DeskTurnRow | null; shouldAbortInFlight: boolean },
   ) => void | Promise<void>;
 }
 
@@ -1359,6 +1359,31 @@ async function ingestEmail(
   };
 
   const out = await hooks.enqueue(`desk-in:${bridge.id}:e${bridge.destinationEpoch}`, async () => {
+    const preSenderAuth = isSenderAuthenticated(
+      rawHeaders,
+      from,
+      resolveMailAuthTrust(bridge, account, imapHost),
+    );
+    let precheckedRateLimit: { ok: true } | { ok: false; reason: "sender_rate_limited" } | undefined;
+    if (preSenderAuth && bridge.audienceMode === "open" && evaluateAudienceGate(bridge, from, false).ok) {
+      const [preDup] = await deps.db
+        .select({ id: msgs.id })
+        .from(msgs)
+        .where(
+          and(
+            eq(msgs.bridgeId, bridge.id),
+            eq(msgs.destinationEpoch, bridge.destinationEpoch),
+            eq(msgs.externalMessageId, uidExtId),
+          ),
+        )
+        .limit(1);
+      if (!preDup) {
+        precheckedRateLimit = await checkOpenSenderRateLimit(deps, bridge, from, {
+          preserveCase: false,
+          take: true,
+        });
+      }
+    }
     try {
       return await deps.db.transaction(async (tx) => {
         const [b] = await tx.select().from(bridges).where(eq(bridges.id, bridge.id)).for("share");
@@ -1400,7 +1425,7 @@ async function ingestEmail(
         const externalKey = senderAuthenticated
           ? fallbackKey(from, normSubject(subj), rootRef)
           : `email-unauth:${account.id}:${uidValidity ?? "-"}:${uid}`;
-        const persisted = await persistInboundConversationMessage(tx as unknown as Db, {
+        const persisted = await persistAndAdmitInboundMessage(tx as unknown as Db, deps, {
           bridge: b,
           externalMessageId: uidExtId,
           existingConversationId: matchedCid,
@@ -1412,6 +1437,11 @@ async function ingestEmail(
           preview: body.slice(0, 160),
           attachments: atts,
           meta,
+          target: from,
+          isGroup: false,
+          requireSenderAuth: true,
+          senderAuthenticated,
+          precheckedRateLimit,
           now: deps.now(),
         });
         return persisted.kind === "created"
@@ -1421,6 +1451,9 @@ async function ingestEmail(
               conv: persisted.conv,
               msg: persisted.msg,
               senderAuthenticated,
+              mediaAllowed: persisted.mediaAllowed,
+              turn: persisted.turn,
+              shouldAbortInFlight: persisted.shouldAbortInFlight,
             }
           : { kind: "duplicate" as const };
       });
@@ -1430,7 +1463,11 @@ async function ingestEmail(
     }
   });
   if (out.kind !== "created") return out.kind;
-  await hooks.onCreated(out.bridge, out.conv, out.msg, from, out.senderAuthenticated, inlineBlobs);
+  await hooks.onCreated(out.bridge, out.conv, out.msg, from, out.senderAuthenticated, inlineBlobs, {
+    mediaAllowed: out.mediaAllowed,
+    turn: out.turn,
+    shouldAbortInFlight: out.shouldAbortInFlight,
+  });
   return "created";
 }
 

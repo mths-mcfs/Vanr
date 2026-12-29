@@ -11,9 +11,9 @@ import {
   lockWorkspaceKeyShare,
   requireDeskConversationAccess,
 } from "../desk/access";
+import { cancelConversationTurnsInTx } from "../desk/turns";
 import { badRequest, HttpError, notFound } from "../http";
 import { requireActiveDeskPlugin } from "../plugins/desk-adapter";
-import { checkOpenDailyContactCap, checkOpenSenderRateLimit, evaluateAudienceGate } from "./desk-audience";
 import { activeImapConn } from "./desk-email";
 import { attachmentSummary, normalizeKind } from "./desk-media";
 
@@ -21,41 +21,6 @@ const { externalBridges: bridges, externalConversations: convs, externalMessages
 type BridgeRow = typeof bridges.$inferSelect;
 type ConvRow = typeof convs.$inferSelect;
 type MsgRow = typeof msgs.$inferSelect;
-
-export async function admitDeskInboundMessage(
-  deps: Pick<AppDeps, "db" | "now" | "rateLimitStore">,
-  bridge: BridgeRow,
-  conv: Pick<ConvRow, "id" | "createdAt">,
-  target: string,
-  isGroup: boolean,
-  opts?: { requireSenderAuth?: boolean; senderAuthenticated?: boolean },
-): Promise<{ ok: true } | { ok: false; reason: string }> {
-  if (opts?.requireSenderAuth && !opts.senderAuthenticated) {
-    return { ok: false, reason: "sender_unauthenticated" };
-  }
-  const gate = evaluateAudienceGate(bridge, target, isGroup);
-  if (!gate.ok) return gate;
-  if (bridge.audienceMode === "open") {
-    const cap = await checkOpenDailyContactCap(deps.db, bridge, conv, deps.now());
-    if (!cap.ok) return cap;
-    const rate = await checkOpenSenderRateLimit(deps, bridge, target, {
-      preserveCase: bridge.provider === "plugin_adapter",
-      take: true,
-    });
-    if (!rate.ok) return { ok: false, reason: rate.reason };
-    const [live] = await deps.db
-      .select()
-      .from(bridges)
-      .where(and(eq(bridges.id, bridge.id), eq(bridges.workspaceId, bridge.workspaceId)));
-    if (!live) return { ok: false, reason: "bridge_deleted" };
-    if (!live.enabled) return { ok: false, reason: "bridge_paused" };
-    if (live.destinationEpoch !== bridge.destinationEpoch)
-      return { ok: false, reason: "destination_changed" };
-    const liveGate = evaluateAudienceGate(live, target, isGroup);
-    if (!liveGate.ok) return liveGate;
-  }
-  return { ok: true };
-}
 
 export async function checkWritableDeskBridge(
   db: Db,
@@ -232,10 +197,14 @@ export async function saveHumanOutboundDeskMessage(
       })
       .returning();
     if (!msg) throw new Error("Failed to insert Desk message");
+    const pausedAutoReply = Boolean(pauseAutoReply && touched.autoReplyOverride === "off");
+    if (pausedAutoReply) {
+      await cancelConversationTurnsInTx(db, me.workspaceId, conv.id, "human_replied");
+    }
     return {
       msg,
       bridge,
-      pausedAutoReply: Boolean(pauseAutoReply && touched.autoReplyOverride === "off"),
+      pausedAutoReply,
     };
   });
 }

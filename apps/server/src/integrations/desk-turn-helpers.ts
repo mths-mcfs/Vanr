@@ -1,6 +1,5 @@
 import type * as T from "@vanr/contract";
 import { costUsd, type PriceBook, utf8Bytes } from "@vanr/core/usage";
-import type { DebounceClock } from "@vanr/desk-runtime";
 import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelRequest } from "@vanr/engine/models/types";
 
@@ -16,10 +15,11 @@ export type DeskFenceReason =
   | "conversation_deleted"
   | "auto_reply_disabled"
   | "turn_canceled"
-  | "superseded";
+  | "superseded"
+  | "ownership_lost";
 
 export type DeskSaved =
-  | { kind: "saved"; messageId: string | null; eventIds: string[] }
+  | { kind: "saved"; messageId: string | null; eventIds: string[]; followUpTurnId?: string }
   | { kind: "fenced"; reason: DeskFenceReason }
   | { kind: "duplicate" };
 
@@ -28,16 +28,6 @@ export interface DeskOutboundTarget {
   target: string;
   isGroup: boolean;
 }
-
-export const unrefClock: DebounceClock = {
-  now: () => Date.now(),
-  setTimeout: (fn, ms) => {
-    const t = setTimeout(fn, ms);
-    (t as { unref?: () => void }).unref?.();
-    return t;
-  },
-  clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
-};
 
 export function withSignature(text: string, persona: T.DeskOutboundPersona | null): string {
   const sig = persona?.signature?.trim();
@@ -121,39 +111,4 @@ export function requestBytes(req: Pick<ModelRequest, "system" | "messages" | "to
     imageCount * IMAGE_PROMPT_BYTES +
     utf8Bytes(JSON.stringify(req.tools))
   );
-}
-
-export interface DeskCancelStamp {
-  cancelGen: number;
-  bridgeCancelGen: number;
-}
-
-export class DeskCancelTracker {
-  private readonly convGen = new Map<string, number>();
-  private readonly bridgeGen = new Map<string, number>();
-
-  stamp(bridgeId: string, convKey: string): DeskCancelStamp {
-    return {
-      cancelGen: this.convGen.get(convKey) ?? 0,
-      bridgeCancelGen: this.bridgeGen.get(bridgeId) ?? 0,
-    };
-  }
-
-  cancelConversation(convKey: string): void {
-    this.convGen.set(convKey, (this.convGen.get(convKey) ?? 0) + 1);
-  }
-
-  cancelBridge(bridgeId: string): void {
-    this.bridgeGen.set(bridgeId, (this.bridgeGen.get(bridgeId) ?? 0) + 1);
-  }
-
-  isFresh(bridgeId: string, convKey: string, stamp: DeskCancelStamp): boolean {
-    const minConv = this.convGen.get(convKey) ?? 0;
-    const minBridge = this.bridgeGen.get(bridgeId) ?? 0;
-    return stamp.cancelGen >= minConv && stamp.bridgeCancelGen >= minBridge;
-  }
-
-  filterFresh<T extends DeskCancelStamp>(bridgeId: string, convKey: string, items: readonly T[]): T[] {
-    return items.filter((item) => this.isFresh(bridgeId, convKey, item));
-  }
 }

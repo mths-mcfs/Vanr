@@ -1126,6 +1126,777 @@ const deskDeliveryOwnership: MigrationDelta = {
   ],
 };
 
+const deskTurnsDelta: MigrationDelta = {
+  tables: ["desk_turn_attempts", "desk_turns"],
+  columns: [
+    {
+      table: "desk_turn_attempts",
+      name: "attempt_no",
+      type: "integer",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "cache_read_tokens",
+      type: "integer",
+      notNull: true,
+      default: "0",
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "cache_write_tokens",
+      type: "integer",
+      notNull: true,
+      default: "0",
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "cost_usd",
+      type: "double precision",
+      notNull: true,
+      default: "0",
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "created_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: "now()",
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "credential_id",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "error_code",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "input_tokens",
+      type: "integer",
+      notNull: true,
+      default: "0",
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "latency_ms",
+      type: "integer",
+      notNull: true,
+      default: "0",
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "message_ids_json",
+      type: "jsonb",
+      notNull: true,
+      default: "'[]'::jsonb",
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "model",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "output_tokens",
+      type: "integer",
+      notNull: true,
+      default: "0",
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "status",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "stop_reason",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "tool_calls_json",
+      type: "jsonb",
+      notNull: true,
+      default: "'[]'::jsonb",
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "turn_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "workspace_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "attempts",
+      type: "integer",
+      notNull: true,
+      default: "0",
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "auto_reply_deadline_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "automation_generation",
+      type: "integer",
+      notNull: true,
+      default: "1",
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "available_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "batch_key",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "binding_revision",
+      type: "integer",
+      notNull: true,
+      default: "1",
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "bridge_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "claim_token",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "claimed_seq",
+      type: "integer",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "conversation_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "created_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: "now()",
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "destination_epoch",
+      type: "integer",
+      notNull: true,
+      default: "1",
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "first_inbound_seq",
+      type: "integer",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "last_error_code",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "last_inbound_seq",
+      type: "integer",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "lease_until",
+      type: "timestamp with time zone",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "max_wait_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "outcome_kind",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "sector_id",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "status",
+      type: "text",
+      notNull: true,
+      default: "'pending'::text",
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "updated_at",
+      type: "timestamp with time zone",
+      notNull: true,
+      default: "now()",
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "wanted_seq",
+      type: "integer",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "desk_turns",
+      name: "workspace_id",
+      type: "text",
+      notNull: true,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "external_conversations",
+      name: "automation_generation",
+      type: "integer",
+      notNull: true,
+      default: "1",
+      collation: null,
+    },
+    {
+      table: "external_conversations",
+      name: "binding_revision",
+      type: "integer",
+      notNull: true,
+      default: "1",
+      collation: null,
+    },
+    {
+      table: "external_conversations",
+      name: "inbound_seq",
+      type: "integer",
+      notNull: true,
+      default: "0",
+      collation: null,
+    },
+    {
+      table: "external_messages",
+      name: "admission_status",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "external_messages",
+      name: "inbound_seq",
+      type: "integer",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+  ],
+  constraints: [
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_attempt_no_not_null",
+      type: "n",
+      definition: "NOT NULL attempt_no",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_cache_read_tokens_not_null",
+      type: "n",
+      definition: "NOT NULL cache_read_tokens",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_cache_write_tokens_not_null",
+      type: "n",
+      definition: "NOT NULL cache_write_tokens",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_cost_usd_not_null",
+      type: "n",
+      definition: "NOT NULL cost_usd",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_created_at_not_null",
+      type: "n",
+      definition: "NOT NULL created_at",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_id_not_null",
+      type: "n",
+      definition: "NOT NULL id",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_input_tokens_not_null",
+      type: "n",
+      definition: "NOT NULL input_tokens",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_latency_ms_not_null",
+      type: "n",
+      definition: "NOT NULL latency_ms",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_message_ids_json_not_null",
+      type: "n",
+      definition: "NOT NULL message_ids_json",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_metrics_chk",
+      type: "c",
+      definition:
+        "CHECK (((attempt_no >= 1) AND (input_tokens >= 0) AND (output_tokens >= 0) AND (cache_read_tokens >= 0) AND (cache_write_tokens >= 0) AND (cost_usd >= (0)::double precision) AND (latency_ms >= 0)))",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_output_tokens_not_null",
+      type: "n",
+      definition: "NOT NULL output_tokens",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_pkey",
+      type: "p",
+      definition: "PRIMARY KEY (id)",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_status_chk",
+      type: "c",
+      definition:
+        "CHECK ((status = ANY (ARRAY['ok'::text, 'fenced'::text, 'retryable_error'::text, 'fatal_error'::text, 'config_error'::text, 'canceled'::text])))",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_status_not_null",
+      type: "n",
+      definition: "NOT NULL status",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_tool_calls_json_not_null",
+      type: "n",
+      definition: "NOT NULL tool_calls_json",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_turn_attempt_uq",
+      type: "u",
+      definition: "UNIQUE (turn_id, attempt_no)",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_turn_id_not_null",
+      type: "n",
+      definition: "NOT NULL turn_id",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_turn_tenant_fk",
+      type: "f",
+      definition:
+        "FOREIGN KEY (workspace_id, turn_id) REFERENCES desk_turns(workspace_id, id) ON DELETE CASCADE",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_workspace_id_not_null",
+      type: "n",
+      definition: "NOT NULL workspace_id",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_workspace_id_workspaces_id_fk",
+      type: "f",
+      definition: "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_attempts_not_null",
+      type: "n",
+      definition: "NOT NULL attempts",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_auto_reply_deadline_at_not_null",
+      type: "n",
+      definition: "NOT NULL auto_reply_deadline_at",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_automation_generation_not_null",
+      type: "n",
+      definition: "NOT NULL automation_generation",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_available_at_not_null",
+      type: "n",
+      definition: "NOT NULL available_at",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_binding_revision_not_null",
+      type: "n",
+      definition: "NOT NULL binding_revision",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_bridge_id_not_null",
+      type: "n",
+      definition: "NOT NULL bridge_id",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_bridge_tenant_fk",
+      type: "f",
+      definition:
+        "FOREIGN KEY (workspace_id, bridge_id) REFERENCES external_bridges(workspace_id, id) ON DELETE CASCADE",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_conversation_id_not_null",
+      type: "n",
+      definition: "NOT NULL conversation_id",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_conversation_tenant_fk",
+      type: "f",
+      definition:
+        "FOREIGN KEY (workspace_id, conversation_id, bridge_id, destination_epoch) REFERENCES external_conversations(workspace_id, id, bridge_id, destination_epoch) ON DELETE CASCADE",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_created_at_not_null",
+      type: "n",
+      definition: "NOT NULL created_at",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_destination_epoch_not_null",
+      type: "n",
+      definition: "NOT NULL destination_epoch",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_first_inbound_seq_not_null",
+      type: "n",
+      definition: "NOT NULL first_inbound_seq",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_id_not_null",
+      type: "n",
+      definition: "NOT NULL id",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_last_inbound_seq_not_null",
+      type: "n",
+      definition: "NOT NULL last_inbound_seq",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_max_wait_at_not_null",
+      type: "n",
+      definition: "NOT NULL max_wait_at",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_pkey",
+      type: "p",
+      definition: "PRIMARY KEY (id)",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_revisions_chk",
+      type: "c",
+      definition: "CHECK (((binding_revision >= 1) AND (automation_generation >= 1) AND (attempts >= 0)))",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_sector_tenant_fk",
+      type: "f",
+      definition:
+        "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_seq_chk",
+      type: "c",
+      definition:
+        "CHECK (((first_inbound_seq >= 1) AND (last_inbound_seq >= first_inbound_seq) AND (wanted_seq >= first_inbound_seq) AND ((claimed_seq IS NULL) OR (claimed_seq >= first_inbound_seq))))",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_status_chk",
+      type: "c",
+      definition:
+        "CHECK ((status = ANY (ARRAY['pending'::text, 'running'::text, 'waiting_provider'::text, 'waiting_config'::text, 'done'::text, 'escalated'::text, 'canceled'::text])))",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_status_not_null",
+      type: "n",
+      definition: "NOT NULL status",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_updated_at_not_null",
+      type: "n",
+      definition: "NOT NULL updated_at",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_wanted_seq_not_null",
+      type: "n",
+      definition: "NOT NULL wanted_seq",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_workspace_id_id_uq",
+      type: "u",
+      definition: "UNIQUE (workspace_id, id)",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_workspace_id_not_null",
+      type: "n",
+      definition: "NOT NULL workspace_id",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_workspace_id_workspaces_id_fk",
+      type: "f",
+      definition: "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE",
+    },
+    {
+      table: "external_conversations",
+      name: "external_conversations_automation_generation_chk",
+      type: "c",
+      definition: "CHECK ((automation_generation >= 1))",
+    },
+    {
+      table: "external_conversations",
+      name: "external_conversations_automation_generation_not_null",
+      type: "n",
+      definition: "NOT NULL automation_generation",
+    },
+    {
+      table: "external_conversations",
+      name: "external_conversations_binding_revision_chk",
+      type: "c",
+      definition: "CHECK ((binding_revision >= 1))",
+    },
+    {
+      table: "external_conversations",
+      name: "external_conversations_binding_revision_not_null",
+      type: "n",
+      definition: "NOT NULL binding_revision",
+    },
+    {
+      table: "external_conversations",
+      name: "external_conversations_inbound_seq_chk",
+      type: "c",
+      definition: "CHECK ((inbound_seq >= 0))",
+    },
+    {
+      table: "external_conversations",
+      name: "external_conversations_inbound_seq_not_null",
+      type: "n",
+      definition: "NOT NULL inbound_seq",
+    },
+    {
+      table: "external_messages",
+      name: "external_messages_admission_status_chk",
+      type: "c",
+      definition:
+        "CHECK (((admission_status IS NULL) OR (admission_status = ANY (ARRAY['pending'::text, 'eligible'::text, 'manual'::text, 'unauthenticated'::text, 'blocked'::text, 'rate_limited'::text, 'ignored'::text]))))",
+    },
+    {
+      table: "external_messages",
+      name: "external_messages_inbound_seq_chk",
+      type: "c",
+      definition: "CHECK (((inbound_seq IS NULL) OR (inbound_seq >= 1)))",
+    },
+  ],
+  indexes: [
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_pkey",
+      definition: "CREATE UNIQUE INDEX desk_turn_attempts_pkey ON public.desk_turn_attempts USING btree (id)",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_turn_attempt_uq",
+      definition:
+        "CREATE UNIQUE INDEX desk_turn_attempts_turn_attempt_uq ON public.desk_turn_attempts USING btree (turn_id, attempt_no)",
+    },
+    {
+      table: "desk_turn_attempts",
+      name: "desk_turn_attempts_turn_created_idx",
+      definition:
+        "CREATE INDEX desk_turn_attempts_turn_created_idx ON public.desk_turn_attempts USING btree (workspace_id, turn_id, created_at)",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_active_conv_uq",
+      definition:
+        "CREATE UNIQUE INDEX desk_turns_active_conv_uq ON public.desk_turns USING btree (conversation_id) WHERE (status = ANY (ARRAY['pending'::text, 'running'::text, 'waiting_provider'::text, 'waiting_config'::text]))",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_bridge_status_idx",
+      definition:
+        "CREATE INDEX desk_turns_bridge_status_idx ON public.desk_turns USING btree (workspace_id, bridge_id, status)",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_claim_due_idx",
+      definition:
+        "CREATE INDEX desk_turns_claim_due_idx ON public.desk_turns USING btree (status, available_at, lease_until) WHERE (status = ANY (ARRAY['pending'::text, 'running'::text, 'waiting_provider'::text]))",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_pkey",
+      definition: "CREATE UNIQUE INDEX desk_turns_pkey ON public.desk_turns USING btree (id)",
+    },
+    {
+      table: "desk_turns",
+      name: "desk_turns_workspace_id_id_uq",
+      definition:
+        "CREATE UNIQUE INDEX desk_turns_workspace_id_id_uq ON public.desk_turns USING btree (workspace_id, id)",
+    },
+    {
+      table: "external_messages",
+      name: "external_messages_conv_inbound_seq_uq",
+      definition:
+        "CREATE UNIQUE INDEX external_messages_conv_inbound_seq_uq ON public.external_messages USING btree (conversation_id, inbound_seq) WHERE (inbound_seq IS NOT NULL)",
+    },
+  ],
+};
+
 const additions: MigrationDelta[] = [
   basesRelations,
   wikiAnnotations,
@@ -1160,6 +1931,7 @@ const additions: MigrationDelta[] = [
   pluginsSystem,
   deskOpenAudience,
   deskDeliveryOwnership,
+  deskTurnsDelta,
 ];
 
 const sections = [
@@ -3069,6 +3841,99 @@ describe("the migrations", () => {
       ] as const) {
         await expect(pg.exec(bad)).rejects.toMatchObject({ code });
       }
+    } finally {
+      await pg.close();
+    }
+  }, 20_000);
+
+  test("0034 upgrades 0033 cleanly, adds desk_turns and desk_turn_attempts, and enforces active turn uniqueness", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const journal = (await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json()) as {
+        entries: { tag: string }[];
+      };
+      const tags = journal.entries.map((e) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const target = tags.find((t) => t.startsWith("0034_")) ?? "";
+      expect(target).toStartWith("0034_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1');
+        insert into sectors (id, workspace_id, name, slug) values ('sec_1', 'w1', 'Sales', 'sales');
+        insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, sector_id)
+          values ('eb_1', 'w1', 'whatsapp', 'uazapi', 'Main', 's', 'h1', 'sec_1');
+        insert into external_conversations (id, workspace_id, bridge_id, platform, destination_epoch, external_key, contact_handle)
+          values ('ec_1', 'w1', 'eb_1', 'whatsapp', 1, 'k1', 'h1');
+        insert into external_messages (id, workspace_id, conversation_id, bridge_id, destination_epoch, direction, sender_type, body, delivery_status)
+          values ('em_legacy', 'w1', 'ec_1', 'eb_1', 1, 'inbound', 'contact', 'Hi', 'received');
+      `);
+      await run(target);
+      expect(
+        (
+          await pg.query(
+            "select inbound_seq, binding_revision, automation_generation from external_conversations where id = 'ec_1'",
+          )
+        ).rows,
+      ).toEqual([{ inbound_seq: 0, binding_revision: 1, automation_generation: 1 }]);
+      expect(
+        (await pg.query("select inbound_seq, admission_status from external_messages where id = 'em_legacy'"))
+          .rows,
+      ).toEqual([{ inbound_seq: null, admission_status: null }]);
+      await pg.exec(`
+        insert into desk_turns (
+          id, workspace_id, sector_id, bridge_id, conversation_id, destination_epoch,
+          first_inbound_seq, last_inbound_seq, wanted_seq, status,
+          available_at, max_wait_at, auto_reply_deadline_at
+        ) values (
+          'dtn_1', 'w1', 'sec_1', 'eb_1', 'ec_1', 1,
+          1, 1, 1, 'pending', now(), now(), now()
+        );
+        insert into desk_turn_attempts (id, workspace_id, turn_id, attempt_no, status)
+          values ('dta_1', 'w1', 'dtn_1', 1, 'ok');
+      `);
+      for (const [bad, code] of [
+        [
+          `insert into desk_turns (id, workspace_id, sector_id, bridge_id, conversation_id, destination_epoch, first_inbound_seq, last_inbound_seq, wanted_seq, status, available_at, max_wait_at, auto_reply_deadline_at)
+           values ('dtn_dup', 'w1', 'sec_1', 'eb_1', 'ec_1', 1, 2, 2, 2, 'running', now(), now(), now())`,
+          "23505",
+        ],
+        [
+          `insert into desk_turn_attempts (id, workspace_id, turn_id, attempt_no, status)
+           values ('dta_dup', 'w1', 'dtn_1', 1, 'fenced')`,
+          "23505",
+        ],
+        ["update external_messages set admission_status = 'bogus' where id = 'em_legacy'", "23514"],
+        ["update external_messages set inbound_seq = 0 where id = 'em_legacy'", "23514"],
+      ] as const) {
+        await expect(pg.exec(bad)).rejects.toMatchObject({ code });
+      }
+      await pg.exec("update desk_turns set status = 'done' where id = 'dtn_1'");
+      await pg.exec(`
+        insert into desk_turns (
+          id, workspace_id, sector_id, bridge_id, conversation_id, destination_epoch,
+          first_inbound_seq, last_inbound_seq, wanted_seq, status,
+          available_at, max_wait_at, auto_reply_deadline_at
+        ) values (
+          'dtn_2', 'w1', 'sec_1', 'eb_1', 'ec_1', 1,
+          2, 2, 2, 'pending', now(), now(), now()
+        );
+      `);
+      await pg.exec("delete from sectors where id = 'sec_1'");
+      expect((await pg.query("select sector_id from desk_turns where id = 'dtn_2'")).rows).toEqual([
+        { sector_id: null },
+      ]);
     } finally {
       await pg.close();
     }

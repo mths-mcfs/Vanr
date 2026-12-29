@@ -17,6 +17,7 @@ import {
   type DeskHistoryEntry,
   type DeskInbound,
   type DeskInboundAttachment,
+  type DeskToolCallSummary,
   type DeskTurnContext,
   type DeskTurnOutcome,
   type DeskTurnResult,
@@ -243,12 +244,16 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
   let usage = emptyUsage();
   let steps = 0;
   let maxTokensRetried = false;
+  let lastStopReason: string | null = null;
+  const toolCalls: DeskToolCallSummary[] = [];
   const finish = (outcome: DeskTurnOutcome): DeskTurnResult => ({
     outcome,
     leadFields,
     stage: advance(stage, EVENT_OF[outcome.kind]),
     steps,
     usage,
+    stopReason: lastStopReason,
+    toolCalls,
   });
   const handleMaxTokens = (): DeskTurnResult | null => {
     if (maxTokensRetried || steps >= MAX_STEPS)
@@ -306,6 +311,7 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     }
     await hold.settle(turn.usage);
     usage = addUsage(usage, turn.usage);
+    lastStopReason = turn.stop;
 
     const text = textOf(turn.content) || null;
     if (turn.stop === "refusal")
@@ -335,16 +341,29 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     const terminal =
       parsed.find((c): c is Terminal => c.tool === "handoff_human") ??
       parsed.find((c): c is Terminal => c.tool === "trigger_sector_process");
-    if (terminal) return finish(outcomeOf(terminal, text));
+    if (terminal) {
+      for (const { call } of calls) {
+        if (call.tool === "save_lead_field") toolCalls.push({ tool: call.tool, ok: true });
+      }
+      toolCalls.push({ tool: terminal.tool, ok: true });
+      return finish(outcomeOf(terminal, text));
+    }
 
     const results: ModelContent[] = [];
     for (const { id, call } of calls) {
       if (call.tool === null) {
+        toolCalls.push({ tool: "unknown", ok: false, errorCode: "invalid_tool_call" });
         results.push({ type: "tool_result", toolUseId: id, content: call.error, isError: true });
       } else if (call.tool === "save_lead_field") {
+        toolCalls.push({ tool: call.tool, ok: true });
         results.push({ type: "tool_result", toolUseId: id, content: "Saved.", isError: false });
       } else if (call.tool === "catalog_search" || call.tool === "calendar_check") {
         const result = await input.tools.lookup(call, input.signal);
+        toolCalls.push({
+          tool: call.tool,
+          ok: !result.isError,
+          ...(result.isError ? { errorCode: "lookup_error" } : {}),
+        });
         if (!result.isError) stage = advance(stage, call.tool === "catalog_search" ? "catalog" : "calendar");
         results.push({ type: "tool_result", toolUseId: id, ...result });
       }

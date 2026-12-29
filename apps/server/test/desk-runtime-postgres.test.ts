@@ -4,6 +4,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, sql } from "drizzle-orm";
 import postgres from "postgres";
+import { persistAndAdmitInboundMessage } from "../src/desk/admission";
 import {
   claimPendingDelivery,
   cleanupAbandonedDelivery,
@@ -13,6 +14,8 @@ import {
   recoverStaleSendingDeliveries,
   settleOutboundDelivery,
 } from "../src/desk/delivery";
+import { processDueDeskTurns } from "../src/desk/turn-worker";
+import { claimNextDeskTurn } from "../src/desk/turns";
 import { recoverPendingDeskDeliveries } from "../src/integrations/desk-bridges";
 import { bindDeskRuntime, resetDeskRuntimeForTest, saveDeskOutcome } from "../src/integrations/desk-compiler";
 import type { RunningServer } from "../src/server";
@@ -479,6 +482,252 @@ describe.skipIf(!TEST_POSTGRES_URL)(
         const row = await messageRow(server, pending.messageId);
         expect(row?.deliveryClaimToken).toBe(claim.ownership.claimToken);
         expect(row?.deliveryClaimedAt).not.toBeNull();
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "forced: two workers contending for the same due desk turn yield exactly one winner on Postgres",
+      async () => {
+        const world = await deskWorld(server, model, { debounceMs: 0 });
+        const bridge = await world.bridgeRow();
+        if (!bridge) throw new Error("bridge missing");
+        const phone = "5511900000001";
+        const persisted = await server.deps.db.transaction((tx) =>
+          persistAndAdmitInboundMessage(tx as unknown as Db, server.deps, {
+            bridge,
+            externalMessageId: `pg-turn-claim-${world.tag}`,
+            externalKey: `chat:${phone}`,
+            contactHandle: phone,
+            contactName: "Contender",
+            body: "Hello cluster",
+            preview: "Hello cluster",
+            attachments: [],
+            meta: { source: `external:uazapi:${bridge.id}:${phone}` },
+            target: phone,
+            isGroup: false,
+            now: server.deps.now(),
+          }),
+        );
+        if (persisted.kind !== "created" || !persisted.turn) throw new Error("expected turn");
+        const turnId = persisted.turn.id;
+
+        const run = await forcedPair(
+          admin,
+          "desk-turn-claim",
+          "select",
+          (_side, hooks) => {
+            const db = instrumented(server.deps.db, hooks);
+            return claimNextDeskTurn(db, { turnId, skipPrecheck: true });
+          },
+          { match: "desk_turns" },
+        );
+
+        const winners = [run.a, run.b].filter((r) => r !== null);
+        const [finalTurn] = await server.deps.db
+          .select()
+          .from(schema.deskTurns)
+          .where(eq(schema.deskTurns.id, turnId));
+        outcome(
+          "desk-turn-claim",
+          {
+            claimedCount: winners.length,
+            attempts: finalTurn?.attempts ?? -1,
+            status: finalTurn?.status ?? null,
+          },
+          {
+            claimedCount: 1,
+            attempts: 1,
+            status: "running",
+          },
+        );
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "forced: expired desk turn lease prevents stale worker from committing while fresh owner commits once on Postgres",
+      async () => {
+        const world = await deskWorld(server, model, { debounceMs: 0 });
+        const bridge = await world.bridgeRow();
+        if (!bridge) throw new Error("bridge missing");
+        const phone = "5511900000001";
+        const persisted = await server.deps.db.transaction((tx) =>
+          persistAndAdmitInboundMessage(tx as unknown as Db, server.deps, {
+            bridge,
+            externalMessageId: `pg-turn-lease-${world.tag}`,
+            externalKey: `chat:${phone}`,
+            contactHandle: phone,
+            contactName: "Lease",
+            body: "Check lease fence",
+            preview: "Check lease fence",
+            attachments: [],
+            meta: { source: `external:uazapi:${bridge.id}:${phone}` },
+            target: phone,
+            isGroup: false,
+            now: server.deps.now(),
+          }),
+        );
+        if (persisted.kind !== "created" || !persisted.turn) throw new Error("expected turn");
+        const turnId = persisted.turn.id;
+
+        const claimA = await claimNextDeskTurn(server.deps.db, { turnId, skipPrecheck: true });
+        if (!claimA?.claimToken) throw new Error("expected claimA");
+
+        await server.deps.db
+          .update(schema.deskTurns)
+          .set({ leaseUntil: sql`clock_timestamp() - interval '60 seconds'` })
+          .where(eq(schema.deskTurns.id, turnId));
+
+        const claimB = await claimNextDeskTurn(server.deps.db, { turnId, skipPrecheck: true });
+        if (!claimB?.claimToken) throw new Error("expected claimB");
+
+        const snap = {
+          workspaceId: world.workspaceId,
+          bridgeId: bridge.id,
+          version: bridge.version,
+          epoch: bridge.destinationEpoch,
+          sectorId: world.sectorId,
+          conversationId: persisted.conv.id,
+        };
+        const outTarget = { sectorName: "Sales", target: phone, isGroup: false };
+
+        const stale = await saveDeskOutcome(server.deps, {
+          snap,
+          out: outTarget,
+          batch: [persisted.msg],
+          result: { outcome: { kind: "replied", text: "Stale Postgres reply" }, leadFields: {} },
+          processIds: new Map(),
+          turn: {
+            turnId,
+            claimToken: claimA.claimToken,
+            claimedSeq: claimA.claimedSeq ?? 1,
+            automationGeneration: claimA.automationGeneration,
+            quietMs: 0,
+          },
+        });
+        const fresh = await saveDeskOutcome(server.deps, {
+          snap,
+          out: outTarget,
+          batch: [persisted.msg],
+          result: { outcome: { kind: "replied", text: "Fresh Postgres reply" }, leadFields: {} },
+          processIds: new Map(),
+          turn: {
+            turnId,
+            claimToken: claimB.claimToken,
+            claimedSeq: claimB.claimedSeq ?? 1,
+            automationGeneration: claimB.automationGeneration,
+            quietMs: 0,
+          },
+        });
+        const outMsgs = await world.outbound(persisted.conv.id);
+        outcome(
+          "desk-turn-lease-fence",
+          {
+            staleKind: stale.kind,
+            staleReason: stale.kind === "fenced" ? stale.reason : null,
+            freshKind: fresh.kind,
+            outboundBodies: outMsgs.map((m) => m.body),
+          },
+          {
+            staleKind: "fenced",
+            staleReason: "ownership_lost",
+            freshKind: "saved",
+            outboundBodies: ["Fresh Postgres reply"],
+          },
+        );
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "durable desk_turns recover after post-commit crash, survive 46-photo rate-limit burst, enforce anti-starvation and replan compatible bridge edits on Postgres",
+      async () => {
+        const crashWorld = await deskWorld(server, model, { debounceMs: 0 });
+        const crashBridge = await crashWorld.bridgeRow();
+        if (!crashBridge) throw new Error("bridge missing");
+        const phone = "5511900000001";
+        const crashPersisted = await server.deps.db.transaction((tx) =>
+          persistAndAdmitInboundMessage(tx as unknown as Db, server.deps, {
+            bridge: crashBridge,
+            externalMessageId: `pg-crash-${crashWorld.tag}`,
+            externalKey: `chat:${phone}`,
+            contactHandle: phone,
+            contactName: "Crash PG",
+            body: `[[reply:Recovered on Postgres ${crashWorld.tag}]]`,
+            preview: "Crash PG",
+            attachments: [],
+            meta: { source: `external:uazapi:${crashBridge.id}:${phone}` },
+            target: phone,
+            isGroup: false,
+            now: server.deps.now(),
+          }),
+        );
+        if (crashPersisted.kind !== "created" || !crashPersisted.turn) throw new Error("expected turn");
+        expect(await processDueDeskTurns(server.deps, { conversationId: crashPersisted.conv.id })).toBe(1);
+        await settle(server);
+        expect((await crashWorld.outbound(crashPersisted.conv.id)).map((m) => m.body)).toEqual([
+          `Recovered on Postgres ${crashWorld.tag}`,
+        ]);
+
+        const burstWorld = await deskWorld(server, model, {
+          debounceMs: 250,
+          deskConfig: {
+            debounceMs: 250,
+            openPolicy: { maxMessagesPerContactPerMin: 5, maxNewContactsPerDay: 50 },
+          },
+        });
+        expect((await burstWorld.patch({ audienceMode: "open" })).status).toBe(200);
+        const burstBridge = await burstWorld.bridgeRow();
+        if (!burstBridge) throw new Error("bridge missing");
+        const burstPhone = `551177${burstWorld.tag.slice(-6).replace(/\D/g, "2")}01`;
+        let burstCid = "";
+        for (let i = 1; i <= 46; i++) {
+          const r = await server.deps.db.transaction((tx) =>
+            persistAndAdmitInboundMessage(tx as unknown as Db, server.deps, {
+              bridge: burstBridge,
+              externalMessageId: `pg-burst-${burstWorld.tag}-${i}`,
+              externalKey: `chat:${burstPhone}`,
+              contactHandle: burstPhone,
+              contactName: "Album PG",
+              body: i === 5 ? `[[reply:PG album reply ${burstWorld.tag}]]` : `Photo ${i}`,
+              preview: `Photo ${i}`,
+              attachments: [],
+              meta: { source: `external:uazapi:${burstBridge.id}:${burstPhone}` },
+              target: burstPhone,
+              isGroup: false,
+              now: server.deps.now(),
+            }),
+          );
+          if (r.kind !== "created") throw new Error("expected created");
+          burstCid = r.conv.id;
+        }
+        await server.deps.db
+          .update(schema.deskTurns)
+          .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+          .where(eq(schema.deskTurns.conversationId, burstCid));
+        expect(await processDueDeskTurns(server.deps, { conversationId: burstCid })).toBe(1);
+        await settle(server);
+        expect((await burstWorld.outbound(burstCid)).map((m) => m.body)).toEqual([
+          `PG album reply ${burstWorld.tag}`,
+        ]);
+
+        const starveWorld = await deskWorld(server, model, { debounceMs: 0 });
+        const holdTag = `pg-starve-${starveWorld.tag}`;
+        const first = await starveWorld.post(`[[hold:${holdTag}]] [[reply:PG frozen 1]]`);
+        await model.held(holdTag);
+        const starveCid = first.body.conversationId as string;
+        await server.deps.db
+          .update(schema.deskTurns)
+          .set({ maxWaitAt: sql`clock_timestamp() - interval '5 seconds'` })
+          .where(eq(schema.deskTurns.conversationId, starveCid));
+        await starveWorld.post("[[reply:PG followup 2]]");
+        model.release(holdTag);
+        await settle(server);
+        expect((await starveWorld.outbound(starveCid)).map((m) => m.body)).toEqual([
+          "PG frozen 1",
+          "PG followup 2",
+        ]);
       },
       SERVER_TEST_MS,
     );

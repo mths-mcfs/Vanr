@@ -81,10 +81,18 @@ export type DeskTurnOutcome =
       text: null;
     };
 
+export interface DeskToolCallSummary {
+  tool: string;
+  ok: boolean;
+  errorCode?: string;
+}
+
 export interface DeskTurnResult {
   outcome: DeskTurnOutcome;
   leadFields: Record<string, string>;
   stage: FunnelStage;
   steps: number;
   usage: Usage;
+  stopReason?: string | null;
+  toolCalls?: readonly DeskToolCallSummary[];
 }

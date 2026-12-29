@@ -8,60 +8,46 @@ import {
   type CatalogQuery,
   type CompiledPrefix,
   compilePrefix,
-  type DebounceBatch,
   type DebounceClock,
-  DebounceQueue,
-  type DeskHistoryEntry,
   type DeskPorts,
   type DeskRow,
   DeskToolset,
   type DeskTurnResult,
-  type FunnelStage,
-  PrefixTooLargeError,
   type ReserveStep,
-  runDeskTurn,
 } from "@vanr/desk-runtime";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { DEFAULT_MODEL, utilityModelFor } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
-import { and, asc, desc, eq, gte, inArray, lt, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { workspaceBudgetScope } from "../agents";
 import { BUSY_LIMIT, busyOf, expand } from "../calendar/calendar";
 import { googleBusyOf } from "../calendar/google";
 import { unreadOutside } from "../calendar/ics";
 import type { AppDeps } from "../context";
-import { emitDeskConversationEvent } from "../desk/access";
 import { captureDeskBaseGrants, searchDeskCatalogProjection } from "../desk/catalog-projection";
 import {
-  buildDeskTurnContext,
   deskConfigBody,
   deskOutcomeReply,
   deskPersonaBody,
-  extractUntrustedPromptMeta,
   freeSlots,
   freeSlotsInWindows,
   localBusinessWindows,
   MAX_DESK_CALENDAR_SLOTS,
   MAX_DESK_DEBOUNCE_MS,
-  prefixTooLargeOutcome,
-  resolveDeskPrefixLimit,
 } from "../desk/context";
+import {
+  getDeskWorkerLifecycle,
+  type RecordDeskTurnAttemptInput,
+  recordDeskTurnAttempt,
+  spawnFollowUpTurnInTx,
+} from "../desk/turns";
 import { badRequest } from "../http";
-import { log } from "../logger";
 import { sectorBudget, sectorStopped } from "../sectors";
 import { faqCompiler } from "../wiki/official";
 import {
-  buildDeskTurnBatch,
-  formatDeskHistoryText,
-  modelSupportsVision,
-  prepareTurnInboundMedia,
-} from "./desk-inbound-media";
-import {
   DESK_CACHE_WRITE_FACTOR,
-  type DeskCancelStamp,
-  DeskCancelTracker,
   type DeskFenceReason,
   type DeskOutboundTarget,
   type DeskSaved,
@@ -70,13 +56,11 @@ import {
   IMAGE_PROMPT_BYTES,
   personaText,
   requestBytes,
-  unrefClock,
   withSignature,
 } from "./desk-turn-helpers";
 
 export {
   DESK_CACHE_WRITE_FACTOR,
-  type DeskCancelStamp,
   type DeskFenceReason,
   type DeskOutboundTarget,
   type DeskSaved,
@@ -91,6 +75,7 @@ export {
 
 const {
   calendarEntries,
+  deskTurns,
   externalBridges: bridges,
   externalConversations: convs,
   externalMessages: msgs,
@@ -301,7 +286,7 @@ const sectorModel = (deps: AppDeps): DeskModelPort => ({
   },
 });
 
-function portsOf(deps: AppDeps): DeskRuntimePorts {
+export function deskRuntimePortsOf(deps: AppDeps): DeskRuntimePorts {
   const b = bound.get(deps.config) ?? {};
   return {
     faq: b.faq ?? faqCompiler(deps),
@@ -310,6 +295,8 @@ function portsOf(deps: AppDeps): DeskRuntimePorts {
     clock: b.clock,
   };
 }
+
+const portsOf = deskRuntimePortsOf;
 
 const PREFIX_CACHE_MAX = 256;
 const prefixes = new Map<string, CompiledPrefix>();
@@ -354,7 +341,7 @@ export async function compileDeskPrefix(
   return compiled;
 }
 
-function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel): ReserveStep {
+export function deskReserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel): ReserveStep {
   const ports = portsOf(deps);
   return async (req) => {
     const at = deps.now();
@@ -418,12 +405,14 @@ export interface Snapshot {
   conversationId: string;
 }
 
-class GrantRevoked extends Error {
+export class GrantRevoked extends Error {
   constructor() {
     super("The bridge's grant changed");
     this.name = "GrantRevoked";
   }
 }
+
+export const isGrantRevokedError = (err: unknown): err is GrantRevoked => err instanceof GrantRevoked;
 
 async function liveBridge(db: Db, snap: Snapshot): Promise<BridgeRow> {
   const [b] = await db
@@ -585,6 +574,15 @@ export async function deskToolsetFor(
   return { toolset, processIds: new Map(process ? [[INTAKE_KEY, process.id]] : []) };
 }
 
+export interface DeskTurnCommitFence {
+  turnId: string;
+  claimToken: string;
+  claimedSeq: number;
+  automationGeneration: number;
+  quietMs: number;
+  attempt?: Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">;
+}
+
 class DuplicateBatch extends Error {}
 
 export async function saveDeskOutcome(
@@ -592,10 +590,11 @@ export async function saveDeskOutcome(
   input: {
     snap: Snapshot;
     out: DeskOutboundTarget;
-    batch: readonly Pick<MsgRow, "id" | "createdAt" | "senderId">[];
+    batch: readonly (Pick<MsgRow, "id" | "createdAt" | "senderId"> & { inboundSeq?: number | null })[];
     result: Pick<DeskTurnResult, "outcome" | "leadFields">;
     processIds: ReadonlyMap<string, string>;
     signal?: AbortSignal;
+    turn?: DeskTurnCommitFence;
   },
 ): Promise<DeskSaved> {
   const { snap, out, batch, result } = input;
@@ -606,6 +605,7 @@ export async function saveDeskOutcome(
   const fenced = (reason: DeskFenceReason): DeskSaved => ({ kind: "fenced", reason });
   try {
     return await deps.db.transaction(async (tx): Promise<DeskSaved> => {
+      const txDb = tx as unknown as Db;
       const [sector] = await tx
         .select({ status: sectors.status, archivedAt: sectors.archivedAt })
         .from(sectors)
@@ -654,27 +654,89 @@ export async function saveDeskOutcome(
         .for("no key update");
       if (!c || c.bridgeId !== b.id || c.destinationEpoch !== snap.epoch)
         return fenced("conversation_deleted");
-      const [already] = await tx
-        .select({ id: msgs.id })
-        .from(msgs)
-        .where(and(eq(msgs.conversationId, c.id), eq(msgs.runId, key)))
-        .limit(1);
-      if (already) return { kind: "duplicate" };
-      if (input.signal?.aborted) return fenced("turn_canceled");
-      if (!autoReplyOn(b, c)) return fenced("auto_reply_disabled");
-      const [newer] = await tx
-        .select({ id: msgs.id })
-        .from(msgs)
-        .where(
-          and(
-            eq(msgs.conversationId, c.id),
-            eq(msgs.direction, "inbound"),
-            gte(msgs.createdAt, last.createdAt),
-            notInArray(msgs.id, batchIds),
-          ),
-        )
-        .limit(1);
-      if (newer) return fenced("superseded");
+
+      let lockedTurnRow: typeof deskTurns.$inferSelect | null = null;
+      if (input.turn) {
+        const [lockedTurn] = await tx
+          .select({
+            turn: deskTurns,
+            leaseLive: sql<boolean>`(${deskTurns.leaseUntil} is not null and ${deskTurns.leaseUntil} > clock_timestamp())`,
+            beforeMaxWait: sql<boolean>`clock_timestamp() < ${deskTurns.maxWaitAt}`,
+          })
+          .from(deskTurns)
+          .where(eq(deskTurns.id, input.turn.turnId))
+          .for("update");
+        if (c.automationGeneration !== input.turn.automationGeneration) {
+          return fenced("turn_canceled");
+        }
+        if (lockedTurn?.turn.status === "canceled") {
+          return fenced("turn_canceled");
+        }
+        if (
+          lockedTurn?.turn.status !== "running" ||
+          lockedTurn.turn.claimToken !== input.turn.claimToken ||
+          !lockedTurn.leaseLive
+        ) {
+          return fenced("ownership_lost");
+        }
+        lockedTurnRow = lockedTurn.turn;
+        const [already] = await tx
+          .select({ id: msgs.id })
+          .from(msgs)
+          .where(and(eq(msgs.conversationId, c.id), eq(msgs.runId, key)))
+          .limit(1);
+        if (already) {
+          await tx
+            .update(deskTurns)
+            .set({
+              status: "done",
+              outcomeKind: result.outcome.kind,
+              batchKey: key,
+              claimToken: null,
+              leaseUntil: null,
+              updatedAt: sql`clock_timestamp()`,
+            })
+            .where(eq(deskTurns.id, lockedTurnRow.id));
+          return { kind: "duplicate" };
+        }
+        if (input.signal?.aborted) return fenced("turn_canceled");
+        if (!autoReplyOn(b, c)) return fenced("auto_reply_disabled");
+        if (lockedTurn.turn.wantedSeq > input.turn.claimedSeq && lockedTurn.beforeMaxWait) {
+          return fenced("superseded");
+        }
+      } else {
+        const [already] = await tx
+          .select({ id: msgs.id })
+          .from(msgs)
+          .where(and(eq(msgs.conversationId, c.id), eq(msgs.runId, key)))
+          .limit(1);
+        if (already) return { kind: "duplicate" };
+        if (input.signal?.aborted) return fenced("turn_canceled");
+        if (!autoReplyOn(b, c)) return fenced("auto_reply_disabled");
+        const eligibleInbound = or(isNull(msgs.admissionStatus), eq(msgs.admissionStatus, "eligible"));
+        const [newer] = await tx
+          .select({ id: msgs.id })
+          .from(msgs)
+          .where(
+            typeof last.inboundSeq === "number"
+              ? and(
+                  eq(msgs.conversationId, c.id),
+                  eq(msgs.direction, "inbound"),
+                  eligibleInbound,
+                  gt(msgs.inboundSeq, last.inboundSeq),
+                )
+              : and(
+                  eq(msgs.conversationId, c.id),
+                  eq(msgs.direction, "inbound"),
+                  eligibleInbound,
+                  gte(msgs.createdAt, last.createdAt),
+                  notInArray(msgs.id, batchIds),
+                ),
+          )
+          .limit(1);
+        if (newer) return fenced("superseded");
+      }
+
       if (result.outcome.kind === "triggered_process" && !input.processIds.has(result.outcome.process))
         return fenced("bridge_config_changed");
 
@@ -736,7 +798,41 @@ export async function saveDeskOutcome(
           })
           .where(eq(convs.id, c.id));
       }
-      return { kind: "saved", messageId, eventIds };
+
+      let followUpTurnId: string | undefined;
+      if (input.turn && lockedTurnRow) {
+        const finalStatus =
+          o.kind === "configuration_error"
+            ? "waiting_config"
+            : o.kind === "handoff" || o.kind === "gap"
+              ? "escalated"
+              : "done";
+        await tx
+          .update(deskTurns)
+          .set({
+            status: finalStatus,
+            outcomeKind: o.kind,
+            batchKey: key,
+            lastErrorCode: o.kind === "configuration_error" ? o.code : null,
+            claimToken: null,
+            leaseUntil: null,
+            updatedAt: sql`clock_timestamp()`,
+          })
+          .where(eq(deskTurns.id, lockedTurnRow.id));
+        if (input.turn.attempt) {
+          await recordDeskTurnAttempt(txDb, {
+            workspaceId: snap.workspaceId,
+            turnId: lockedTurnRow.id,
+            attemptNo: lockedTurnRow.attempts,
+            ...input.turn.attempt,
+          });
+        }
+        if (finalStatus === "done" && lockedTurnRow.wantedSeq > input.turn.claimedSeq) {
+          const followUp = await spawnFollowUpTurnInTx(txDb, lockedTurnRow, input.turn.quietMs);
+          if (followUp) followUpTurnId = followUp.id;
+        }
+      }
+      return { kind: "saved", messageId, eventIds, ...(followUpTurnId ? { followUpTurnId } : {}) };
     });
   } catch (err) {
     if (err instanceof DuplicateBatch) return { kind: "duplicate" };
@@ -836,7 +932,7 @@ async function insertOutcomeEvents(
   return ids;
 }
 
-async function knownLeadFields(db: Db, snap: Snapshot): Promise<Record<string, string>> {
+export async function deskKnownLeadFields(db: Db, snap: Snapshot): Promise<Record<string, string>> {
   const rows = await db
     .select({ payload: domainEvents.payload })
     .from(domainEvents)
@@ -866,202 +962,8 @@ export interface DeskTurnHooks {
   dispatch(messageId: string): Promise<void>;
 }
 
-interface Item {
-  id: string;
-  version: number;
-  cancelGen: number;
-  bridgeCancelGen: number;
-}
-
-interface Lane {
-  workspaceId: string;
-  bridgeId: string;
-  epoch: number;
-  conversationId: string;
-  hooks: DeskTurnHooks;
-}
-
-const TURN_TIMEOUT_MS = 120_000;
-const HISTORY = 30;
-
-class DeskRuntime {
-  private readonly queues = new Map<number, DebounceQueue<Item>>();
-  private readonly lanes = new Map<string, Lane>();
-  private readonly cancels = new Map<string, AbortController>();
-  private readonly cancelTracker = new DeskCancelTracker();
-  private readonly waiters = new Map<string, Set<{ id: string; done: () => void }>>();
-  private closed = false;
-
-  constructor(private readonly deps: AppDeps) {}
-
-  stamp(bridgeId: string, epoch: number, conversationId: string): DeskCancelStamp {
-    return this.cancelTracker.stamp(bridgeId, `${bridgeId}:e${epoch}:${conversationId}`);
-  }
-
-  push(
-    bridge: BridgeRow,
-    conv: ConvRow,
-    messageId: string,
-    hooks: DeskTurnHooks,
-    stamp?: DeskCancelStamp,
-  ): boolean {
-    if (this.closed) return false;
-    const key = `${bridge.id}:e${bridge.destinationEpoch}:${conv.id}`;
-    if (stamp && !this.cancelTracker.isFresh(bridge.id, key, stamp)) return false;
-    this.lanes.set(key, {
-      workspaceId: bridge.workspaceId,
-      bridgeId: bridge.id,
-      epoch: bridge.destinationEpoch,
-      conversationId: conv.id,
-      hooks,
-    });
-    const queued = this.queueFor(deskDebounceMs(bridge)).push(key, {
-      id: messageId,
-      version: bridge.version,
-      ...(stamp ?? this.cancelTracker.stamp(bridge.id, key)),
-    });
-    if (queued) this.deps.runtime.track(this.answered(key, messageId), "desk.auto_reply");
-    return queued;
-  }
-
-  cancelBridge(bridgeId: string, reason: string): void {
-    this.cancelTracker.cancelBridge(bridgeId);
-    this.abortCancel(`b:${bridgeId}`, reason);
-  }
-
-  cancelConversation(bridgeId: string, epoch: number, conversationId: string, reason: string): void {
-    const key = `${bridgeId}:e${epoch}:${conversationId}`;
-    this.cancelTracker.cancelConversation(key);
-    this.abortCancel(`c:${key}`, reason);
-  }
-
-  close(): void {
-    this.closed = true;
-    for (const q of this.queues.values()) q.close();
-    for (const c of this.cancels.values()) c.abort("desk_runtime_stopped");
-    this.cancels.clear();
-    for (const set of this.waiters.values()) for (const w of set) w.done();
-    this.waiters.clear();
-  }
-
-  async idle(): Promise<void> {
-    await Promise.all([...this.queues.values()].map((q) => q.idle()));
-  }
-
-  private queueFor(quietMs: number): DebounceQueue<Item> {
-    let q = this.queues.get(quietMs);
-    if (q) return q;
-    const queue: DebounceQueue<Item> = new DebounceQueue<Item>({
-      quietMs,
-      maxWaitMs: Math.max(quietMs * 4, quietMs + 1_000),
-      clock: portsOf(this.deps).clock ?? unrefClock,
-      run: (batch) => this.run(queue, batch),
-      onError: (err, batch) => {
-        log.warn("desk.turn_failed", { key: batch.key, err });
-        this.release(batch.key, true);
-      },
-    });
-    q = queue;
-    this.queues.set(quietMs, q);
-    return q;
-  }
-
-  private answered(key: string, id: string): Promise<void> {
-    return new Promise((resolve) => {
-      const set = this.waiters.get(key) ?? new Set();
-      set.add({ id, done: resolve });
-      this.waiters.set(key, set);
-    });
-  }
-
-  private release(key: string, all: boolean): void {
-    setTimeout(() => {
-      const set = this.waiters.get(key);
-      if (!set) return;
-      const pending = new Set(
-        all ? [] : [...this.queues.values()].flatMap((q) => q.pending(key).map((i) => i.id)),
-      );
-      for (const w of [...set])
-        if (!pending.has(w.id)) {
-          set.delete(w);
-          w.done();
-        }
-      if (!set.size) this.waiters.delete(key);
-    }, 0);
-  }
-
-  private abortCancel(key: string, reason: string): void {
-    this.cancels.get(key)?.abort(reason);
-    this.cancels.delete(key);
-  }
-
-  private cancelSignal(key: string): AbortSignal {
-    let c = this.cancels.get(key);
-    if (!c) {
-      c = new AbortController();
-      this.cancels.set(key, c);
-    }
-    return c.signal;
-  }
-
-  private async run(queue: DebounceQueue<Item>, batch: DebounceBatch<Item>): Promise<void> {
-    const lane = this.lanes.get(batch.key);
-    if (!lane) return;
-    const freshItems = this.cancelTracker.filterFresh(lane.bridgeId, batch.key, batch.items);
-    if (!freshItems.length) {
-      this.release(batch.key, false);
-      return;
-    }
-    const cancel = this.cancelSignal(`b:${lane.bridgeId}`);
-    const convKey = `c:${batch.key}`;
-    const convCancel = this.cancelSignal(convKey);
-    const signal = AbortSignal.any([batch.signal, cancel, convCancel, AbortSignal.timeout(TURN_TIMEOUT_MS)]);
-    try {
-      await runTurn(this.deps, lane, freshItems, signal, () => !signal.aborted && queue.fence(batch));
-    } catch (err) {
-      if (batch.signal.aborted) throw err;
-      if (cancel.aborted || convCancel.aborted) return;
-      throw err;
-    } finally {
-      if (this.cancels.get(convKey)?.signal === convCancel) this.cancels.delete(convKey);
-      this.release(batch.key, false);
-    }
-  }
-}
-
-const runtimes = new WeakMap<object, DeskRuntime>();
-
-function runtimeOf(deps: AppDeps): DeskRuntime {
-  let r = runtimes.get(deps.config);
-  if (!r) {
-    r = new DeskRuntime(deps);
-    runtimes.set(deps.config, r);
-  }
-  return r;
-}
-
-export function captureDeskCancelStamp(
-  deps: AppDeps,
-  bridge: Pick<BridgeRow, "id" | "destinationEpoch">,
-  conv: Pick<ConvRow, "id">,
-): DeskCancelStamp {
-  return runtimeOf(deps).stamp(bridge.id, bridge.destinationEpoch, conv.id);
-}
-
-export function queueDeskTurn(
-  deps: AppDeps,
-  hooks: DeskTurnHooks,
-  bridge: BridgeRow,
-  conv: ConvRow,
-  messageId: string,
-  cancelStamp?: DeskCancelStamp,
-) {
-  if (!deskAutoReplies(bridge)) return false;
-  return runtimeOf(deps).push(bridge, conv, messageId, hooks, cancelStamp);
-}
-
 export function cancelDeskBridgeTurns(deps: Pick<AppDeps, "config">, bridgeId: string, reason: string): void {
-  runtimes.get(deps.config)?.cancelBridge(bridgeId, reason);
+  getDeskWorkerLifecycle()?.cancelBridge(deps, bridgeId, reason);
 }
 
 export function cancelDeskConversationTurns(
@@ -1071,183 +973,18 @@ export function cancelDeskConversationTurns(
   conversationId: string,
   reason: string,
 ): void {
-  runtimes.get(deps.config)?.cancelConversation(bridgeId, epoch, conversationId, reason);
+  getDeskWorkerLifecycle()?.cancelConversation(deps, bridgeId, epoch, conversationId, reason);
 }
 
 export async function deskRuntimeIdle(deps: Pick<AppDeps, "config">): Promise<void> {
-  await runtimes.get(deps.config)?.idle();
+  await getDeskWorkerLifecycle()?.idle(deps);
 }
 
 export async function stopDeskRuntime(deps: Pick<AppDeps, "config">): Promise<void> {
-  const rt = runtimes.get(deps.config);
-  rt?.close();
-  await rt?.idle();
-  if (runtimes.get(deps.config) === rt) runtimes.delete(deps.config);
+  await getDeskWorkerLifecycle()?.stop(deps);
 }
 
 export function resetDeskRuntimeForTest(deps: Pick<AppDeps, "config">): void {
-  runtimes.get(deps.config)?.close();
-  runtimes.delete(deps.config);
+  getDeskWorkerLifecycle()?.reset(deps);
   prefixes.clear();
-}
-
-const isInbound = (m: Pick<MsgRow, "direction">) => m.direction === "inbound";
-
-async function runTurn(
-  deps: AppDeps,
-  lane: Lane,
-  items: readonly Item[],
-  signal: AbortSignal,
-  fence: () => boolean,
-): Promise<void> {
-  const [bridge] = await deps.db
-    .select()
-    .from(bridges)
-    .where(and(eq(bridges.workspaceId, lane.workspaceId), eq(bridges.id, lane.bridgeId)));
-  const [conv] = await deps.db
-    .select()
-    .from(convs)
-    .where(and(eq(convs.workspaceId, lane.workspaceId), eq(convs.id, lane.conversationId)));
-  if (!bridge || !conv || conv.bridgeId !== bridge.id) return;
-  const fresh = items.filter((i) => i.version === bridge.version);
-  if (!fresh.length) return;
-  if (!deskAutoReplies(bridge) || !bridge.sectorId) return;
-  if (bridge.destinationEpoch !== lane.epoch || conv.destinationEpoch !== lane.epoch) return;
-  if (!autoReplyOn(bridge, conv)) return;
-  const [sector] = await deps.db
-    .select()
-    .from(sectors)
-    .where(and(eq(sectors.workspaceId, bridge.workspaceId), eq(sectors.id, bridge.sectorId)));
-  if (!sector || sectorStopped(sector)) return;
-  const admitted = await lane.hooks.admit(bridge, conv);
-  if (!admitted) return;
-  const out: DeskOutboundTarget = { ...admitted, sectorName: sector.name };
-  signal.throwIfAborted();
-
-  const ingest = lane.hooks.ingestMedia;
-  const freshIds = fresh.map((i) => i.id);
-  const inbound = await prepareTurnInboundMedia(
-    () =>
-      deps.db
-        .select()
-        .from(msgs)
-        .where(
-          and(
-            eq(msgs.workspaceId, conv.workspaceId),
-            eq(msgs.conversationId, conv.id),
-            eq(msgs.direction, "inbound"),
-            inArray(msgs.id, freshIds),
-          ),
-        )
-        .orderBy(asc(msgs.createdAt), asc(msgs.id)),
-    ingest ? (messageId, s) => ingest(bridge, conv, messageId, s) : undefined,
-    signal,
-  );
-  const last = inbound.at(-1);
-  if (!last) return;
-  const inboundIds = inbound.map((m) => m.id);
-  const earlier = (
-    await deps.db
-      .select()
-      .from(msgs)
-      .where(
-        and(
-          eq(msgs.conversationId, conv.id),
-          ne(msgs.direction, "internal_note"),
-          notInArray(msgs.id, inboundIds),
-          lt(msgs.createdAt, last.createdAt),
-        ),
-      )
-      .orderBy(desc(msgs.createdAt), desc(msgs.id))
-      .limit(HISTORY)
-  ).reverse();
-  const history: DeskHistoryEntry[] = earlier.map((m) => ({
-    from: isInbound(m) ? "customer" : "support",
-    text: formatDeskHistoryText(m.body, m.attachmentsJson),
-    ...(isInbound(m) ? extractUntrustedPromptMeta(m.untrustedMetaJson) : {}),
-  }));
-  const stage: FunnelStage = earlier.some((m) => !isInbound(m)) ? "discovery" : "greeting";
-
-  const snap: Snapshot = {
-    workspaceId: bridge.workspaceId,
-    bridgeId: bridge.id,
-    version: bridge.version,
-    epoch: bridge.destinationEpoch,
-    sectorId: sector.id,
-    conversationId: conv.id,
-  };
-  const model = await portsOf(deps).model.resolve({
-    workspaceId: snap.workspaceId,
-    sectorId: snap.sectorId,
-    model: deskModelOf(bridge, sector),
-  });
-  if ("error" in model) {
-    log.warn("desk.model_unavailable", { bridgeId: bridge.id, error: model.error });
-    return;
-  }
-  const [ws] = await deps.db
-    .select({ timezone: workspaces.timezone })
-    .from(workspaces)
-    .where(eq(workspaces.id, snap.workspaceId));
-  const prefixResult = await compileDeskPrefix(deps, {
-    workspaceId: snap.workspaceId,
-    sector,
-    persona: bridge.outboundPersona ?? null,
-    limit: resolveDeskPrefixLimit(model, bridge.deskConfig),
-  }).then(
-    (prefix) => ({ ok: true as const, prefix }),
-    (err: unknown) => {
-      if (err instanceof PrefixTooLargeError) return { ok: false as const, error: err };
-      throw err;
-    },
-  );
-  const { toolset, processIds } = await deskToolsetFor(deps, bridge, snap);
-  const result: Pick<DeskTurnResult, "outcome" | "leadFields"> = prefixResult.ok
-    ? await runDeskTurn({
-        provider: model.provider,
-        model: model.model,
-        prefix: prefixResult.prefix,
-        tools: toolset,
-        history,
-        batch: await buildDeskTurnBatch(deps, conv.workspaceId, inbound),
-        stage,
-        known: await knownLeadFields(deps.db, snap),
-        turnContext: buildDeskTurnContext(deps.now(), bridge.deskConfig, ws?.timezone),
-        reserve: reserveStep(deps, snap, model),
-        signal,
-        supportsVision: modelSupportsVision(model.model, model.provider.kind),
-      })
-    : {
-        outcome: prefixTooLargeOutcome(prefixResult.error, {
-          bridgeId: bridge.id,
-          sectorId: sector.id,
-          conversationId: conv.id,
-          model: model.model,
-        }),
-        leadFields: {},
-      };
-  if (signal.aborted || !fence()) return;
-  const saved = await saveDeskOutcome(deps, { snap, out, batch: inbound, result, processIds, signal });
-  if (saved.kind !== "saved") {
-    log.info("desk.turn_dropped", {
-      bridgeId: bridge.id,
-      conversationId: conv.id,
-      outcome: saved.kind,
-      ...(saved.kind === "fenced" ? { reason: saved.reason } : {}),
-    });
-    return;
-  }
-  if (saved.messageId)
-    await emitDeskConversationEvent(deps, snap.workspaceId, {
-      type: "desk.message_created",
-      conversationId: conv.id,
-      messageId: saved.messageId,
-      bridgeId: bridge.id,
-    });
-  await emitDeskConversationEvent(deps, snap.workspaceId, {
-    type: "desk.conversation_updated",
-    conversationId: conv.id,
-    bridgeId: bridge.id,
-  });
-  if (saved.messageId) await lane.hooks.dispatch(saved.messageId);
 }
