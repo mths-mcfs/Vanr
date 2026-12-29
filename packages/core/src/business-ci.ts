@@ -73,7 +73,6 @@ export type PolicySpec = z.infer<typeof policySpecSchema>;
 export interface BusinessCIPolicy {
   id: string;
   spec: unknown;
-  /** Policy-specific `baseQueries` override shared `baseFacts`. */
   baseFacts?: Readonly<Record<string, number | undefined>>;
 }
 
@@ -123,7 +122,6 @@ function compare(left: number, op: Comparator, right: number): boolean {
   }
 }
 
-/** Deterministic gate + rules: missing fact = gap_evidence; invalid/missing policy = gap_criterion. */
 export function evaluateDeterministicPolicies(input: {
   run: RunRisk;
   action: BusinessCIAction;
@@ -202,7 +200,6 @@ export function evaluateDeterministicPolicies(input: {
   };
 }
 
-/** Worse outcome wins; the semantic reviewer never overrides the gate decision. */
 export function combineVerdicts(
   deterministic: BusinessCIVerdict,
   semantic: SemanticVerdict,
@@ -226,7 +223,6 @@ export function runsWithoutPerson(verdict: BusinessCIVerdict): boolean {
   return verdict.outcome === "approved" && !verdict.semanticPending && verdict.authorization === "auto";
 }
 
-/** SHA-256 over policies + action; throws on non-finite numbers or bigint. */
 export function businessCICacheKey(
   policies: readonly { id: string; text: string; spec: unknown }[],
   action: BusinessCIAction,
@@ -271,7 +267,6 @@ const FENCE = /^```(?:json)?\n([\s\S]*)\n```$/;
 const JSON_TOKEN =
   /[ \t\n\r]*(?:([{}[\]:,])|("(?:[^"\\]|\\.)*")|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)|(true|false|null))/y;
 
-/** Rejects duplicate object keys after JSON escape decoding. */
 function parseStrictJson(text: string): unknown {
   const tokens: string[] = [];
   const end = text.trimEnd().length;
@@ -328,7 +323,6 @@ function parseStrictJson(text: string): unknown {
   return out;
 }
 
-/** Parses one strict JSON verdict; malformed or uncited approvals fail closed as `blocked`. */
 export function parseSemanticVerdict(text: string, shownPolicyIds: readonly string[]): SemanticVerdict {
   const refuse = (why: string): SemanticVerdict => ({
     outcome: "blocked",

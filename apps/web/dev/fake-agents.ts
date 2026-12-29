@@ -1,6 +1,6 @@
 import type * as T from "@vanr/contract";
 import { CREDENTIAL_PROVIDERS, can } from "@vanr/contract";
-import { findModel, MODELS, utilityModel } from "../../../packages/engine/src/models/catalog";
+import { findModel, MODELS, utilityModel } from "@vanr/core/model-catalog";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 export type FakeAgentRow = T.Agent & { workspaceId: string };

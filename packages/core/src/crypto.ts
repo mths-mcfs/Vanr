@@ -33,14 +33,16 @@ const rotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
 
 export function sha256Hex(text: string | Uint8Array): string {
   const data = typeof text === "string" ? new TextEncoder().encode(text) : text;
+  const fullLen = data.length - (data.length % 64);
+  const rem = data.length - fullLen;
+  const tailLen = rem + 9 <= 64 ? 64 : 128;
+  const tail = new Uint8Array(tailLen);
+  tail.set(data.subarray(fullLen));
+  tail[rem] = 0x80;
   const bitLen = data.length * 8;
-  const paddedLen = ((data.length + 9 + 63) >> 6) << 6;
-  const buf = new Uint8Array(paddedLen);
-  buf.set(data);
-  buf[data.length] = 0x80;
-  const view = new DataView(buf.buffer);
-  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
-  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+  const tailView = new DataView(tail.buffer);
+  tailView.setUint32(tailLen - 8, Math.floor(bitLen / 0x100000000), false);
+  tailView.setUint32(tailLen - 4, bitLen >>> 0, false);
 
   let h0 = 0x6a09e667;
   let h1 = 0xbb67ae85;
@@ -52,8 +54,16 @@ export function sha256Hex(text: string | Uint8Array): string {
   let h7 = 0x5be0cd19;
   const w = new Uint32Array(64);
 
-  for (let offset = 0; offset < paddedLen; offset += 64) {
-    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
+  const compress = (bytes: Uint8Array, offset: number) => {
+    for (let i = 0; i < 16; i++) {
+      const o = offset + i * 4;
+      w[i] =
+        (((bytes[o] as number) << 24) |
+          ((bytes[o + 1] as number) << 16) |
+          ((bytes[o + 2] as number) << 8) |
+          (bytes[o + 3] as number)) >>>
+        0;
+    }
     for (let i = 16; i < 64; i++) {
       const x = w[i - 15] as number;
       const y = w[i - 2] as number;
@@ -93,6 +103,10 @@ export function sha256Hex(text: string | Uint8Array): string {
     h5 = (h5 + f) >>> 0;
     h6 = (h6 + g) >>> 0;
     h7 = (h7 + h) >>> 0;
-  }
+  };
+
+  for (let offset = 0; offset < fullLen; offset += 64) compress(data, offset);
+  for (let offset = 0; offset < tailLen; offset += 64) compress(tail, offset);
+
   return [h0, h1, h2, h3, h4, h5, h6, h7].map((value) => value.toString(16).padStart(8, "0")).join("");
 }
