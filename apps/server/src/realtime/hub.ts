@@ -495,7 +495,7 @@ export class Hub implements Publisher {
   private dispatchFrames(
     sockets: BrowserSocket[],
     target: DeliveryTarget,
-    frame: string,
+    frame: string | ((ws: BrowserSocket) => string),
     channelId?: string,
     seq?: number,
   ): void {
@@ -503,7 +503,7 @@ export class Hub implements Publisher {
     const authorizer = this.authorizeDelivery;
     if (!authorizer) {
       for (const ws of sockets) {
-        send(ws, frame);
+        send(ws, typeof frame === "function" ? frame(ws) : frame);
         if (channelId !== undefined && seq !== undefined) this.noteSent(ws, channelId, seq);
       }
       return;
@@ -529,7 +529,7 @@ export class Hub implements Publisher {
         }
         if (!this.byWorkspace.get(ws.data.workspaceId)?.has(ws)) continue;
         if (target.kind === "channel" && targetChannel && !ws.data.channels.has(targetChannel)) continue;
-        send(ws, frame);
+        send(ws, typeof frame === "function" ? frame(ws) : frame);
         if (channelId !== undefined && seq !== undefined) this.noteSent(ws, channelId, seq);
       }
     });
@@ -622,16 +622,15 @@ export class Hub implements Publisher {
           reason: "evicted",
         });
         const fallbackFrame = JSON.stringify({ type: "resync", scope: "user" });
-        const subscribed = sockets.filter((ws) => ws.data.channels.has(envelope.channelId as string));
-        const unsubscribed = sockets.filter((ws) => !ws.data.channels.has(envelope.channelId as string));
         const target: DeliveryTarget = {
           kind: "user",
           workspaceId: envelope.workspaceId,
           userId: envelope.userId,
           channelId: envelope.channelId,
         };
-        this.dispatchFrames(subscribed, target, channelFrame);
-        this.dispatchFrames(unsubscribed, target, fallbackFrame);
+        this.dispatchFrames(sockets, target, (ws) =>
+          ws.data.channels.has(envelope.channelId as string) ? channelFrame : fallbackFrame,
+        );
         return;
       }
       const frame = JSON.stringify({ type: "resync", scope: "user" });

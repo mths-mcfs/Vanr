@@ -536,6 +536,64 @@ describe("realtime broker", () => {
     await encodedBroker.close();
   });
 
+  test("user-scoped oversized resync re-checks channel subscription after async authorization", async () => {
+    const encodedBroker: RealtimeBroker = (() => {
+      const handlers = new Set<(env: BrokerEnvelope) => void>();
+      return {
+        publish(envelope) {
+          const decoded = decodeBrokerEnvelope(encodeBrokerEnvelope(envelope));
+          if (!decoded) return;
+          for (const h of [...handlers]) h(decoded);
+        },
+        subscribe(handler) {
+          handlers.add(handler);
+          return () => handlers.delete(handler);
+        },
+        async close() {
+          handlers.clear();
+        },
+      };
+    })();
+
+    let releaseAuth!: () => void;
+    const authGate = new Promise<void>((r) => {
+      releaseAuth = r;
+    });
+    let authEntered!: () => void;
+    const reachedAuth = new Promise<void>((r) => {
+      authEntered = r;
+    });
+
+    const hubA = new Hub({ broker: encodedBroker, nodeId: "node_a" });
+    const hubB = new Hub({
+      broker: encodedBroker,
+      nodeId: "node_b",
+      authorizeDelivery: async () => {
+        authEntered();
+        await authGate;
+        return true;
+      },
+    });
+
+    const conn = await connectTo(hubB, "w_race", "u_race", "s_race");
+    hubB.subscribe(conn.socket, "ch_race");
+
+    const huge = "x".repeat(MAX_PG_NOTIFY_BYTES + 500);
+    hubA.toUser("w_race", "u_race", { type: "draft.delta", body: huge }, { channelId: "ch_race" });
+
+    await reachedAuth;
+    hubB.unsubscribe(conn.socket, "ch_race");
+    releaseAuth();
+    await settle();
+
+    expect(conn.frames).toEqual([{ type: "resync", scope: "user" }]);
+
+    conn.ws.close();
+    await hubA.close();
+    await hubB.close();
+    await encodedBroker.close();
+  });
+
   test("delayed async notification client cannot reorder private event ahead of revocation, and failed revocation still blocks events from B and C via receiver-side authorization", async () => {
     const handlers = new Set<(env: BrokerEnvelope) => void>();
     const deliveredKinds: string[] = [];
