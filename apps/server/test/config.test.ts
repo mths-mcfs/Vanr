@@ -27,6 +27,63 @@ describe("configuration", () => {
       expect(loadConfig({ ...env, SIGNUP_OPEN: "false" }).signupOpen).toBe(false);
     },
   );
+  test("desk transcription config defaults to null and normalizes URL, key, and model", () => {
+    expect(loadConfig({}).desk.transcription).toBeNull();
+    expect(loadConfig({ DESK_TRANSCRIPTION_API_KEY: "" }).desk.transcription).toBeNull();
+    expect(
+      loadConfig({
+        DESK_TRANSCRIPTION_URL: "https://whisper.example.com/transcribe",
+        DESK_TRANSCRIPTION_API_KEY: "  test-key  ",
+        DESK_TRANSCRIPTION_MODEL: "  gpt-4o-mini-transcribe  ",
+      }).desk.transcription,
+    ).toEqual({
+      url: "https://whisper.example.com/transcribe",
+      apiKey: "test-key",
+      model: "gpt-4o-mini-transcribe",
+    });
+  });
+
+  test.each([
+    [
+      "trailing slash on path and blank key",
+      {
+        DESK_TRANSCRIPTION_URL: "https://api.openai.com/v1/audio/transcriptions/",
+        DESK_TRANSCRIPTION_API_KEY: "   ",
+      },
+      { url: "https://api.openai.com/v1/audio/transcriptions", apiKey: null, model: "whisper-1" },
+    ],
+    [
+      "empty key when enabled",
+      {
+        DESK_TRANSCRIPTION_URL: "https://whisper.example.com/transcribe",
+        DESK_TRANSCRIPTION_API_KEY: "",
+      },
+      { url: "https://whisper.example.com/transcribe", apiKey: null, model: "whisper-1" },
+    ],
+    [
+      "query string trailing slash preserved",
+      {
+        DESK_TRANSCRIPTION_URL: "https://whisper.example.com/transcribe/?foo=bar/",
+      },
+      { url: "https://whisper.example.com/transcribe?foo=bar/", apiKey: null, model: "whisper-1" },
+    ],
+    [
+      "root URL trailing slash trimmed",
+      {
+        DESK_TRANSCRIPTION_URL: "https://whisper.example.com/",
+      },
+      { url: "https://whisper.example.com", apiKey: null, model: "whisper-1" },
+    ],
+  ] as const)("desk transcription normalizes %s", (_label, env, expected) => {
+    expect(loadConfig(env).desk.transcription).toEqual(expected);
+  });
+
+  test.each(["not-a-url", "file:///tmp/test", "data:text/plain,foo", "ftp://test.example/"])(
+    "desk transcription rejects invalid URL %s",
+    (url) => {
+      expect(() => loadConfig({ DESK_TRANSCRIPTION_URL: url })).toThrow();
+    },
+  );
 });
 
 const PROD = {

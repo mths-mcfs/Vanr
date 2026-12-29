@@ -4,6 +4,7 @@ export type * from "./api/bases.ts";
 export type * from "./api/chat.ts";
 export type * from "./api/control.ts";
 export type * from "./api/debates.ts";
+export { deskAttachmentUrl } from "./api/desk.ts";
 export type * from "./api/files.ts";
 export { AREAS, type Area, type Endpoints, endpoints, type MethodName } from "./api/index.ts";
 export {

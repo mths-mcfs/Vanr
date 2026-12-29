@@ -1,4 +1,3 @@
-// Desk omnichannel core and platform adapters (WhatsApp, Instagram, Facebook, Email).
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type * as T from "@vanr/contract";
 import { can } from "@vanr/contract";
@@ -394,6 +393,7 @@ export function toDeskBridge(deps: AppDeps, row: BridgeRow, sec?: Secrets): T.De
     webhookSecretHash: wh,
     verifyTokenHash: vh,
     allowlistJson: allowlist,
+    blocklistJson: blocklist,
     mailCursorJson: _m,
     createdBy: _c,
     createdAt,
@@ -403,6 +403,7 @@ export function toDeskBridge(deps: AppDeps, row: BridgeRow, sec?: Secrets): T.De
   return {
     ...rest,
     allowlist,
+    blocklist,
     webhookUrl: row.provider === "email_imap" ? "" : hookUrl(deps, row.id),
     webhookSecretConfigured: Boolean(wh),
     verifyTokenConfigured: Boolean(vh),
@@ -442,7 +443,6 @@ export function toDeskMessage(row: MsgRow): T.DeskMessage {
   };
 }
 
-/** Stops auto-replies once the bridge creator leaves the workspace or loses `configure`. */
 async function creatorRevoked(db: Db, b: BridgeRow, lock: boolean) {
   if (!b.createdBy) return "creator_missing";
   const q = db

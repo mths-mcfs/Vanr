@@ -1014,6 +1014,55 @@ const pluginsSystem: MigrationDelta = {
   ],
 };
 
+const deskOpenAudience: MigrationDelta = {
+  columns: [
+    {
+      table: "external_bridges",
+      name: "audience_mode",
+      type: "text",
+      notNull: true,
+      default: "'allowlist'::text",
+      collation: null,
+    },
+    {
+      table: "external_bridges",
+      name: "blocklist_json",
+      type: "jsonb",
+      notNull: true,
+      default: "'[]'::jsonb",
+      collation: null,
+    },
+  ],
+  constraints: [
+    {
+      table: "external_bridges",
+      name: "external_bridges_audience_mode_chk",
+      type: "c",
+      definition: "CHECK ((audience_mode = ANY (ARRAY['allowlist'::text, 'open'::text])))",
+    },
+    {
+      table: "external_bridges",
+      name: "external_bridges_audience_mode_not_null",
+      type: "n",
+      definition: "NOT NULL audience_mode",
+    },
+    {
+      table: "external_bridges",
+      name: "external_bridges_blocklist_json_not_null",
+      type: "n",
+      definition: "NOT NULL blocklist_json",
+    },
+  ],
+  indexes: [
+    {
+      table: "external_conversations",
+      name: "external_conversations_bridge_epoch_created_idx",
+      definition:
+        "CREATE INDEX external_conversations_bridge_epoch_created_idx ON public.external_conversations USING btree (bridge_id, destination_epoch, created_at)",
+    },
+  ],
+};
+
 const additions: MigrationDelta[] = [
   basesRelations,
   wikiAnnotations,
@@ -1046,6 +1095,7 @@ const additions: MigrationDelta[] = [
   cloudPauseAt,
   agentRepositoriesNullable,
   pluginsSystem,
+  deskOpenAudience,
 ];
 
 const sections = [
@@ -2816,6 +2866,72 @@ describe("the migrations", () => {
       expect(
         (await pg.query("select id from plugin_webhook_deliveries where installation_id = 'plg_1'")).rows,
       ).toHaveLength(0);
+    } finally {
+      await pg.close();
+    }
+  }, 20_000);
+
+  test("0032 upgrades 0031 cleanly, defaults audience_mode and blocklist_json, and enforces audience_mode check", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const target = tags.find((t) => t.startsWith("0032_")) ?? "";
+      expect(target).toStartWith("0032_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1');
+        insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash)
+          values ('eb_legacy', 'w1', 'whatsapp', 'uazapi', 'Legacy', 's', 'h1');
+      `);
+      await run(target);
+      expect(
+        (
+          await pg.query(
+            "select id, audience_mode, blocklist_json from external_bridges where id = 'eb_legacy'",
+          )
+        ).rows,
+      ).toEqual([{ id: "eb_legacy", audience_mode: "allowlist", blocklist_json: [] }]);
+      await pg.exec(`
+        insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, audience_mode, blocklist_json)
+          values ('eb_open', 'w1', 'whatsapp', 'uazapi', 'Open', 's', 'h2', 'open', '["+5511999999999"]'::jsonb);
+      `);
+      expect(
+        (
+          await pg.query(
+            "select id, audience_mode, blocklist_json from external_bridges where id = 'eb_open'",
+          )
+        ).rows,
+      ).toEqual([{ id: "eb_open", audience_mode: "open", blocklist_json: ["+5511999999999"] }]);
+      for (const [bad, code] of [
+        [
+          "insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, audience_mode) values ('eb_bad', 'w1', 'whatsapp', 'uazapi', 'Bad', 's', 'h3', 'public')",
+          "23514",
+        ],
+        [
+          "insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, audience_mode) values ('eb_null_mode', 'w1', 'whatsapp', 'uazapi', 'NullMode', 's', 'h4', null)",
+          "23502",
+        ],
+        [
+          "insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, blocklist_json) values ('eb_null_bl', 'w1', 'whatsapp', 'uazapi', 'NullBL', 's', 'h5', null)",
+          "23502",
+        ],
+      ] as const) {
+        await expect(pg.exec(bad)).rejects.toMatchObject({ code });
+      }
     } finally {
       await pg.close();
     }
