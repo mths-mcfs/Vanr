@@ -52,17 +52,20 @@ export interface DeskTurnInput {
   supportsVision?: boolean;
 }
 
-const label = (text: string) => neutralize(text).replaceAll('"', "'").replace(/\s+/g, " ").trim();
+const label = (text: string) =>
+  neutralize(text).replaceAll('"', "'").replaceAll("[", "⟦").replaceAll("]", "⟧").replace(/\s+/g, " ").trim();
 
 function renderAttachment({ kind, name, status, extractedText, error }: DeskInboundAttachment): string[] {
   const title = [kind, name ?? ""].map(label).filter(Boolean).join(" ");
   if (status === "pending") return [`[attachment processing: ${title}]`];
+  const reason = error ? label(error) : "";
   if (status === "failed" || status === "unsupported")
-    return [`[attachment unavailable: ${title}${error ? ` (${label(error)})` : ""}]`];
+    return [`[attachment unavailable: ${title}${reason ? ` (${reason})` : ""}]`];
   const text = extractedText?.trim();
   if (status !== "ready" || !text) return [];
   const tag = kind === "audio" || kind === "voice" ? "audio_transcript" : "document_text";
-  const attribute = name ? ` name="${label(name)}"` : "";
+  const safeName = name ? label(name) : "";
+  const attribute = safeName ? ` name="${safeName}"` : "";
   const body = neutralize(text.slice(0, MAX_DESK_ATTACHMENT_TEXT_CHARS).replace(/[\uD800-\uDBFF]$/, ""));
   return [`<${tag}${attribute}>\n${body}\n</${tag}>`];
 }
@@ -107,10 +110,17 @@ function openingMessage(input: DeskTurnInput, vision: boolean): ModelMessage {
   };
 }
 
+const VISION_REJECTION_PATTERNS = [
+  /(?:does\s+not|doesn't|cannot|can't)\s+(?:support|accept|handle|process|take)\s+(?:the\s+|an?\s+|any\s+)?(?:[\w-]+\s+){0,2}(?<![a-z0-9_-])(?:vision|images?|image_url|multi-?modal|modalit(?:y|ies))(?![a-z0-9_-])/i,
+  /(?<![a-z0-9_-])(?:vision|images?|image_url|multi-?modal|modalit(?:y|ies))(?:[\s_-]+(?:input|content|support|blocks?|parts?|uploads?))?(?:,\s*which\s+(?:is|are)\s+|[\s_-]+(?:(?:is|are)[\s_-]+)?)(?:not[\s_-]+(?:supported|allowed|accepted|valid)|unsupported|disabled|disallowed|rejected|only\s+supported\s+by)(?![a-z0-9_-])/i,
+  /(?<![a-z0-9_-])(?:invalid|unsupported|corrupt(?:ed)?|malformed|unreadable|unprocessable|rejected|unknown\s+variant\s+[`'"]?)(?:[\s_-]+(?:input|base64))?[\s_-]+(?:images?|image_url|vision|multi-?modal|modalit(?:y|ies))(?![a-z0-9_-])|\b(?:could\s+not|unable\s+to|failed\s+to)\s+(?:process|decode|read|parse|load)\s+(?:the\s+|an?\s+)?images?(?![a-z0-9_-])/i,
+  /\b(?:not\s+a\s+(?:vision|multi-?modal)(?:\s+model)?|no\s+(?:vision|image|multi-?modal)\s+(?:support|input|capabilit(?:y|ies))|without\s+vision(?:\s+support)?)\b/i,
+];
+
 function rejectsImages(err: unknown): boolean {
   if (!(err instanceof Error) || err.name === "AbortError") return false;
   if (err instanceof ModelError && ["auth", "rate_limit", "overloaded"].includes(err.code)) return false;
-  return /(?<![a-z])vision|image|multi-?modal/i.test(err.message);
+  return VISION_REJECTION_PATTERNS.some((pattern) => pattern.test(err.message));
 }
 
 async function complete(provider: ModelProvider, req: ModelRequest) {
@@ -190,6 +200,7 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     steps++;
     let turn: Awaited<ReturnType<typeof complete>>;
     try {
+      input.signal.throwIfAborted();
       turn = await complete(input.provider, req);
     } catch (err) {
       const billed = billedUsage(err);
