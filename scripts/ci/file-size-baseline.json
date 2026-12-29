@@ -82,7 +82,6 @@
   "apps/web/src/areas/files/bases/BiQueryPanel.tsx": 916,
   "apps/web/src/areas/files/bases/bi-engine.ts": 868,
   "apps/web/src/areas/processes/ProcessRun.tsx": 939,
-  "apps/web/src/areas/shell/inbox/Preferences.tsx": 815,
   "apps/web/src/areas/wiki/editor/BaseEmbed.tsx": 875,
   "apps/web/src/areas/wiki/editor/Editor.tsx": 2771,
   "apps/web/src/areas/wiki/editor/blockOps.ts": 1233,

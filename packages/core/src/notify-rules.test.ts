@@ -25,6 +25,24 @@ describe("classify", () => {
     });
     expect(classify({ kind: "dm", waiting: false }, []).tab).toBe("action_needed");
     expect(classify({ kind: "mention", waiting: false }, []).tab).toBe("action_needed");
+    expect(classify({ kind: "desk_handoff", waiting: false }, [])).toEqual({
+      tab: "action_needed",
+      critical: false,
+      reason: "desk_handoff",
+      ruleId: null,
+    });
+    expect(classify({ kind: "desk_gap", waiting: false }, [])).toEqual({
+      tab: "action_needed",
+      critical: false,
+      reason: "desk_gap",
+      ruleId: null,
+    });
+    expect(classify({ kind: "desk_delivery_failed", waiting: false, priority: "critical" }, [])).toEqual({
+      tab: "action_needed",
+      critical: true,
+      reason: "desk_delivery_failed",
+      ruleId: null,
+    });
     for (const kind of [
       "reaction",
       "thread_followup",
@@ -214,6 +232,7 @@ describe("the request behind the notice", () => {
   test("state shown in the inbox", () => {
     expect(notificationWorkState({ kind: "approval", waiting: true })).toBe("blocked_on_you");
     expect(notificationWorkState({ kind: "routine_alert", waiting: false })).toBe("failed");
+    expect(notificationWorkState({ kind: "desk_delivery_failed", waiting: false })).toBe("failed");
     expect(notificationWorkState({ kind: "assignment_finished", waiting: false })).toBe("done");
     expect(notificationWorkState({ kind: "mention", waiting: false })).toBeNull();
   });

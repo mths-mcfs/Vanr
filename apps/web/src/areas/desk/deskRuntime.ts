@@ -54,6 +54,8 @@ export interface DeskRuntimeForm {
   timezone: string | null;
   businessHours: T.DeskBusinessHours | null;
   processReplyTemplate: string | null;
+  handoffFallbackText: string | null;
+  gapFallbackText: string | null;
   prefixTokenLimit: number | null;
 }
 
@@ -93,6 +95,8 @@ export function formOf(b: T.DeskBridge): DeskRuntimeForm {
         }
       : null,
     processReplyTemplate: cfg.processReplyTemplate ?? null,
+    handoffFallbackText: cfg.handoffFallbackText ?? null,
+    gapFallbackText: cfg.gapFallbackText ?? null,
     prefixTokenLimit: cfg.prefixTokenLimit ?? null,
   };
 }
@@ -135,6 +139,8 @@ export function configOf(f: DeskRuntimeForm, audienceMode: T.DeskAudienceMode = 
     ...(f.timezone !== null && { timezone: f.timezone }),
     ...(f.businessHours !== null && { businessHours: f.businessHours }),
     ...(f.processReplyTemplate !== null && { processReplyTemplate: f.processReplyTemplate }),
+    ...(f.handoffFallbackText !== null && { handoffFallbackText: f.handoffFallbackText }),
+    ...(f.gapFallbackText !== null && { gapFallbackText: f.gapFallbackText }),
     ...(f.prefixTokenLimit !== null && { prefixTokenLimit: f.prefixTokenLimit }),
   };
 }
@@ -282,6 +288,8 @@ export function rebaseFormWithConflicts(
       timezone: pick("timezone"),
       businessHours: pick("businessHours"),
       processReplyTemplate: pick("processReplyTemplate"),
+      handoffFallbackText: pick("handoffFallbackText"),
+      gapFallbackText: pick("gapFallbackText"),
       prefixTokenLimit: pick("prefixTokenLimit"),
     },
     baseConflicts: bases.conflicts,

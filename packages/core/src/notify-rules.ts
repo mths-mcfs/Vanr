@@ -28,15 +28,25 @@ export const REASON_OF_KIND: Record<NotificationKind, NotificationReason> = {
   reaction: "reacted",
   calendar_proposal: "event_proposed",
   calendar_change: "event_changed",
+  desk_handoff: "desk_handoff",
+  desk_gap: "desk_gap",
+  desk_delivery_failed: "desk_delivery_failed",
 };
 
 const CRITICAL_REASONS: ReadonlySet<NotificationReason> = new Set([
   "approval_requested",
   "question_raised",
   "agent_failed",
+  "desk_delivery_failed",
 ]);
 
-const NEEDS_YOU_KINDS: ReadonlySet<NotificationKind> = new Set(["dm", "mention"]);
+const NEEDS_YOU_KINDS: ReadonlySet<NotificationKind> = new Set([
+  "dm",
+  "mention",
+  "desk_handoff",
+  "desk_gap",
+  "desk_delivery_failed",
+]);
 
 interface ClassifyInput {
   kind: NotificationKind;
@@ -240,6 +250,7 @@ export function notificationWorkState(n: { kind: NotificationKind; waiting: bool
   if (n.waiting) return "blocked_on_you";
   switch (n.kind) {
     case "routine_alert":
+    case "desk_delivery_failed":
       return "failed";
     case "assignment_stopped":
       return "stopped";

@@ -51,6 +51,10 @@ const MAX_CALENDARS = 10;
 export const MAX_DESK_CALENDAR_SLOTS = 50;
 
 export const DEFAULT_DESK_PROCESS_REPLY = "Registrei seu pedido e nossa equipe vai dar retorno por aqui.";
+export const DEFAULT_DESK_HANDOFF_REPLY =
+  "Encaminhei seu atendimento para nossa equipe. Em breve uma pessoa continuará por aqui.";
+export const DEFAULT_DESK_GAP_REPLY =
+  "Vou confirmar essa informação com nossa equipe e retornamos por aqui em breve.";
 export const MIN_DESK_PREFIX_TOKENS = 500;
 export const DEFAULT_DESK_BUSINESS_HOURS: Readonly<{
   days: readonly T.DeskWeekday[];
@@ -119,7 +123,7 @@ const deskBusinessHoursSchema = z
     { message: "start must be earlier than end", path: ["end"] },
   );
 
-const deskProcessReplyTemplateSchema = z
+const deskOptionalReplyTemplateSchema = z
   .string()
   .trim()
   .min(1)
@@ -187,7 +191,9 @@ export const deskConfigBody = z
     openPolicy: deskOpenPolicyBody.optional(),
     timezone: deskTimezoneSchema.optional(),
     businessHours: deskBusinessHoursSchema.nullable().optional(),
-    processReplyTemplate: deskProcessReplyTemplateSchema,
+    processReplyTemplate: deskOptionalReplyTemplateSchema,
+    handoffFallbackText: deskOptionalReplyTemplateSchema,
+    gapFallbackText: deskOptionalReplyTemplateSchema,
     prefixTokenLimit: deskPrefixTokenLimitSchema,
   })
   .strict();
@@ -415,11 +421,18 @@ export function extractUntrustedPromptMeta(meta: T.DeskUntrustedMeta | null | un
 
 export function deskOutcomeReply(
   outcome: DeskTurnOutcome,
-  config: Pick<T.DeskConfig, "processReplyTemplate">,
+  config: Pick<T.DeskConfig, "processReplyTemplate" | "handoffFallbackText" | "gapFallbackText">,
 ): string | null {
   if (outcome.kind === "triggered_process")
     return config.processReplyTemplate?.trim() || DEFAULT_DESK_PROCESS_REPLY;
   if (outcome.kind === "configuration_error") return null;
+  if (outcome.kind === "handoff") {
+    if (outcome.reason === "budget") return outcome.text?.trim() || null;
+    return outcome.text?.trim() || config.handoffFallbackText?.trim() || DEFAULT_DESK_HANDOFF_REPLY;
+  }
+  if (outcome.kind === "gap") {
+    return outcome.text?.trim() || config.gapFallbackText?.trim() || DEFAULT_DESK_GAP_REPLY;
+  }
   return outcome.text?.trim() || null;
 }
 

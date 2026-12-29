@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
 import { newServer, renderApp } from "../../../../test/app.tsx";
+import { destinationOf } from "./notices.ts";
 
 const PATH = "/workspace/workspace_birchwood/notifications";
 const day = (name: string) => screen.getByRole("list", { name });
@@ -509,5 +510,27 @@ describe("the inbox", () => {
     });
     expect(notice(app.server, "ntf_dm")?.mutedUntil).toBeNull();
     expect(notice(app.server, "ntf_dm")?.remindAt).toBeNull();
+  });
+
+  test("desk notifications link straight to the Desk conversation", () => {
+    const server = newServer();
+    const base = server.notifications[0];
+    if (base === undefined) throw new Error("no sample notification");
+    const deskNotice = {
+      ...base,
+      kind: "desk_handoff" as const,
+      reason: "desk_handoff" as const,
+      source: {
+        conversationId: "ecv_123",
+        bridgeId: "brg_1",
+        sectorId: "sec_1",
+        decisionId: "dec_1",
+        label: "Maria",
+      },
+    };
+    expect(destinationOf(deskNotice, "workspace_birchwood")).toEqual({
+      route: "deskConversation",
+      params: { workspaceId: "workspace_birchwood", conversationId: "ecv_123" },
+    });
   });
 });

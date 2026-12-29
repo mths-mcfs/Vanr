@@ -8,21 +8,13 @@ import { and, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { canReadChannel } from "../channels";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
-import { seesIssue } from "../work-access";
+import { seesNotificationSource } from "./access";
 import { requestEnded, requestStates, waitingKeyOf } from "./requests";
 import { settingsFor, timezoneFor } from "./settings";
 import { emailText, notificationPath, pushText } from "./text";
 
-const {
-  notificationDeliveries,
-  notifications,
-  pushSubscriptions,
-  members,
-  users,
-  agents,
-  workspaces,
-  issues,
-} = schema;
+const { notificationDeliveries, notifications, pushSubscriptions, members, users, agents, workspaces } =
+  schema;
 type Row = typeof notifications.$inferSelect;
 type Delivery = typeof notificationDeliveries.$inferSelect;
 type Channel = "push" | "email";
@@ -35,7 +27,6 @@ const EMAIL_RETRY_MAX_AGE_MS = 23 * 3600_000;
 const MAX_SUB_FAILURES = 5;
 
 const channelIdOf = (row: Row) => (typeof row.source.channelId === "string" ? row.source.channelId : null);
-const issueIdOf = (row: Row) => (typeof row.source.issueId === "string" ? row.source.issueId : null);
 
 export async function scheduleDeliveries(
   deps: AppDeps,
@@ -222,15 +213,8 @@ async function deliver(deps: AppDeps, d: Delivery): Promise<Outcome> {
     !(await canReadChannel(db, { workspaceId: row.workspaceId, userId: row.userId, channelId }))
   )
     return { status: "skipped", note: "channel_access" };
-  const issueId = issueIdOf(row);
-  if (issueId) {
-    const [issue] = await db
-      .select({ workspaceId: issues.workspaceId, projectId: issues.projectId, channelId: issues.channelId })
-      .from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.workspaceId, row.workspaceId)));
-    if (!issue || !(await seesIssue(db, issue, { workspaceId: row.workspaceId, userId: row.userId })))
-      return { status: "skipped", note: "issue_access" };
-  }
+  const sourceAccess = await seesNotificationSource(db, row);
+  if (!sourceAccess.ok) return { status: "skipped", note: sourceAccess.reason };
   const settings = await settingsFor(db, row.workspaceId, row.userId);
   const view = {
     tab: row.tab,

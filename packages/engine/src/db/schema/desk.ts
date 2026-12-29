@@ -60,11 +60,17 @@ export interface DeskDeliveryAttemptRecord {
   recordedAt: string;
 }
 
+export interface DeskStoredAttachment extends T.DeskAttachment {
+  storedBlobToken?: string;
+}
+
 export interface DeskDeliveryPayload {
   expectedVersion: number;
   target: string;
   isGroup?: boolean;
   isAutoReply?: boolean;
+  isClosingReply?: boolean;
+  closingBatchKey?: string;
   senderId?: string;
   authorizedByUserId?: string;
 }
@@ -217,7 +223,7 @@ export const externalMessages = pgTable(
     senderId: text("sender_id"),
     senderName: text("sender_name"),
     body: text("body").notNull(),
-    attachmentsJson: jsonb("attachments_json").$type<T.DeskAttachment[]>().notNull().default([]),
+    attachmentsJson: jsonb("attachments_json").$type<DeskStoredAttachment[]>().notNull().default([]),
     externalMessageId: text("external_message_id"),
     untrustedMetaJson: jsonb("untrusted_meta_json").$type<T.DeskUntrustedMeta | null>(),
     deliveryStatus: text("delivery_status", { enum: DELIV }).$type<T.DeskDeliveryStatus>().notNull(),

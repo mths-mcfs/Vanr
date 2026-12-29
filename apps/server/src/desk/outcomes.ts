@@ -15,6 +15,7 @@ import { log } from "../logger";
 import { decisionChanged } from "../realtime/signals";
 import { externalFaqPages } from "../wiki/official";
 import { sectorDeskFilterDrift } from "./catalog-projection";
+import { notifyDeskGap, notifyDeskHandoff } from "./notify";
 
 const {
   dbDatabases,
@@ -85,11 +86,16 @@ async function runtimeConversation(db: Db, event: BusEvent): Promise<Conv | null
   return conv ?? null;
 }
 
-async function queueOnce(deps: AppDeps, event: BusEvent, conv: Conv, item: DecisionInput) {
+async function queueOnce(
+  deps: AppDeps,
+  event: BusEvent,
+  conv: Conv,
+  item: DecisionInput,
+): Promise<{ decisionId: string; shouldNotify: boolean }> {
   const { db } = deps;
   const sectorId = event.sectorId as string;
   const [seen] = await db
-    .select({ id: decisionItems.id })
+    .select({ id: decisionItems.id, status: decisionItems.status })
     .from(decisionItems)
     .where(
       and(
@@ -100,46 +106,89 @@ async function queueOnce(deps: AppDeps, event: BusEvent, conv: Conv, item: Decis
       ),
     )
     .limit(1);
-  if (seen) return;
+  if (seen) return { decisionId: seen.id, shouldNotify: seen.status === "pending" };
   const { row, queued } = await enqueueDecision(db, {
     ...item,
     payload: { ...item.payload, conversationId: conv.id, sectorId, eventId: event.id },
   });
-  if (!queued) return;
-  await decisionChanged(deps, event.workspaceId, { decisionId: row.id, sectorId }).catch((err) =>
-    log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: row.id, err }),
-  );
+  if (queued) {
+    await decisionChanged(deps, event.workspaceId, { decisionId: row.id, sectorId }).catch((err) =>
+      log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: row.id, err }),
+    );
+  }
+  return { decisionId: row.id, shouldNotify: queued || row.status === "pending" };
 }
 
 async function queueHandoff(deps: AppDeps, event: BusEvent, conv: Conv) {
   const reason = str(event.payload.reason) ?? "customer_request";
+  const summary = str(event.payload.summary) ?? reason;
+  const contactLabel = conv.contactName ?? conv.contactHandle;
   const item = fromDeskHandoff({
     workspaceId: event.workspaceId,
     sectorId: event.sectorId,
     bridgeId: conv.bridgeId,
     conversationId: conv.id,
-    reason: str(event.payload.summary) ?? reason,
-    title: conv.contactName ?? conv.contactHandle,
+    reason: summary,
+    title: contactLabel,
   });
-  await queueOnce(deps, event, conv, { ...item, payload: { ...item.payload, reason } });
+  const res = await queueOnce(deps, event, conv, { ...item, payload: { ...item.payload, reason } });
+  if (!res.shouldNotify) return;
+  await notifyDeskHandoff(deps, {
+    workspaceId: event.workspaceId,
+    conversationId: conv.id,
+    bridgeId: conv.bridgeId,
+    sectorId: event.sectorId,
+    decisionId: res.decisionId,
+    eventId: event.id,
+    reason,
+    summary,
+    contactLabel,
+  }).catch((err) =>
+    log.warn("desk.notify_failed", {
+      kind: "desk_handoff",
+      conversationId: conv.id,
+      eventId: event.id,
+      err,
+    }),
+  );
 }
 
 async function queueGap(deps: AppDeps, event: BusEvent, conv: Conv) {
   const summary = str(event.payload.summary);
+  const question = str(event.payload.question) ?? summary ?? "A customer asked what the FAQ does not answer";
   const item = fromKnowledgeGap({
     workspaceId: event.workspaceId,
     sectorId: event.sectorId,
     gap: "gap_evidence",
-    question: str(event.payload.question) ?? summary ?? "A customer asked what the FAQ does not answer",
+    question,
     detail: summary ?? "",
     subjectKind: "desk_conversation",
     subjectId: conv.id,
   });
-  await queueOnce(deps, event, conv, {
+  const res = await queueOnce(deps, event, conv, {
     ...item,
     payload: { ...item.payload, bridgeId: conv.bridgeId },
     dedupeKey: `desk_gap:${event.id}`,
   });
+  if (!res.shouldNotify) return;
+  await notifyDeskGap(deps, {
+    workspaceId: event.workspaceId,
+    conversationId: conv.id,
+    bridgeId: conv.bridgeId,
+    sectorId: event.sectorId,
+    decisionId: res.decisionId,
+    eventId: event.id,
+    question,
+    summary,
+    contactLabel: conv.contactName ?? conv.contactHandle,
+  }).catch((err) =>
+    log.warn("desk.notify_failed", {
+      kind: "desk_gap",
+      conversationId: conv.id,
+      eventId: event.id,
+      err,
+    }),
+  );
 }
 
 async function startIntake(deps: AppDeps, launcher: ProcessLaunchPort, event: BusEvent, conv: Conv) {

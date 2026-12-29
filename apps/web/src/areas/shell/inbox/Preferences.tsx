@@ -41,29 +41,7 @@ import {
 } from "../../../platform/push.ts";
 import { useSession } from "../../../session/react.tsx";
 import { useOutcome } from "../settings/shared.tsx";
-
-const KIND_ORDER = {
-  approval: 1,
-  question_for_you: 2,
-  browser_intervention: 3,
-  debate_turn: 4,
-  debate_synthesis: 5,
-  assignment_finished: 6,
-  assignment_stopped: 7,
-  dm: 8,
-  mention: 9,
-  thread_followup: 10,
-  issue_ownership: 11,
-  issue_discussion: 12,
-  issue_progress: 13,
-  calendar_proposal: 14,
-  calendar_change: 15,
-  routine_alert: 16,
-  routine_report: 17,
-  runner_connected: 18,
-  reaction: 19,
-} as const satisfies Record<NotificationKind, number>;
-const KINDS = (Object.keys(KIND_ORDER) as NotificationKind[]).sort((a, b) => KIND_ORDER[a] - KIND_ORDER[b]);
+import { NOTIFICATION_KINDS_ORDERED as KINDS } from "./notices.ts";
 
 const WAITING_KINDS: ReadonlySet<NotificationKind> = new Set([
   "approval",

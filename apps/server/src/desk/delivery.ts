@@ -1,13 +1,18 @@
 import type * as T from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, eq, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { assertDeskConversationAccess, lockBridgeSectorShare, lockWorkspaceKeyShare } from "./access";
 
-const { externalBridges: bridges, externalConversations: convs, externalMessages: msgs } = schema;
+const {
+  domainEvents,
+  externalBridges: bridges,
+  externalConversations: convs,
+  externalMessages: msgs,
+} = schema;
 
 type BridgeRow = typeof bridges.$inferSelect;
 type ConvRow = typeof convs.$inferSelect;
@@ -356,7 +361,7 @@ export async function cleanupAbandonedDelivery(
   ownership: DeliveryOwnership,
   sending: boolean,
   leaseMs: number,
-): Promise<void> {
+): Promise<boolean> {
   const expectedStatus = sending ? "sending" : "pending";
   const patch = sending
     ? {
@@ -371,38 +376,46 @@ export async function cleanupAbandonedDelivery(
         deliveryClaimedAt: null,
         updatedAt: sql`clock_timestamp()`,
       };
-  await db
+  return db
     .transaction(async (tx) => {
       const [locked] = await tx
         .select({ id: msgs.id })
         .from(msgs)
         .where(ownedMsgWhere(ownership, expectedStatus))
         .for("update");
-      if (!locked) return;
-      await tx
+      if (!locked) return false;
+      const [updated] = await tx
         .update(msgs)
         .set(patch)
         .where(
           sending
             ? ownedMsgWhere(ownership, "sending")
             : and(ownedMsgWhere(ownership, "pending"), deliveryLeaseLive(leaseMs)),
-        );
+        )
+        .returning({ id: msgs.id });
+      return sending && Boolean(updated);
     })
-    .catch(() => {});
+    .catch(() => false);
 }
 
 export async function recoverStaleSendingDeliveries(
   db: Db,
   opts: { leaseMs: number; limit: number; forceExpired?: boolean; localClaims?: Set<string> },
-): Promise<{ id: string; wsId: string; cid: string; bid: string }[]> {
+): Promise<{ id: string; wsId: string; cid: string; bid: string; attempt: number }[]> {
   const lease = deliveryLeaseExpired(opts.leaseMs, opts.forceExpired);
   const stale = await db
-    .select({ id: msgs.id, wsId: msgs.workspaceId, cid: msgs.conversationId, bid: msgs.bridgeId })
+    .select({
+      id: msgs.id,
+      wsId: msgs.workspaceId,
+      cid: msgs.conversationId,
+      bid: msgs.bridgeId,
+      attempt: msgs.deliveryAttempt,
+    })
     .from(msgs)
     .where(and(eq(msgs.direction, "outbound"), eq(msgs.deliveryStatus, "sending"), lease))
     .orderBy(asc(msgs.createdAt))
     .limit(opts.limit);
-  const transitioned: { id: string; wsId: string; cid: string; bid: string }[] = [];
+  const transitioned: { id: string; wsId: string; cid: string; bid: string; attempt: number }[] = [];
   for (const r of stale) {
     if (opts.localClaims?.has(r.id)) continue;
     const [m] = await db
@@ -415,8 +428,8 @@ export async function recoverStaleSendingDeliveries(
         updatedAt: sql`clock_timestamp()`,
       })
       .where(and(eq(msgs.id, r.id), eq(msgs.deliveryStatus, "sending"), lease))
-      .returning({ id: msgs.id });
-    if (m) transitioned.push(r);
+      .returning({ id: msgs.id, attempt: msgs.deliveryAttempt });
+    if (m) transitioned.push({ ...r, attempt: m.attempt });
   }
   return transitioned;
 }
@@ -651,6 +664,43 @@ export async function persistInboundConversationMessage(
     .returning();
   if (!updatedConv) throw new Error("Failed to update conversation after inbound insert");
   return { kind: "created", conv: updatedConv, msg };
+}
+
+export async function isAuthorizedClosingReply(
+  db: Db,
+  msg: Pick<MsgRow, "workspaceId" | "bridgeId" | "destinationEpoch" | "runId" | "deliveryPayloadJson">,
+  b: Pick<BridgeRow, "id" | "workspaceId">,
+  c: Pick<ConvRow, "id" | "workspaceId" | "bridgeId" | "destinationEpoch" | "autoReplyOverride">,
+): Promise<boolean> {
+  const payload = msg.deliveryPayloadJson;
+  if (!payload?.isClosingReply) return false;
+  const batchKey = payload.closingBatchKey?.trim();
+  if (!batchKey?.startsWith("desk-batch:") || msg.runId !== batchKey) return false;
+  if (c.autoReplyOverride !== "off") return false;
+  if (
+    b.workspaceId !== msg.workspaceId ||
+    c.workspaceId !== msg.workspaceId ||
+    c.bridgeId !== msg.bridgeId ||
+    b.id !== msg.bridgeId ||
+    c.destinationEpoch !== msg.destinationEpoch
+  ) {
+    return false;
+  }
+  const [ev] = await db
+    .select({ id: domainEvents.id })
+    .from(domainEvents)
+    .where(
+      and(
+        eq(domainEvents.workspaceId, msg.workspaceId),
+        eq(domainEvents.subjectKind, "desk_conversation"),
+        eq(domainEvents.subjectId, c.id),
+        eq(domainEvents.source, `desk:${msg.bridgeId}`),
+        inArray(domainEvents.type, ["desk.handoff_requested", "desk.knowledge_gap"]),
+        inArray(domainEvents.dedupeKey, [`${batchKey}:handoff`, `${batchKey}:gap`]),
+      ),
+    )
+    .limit(1);
+  return Boolean(ev);
 }
 
 export async function lookupDuplicateInbound(

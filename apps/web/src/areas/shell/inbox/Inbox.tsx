@@ -19,9 +19,12 @@ import {
   Tile,
 } from "@vanr/ui";
 import {
+  AlertTriangle,
   Bell,
   CalendarDays,
   CircleDot,
+  Headphones,
+  HelpCircle,
   ListChecks,
   type LucideIcon,
   MessagesSquare,
@@ -372,9 +375,18 @@ const KIND_ICON: Partial<Record<NotificationKind, LucideIcon>> = {
   issue_progress: CircleDot,
   assignment_finished: ListChecks,
   assignment_stopped: ListChecks,
+  desk_handoff: Headphones,
+  desk_gap: HelpCircle,
+  desk_delivery_failed: AlertTriangle,
 };
 
-const LABEL_IN_SENTENCE: ReadonlySet<NotificationKind> = new Set(["calendar_change", "calendar_proposal"]);
+const LABEL_IN_SENTENCE: ReadonlySet<NotificationKind> = new Set([
+  "calendar_change",
+  "calendar_proposal",
+  "desk_handoff",
+  "desk_gap",
+  "desk_delivery_failed",
+]);
 
 function NoticeRow({ notice, workspaceId }: { notice: AppNotification; workspaceId: string }) {
   const t = useMessages("inbox");

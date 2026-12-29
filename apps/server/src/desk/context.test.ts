@@ -9,6 +9,8 @@ import {
 import {
   buildDeskTurnContext,
   classifyDeskSource,
+  DEFAULT_DESK_GAP_REPLY,
+  DEFAULT_DESK_HANDOFF_REPLY,
   DEFAULT_DESK_PROCESS_REPLY,
   deskConfigBody,
   deskOutcomeReply,
@@ -44,6 +46,8 @@ describe("desk context & guardrails", () => {
         timezone: "America/Sao_Paulo",
         businessHours: { days: ["MO", "TU", "WE"], start: "09:00", end: "18:00" },
         processReplyTemplate: "Recebemos sua solicitacao.",
+        handoffFallbackText: "Transferindo para um atendente humano.",
+        gapFallbackText: "Vou confirmar com a equipe e retorno.",
         prefixTokenLimit: 6_000,
       }).success,
     ).toBe(true);
@@ -55,6 +59,10 @@ describe("desk context & guardrails", () => {
       { businessHours: { days: ["MO", "MO"], start: "09:00", end: "18:00" } },
       { processReplyTemplate: "   " },
       { processReplyTemplate: "bad\0text" },
+      { handoffFallbackText: "   " },
+      { handoffFallbackText: "bad\0handoff" },
+      { gapFallbackText: "   " },
+      { gapFallbackText: "bad\0gap" },
       { prefixTokenLimit: 100 },
       { prefixTokenLimit: MAX_PREFIX_TOKENS + 1 },
     ];
@@ -190,6 +198,43 @@ describe("desk context & guardrails", () => {
       "Recebi seu pedido de visita.",
     );
     expect(deskOutcomeReply(prefixTooLargeOutcome(new PrefixTooLargeError(9000, 8000)), {})).toBeNull();
+  });
+
+  test("delivers visible fallback text on handoff and gap when model produces no text", () => {
+    const handoffEmpty = {
+      kind: "handoff" as const,
+      reason: "customer_request" as const,
+      summary: "Wants human",
+      text: null,
+    };
+    const handoffBlank = { ...handoffEmpty, text: "   " };
+    const handoffWithText = { ...handoffEmpty, text: "Um atendente vai assumir agora." };
+    const handoffBudget = { ...handoffEmpty, reason: "budget" as const };
+    const gapEmpty = {
+      kind: "gap" as const,
+      question: "Entregam domingo?",
+      summary: "Not in FAQ",
+      text: null,
+    };
+    const gapWithText = { ...gapEmpty, text: "Vou verificar essa dúvida." };
+
+    expect(deskOutcomeReply(handoffEmpty, {})).toBe(DEFAULT_DESK_HANDOFF_REPLY);
+    expect(deskOutcomeReply(handoffBlank, {})).toBe(DEFAULT_DESK_HANDOFF_REPLY);
+    expect(deskOutcomeReply(handoffEmpty, { handoffFallbackText: "Passando para o time." })).toBe(
+      "Passando para o time.",
+    );
+    expect(deskOutcomeReply(handoffWithText, { handoffFallbackText: "Passando para o time." })).toBe(
+      "Um atendente vai assumir agora.",
+    );
+    expect(deskOutcomeReply(handoffBudget, { handoffFallbackText: "Passando para o time." })).toBeNull();
+
+    expect(deskOutcomeReply(gapEmpty, {})).toBe(DEFAULT_DESK_GAP_REPLY);
+    expect(deskOutcomeReply(gapEmpty, { gapFallbackText: "Vou checar com nossa equipe." })).toBe(
+      "Vou checar com nossa equipe.",
+    );
+    expect(deskOutcomeReply(gapWithText, { gapFallbackText: "Vou checar com nossa equipe." })).toBe(
+      "Vou verificar essa dúvida.",
+    );
   });
 
   test("calibrates 1h cache-write estimate conservatively without tripping longPrompt cliff on 8k FAQ", () => {

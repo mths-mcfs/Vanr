@@ -1,12 +1,43 @@
-import type { AppNotification } from "@vanr/contract";
+import type { AppNotification, NotificationKind } from "@vanr/contract";
 import type { ParamsOf, RouteId } from "../../../routes.ts";
 
 export type Destination = { [Id in RouteId]: { route: Id; params: ParamsOf<Id> } }[RouteId];
 
+const KIND_ORDER = {
+  approval: 1,
+  question_for_you: 2,
+  browser_intervention: 3,
+  desk_delivery_failed: 4,
+  desk_handoff: 5,
+  desk_gap: 6,
+  debate_turn: 7,
+  debate_synthesis: 8,
+  assignment_finished: 9,
+  assignment_stopped: 10,
+  dm: 11,
+  mention: 12,
+  thread_followup: 13,
+  issue_ownership: 14,
+  issue_discussion: 15,
+  issue_progress: 16,
+  calendar_proposal: 17,
+  calendar_change: 18,
+  routine_alert: 19,
+  routine_report: 20,
+  runner_connected: 21,
+  reaction: 22,
+} as const satisfies Record<NotificationKind, number>;
+
+export const NOTIFICATION_KINDS_ORDERED = (Object.keys(KIND_ORDER) as NotificationKind[]).sort(
+  (a, b) => KIND_ORDER[a] - KIND_ORDER[b],
+);
+
 export function destinationOf(notice: AppNotification, workspaceId: string): Destination | undefined {
   const source = notice.source;
   const actor = notice.actors[0];
-  // An approval is one item of the decision queue, answered there with everything else that waits.
+  if (source.conversationId !== undefined) {
+    return { route: "deskConversation", params: { workspaceId, conversationId: source.conversationId } };
+  }
   if (notice.kind === "approval" || source.approvalId !== undefined) {
     return { route: "decisions", params: { workspaceId } };
   }

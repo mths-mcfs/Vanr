@@ -12,6 +12,9 @@ export type NotificationKind =
   | "calendar_proposal"
   | "debate_synthesis"
   | "debate_turn"
+  | "desk_delivery_failed"
+  | "desk_gap"
+  | "desk_handoff"
   | "dm"
   | "issue_discussion"
   | "issue_ownership"
@@ -45,6 +48,9 @@ export type NotificationReason =
   | "assignment_stopped"
   | "browser_intervention"
   | "commented"
+  | "desk_delivery_failed"
+  | "desk_gap"
+  | "desk_handoff"
   | "dm"
   | "event_changed"
   | "event_proposed"
@@ -157,12 +163,15 @@ export interface AppNotification {
   source: {
     approvalId?: string;
     assignmentId?: string;
+    bridgeId?: string;
     /** The calendar event a calendar notice is about. */
     calendarEventId?: string;
     /** An agent's calendar proposal, for an invitee who can't read the conversation its card is in. */
     calendarProposalId?: string;
     channelId?: string;
+    conversationId?: string;
     debateId?: string;
+    decisionId?: string;
     dmId?: string;
     interventionId?: string;
     issueId?: string;
@@ -174,6 +183,7 @@ export interface AppNotification {
     questionId?: string;
     routineId?: string;
     runnerId?: string;
+    sectorId?: string;
     threadId?: string;
   };
   /** Tab the notice is in, with the person's rules already applied. */

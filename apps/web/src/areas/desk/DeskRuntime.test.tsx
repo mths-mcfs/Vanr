@@ -1250,6 +1250,8 @@ describe("desk runtime form", () => {
           end: "17:00",
         },
         processReplyTemplate: "Recebemos seu pedido.",
+        handoffFallbackText: "Encaminhando para a equipe.",
+        gapFallbackText: "Vou confirmar com a equipe.",
         prefixTokenLimit: 4_000,
       },
       destinationEpoch: 1,
@@ -1273,6 +1275,8 @@ describe("desk runtime form", () => {
         end: "17:00",
       },
       processReplyTemplate: "Recebemos seu pedido.",
+      handoffFallbackText: "Encaminhando para a equipe.",
+      gapFallbackText: "Vou confirmar com a equipe.",
       prefixTokenLimit: 4_000,
     });
     const live = {
@@ -1285,6 +1289,8 @@ describe("desk runtime form", () => {
       debounceMs: 5_000,
       timezone: "America/Sao_Paulo",
       processReplyTemplate: "Recebemos seu pedido.",
+      handoffFallbackText: "Encaminhando para a equipe.",
+      gapFallbackText: "Vou confirmar com a equipe.",
       prefixTokenLimit: 6_000,
     });
     expect(rebased.businessHours).toEqual(opened.deskConfig?.businessHours ?? null);
