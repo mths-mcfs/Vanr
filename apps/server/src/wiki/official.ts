@@ -12,10 +12,17 @@ import { can } from "@vanr/contract";
 import { applyEdits, editFailureMessage } from "@vanr/core/wiki-edit";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { type DecisionRow, fromWikiPromoteConflict } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
+import {
+  checkExternalFaqBudgetForPage,
+  enforceExternalFaqBudget,
+  lockWorkspaceWikiPromotions,
+  sameFaqBudget,
+  warnExternalFaqBudget,
+} from "../desk/faq-budget";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { decisionChanged } from "../realtime/signals";
@@ -343,9 +350,7 @@ export async function promotePage(
   let closed: DecisionRow[] = [];
   const page = await writeTx(deps.db, async (tx) => {
     // Serialize promotions per workspace so compared official pages remain current.
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`wiki-promote:${row.workspaceId}`}, 0))`,
-    );
+    await lockWorkspaceWikiPromotions(tx, row.workspaceId);
     const locked = await livePage(tx, row.id);
     await requireWriter(tx, locked.workspaceId, who);
     await requireReader(tx, locked, who);
@@ -368,6 +373,11 @@ export async function promotePage(
       brokenLinksHash(await brokenLinksOf(tx, locked, viewerOf(me))) !== brokenLinksHash(report.brokenLinks)
     )
       throw promotionChanged();
+    const liveFaqBudget = await checkExternalFaqBudgetForPage(tx, locked);
+    if (liveFaqBudget?.overBudget && !sameFaqBudget(liveFaqBudget, report.faqBudget))
+      throw promotionChanged();
+    if (expect && !sameFaqBudget(liveFaqBudget, report.faqBudget)) throw promotionChanged();
+    warnExternalFaqBudget(locked, liveFaqBudget);
     const { row: updated } = await writeVersion(
       tx,
       locked.id,
@@ -426,9 +436,7 @@ async function queueConflicts(deps: AppDeps, row: WikiRow, me: WorkspaceMember, 
   if (!report.contradictions.length) return;
   const who: ActorRef = { type: "person", id: me.userId };
   const queued = await writeTx(deps.db, async (tx) => {
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`wiki-promote:${row.workspaceId}`}, 0))`,
-    );
+    await lockWorkspaceWikiPromotions(tx, row.workspaceId);
     const page = await pageLock.row(tx, row.id);
     if (
       !page ||
@@ -632,6 +640,9 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
           max: MAX_BODY,
         });
       const at = deps.now();
+      if (input.docStatus === "official" && (input.docKind === "faq_external" || input.pageId !== null)) {
+        await lockWorkspaceWikiPromotions(tx, input.workspaceId);
+      }
       let row: WikiRow;
       if (input.pageId === null) {
         checkVersion({ ...version, title: input.title }, { title: "" });
@@ -673,6 +684,8 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
         row = saved.row;
       }
       const written = row;
+      if (written.docKind === "faq_external" && isTipOfficial(written))
+        await enforceExternalFaqBudget(tx, written);
       const recheckLive =
         doc.docKind !== undefined || doc.docStatus !== undefined || doc.sectorId !== undefined;
       return {
@@ -726,6 +739,8 @@ export async function externalFaqPages(
     .sort((a, b) => Number(!!a.sectorId) - Number(!!b.sectorId) || cmp(a.slug, b.slug) || cmp(a.id, b.id))
     .map((p) => ({ id: p.id, title: p.title, body: p.body.trim() }));
 }
+
+export { checkExternalFaqBudgetForPage };
 
 export async function compileExternalFaqPackage(
   deps: AppDeps,

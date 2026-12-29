@@ -3,6 +3,7 @@ import type { ActorRef, WikiAccessInput, WikiAccess as WikiAccessView } from "@v
 import type { ChunkScope } from "@vanr/core/search";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray, isNull, type SQL, sql } from "drizzle-orm";
+import { z } from "zod";
 import {
   agentChannelsSql,
   canReadChannel,
@@ -128,6 +129,18 @@ export async function parseAccess(
     principals: [...userIds.map(userKey), ...agentIds.map(agentKey)].sort(),
   };
 }
+
+export const accessInput = z.union([
+  z.null(),
+  z.object({ kind: z.literal("channel"), channelId: z.string().min(1).max(64) }).strict(),
+  z
+    .object({
+      kind: z.literal("private"),
+      userIds: z.array(z.string().min(1).max(64)).max(200),
+      agentIds: z.array(z.string().min(1).max(64)).max(100),
+    })
+    .strict(),
+]);
 
 export async function accessView(db: Db, access: WikiAccess | null): Promise<WikiAccessView | null> {
   if (!access) return null;

@@ -170,6 +170,40 @@ describe("invalid stream sequences", () => {
     expect(r.requests).toBe(3);
   });
 
+  test("tool_use cut at max_tokens fails once with truncated ModelError and preserves billed usage", async () => {
+    const partial = await run([
+      start(),
+      blockStart(0, { type: "tool_use", id: "t1", name: "remember", input: {} }),
+      blockDelta(0, { type: "input_json_delta", partial_json: '{"text":"cut' }),
+      blockStop(0),
+      delta({ output_tokens: 100 }, "max_tokens"),
+      end,
+    ]);
+    expect(partial.requests).toBe(1);
+    expect(partial.error).toBeInstanceOf(ModelError);
+    expect(partial.error).toMatchObject({
+      code: "invalid_tool_input",
+      truncated: true,
+      usage: { inputTokens: 1000, outputTokens: 100 },
+    });
+
+    const completeJson = await run([
+      start(),
+      blockStart(0, { type: "tool_use", id: "t1", name: "remember", input: {} }),
+      blockDelta(0, { type: "input_json_delta", partial_json: '{"text":"ok"}' }),
+      blockStop(0),
+      delta({ output_tokens: 100 }, "max_tokens"),
+      end,
+    ]);
+    expect(completeJson.requests).toBe(1);
+    expect(completeJson.error).toBeInstanceOf(ModelError);
+    expect(completeJson.error).toMatchObject({
+      code: "invalid_tool_input",
+      truncated: true,
+      usage: { inputTokens: 1000, outputTokens: 100 },
+    });
+  });
+
   test.each([false, true])(
     "invalid JSON retries keep every paid attempt (all invalid: %s)",
     async (allInvalid) => {

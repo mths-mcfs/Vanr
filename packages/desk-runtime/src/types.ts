@@ -24,11 +24,30 @@ export interface DeskInbound {
   at: Date;
   images?: readonly DeskInboundImage[];
   attachments?: readonly DeskInboundAttachment[];
+  untrustedNotice?: string;
+  injectionSignals?: readonly string[];
 }
 
 export interface DeskHistoryEntry {
   from: "customer" | "support";
   text: string;
+  untrustedNotice?: string;
+  injectionSignals?: readonly string[];
+}
+
+export interface DeskTurnBusinessHours {
+  days: readonly string[];
+  start: string;
+  end: string;
+}
+
+export interface DeskTurnContext {
+  nowIso: string;
+  localDateTime: string;
+  weekday: string;
+  timezone: string;
+  businessHours?: DeskTurnBusinessHours | null;
+  isWithinBusinessHours?: boolean;
 }
 
 export const FUNNEL_STAGES = ["greeting", "discovery", "offer", "scheduling", "closing", "handoff"] as const;
@@ -37,7 +56,9 @@ export type FunnelStage = (typeof FUNNEL_STAGES)[number];
 export const HANDOFF_REASONS = ["out_of_scope", "knowledge_gap", "customer_request", "sensitive"] as const;
 export type HandoffReason = (typeof HANDOFF_REASONS)[number];
 
-export type RuntimeHandoffReason = "budget" | "max_steps" | "refusal" | "empty_reply";
+export type RuntimeHandoffReason = "budget" | "max_steps" | "max_tokens" | "refusal" | "empty_reply";
+
+export type DeskConfigErrorCode = "prefix_too_large";
 
 export type DeskTurnOutcome =
   | { kind: "replied"; text: string }
@@ -49,6 +70,15 @@ export type DeskTurnOutcome =
       summary: string;
       fields: Record<string, string>;
       text: string | null;
+    }
+  | {
+      kind: "configuration_error";
+      state: "waiting_config";
+      code: DeskConfigErrorCode;
+      summary: string;
+      tokens?: number;
+      limit?: number;
+      text: null;
     };
 
 export interface DeskTurnResult {

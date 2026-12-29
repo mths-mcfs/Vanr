@@ -10,7 +10,6 @@ import {
   type CatalogQuery,
   type CompiledPrefix,
   compilePrefix,
-  DESK_TOOL_NAMES,
   type DebounceBatch,
   type DebounceClock,
   DebounceQueue,
@@ -26,7 +25,7 @@ import {
 } from "@vanr/desk-runtime";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { DEFAULT_MODEL, findModel, utilityModelFor } from "@vanr/engine/models/catalog";
+import { DEFAULT_MODEL, utilityModelFor } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
 import { and, asc, desc, eq, gte, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -37,11 +36,24 @@ import { BUSY_LIMIT, busyOf, expand } from "../calendar/calendar";
 import { googleBusyOf } from "../calendar/google";
 import { unreadOutside } from "../calendar/ics";
 import type { AppDeps } from "../context";
+import {
+  buildDeskTurnContext,
+  deskConfigBody,
+  deskOutcomeReply,
+  deskPersonaBody,
+  extractUntrustedPromptMeta,
+  freeSlots,
+  freeSlotsInWindows,
+  localBusinessWindows,
+  MAX_DESK_CALENDAR_SLOTS,
+  MAX_DESK_DEBOUNCE_MS,
+  prefixTooLargeOutcome,
+  resolveDeskPrefixLimit,
+} from "../desk/context";
 import { badRequest } from "../http";
 import { log } from "../logger";
 import { sectorBudget, sectorStopped } from "../sectors";
 import { faqCompiler } from "../wiki/official";
-import { deskOpenPolicyBody } from "./desk-audience";
 import {
   buildDeskTurnBatch,
   formatDeskHistoryText,
@@ -70,8 +82,12 @@ export {
   type DeskFenceReason,
   type DeskOutboundTarget,
   type DeskSaved,
+  deskConfigBody,
+  deskPersonaBody,
   deskStepEstimateUsd,
+  freeSlots,
   IMAGE_PROMPT_BYTES,
+  MAX_DESK_DEBOUNCE_MS,
   requestBytes,
 };
 
@@ -100,59 +116,12 @@ type SectorRow = typeof sectors.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 export const DEFAULT_DESK_DEBOUNCE_MS = 1_500;
-export const MAX_DESK_DEBOUNCE_MS = 60_000;
-const MAX_BASES = 10;
-const MAX_VIEWS = 10;
-const MAX_COLUMNS = 50;
-const MAX_CALENDARS = 10;
 export const DESK_LEAD_FIELDS = ["name", "email", "phone", "company", "interest", "preferred_time"] as const;
 const INTAKE_KEY = "intake";
 
 const noNul = (v: string) => !v.includes("\0");
 const text = (max: number, min = 1) =>
   z.string().trim().min(min).max(max).refine(noNul, { message: "must not contain NUL bytes" });
-const ids = (max: number, min = 0) =>
-  z
-    .array(text(80))
-    .min(min)
-    .max(max)
-    .refine((xs) => new Set(xs).size === xs.length, { message: "must not repeat" });
-
-export const deskPersonaBody = z
-  .object({
-    name: text(80),
-    signature: text(500, 0).nullable().optional(),
-    tone: text(200, 0).nullable().optional(),
-  })
-  .strict();
-export const deskConfigBody = z
-  .object({
-    bases: z
-      .array(
-        z.object({ databaseId: text(80), viewIds: ids(MAX_VIEWS, 1), columns: ids(MAX_COLUMNS, 1) }).strict(),
-      )
-      .max(MAX_BASES)
-      .refine((bs) => new Set(bs.map((b) => b.databaseId)).size === bs.length, {
-        message: "each database at most once",
-      })
-      .optional(),
-    calendarAvailability: z
-      .object({ calendarIds: ids(MAX_CALENDARS, 1) })
-      .strict()
-      .nullable()
-      .optional(),
-    debounceMs: z.number().int().min(0).max(MAX_DESK_DEBOUNCE_MS).optional(),
-    model: text(120)
-      .refine((m) => findModel(m) !== null, { message: "is not a known model" })
-      .optional(),
-    tools: z
-      .array(z.enum(DESK_TOOL_NAMES))
-      .max(DESK_TOOL_NAMES.length)
-      .refine((xs) => new Set(xs).size === xs.length, { message: "must not repeat" })
-      .optional(),
-    openPolicy: deskOpenPolicyBody.optional(),
-  })
-  .strict();
 
 export interface DeskBindingInput {
   sectorId?: string | null;
@@ -377,6 +346,7 @@ export async function compileDeskPrefix(
     workspaceId: string;
     sector: Pick<SectorRow, "id" | "name" | "description">;
     persona: T.DeskOutboundPersona | null;
+    limit?: number;
   },
 ): Promise<CompiledPrefix> {
   const ports = portsOf(deps);
@@ -395,11 +365,12 @@ export async function compileDeskPrefix(
     input.workspaceId,
     input.sector.id,
     faq.hash,
+    String(input.limit ?? ""),
     sha256(JSON.stringify([business, persona, policies])),
   ].join(":");
   const hit = prefixes.get(key);
   if (hit) return hit;
-  const compiled = compilePrefix({ business, persona, faq: faqEntries(faq.text), policies });
+  const compiled = compilePrefix({ business, persona, faq: faqEntries(faq.text), policies }, input.limit);
   if (prefixes.size >= PREFIX_CACHE_MAX) {
     const oldest = prefixes.keys().next().value;
     if (oldest !== undefined) prefixes.delete(oldest);
@@ -595,34 +566,7 @@ export async function deskCatalogSearch(
   return out;
 }
 
-const DAY_MS = 86_400_000;
-const MAX_SLOTS = 50;
 const DEFAULT_SLOT_MINUTES = 30;
-
-export function freeSlots(
-  busy: readonly { start: Date; end: Date }[],
-  from: Date,
-  to: Date,
-  minMs: number,
-): CalendarSlot[] {
-  const sorted = busy
-    .map((b) => ({
-      start: Math.max(b.start.getTime(), from.getTime()),
-      end: Math.min(b.end.getTime(), to.getTime()),
-    }))
-    .filter((b) => b.end > b.start)
-    .sort((a, b) => a.start - b.start);
-  const out: CalendarSlot[] = [];
-  let cursor = from.getTime();
-  for (const b of [...sorted, { start: to.getTime(), end: to.getTime() }]) {
-    if (b.start - cursor >= minMs) {
-      out.push({ start: new Date(cursor).toISOString(), end: new Date(b.start).toISOString() });
-      if (out.length >= MAX_SLOTS) break;
-    }
-    cursor = Math.max(cursor, b.end);
-  }
-  return out;
-}
 
 export async function deskCalendarCheck(
   deps: AppDeps,
@@ -651,9 +595,22 @@ export async function deskCalendarCheck(
     .where(and(eq(outsideCalendars.workspaceId, snap.workspaceId), inArray(outsideCalendars.id, ids)));
   if (!cals.length) return [];
   signal.throwIfAborted();
-  const from = new Date(Math.max(Date.parse(`${query.from}T00:00:00.000Z`), deps.now().getTime()));
-  const to = new Date(Date.parse(`${query.to}T00:00:00.000Z`) + DAY_MS);
-  if (!(to > from)) return [];
+  const [ws] = await deps.db
+    .select({ timezone: workspaces.timezone })
+    .from(workspaces)
+    .where(eq(workspaces.id, snap.workspaceId));
+  const { timezone, windows } = localBusinessWindows(
+    query.from,
+    query.to,
+    deps.now(),
+    bridge.deskConfig,
+    ws?.timezone,
+  );
+  const firstWindow = windows[0];
+  const lastWindow = windows.at(-1);
+  if (!firstWindow || !lastWindow) return [];
+  const from = firstWindow.start;
+  const to = lastWindow.end;
   const owners = [...new Set(cals.map((c) => c.userId))];
   if ((await unreadOutside(deps, snap.workspaceId, owners, to)).length) return [];
   const outsideBusy = await busyOf(deps.db, snap.workspaceId, owners, from, to, BUSY_LIMIT + 1);
@@ -684,7 +641,13 @@ export async function deskCalendarCheck(
     for (const row of rows)
       for (const ev of expand(row, from, to)) busy.push({ start: new Date(ev.start), end: new Date(ev.end) });
   }
-  return freeSlots(busy, from, to, (query.durationMinutes ?? DEFAULT_SLOT_MINUTES) * 60_000);
+  return freeSlotsInWindows(
+    busy,
+    windows,
+    (query.durationMinutes ?? DEFAULT_SLOT_MINUTES) * 60_000,
+    MAX_DESK_CALENDAR_SLOTS,
+    timezone,
+  );
 }
 
 async function intakeProcess(db: Db, snap: Snapshot, processId: string | null) {
@@ -817,6 +780,8 @@ export async function saveDeskOutcome(
         )
         .limit(1);
       if (newer) return fenced("superseded");
+      if (result.outcome.kind === "triggered_process" && !input.processIds.has(result.outcome.process))
+        return fenced("bridge_config_changed");
 
       const eventIds = await insertOutcomeEvents(tx, {
         snap,
@@ -826,7 +791,7 @@ export async function saveDeskOutcome(
         processIds: input.processIds,
       });
       const now = deps.now();
-      const reply = result.outcome.text?.trim() || null;
+      const reply = deskOutcomeReply(result.outcome, b.deskConfig);
       let messageId: string | null = null;
       if (reply) {
         const persona = b.outboundPersona ?? null;
@@ -864,15 +829,18 @@ export async function saveDeskOutcome(
             .where(eq(convs.id, c.id));
       }
       const o = result.outcome;
-      if (o.kind === "handoff" || o.kind === "gap")
+      if (o.kind === "handoff" || o.kind === "gap" || o.kind === "configuration_error") {
+        const keepAutoReply =
+          o.kind === "configuration_error" || (o.kind === "handoff" && o.reason === "budget");
         await tx
           .update(convs)
           .set({
             status: "pending",
-            ...(o.kind === "handoff" && o.reason === "budget" ? {} : { autoReplyOverride: "off" as const }),
+            ...(keepAutoReply ? {} : { autoReplyOverride: "off" as const }),
             updatedAt: now,
           })
           .where(eq(convs.id, c.id));
+      }
       return { kind: "saved", messageId, eventIds };
     });
   } catch (err) {
@@ -932,8 +900,30 @@ async function insertOutcomeEvents(
         ...base,
         type: "desk.process_requested",
         dedupeKey: `${key}:process`,
-        payload: { ...meta, processId, summary: o.summary, fields: o.fields, leadFields },
+        payload: {
+          ...meta,
+          destinationEpoch: snap.epoch,
+          bridgeVersion: snap.version,
+          processId,
+          summary: o.summary,
+          fields: o.fields,
+          leadFields,
+        },
       });
+  } else if (o.kind === "configuration_error") {
+    events.push({
+      ...base,
+      type: "desk.configuration_error",
+      dedupeKey: `${key}:config_error`,
+      payload: {
+        ...meta,
+        state: o.state,
+        code: o.code,
+        summary: o.summary,
+        tokens: o.tokens,
+        limit: o.limit,
+      },
+    });
   }
   if (Object.keys(leadFields).length)
     events.push({
@@ -1279,6 +1269,7 @@ async function runTurn(
   const history: DeskHistoryEntry[] = earlier.map((m) => ({
     from: isInbound(m) ? "customer" : "support",
     text: formatDeskHistoryText(m.body, m.attachmentsJson),
+    ...(isInbound(m) ? extractUntrustedPromptMeta(m.untrustedMetaJson) : {}),
   }));
   const stage: FunnelStage = earlier.some((m) => !isInbound(m)) ? "discovery" : "greeting";
 
@@ -1299,37 +1290,45 @@ async function runTurn(
     log.warn("desk.model_unavailable", { bridgeId: bridge.id, error: model.error });
     return;
   }
-  const prefix = await compileDeskPrefix(deps, {
+  const [ws] = await deps.db
+    .select({ timezone: workspaces.timezone })
+    .from(workspaces)
+    .where(eq(workspaces.id, snap.workspaceId));
+  const prefixResult = await compileDeskPrefix(deps, {
     workspaceId: snap.workspaceId,
     sector,
     persona: bridge.outboundPersona ?? null,
-  }).catch((err) => {
-    if (err instanceof PrefixTooLargeError) return null;
-    throw err;
-  });
+    limit: resolveDeskPrefixLimit(model, bridge.deskConfig),
+  }).then(
+    (prefix) => ({ ok: true as const, prefix }),
+    (err: unknown) => {
+      if (err instanceof PrefixTooLargeError) return { ok: false as const, error: err };
+      throw err;
+    },
+  );
   const { toolset, processIds } = await deskToolsetFor(deps, bridge, snap);
-  if (!prefix) log.warn("desk.prefix_too_large", { bridgeId: bridge.id, sectorId: sector.id });
-  const result: Pick<DeskTurnResult, "outcome" | "leadFields"> = prefix
+  const result: Pick<DeskTurnResult, "outcome" | "leadFields"> = prefixResult.ok
     ? await runDeskTurn({
         provider: model.provider,
         model: model.model,
-        prefix,
+        prefix: prefixResult.prefix,
         tools: toolset,
         history,
         batch: await buildDeskTurnBatch(deps, conv.workspaceId, inbound),
         stage,
         known: await knownLeadFields(deps.db, snap),
+        turnContext: buildDeskTurnContext(deps.now(), bridge.deskConfig, ws?.timezone),
         reserve: reserveStep(deps, snap, model),
         signal,
         supportsVision: modelSupportsVision(model.model, model.provider.kind),
       })
     : {
-        outcome: {
-          kind: "handoff",
-          reason: "out_of_scope",
-          summary: "The sector's external FAQ is over the desk's prompt budget: shorten it, and answer here.",
-          text: null,
-        },
+        outcome: prefixTooLargeOutcome(prefixResult.error, {
+          bridgeId: bridge.id,
+          sectorId: sector.id,
+          conversationId: conv.id,
+          model: model.model,
+        }),
         leadFields: {},
       };
   if (signal.aborted || !fence()) return;

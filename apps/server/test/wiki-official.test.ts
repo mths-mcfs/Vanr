@@ -8,12 +8,13 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { officialPolicies } from "../src/ci/evaluator";
 import { fromKnowledgeGap } from "../src/decisions/projectors";
 import { enqueueDecision } from "../src/decisions/service";
+import { reportLines } from "../src/runtime/coordinator/knowledge";
 import type { RunningServer } from "../src/server";
 import { createProposal } from "../src/wiki/annotations";
-import { blocksPromotion, checkWikiPromotion } from "../src/wiki/checks";
+import { blocksPromotion, checkWikiPromotion, promotionReportHash } from "../src/wiki/checks";
 import { compileExternalFaqPackage, externalFaqPages, promotePage, wikiTxWriter } from "../src/wiki/official";
 import { checkWatchersForDatabase } from "../src/wiki/watchers";
-import { createPage, pageBySlug, pageLock } from "../src/wiki/wiki";
+import { createPage, pageBySlug, pageLock, untrashPage } from "../src/wiki/wiki";
 import { basesApi } from "./bases-api";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { call, seedAgent } from "./route-calls";
@@ -646,6 +647,475 @@ describe("the external FAQ", () => {
     const route = await call(ana, "GET", `${W(workspaceId)}/faq?sectorId=${sales}`);
     expect(route.body.hash).toBe(one.hash);
     expect((await call(ana, "GET", `${W(workspaceId)}/faq?sectorId=sec_other`)).status).toBe(404);
+  });
+
+  test("warns and blocks faq_external promotion or direct official publish when package exceeds desk prefix budget", async () => {
+    const { workspaceId, ana } = await team();
+    const sales = await sector(workspaceId, "Sales", [{ who: ana, role: "lead" }]);
+    const hugeBody = "Detailed external FAQ policy answer for customers. ".repeat(600);
+    const created = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Huge FAQ",
+      body: hugeBody,
+      docKind: "faq_external",
+      sectorId: sales,
+    });
+    expect(created.status).toBe(201);
+    const slug = created.body.slug as string;
+    const version = created.body.version as number;
+
+    const checked = await call(ana, "POST", `${W(workspaceId)}/pages/${slug}/promotion/check`, {});
+    expect(checked.status).toBe(200);
+    expect(checked.body.faqBudget).toMatchObject({
+      limit: 8_000,
+      warning: true,
+      overBudget: true,
+      overflowSectorIds: [sales],
+    });
+    expect(checked.body.faqBudget.tokens).toBeGreaterThan(8_000);
+
+    const blocked = await call(ana, "POST", `${W(workspaceId)}/pages/${slug}/promote`, {
+      parentVersion: version,
+    });
+    expect(blocked.status).toBe(200);
+    expect(blocked.body.outcome).toBe("conflicts");
+    expect(blocked.body.report.faqBudget.overBudget).toBe(true);
+
+    const overridden = await call(ana, "POST", `${W(workspaceId)}/pages/${slug}/promote`, {
+      parentVersion: version,
+      resolution: "override",
+      reason: "Temporary large FAQ during migration",
+      expect: { reportHash: checked.body.reportHash },
+    });
+    expect(overridden.status).toBe(200);
+    expect(overridden.body.outcome).toBe("promoted");
+
+    const writer = wikiTxWriter(server.deps);
+    await expect(
+      server.deps.db.transaction((tx) =>
+        writer.writePage(tx, {
+          workspaceId,
+          pageId: null,
+          title: "Direct Huge FAQ",
+          body: hugeBody,
+          docKind: "faq_external",
+          docStatus: "official",
+          sectorId: sales,
+          actor: { type: "person", id: ana.user.id },
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "wiki.faq_external.over_budget" });
+  });
+
+  test("draft edits via wikiTxWriter succeed with oversized body on an official small FAQ", async () => {
+    const { workspaceId, ana } = await team();
+    const sales = await sector(workspaceId, "Sales", [{ who: ana, role: "lead" }]);
+    const created = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Small FAQ",
+      body: "Short answer.",
+      docKind: "faq_external",
+      sectorId: sales,
+    });
+    expect(created.status).toBe(201);
+    const slug = created.body.slug as string;
+    const promoted = await call(ana, "POST", `${W(workspaceId)}/pages/${slug}/promote`, {
+      parentVersion: created.body.version,
+    });
+    expect(promoted.status).toBe(200);
+    const official = await rowOf(workspaceId, slug);
+    const writer = wikiTxWriter(server.deps);
+    const written = await server.deps.db.transaction((tx) =>
+      writer.writePage(tx, {
+        workspaceId,
+        pageId: official.id,
+        title: "Small FAQ",
+        body: "d".repeat(30_000),
+        docKind: "faq_external",
+        sectorId: sales,
+        actor: { type: "person", id: ana.user.id },
+      }),
+    );
+    expect(written.value.version).toBe(official.version + 1);
+    const after = await rowOf(workspaceId, slug);
+    expect([after.docStatus, after.officialVersion]).toEqual(["draft", official.version]);
+  });
+
+  test("unrestricting and restoring official external FAQs enforce the budget", async () => {
+    const { workspaceId, ana } = await team();
+    const sales = await sector(workspaceId, "Sales", [{ who: ana, role: "lead" }]);
+    const createdRestricted = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Private Huge FAQ",
+      body: "p".repeat(26_000),
+      docKind: "faq_external",
+      sectorId: sales,
+    });
+    expect(createdRestricted.status).toBe(201);
+    const restrictedAccess = await call(
+      ana,
+      "PUT",
+      `${W(workspaceId)}/pages/${createdRestricted.body.slug}/access`,
+      { access: { kind: "private", userIds: [ana.user.id], agentIds: [] } },
+    );
+    expect(restrictedAccess.status).toBe(200);
+    const currentSlug = restrictedAccess.body.slug as string;
+    const promotedRestricted = await call(ana, "POST", `${W(workspaceId)}/pages/${currentSlug}/promote`, {
+      parentVersion: createdRestricted.body.version,
+    });
+    expect(promotedRestricted.status).toBe(200);
+    const publicAgain = await call(ana, "PUT", `${W(workspaceId)}/pages/${currentSlug}/access`, {
+      access: null,
+    });
+    expect([publicAgain.status, publicAgain.body.error.code]).toEqual([400, "wiki.faq_external.over_budget"]);
+
+    const first = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "First Half FAQ",
+      body: "a".repeat(15_000),
+      docKind: "faq_external",
+      sectorId: sales,
+    });
+    const firstPromoted = await call(ana, "POST", `${W(workspaceId)}/pages/${first.body.slug}/promote`, {
+      parentVersion: first.body.version,
+    });
+    expect(firstPromoted.status).toBe(200);
+    const firstRow = await rowOf(workspaceId, first.body.slug);
+    const trashed = await call(ana, "DELETE", `${W(workspaceId)}/pages/${first.body.slug}`);
+    expect(trashed.status).toBe(204);
+
+    const filler = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Filler FAQ",
+      body: "b".repeat(15_000),
+      docKind: "faq_external",
+      sectorId: sales,
+    });
+    const fillerPromoted = await call(ana, "POST", `${W(workspaceId)}/pages/${filler.body.slug}/promote`, {
+      parentVersion: filler.body.version,
+    });
+    expect(fillerPromoted.status).toBe(200);
+
+    const me = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+    await expect(untrashPage(server.deps, firstRow, me)).rejects.toMatchObject({
+      code: "wiki.faq_external.over_budget",
+    });
+  });
+
+  test("bridge prefixTokenLimit catches smaller FAQs, reportHash binds FAQ budget, and broken-link override cannot bypass new overflow", async () => {
+    const { workspaceId, ana } = await team();
+    const sales = await sector(workspaceId, "Sales", [{ who: ana, role: "lead" }]);
+    await db()
+      .insert(schema.externalBridges)
+      .values({
+        id: newId("ebr"),
+        workspaceId,
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "Compact",
+        sealedSecrets: "{}",
+        webhookSecretHash: "h",
+        audienceMode: "allowlist",
+        allowlistJson: [],
+        blocklistJson: [],
+        autoReplyEnabled: true,
+        enabled: true,
+        sectorId: sales,
+        deskConfig: { prefixTokenLimit: 500 },
+        destinationEpoch: 1,
+        version: 1,
+      });
+
+    const compactFaq = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Bridge Limit FAQ",
+      body: "c".repeat(2_000),
+      docKind: "faq_external",
+      sectorId: sales,
+    });
+    const compactCheck = await call(
+      ana,
+      "POST",
+      `${W(workspaceId)}/pages/${compactFaq.body.slug}/promotion/check`,
+      {},
+    );
+    expect(compactCheck.status).toBe(200);
+    expect(compactCheck.body.faqBudget).toMatchObject({
+      limit: 500,
+      overBudget: true,
+      overflowSectorIds: [sales],
+    });
+    expect(compactCheck.body.faqBudget.tokens).toBeGreaterThan(500);
+    expect(reportLines(compactCheck.body).join("\n")).toContain(
+      `External FAQ package exceeds the desk prefix budget (${compactCheck.body.faqBudget.tokens} / 500 tokens; sectors: ${sales})`,
+    );
+
+    const baseHash = promotionReportHash({
+      officialSnapshot: "snap",
+      testModel: false,
+      modelChecked: true,
+      uncheckedNeighbors: 0,
+      brokenLinks: [],
+      contradictions: [],
+      faqBudget: { tokens: 600, limit: 8000, warning: false, overBudget: false, overflowSectorIds: [] },
+    });
+    const changedTokensHash = promotionReportHash({
+      officialSnapshot: "snap",
+      testModel: false,
+      modelChecked: true,
+      uncheckedNeighbors: 0,
+      brokenLinks: [],
+      contradictions: [],
+      faqBudget: { tokens: 650, limit: 8000, warning: false, overBudget: false, overflowSectorIds: [] },
+    });
+    const changedSectorsHash = promotionReportHash({
+      officialSnapshot: "snap",
+      testModel: false,
+      modelChecked: true,
+      uncheckedNeighbors: 0,
+      brokenLinks: [],
+      contradictions: [],
+      faqBudget: { tokens: 650, limit: 8000, warning: false, overBudget: false, overflowSectorIds: [sales] },
+    });
+    expect(changedTokensHash).not.toBe(baseHash);
+    expect(changedSectorsHash).not.toBe(changedTokensHash);
+
+    const sales2 = await sector(workspaceId, "Support", [{ who: ana, role: "lead" }]);
+    const brokenFaq = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Broken Link FAQ",
+      body: "See [[Missing Target]].",
+      docKind: "faq_external",
+      sectorId: sales2,
+    });
+    const brokenCheck = await call(
+      ana,
+      "POST",
+      `${W(workspaceId)}/pages/${brokenFaq.body.slug}/promotion/check`,
+      {},
+    );
+    expect(brokenCheck.body.brokenLinks).toHaveLength(1);
+    expect(brokenCheck.body.faqBudget.overBudget).toBe(false);
+
+    await db()
+      .insert(schema.externalBridges)
+      .values({
+        id: newId("ebr"),
+        workspaceId,
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "Tight",
+        sealedSecrets: "{}",
+        webhookSecretHash: "h2",
+        audienceMode: "allowlist",
+        allowlistJson: [],
+        blocklistJson: [],
+        autoReplyEnabled: true,
+        enabled: true,
+        sectorId: sales2,
+        deskConfig: { prefixTokenLimit: 500 },
+        destinationEpoch: 1,
+        version: 1,
+      });
+    const other = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Concurrent Filler",
+      body: "z".repeat(2_000),
+      docKind: "faq_external",
+      sectorId: sales2,
+    });
+    const otherRow = await rowOf(workspaceId, other.body.slug);
+    await db()
+      .update(schema.knowledgePages)
+      .set({ docStatus: "official", officialVersion: otherRow.version })
+      .where(eq(schema.knowledgePages.id, otherRow.id));
+
+    const brokenRow = await rowOf(workspaceId, brokenFaq.body.slug);
+    const me = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+    await expect(
+      promotePage(server.deps, {
+        row: brokenRow,
+        me,
+        parentVersion: brokenRow.version,
+        resolution: "override",
+        reason: "Approve broken link only",
+        expect: { reportHash: brokenCheck.body.reportHash },
+      }),
+    ).rejects.toMatchObject({ code: "wiki.official.changed" });
+  });
+
+  test("enforces custom-model context windows at publication time and rejects over-budget overrides when additional sectors overflow without expect", async () => {
+    const { workspaceId, ana } = await team();
+    const customCredId = newId("crd");
+    await db()
+      .insert(schema.credentials)
+      .values({
+        id: customCredId,
+        workspaceId,
+        provider: "custom",
+        label: "Local small model",
+        secret: "sealed",
+        keyPreview: "sk-...1234",
+        extra: {
+          baseUrl: "https://local.example/v1",
+          customModels: [{ id: "small-local", contextWindow: 8_192, utility: true }],
+        },
+      });
+    const sales = await sector(workspaceId, "Sales", [{ who: ana, role: "lead" }]);
+    const support = await sector(workspaceId, "Support", [{ who: ana, role: "lead" }]);
+    await db()
+      .insert(schema.sectorGrants)
+      .values({
+        id: newId("sgr"),
+        workspaceId,
+        sectorId: sales,
+        resourceKind: "credential",
+        resourceId: customCredId,
+        mode: "use",
+      });
+    await db()
+      .update(schema.sectors)
+      .set({ executionProfile: { credentialId: customCredId } })
+      .where(eq(schema.sectors.id, sales));
+    await db()
+      .insert(schema.externalBridges)
+      .values({
+        id: newId("ebr"),
+        workspaceId,
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "Custom Small",
+        sealedSecrets: "{}",
+        webhookSecretHash: "h_custom",
+        audienceMode: "allowlist",
+        allowlistJson: [],
+        blocklistJson: [],
+        autoReplyEnabled: true,
+        enabled: true,
+        sectorId: sales,
+        deskConfig: {},
+        destinationEpoch: 1,
+        version: 1,
+      });
+
+    const customFaq = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Custom Window FAQ",
+      body: "a".repeat(8_000),
+      docKind: "faq_external",
+      sectorId: sales,
+    });
+    const customCheck = await call(
+      ana,
+      "POST",
+      `${W(workspaceId)}/pages/${customFaq.body.slug}/promotion/check`,
+      {},
+    );
+    expect(customCheck.status).toBe(200);
+    expect(customCheck.body.faqBudget).toMatchObject({
+      limit: 2_048,
+      overBudget: true,
+      overflowSectorIds: [sales],
+    });
+    expect(customCheck.body.faqBudget.tokens).toBeGreaterThan(2_048);
+
+    await db()
+      .update(schema.sectorGrants)
+      .set({ mode: "read" })
+      .where(eq(schema.sectorGrants.resourceId, customCredId));
+    const readOnlyCheck = await call(
+      ana,
+      "POST",
+      `${W(workspaceId)}/pages/${customFaq.body.slug}/promotion/check`,
+      {},
+    );
+    expect(readOnlyCheck.status).toBe(200);
+    expect(readOnlyCheck.body.faqBudget).toMatchObject({
+      limit: 8_000,
+      overBudget: false,
+      overflowSectorIds: [],
+    });
+
+    const salesBridgeId = newId("ebr");
+    const supportBridgeId = newId("ebr");
+    await db()
+      .update(schema.externalBridges)
+      .set({ enabled: false })
+      .where(eq(schema.externalBridges.sectorId, sales));
+    await db()
+      .insert(schema.externalBridges)
+      .values([
+        {
+          id: salesBridgeId,
+          workspaceId,
+          platform: "whatsapp",
+          provider: "uazapi",
+          label: "Sales 500",
+          sealedSecrets: "{}",
+          webhookSecretHash: "h_s500",
+          audienceMode: "allowlist",
+          allowlistJson: [],
+          blocklistJson: [],
+          autoReplyEnabled: true,
+          enabled: true,
+          sectorId: sales,
+          deskConfig: { prefixTokenLimit: 500 },
+          destinationEpoch: 1,
+          version: 1,
+        },
+        {
+          id: supportBridgeId,
+          workspaceId,
+          platform: "whatsapp",
+          provider: "uazapi",
+          label: "Support 2000",
+          sealedSecrets: "{}",
+          webhookSecretHash: "h_sup2000",
+          audienceMode: "allowlist",
+          allowlistJson: [],
+          blocklistJson: [],
+          autoReplyEnabled: true,
+          enabled: true,
+          sectorId: support,
+          deskConfig: { prefixTokenLimit: 2_000 },
+          destinationEpoch: 1,
+          version: 1,
+        },
+      ]);
+
+    const globalFaq = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Global FAQ",
+      body: "b".repeat(2_000),
+      docKind: "faq_external",
+    });
+    const globalRow = await rowOf(workspaceId, globalFaq.body.slug);
+    const me = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+    let txCount = 0;
+    const tightDeps = {
+      ...server.deps,
+      db: new Proxy(server.deps.db, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+              txCount++;
+              if (txCount === 2) {
+                await db()
+                  .update(schema.externalBridges)
+                  .set({ deskConfig: { prefixTokenLimit: 500 } })
+                  .where(eq(schema.externalBridges.id, supportBridgeId));
+              }
+              return (
+                target.transaction as (
+                  f: (tx: unknown) => Promise<unknown>,
+                  ...a: unknown[]
+                ) => Promise<unknown>
+              )(fn, ...rest);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    };
+    await expect(
+      promotePage(tightDeps, {
+        row: globalRow,
+        me,
+        parentVersion: globalRow.version,
+        resolution: "override",
+        reason: "Approve Sales overflow only",
+      }),
+    ).rejects.toMatchObject({ code: "wiki.official.changed" });
   });
 });
 

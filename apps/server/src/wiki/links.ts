@@ -442,3 +442,13 @@ export async function linkingPages(db: Db, pageId: string): Promise<WikiRow[]> {
     .from(knowledgePages)
     .where(and(inArray(knowledgePages.id, ids), isNull(knowledgePages.deletedAt)));
 }
+
+export function normalizeTags(tags: string[] | undefined): string[] {
+  const out = new Set<string>();
+  for (const t of tags ?? []) {
+    const v = t.trim().replace(/^#/, "").toLowerCase().slice(0, 40);
+    if (v) out.add(v);
+    if (out.size === 20) break;
+  }
+  return [...out];
+}

@@ -32,7 +32,8 @@ const { loadConfig } = (await import(configSource)) as {
   loadConfig: (env: Record<string, string | undefined>) => unknown;
 };
 
-const DESK_REPLY = "Thanks! Our list price is 1,200 per seat. Finance will review the 25% discount.";
+const DESK_REPLY = "Registrei seu pedido e nossa equipe vai dar retorno por aqui.";
+const UNVERIFIED_MODEL_TEXT = "Thanks! Your 25% discount is confirmed right now.";
 const FOLLOWUP_REPLY =
   "Updated policy confirmed: annual contracts can get up to 25% off with Finance approval.";
 const FINANCE_OBJECTION = "Discounts above 10% need Finance approval: 25% breaks the discount policy.";
@@ -74,7 +75,7 @@ const modelProvider: Provider = {
       if (asked.desk.length === 1) {
         toolUses += 1;
         yield turn([
-          { type: "text", text: DESK_REPLY },
+          { type: "text", text: UNVERIFIED_MODEL_TEXT },
           {
             type: "tool_use",
             id: `tu_${toolUses}`,

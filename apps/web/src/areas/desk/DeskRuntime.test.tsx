@@ -1222,4 +1222,71 @@ describe("desk runtime form", () => {
       { id: "kp_4", title: "Long", snippet: `${"x".repeat(140)}…` },
     ]);
   });
+
+  test("editing only debounceMs preserves timezone, businessHours, processReplyTemplate and prefixTokenLimit", () => {
+    const opened = {
+      id: "br_1",
+      platform: "whatsapp",
+      provider: "uazapi",
+      label: "Support",
+      mailConnectionId: null,
+      baseUrl: null,
+      accountRef: null,
+      audienceMode: "allowlist",
+      allowlist: [],
+      blocklist: [],
+      autoReplyEnabled: true,
+      enabled: true,
+      sectorId: "sec_sales",
+      intakeProcessId: null,
+      outboundPersona: null,
+      deskConfig: {
+        debounceMs: 1_500,
+        timezone: "America/Sao_Paulo",
+        businessHours: {
+          timezone: "America/Sao_Paulo",
+          days: ["MO", "TU", "WE", "TH", "FR"],
+          start: "09:00",
+          end: "17:00",
+        },
+        processReplyTemplate: "Recebemos seu pedido.",
+        prefixTokenLimit: 4_000,
+      },
+      destinationEpoch: 1,
+      version: 1,
+      webhookUrl: "https://example.com/hook",
+      webhookSecretConfigured: true,
+      verifyTokenConfigured: false,
+      apiTokenConfigured: true,
+      createdAt: AT,
+      updatedAt: AT,
+    } as T.DeskBridge;
+    const mine: DeskRuntimeForm = { ...formOf(opened), debounceMs: 5_000 };
+    const patch = patchOf(opened, mine);
+    expect(patch.deskConfig).toMatchObject({
+      debounceMs: 5_000,
+      timezone: "America/Sao_Paulo",
+      businessHours: {
+        timezone: "America/Sao_Paulo",
+        days: ["MO", "TU", "WE", "TH", "FR"],
+        start: "09:00",
+        end: "17:00",
+      },
+      processReplyTemplate: "Recebemos seu pedido.",
+      prefixTokenLimit: 4_000,
+    });
+    const live = {
+      ...opened,
+      version: 2,
+      deskConfig: { ...opened.deskConfig, prefixTokenLimit: 6_000 },
+    } as T.DeskBridge;
+    const rebased = rebaseForm(opened, live, mine);
+    expect(rebased).toMatchObject({
+      debounceMs: 5_000,
+      timezone: "America/Sao_Paulo",
+      processReplyTemplate: "Recebemos seu pedido.",
+      prefixTokenLimit: 6_000,
+    });
+    expect(rebased.businessHours).toEqual(opened.deskConfig?.businessHours ?? null);
+  });
 });

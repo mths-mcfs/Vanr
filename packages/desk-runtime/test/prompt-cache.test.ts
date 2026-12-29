@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { compilePrefix, MAX_PREFIX_TOKENS, PrefixTooLargeError, prefixTokens } from "../src/prompt-cache";
+import {
+  compilePrefix,
+  MAX_PREFIX_TOKENS,
+  PrefixTooLargeError,
+  prefixTokenLimitForModel,
+  prefixTokens,
+} from "../src/prompt-cache";
 
 const input = {
   business: "Padaria Sol",
@@ -30,15 +36,39 @@ describe("the static prefix", () => {
   });
 
   test("a caller can lower the ceiling but never raise it past the maximum", () => {
-    const long = { ...input, policies: ["x".repeat(6000)] };
-    expect(() => compilePrefix(long, 2500)).toThrow(PrefixTooLargeError);
+    const long = { ...input, policies: ["x".repeat(MAX_PREFIX_TOKENS * 3 + 500)] };
+    expect(() => compilePrefix(long, MAX_PREFIX_TOKENS + 2000)).toThrow(PrefixTooLargeError);
     expect(() => compilePrefix(long, Number.POSITIVE_INFINITY)).toThrow(RangeError);
     for (const bad of [0, -1, Number.NaN]) expect(() => compilePrefix(input, bad)).toThrow(RangeError);
     expect(() => compilePrefix(input, 10)).toThrow(PrefixTooLargeError);
   });
 
-  test("a FAQ over the limit is refused, never cut", () => {
-    const faq = Array.from({ length: 200 }, (_, i) => ({ question: `Question ${i}?`, answer: "An answer." }));
-    expect(() => compilePrefix({ ...input, faq })).toThrow(PrefixTooLargeError);
+  test("accepts an external FAQ up to ~8k tokens and refuses an oversized FAQ without cutting", () => {
+    expect(MAX_PREFIX_TOKENS).toBe(8_000);
+    const fits = Array.from({ length: 120 }, (_, i) => ({
+      question: `Question ${i}?`,
+      answer: "We deliver fresh bread across the neighborhood every morning from 8am to 6pm.",
+    }));
+    const compiled = compilePrefix({ ...input, faq: fits });
+    expect(compiled.tokens).toBeGreaterThan(3_000);
+    expect(compiled.tokens).toBeLessThanOrEqual(MAX_PREFIX_TOKENS);
+
+    const overflow = Array.from({ length: 600 }, (_, i) => ({
+      question: `Question ${i}?`,
+      answer: "We deliver fresh bread across the neighborhood every morning from 8am to 6pm.",
+    }));
+    expect(() => compilePrefix({ ...input, faq: overflow })).toThrow(PrefixTooLargeError);
+  });
+
+  test("computes model-aware prefix limits respecting context window share and requested ceiling", () => {
+    expect(prefixTokenLimitForModel(200_000)).toBe(8_000);
+    expect(prefixTokenLimitForModel(16_384)).toBe(4_096);
+    expect(prefixTokenLimitForModel(200_000, 4_000)).toBe(4_000);
+    expect(prefixTokenLimitForModel(16_384, 6_000)).toBe(4_096);
+    expect(prefixTokenLimitForModel(1_000_000, 50_000)).toBe(8_000);
+    for (const bad of [0, -100, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => prefixTokenLimitForModel(bad)).toThrow(RangeError);
+      expect(() => prefixTokenLimitForModel(200_000, bad)).toThrow(RangeError);
+    }
   });
 });

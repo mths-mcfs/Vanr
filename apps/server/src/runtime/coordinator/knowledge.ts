@@ -361,13 +361,19 @@ async function sectorName(ctx: ToolContext, sectorId: string | null): Promise<st
   return s ? `the ${s.name} sector` : "a sector";
 }
 
-function reportLines(report: PromotionReport): string[] {
+export function reportLines(report: PromotionReport): string[] {
   const lines: string[] = [];
   for (const c of report.contradictions)
     lines.push(`- Contradicts "${c.page.title}" (${c.page.slug}): ${short(c.summary, 300)}`);
   for (const l of report.brokenLinks) lines.push(`- Link [[${l.target}]] is ${l.state}`);
   if (report.uncheckedNeighbors > 0)
     lines.push(`- ${report.uncheckedNeighbors} official pages nearby were not compared`);
+  if (report.faqBudget?.overBudget) {
+    const sectors = report.faqBudget.overflowSectorIds.join(", ");
+    lines.push(
+      `- External FAQ package exceeds the desk prefix budget (${report.faqBudget.tokens} / ${report.faqBudget.limit} tokens${sectors ? `; sectors: ${sectors}` : ""})`,
+    );
+  }
   return lines;
 }
 

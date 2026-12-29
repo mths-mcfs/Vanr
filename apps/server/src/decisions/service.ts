@@ -25,6 +25,7 @@ import {
   recordDecision,
   trailEntry,
 } from "../control";
+import { lockWorkspaceWikiPromotions } from "../desk/faq-budget";
 import { badRequest, conflict, forbidden, notFound } from "../http";
 import { log } from "../logger";
 import { actorName } from "../messages";
@@ -425,6 +426,7 @@ export async function resolveDecision(
         .from(workspaces)
         .where(eq(workspaces.id, me.workspaceId))
         .for("no key update");
+    if (input.wiki) await lockWorkspaceWikiPromotions(tx, me.workspaceId);
     const [locked] = await tx
       .select()
       .from(decisionItems)
