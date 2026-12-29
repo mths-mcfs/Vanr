@@ -40,17 +40,21 @@ export async function bundleRunner(): Promise<Uint8Array> {
 }
 
 if (import.meta.main) {
-  const dir = fileURLToPath(new URL("../dist/", import.meta.url));
-  mkdirSync(dir, { recursive: true });
   const bytes = await bundleRunner();
-  const target = join(dir, RUNNER_BUNDLE_NAME);
-  const tmp = `${target}.tmp.${process.pid}.${crypto.randomUUID()}`;
-  try {
-    writeFileSync(tmp, bytes);
-    renameSync(tmp, target);
-  } catch (err) {
-    rmSync(tmp, { force: true });
-    throw err;
+  if (process.argv.includes("--stdout")) {
+    await Bun.write(Bun.stdout, bytes);
+  } else {
+    const dir = fileURLToPath(new URL("../dist/", import.meta.url));
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, RUNNER_BUNDLE_NAME);
+    const tmp = `${target}.tmp.${process.pid}.${crypto.randomUUID()}`;
+    try {
+      writeFileSync(tmp, bytes);
+      renameSync(tmp, target);
+    } catch (err) {
+      rmSync(tmp, { force: true });
+      throw err;
+    }
+    console.log(`dist/${RUNNER_BUNDLE_NAME} (${bytes.byteLength} bytes)`);
   }
-  console.log(`dist/${RUNNER_BUNDLE_NAME} (${bytes.byteLength} bytes)`);
 }
