@@ -1,6 +1,9 @@
+export type FailedTestNormalization = "strip-timing" | "strip-ms" | "raw";
+
 export interface FailedTestsRule {
   readonly contains: string;
   readonly count?: number;
+  readonly normalization?: FailedTestNormalization;
 }
 
 export interface MutantRun {
@@ -19,6 +22,7 @@ export interface MutantRun {
 export interface MutantCheck {
   readonly id: string;
   readonly name: string;
+  readonly failFast?: boolean;
   readonly runs: readonly MutantRun[];
 }
 
@@ -54,7 +58,7 @@ export const MUTANT_CHECKS: readonly MutantCheck[] = [
         exitZeroMessage: "the forced outbox claim test passed without the condition",
         broken: LOCK_BROKEN,
         labels: ["outbox"],
-        failedTests: { contains: "forced", count: 1 },
+        failedTests: { contains: "forced", count: 1, normalization: "raw" },
       },
     ],
   },
@@ -257,6 +261,7 @@ export const MUTANT_CHECKS: readonly MutantCheck[] = [
   {
     id: "bases-links",
     name: "The bases links tests fail with the rows locked before the source and with a waiting row lock",
+    failFast: true,
     runs: [
       {
         file: "apps/server/test/bases-relations-postgres.test.ts",
@@ -330,7 +335,7 @@ export const MUTANT_CHECKS: readonly MutantCheck[] = [
         exitZeroMessage: "the proposal decision race test passed without the row locks",
         forbiddenOutput: ["Unhandled error"],
         requiredOutput: ['"decide": "500 internal,200"'],
-        failedTests: { contains: "forced", count: 1 },
+        failedTests: { contains: "forced", count: 1, normalization: "strip-ms" },
       },
     ],
   },
@@ -350,7 +355,7 @@ export const MUTANT_CHECKS: readonly MutantCheck[] = [
           '"leaked": "SECRET AFTER in the annotations read"',
           '"leaked": "SECRET AFTER in the panel read"',
         ],
-        failedTests: { contains: "forced", count: 4 },
+        failedTests: { contains: "forced", count: 4, normalization: "strip-ms" },
       },
     ],
   },

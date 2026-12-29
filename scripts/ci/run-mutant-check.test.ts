@@ -2,9 +2,48 @@ import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { type FailedTestsRule, MUTANT_CHECKS, type MutantCheck, type MutantRun } from "./mutants.ts";
-import { distinctFailedTests, evaluateMutantOutput, runMutantCheck } from "./run-mutant-check.ts";
+import {
+  distinctFailedTests,
+  evaluateMutantOutput,
+  runCli,
+  runCommandMerged,
+  runMutantCheck,
+} from "./run-mutant-check.ts";
 
 const ROOT = resolve(import.meta.dir, "../..");
+
+const EXPECTED_CHECK_IDS = [
+  "concurrency",
+  "outbox-claim",
+  "runner-locks",
+  "issue-locks",
+  "owner-locks",
+  "undo-locks",
+  "undo-action-lock",
+  "calendar-forced",
+  "calendar-ordered",
+  "debate-locks",
+  "routine-fire",
+  "connector-locks",
+  "storage-race",
+  "bases-locks",
+  "bases-links",
+  "wiki-race",
+  "wiki-for-update",
+  "wiki-member-unlocked",
+  "wiki-annotations",
+  "wiki-no-snapshot",
+  "assignment-answers",
+  "assignment-work",
+  "assignment-fence",
+  "admission",
+  "sector-budget",
+  "domain-events",
+  "process-runs",
+  "routine-process",
+  "decisions",
+  "joined-locks",
+] as const;
 
 function checkById(id: string): MutantCheck {
   const check = MUTANT_CHECKS.find((candidate) => candidate.id === id);
@@ -35,11 +74,13 @@ function passingOutput(run: MutantRun): string {
   return lines.join("\n");
 }
 
-function duplicateFailLines(output: string): string {
+function duplicateFailLines(output: string, differentTiming: boolean): string {
   return output
     .split("\n")
     .flatMap((line) =>
-      line.startsWith("(fail)") ? [line, line.replace(/\[[0-9.]+m?s\]/, "[7.5ms]")] : [line],
+      line.startsWith("(fail)")
+        ? [line, differentTiming ? line.replace(/\[[0-9.]+m?s\]/, "[7.5ms]") : line]
+        : [line],
     )
     .join("\n");
 }
@@ -64,12 +105,11 @@ const BROKEN_CASES = ALL_RUNS.flatMap(([name, run]) =>
 );
 
 describe("MUTANT_CHECKS", () => {
-  test("has unique ids and includes the expected cases", () => {
+  test("pins the complete ordered inventory of 30 checks and 32 runs", () => {
     const ids = MUTANT_CHECKS.map((check) => check.id);
-    expect(new Set(ids).size).toBe(ids.length);
-    expect(ids).toHaveLength(30);
-    expect(ids).toContain("admission");
-    expect(ids).toContain("assignment-fence");
+    expect(ids).toEqual([...EXPECTED_CHECK_IDS]);
+    expect(new Set(ids).size).toBe(30);
+    expect(ALL_RUNS).toHaveLength(32);
   });
 
   test("references existing test files and preloads", () => {
@@ -91,11 +131,106 @@ describe("MUTANT_CHECKS", () => {
     }
   });
 
-  test("keeps both bases mutation modes", () => {
-    const locks = checkById("bases-locks").runs.map((run) => run.env.VANR_TEST_BASES_LOCKS);
-    const links = checkById("bases-links").runs.map((run) => run.env.VANR_TEST_BASES_LINKS);
-    expect(locks).toEqual(["own", "none"]);
-    expect(links).toEqual(["late", "wait"]);
+  test("pins exceptional rule declarations independently of generated fixtures", () => {
+    expect(runById("outbox-claim").failedTests).toEqual({
+      contains: "forced",
+      count: 1,
+      normalization: "raw",
+    });
+
+    expect(runById("undo-action-lock")).toMatchObject({
+      preload: "./apps/server/test/drop-action-lock.ts",
+      requiredOutput: ["drop-action-lock: the undo's action lock is left out"],
+      labels: ["undo-twice"],
+    });
+
+    expect(runById("calendar-ordered")).toMatchObject({
+      pattern: "ordered",
+      env: { VANR_TEST_DROP_ORDERED_LOCKS: "1" },
+      labels: ["calendar-family-order"],
+      failedTests: { contains: "ordered", count: 1 },
+    });
+
+    expect(runById("storage-race")).toMatchObject({
+      env: { VANR_TEST_STORAGE_UNLOCKED: "1" },
+      requiredOutput: ['Received: "accepted"'],
+    });
+
+    expect(checkById("bases-locks").failFast).toBeUndefined();
+    expect(checkById("bases-locks").runs.map((run) => run.env.VANR_TEST_BASES_LOCKS)).toEqual([
+      "own",
+      "none",
+    ]);
+    expect(runById("bases-locks", 0).requiredOutput).toEqual([
+      'Expected to not contain: "base.busy"',
+      " 2 fail",
+    ]);
+    expect(runById("bases-locks", 1).requiredOutput).toEqual([
+      'Expected: "base.too_many_views"',
+      'Expected: "base.last_view"',
+      "Expected: 4",
+      " 3 fail",
+    ]);
+
+    expect(checkById("bases-links").failFast).toBe(true);
+    expect(checkById("bases-links").runs.map((run) => run.env.VANR_TEST_BASES_LINKS)).toEqual([
+      "late",
+      "wait",
+    ]);
+    expect(runById("bases-links", 0)).toMatchObject({
+      failedTests: { contains: "forced interleaving: links: a source another write holds", count: 1 },
+      requiredOutput: ["Expected: false"],
+    });
+    expect(runById("bases-links", 1)).toMatchObject({
+      failedTests: {
+        contains: "forced interleaving: links: a dependent row another transaction holds",
+        count: 1,
+      },
+      requiredOutput: ["Expected: false"],
+    });
+
+    expect(runById("wiki-race")).toMatchObject({
+      forbiddenOutput: ["Unhandled error"],
+      requiredOutput: ['"save 200"', '"move 200"', '"trash 200"'],
+    });
+    expect(runById("wiki-for-update")).toMatchObject({
+      requiredOutput: ['"409 wiki.busy"'],
+    });
+    expect(runById("wiki-member-unlocked")).toMatchObject({
+      requiredOutput: ['"the removal ended before the attachment"'],
+    });
+    expect(runById("wiki-annotations")).toMatchObject({
+      forbiddenOutput: ["Unhandled error"],
+      requiredOutput: ['"decide": "500 internal,200"'],
+      failedTests: { contains: "forced", count: 1, normalization: "strip-ms" },
+    });
+    expect(runById("wiki-no-snapshot")).toMatchObject({
+      forbiddenOutput: ["Unhandled error"],
+      requiredOutput: [
+        '"leaked": "SECRET AFTER in the page read"',
+        '"leaked": "SECRET AFTER in the version read"',
+        '"leaked": "SECRET AFTER in the annotations read"',
+        '"leaked": "SECRET AFTER in the panel read"',
+      ],
+      failedTests: { contains: "forced", count: 4, normalization: "strip-ms" },
+    });
+
+    expect(runById("assignment-fence")).toMatchObject({
+      env: { VANR_TEST_DROP_LOCKS: "1" },
+      broken: ["CONNECTION_CLOSED", "Unhandled error", "timed out"],
+      labels: ["run-fence"],
+      failedTests: { contains: "forced" },
+    });
+    expect(runById("assignment-fence").env.VANR_TEST_POSTGRES_URL).toBeUndefined();
+
+    expect(runById("admission")).toMatchObject({
+      preload: "./apps/server/test/drop-admission.ts",
+      env: {},
+      broken: ["CONNECTION_CLOSED", "Unhandled error", "timed out"],
+      requiredOutput: ["drop-admission: the conversation's admission is left out"],
+      labels: ["admission", "readmit"],
+      failedTests: { contains: "forced", count: 2 },
+    });
   });
 });
 
@@ -109,6 +244,27 @@ describe("distinctFailedTests", () => {
       "(fail) forced gamma",
     ].join("\n");
     expect(distinctFailedTests(output)).toEqual(["forced beta", "forced gamma", "ordered alpha"]);
+  });
+
+  test("preserves raw lines in raw normalization mode", () => {
+    const output = [
+      "(fail) forced claim [1ms]",
+      "(fail) forced claim [1ms]",
+      "(fail) forced claim [2ms]",
+    ].join("\n");
+    expect(distinctFailedTests(output, "raw")).toEqual([
+      "(fail) forced claim [1ms]",
+      "(fail) forced claim [2ms]",
+    ]);
+  });
+
+  test("strips only millisecond timings in strip-ms normalization mode", () => {
+    const output = [
+      "(fail) forced wiki [1.2ms]",
+      "(fail) forced wiki [4.5ms]",
+      "(fail) forced wiki [2s]",
+    ].join("\n");
+    expect(distinctFailedTests(output, "strip-ms")).toEqual(["forced wiki", "forced wiki [2s]"]);
   });
 });
 
@@ -200,9 +356,38 @@ describe("evaluateMutantOutput", () => {
   test.each(RUNS_WITH_COUNT)("passes %s with duplicated (fail) lines from the runner", (_, run) => {
     const errors = evaluateMutantOutput(run, {
       exitCode: 1,
-      output: duplicateFailLines(passingOutput(run)),
+      output: duplicateFailLines(passingOutput(run), run.failedTests?.normalization !== "raw"),
     });
     expect(errors).toEqual([]);
+  });
+
+  test("fails outbox-claim when two distinct timing lines appear for the same test", () => {
+    const run = runById("outbox-claim");
+    const output = [
+      "LOCK_OUTCOME_MISMATCH(outbox)",
+      "(fail) forced claim [1ms]",
+      "(fail) forced claim [2ms]",
+    ].join("\n");
+    const errors = evaluateMutantOutput(run, { exitCode: 1, output });
+    expect(errors.join("\n")).toContain("::error::2 distinct expected tests failed, expected 1");
+  });
+
+  test("fails wiki-annotations when millisecond and second timing lines both appear", () => {
+    const run = runById("wiki-annotations");
+    const output = [
+      '"decide": "500 internal,200"',
+      "(fail) forced decision [1.2ms]",
+      "(fail) forced decision [2s]",
+    ].join("\n");
+    const errors = evaluateMutantOutput(run, { exitCode: 1, output });
+    expect(errors.join("\n")).toContain("::error::2 distinct expected tests failed, expected 1");
+  });
+
+  test("fails wiki-race when trash 200 is omitted from output", () => {
+    const run = runById("wiki-race");
+    const output = ['"save 200"', '"move 200"'].join("\n");
+    const errors = evaluateMutantOutput(run, { exitCode: 1, output });
+    expect(errors.join("\n")).toContain('::error::missing required output: "trash 200"');
   });
 
   test.each(RUNS_WITH_COUNT)("fails %s when an extra distinct test fails", (_, run) => {
@@ -255,17 +440,54 @@ describe("bases links checks", () => {
   });
 });
 
-describe("runMutantCheck", () => {
-  test("executes every run in the check and aggregates errors", async () => {
-    const check = checkById("bases-locks");
-    const outcome = await runMutantCheck(check, async (run) => {
-      if (run.env.VANR_TEST_BASES_LOCKS === "own") {
-        return { exitCode: 1, output: passingOutput(run) };
-      }
-      return { exitCode: 0, output: passingOutput(run) };
+describe("runCommandMerged", () => {
+  test("preserves write order across stdout and stderr so outsider failures stay line-anchored", async () => {
+    const script = [
+      'process.stderr.write("(fail) rogue test [1.2ms]\\n");',
+      'process.stderr.write("LOCK_OUTCOME_MISMATCH(run-fence)\\n");',
+      'process.stderr.write("(fail) forced fence [1.2ms]\\n");',
+      'process.stdout.write("progress");',
+      "process.exit(1);",
+    ].join(" ");
+    const result = await runCommandMerged([process.execPath, "-e", script], {
+      cwd: ROOT,
+      env: { PATH: process.env.PATH ?? "" },
     });
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toStartWith("(fail) rogue test [1.2ms]\n");
+    expect(result.output).toEndWith("progress");
+    const errors = evaluateMutantOutput(runById("assignment-fence"), result);
+    expect(errors.join("\n")).toContain("::error::a test outside the expected ones failed");
+    expect(errors.join("\n")).toContain("rogue test");
+  });
+});
+
+describe("runMutantCheck", () => {
+  test("executes both runs in bases-locks and aggregates errors", async () => {
+    const check = checkById("bases-locks");
+    const seenModes: Array<string | undefined> = [];
+    const outcome = await runMutantCheck(check, async (run) => {
+      seenModes.push(run.env.VANR_TEST_BASES_LOCKS);
+      if (run.env.VANR_TEST_BASES_LOCKS === "own") {
+        return { exitCode: 0, output: passingOutput(run) };
+      }
+      return { exitCode: 1, output: passingOutput(run) };
+    });
+    expect(seenModes).toEqual(["own", "none"]);
     expect(outcome.runs).toHaveLength(2);
     expect(outcome.errors).toEqual(["::error::a bases lock test passed with its lock turned off"]);
+  });
+
+  test("stops bases-links immediately when late fails without running wait", async () => {
+    const check = checkById("bases-links");
+    const seenModes: Array<string | undefined> = [];
+    const outcome = await runMutantCheck(check, async (run) => {
+      seenModes.push(run.env.VANR_TEST_BASES_LINKS);
+      return { exitCode: 0, output: passingOutput(run) };
+    });
+    expect(seenModes).toEqual(["late"]);
+    expect(outcome.runs).toHaveLength(1);
+    expect(outcome.errors).toEqual(["::error::the bases links tests passed with VANR_TEST_BASES_LINKS=late"]);
   });
 
   test.each(["admission", "assignment-fence"] as const)(
@@ -279,6 +501,80 @@ describe("runMutantCheck", () => {
       expect(outcome.errors).toEqual([]);
     },
   );
+});
+
+describe("runCli", () => {
+  test("runs all 32 invocations for --all and prints group headers on success", async () => {
+    const executed: MutantRun[] = [];
+    const chunks: string[] = [];
+    const code = await runCli(["--all"], {
+      execute: async (run) => {
+        executed.push(run);
+        return { exitCode: 1, output: passingOutput(run) };
+      },
+      write: (text) => chunks.push(text),
+    });
+    expect(code).toBe(0);
+    expect(executed).toHaveLength(32);
+    const out = chunks.join("");
+    for (const check of MUTANT_CHECKS) {
+      expect(out).toContain(`::group::${check.name}\n`);
+    }
+  });
+
+  test("stops --all on the first failing check and exits 1", async () => {
+    const executed: MutantRun[] = [];
+    const chunks: string[] = [];
+    const code = await runCli(["--all"], {
+      execute: async (run) => {
+        executed.push(run);
+        return { exitCode: 0, output: passingOutput(run) };
+      },
+      write: (text) => chunks.push(text),
+    });
+    expect(code).toBe(1);
+    expect(executed).toHaveLength(1);
+    expect(chunks.join("")).toContain(`::error::${runById("concurrency").exitZeroMessage}`);
+  });
+
+  test("propagates errors from both multi-run checks in --all", async () => {
+    const locksSeen: Array<string | undefined> = [];
+    const locksChunks: string[] = [];
+    const locksCode = await runCli(["--all"], {
+      execute: async (run) => {
+        if (run.env.VANR_TEST_BASES_LOCKS) {
+          locksSeen.push(run.env.VANR_TEST_BASES_LOCKS);
+          return {
+            exitCode: run.env.VANR_TEST_BASES_LOCKS === "none" ? 0 : 1,
+            output: passingOutput(run),
+          };
+        }
+        return { exitCode: 1, output: passingOutput(run) };
+      },
+      write: (text) => locksChunks.push(text),
+    });
+    expect(locksCode).toBe(1);
+    expect(locksSeen).toEqual(["own", "none"]);
+    expect(locksChunks.join("")).toContain("::error::a bases lock test passed with its lock turned off");
+
+    const linksSeen: Array<string | undefined> = [];
+    const linksChunks: string[] = [];
+    const linksCode = await runCli(["--all"], {
+      execute: async (run) => {
+        if (run.env.VANR_TEST_BASES_LINKS) {
+          linksSeen.push(run.env.VANR_TEST_BASES_LINKS);
+          return { exitCode: 0, output: passingOutput(run) };
+        }
+        return { exitCode: 1, output: passingOutput(run) };
+      },
+      write: (text) => linksChunks.push(text),
+    });
+    expect(linksCode).toBe(1);
+    expect(linksSeen).toEqual(["late"]);
+    expect(linksChunks.join("")).toContain(
+      "::error::the bases links tests passed with VANR_TEST_BASES_LINKS=late",
+    );
+  });
 });
 
 describe("cli", () => {

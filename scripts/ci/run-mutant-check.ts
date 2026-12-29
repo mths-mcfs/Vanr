@@ -1,5 +1,7 @@
-import { resolve } from "node:path";
-import { MUTANT_CHECKS, type MutantCheck, type MutantRun } from "./mutants.ts";
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { type FailedTestNormalization, MUTANT_CHECKS, type MutantCheck, type MutantRun } from "./mutants.ts";
 
 export interface CommandResult {
   output: string;
@@ -20,14 +22,32 @@ export interface MutantCheckOutcome {
   errors: string[];
 }
 
+export interface CliOptions {
+  execute?: RunExecutor;
+  checks?: readonly MutantCheck[];
+  write?: (text: string) => void;
+}
+
 const ROOT = resolve(import.meta.dir, "../..");
 
-export function distinctFailedTests(output: string): string[] {
+export function distinctFailedTests(
+  output: string,
+  normalization: FailedTestNormalization = "strip-timing",
+): string[] {
   const names = new Set<string>();
   for (const raw of output.split("\n")) {
     const line = raw.replace(/\r$/, "");
     if (!line.startsWith("(fail)")) continue;
-    const name = line.replace(/^\(fail\)\s?/, "").replace(/ \[[0-9.]+m?s\]$/, "");
+    if (normalization === "raw") {
+      names.add(line);
+      continue;
+    }
+    let name = line.replace(/^\(fail\)\s?/, "");
+    if (normalization === "strip-timing") {
+      name = name.replace(/ \[[0-9.]+m?s\]$/, "");
+    } else {
+      name = name.replace(/ \[[0-9.]*ms\]$/, "");
+    }
     if (name.length > 0) names.add(name);
   }
   return [...names].sort();
@@ -64,7 +84,7 @@ export function evaluateMutantOutput(run: MutantRun, result: CommandResult): str
   }
 
   if (run.failedTests) {
-    const failed = distinctFailedTests(output);
+    const failed = distinctFailedTests(output, run.failedTests.normalization);
     const { contains, count } = run.failedTests;
     if (failed.length === 0) {
       errors.push("::error::no failed tests found");
@@ -83,22 +103,39 @@ export function evaluateMutantOutput(run: MutantRun, result: CommandResult): str
   return errors;
 }
 
+export async function runCommandMerged(
+  command: string[],
+  options: { cwd: string; env: Record<string, string | undefined> },
+): Promise<CommandResult> {
+  const dir = mkdtempSync(join(tmpdir(), "vanr-mutant-"));
+  const logPath = join(dir, "output.log");
+  let fd: number | undefined;
+  try {
+    fd = openSync(logPath, "w");
+    const proc = Bun.spawn(command, {
+      cwd: options.cwd,
+      env: options.env,
+      stdout: fd,
+      stderr: fd,
+    });
+    const exitCode = await proc.exited;
+    closeSync(fd);
+    fd = undefined;
+    return { output: readFileSync(logPath, "utf8"), exitCode };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function executeRun(run: MutantRun): Promise<CommandResult> {
   const command = ["bun", "test"];
   if (run.preload) command.push("--preload", run.preload);
   command.push(run.file, "--test-name-pattern", run.pattern);
-  const proc = Bun.spawn(command, {
+  return runCommandMerged(command, {
     cwd: ROOT,
     env: { ...process.env, ...run.env },
-    stdout: "pipe",
-    stderr: "pipe",
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { output: `${stdout}${stderr}`, exitCode };
 }
 
 export async function runMutantCheck(
@@ -108,43 +145,50 @@ export async function runMutantCheck(
   const runs: MutantRunOutcome[] = [];
   for (const run of check.runs) {
     const result = await execute(run);
-    runs.push({ run, result, errors: evaluateMutantOutput(run, result) });
+    const errors = evaluateMutantOutput(run, result);
+    runs.push({ run, result, errors });
+    if (check.failFast && errors.length > 0) break;
   }
   return { check, runs, errors: runs.flatMap((run) => run.errors) };
 }
 
-function printOutcome(outcome: MutantCheckOutcome): void {
+function printOutcome(outcome: MutantCheckOutcome, write: (text: string) => void): void {
+  write(`::group::${outcome.check.name}\n`);
   for (const run of outcome.runs) {
     if (run.result.output.length === 0) continue;
-    process.stdout.write(run.result.output.endsWith("\n") ? run.result.output : `${run.result.output}\n`);
+    write(run.result.output.endsWith("\n") ? run.result.output : `${run.result.output}\n`);
   }
-  for (const error of outcome.errors) console.log(error);
+  write("::endgroup::\n");
+  for (const error of outcome.errors) write(`${error}\n`);
 }
 
-async function main(args: string[]): Promise<number> {
+export async function runCli(args: string[], options: CliOptions = {}): Promise<number> {
+  const execute = options.execute ?? executeRun;
+  const checks = options.checks ?? MUTANT_CHECKS;
+  const write = options.write ?? ((text: string) => process.stdout.write(text));
   const target = args[0];
   if (!target) {
-    console.log("::error::usage: run-mutant-check.ts <id>|--all");
+    write("::error::usage: run-mutant-check.ts <id>|--all\n");
     return 1;
   }
   if (target === "--all") {
-    for (const check of MUTANT_CHECKS) {
-      const outcome = await runMutantCheck(check);
-      printOutcome(outcome);
+    for (const check of checks) {
+      const outcome = await runMutantCheck(check, execute);
+      printOutcome(outcome, write);
       if (outcome.errors.length > 0) return 1;
     }
     return 0;
   }
-  const check = MUTANT_CHECKS.find((candidate) => candidate.id === target);
+  const check = checks.find((candidate) => candidate.id === target);
   if (!check) {
-    console.log(`::error::unknown mutant check: ${target}`);
+    write(`::error::unknown mutant check: ${target}\n`);
     return 1;
   }
-  const outcome = await runMutantCheck(check);
-  printOutcome(outcome);
+  const outcome = await runMutantCheck(check, execute);
+  printOutcome(outcome, write);
   return outcome.errors.length > 0 ? 1 : 0;
 }
 
 if (import.meta.main) {
-  process.exit(await main(process.argv.slice(2)));
+  process.exit(await runCli(process.argv.slice(2)));
 }
