@@ -1010,6 +1010,23 @@ describe("the external FAQ", () => {
     });
     expect(customCheck.body.faqBudget.tokens).toBeGreaterThan(2_048);
 
+    await db()
+      .update(schema.sectorGrants)
+      .set({ mode: "read" })
+      .where(eq(schema.sectorGrants.resourceId, customCredId));
+    const readOnlyCheck = await call(
+      ana,
+      "POST",
+      `${W(workspaceId)}/pages/${customFaq.body.slug}/promotion/check`,
+      {},
+    );
+    expect(readOnlyCheck.status).toBe(200);
+    expect(readOnlyCheck.body.faqBudget).toMatchObject({
+      limit: 8_000,
+      overBudget: false,
+      overflowSectorIds: [],
+    });
+
     const salesBridgeId = newId("ebr");
     const supportBridgeId = newId("ebr");
     await db()

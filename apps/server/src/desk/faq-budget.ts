@@ -290,6 +290,7 @@ export async function checkExternalFaqBudgetForPage(
               eq(sectorGrants.workspaceId, page.workspaceId),
               eq(sectorGrants.resourceKind, "credential"),
               inArray(sectorGrants.resourceId, credIds),
+              inArray(sectorGrants.mode, ["use", "write"]),
               isNull(sectorGrants.revokedAt),
             ),
           ),
