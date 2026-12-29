@@ -520,4 +520,21 @@ export const MUTANT_CHECKS: readonly MutantCheck[] = [
       },
     ],
   },
+  {
+    id: "desk-delivery-fence",
+    name: "The forced desk delivery ownership test fails without the claim token fence",
+    runs: [
+      {
+        file: "apps/server/test/desk-runtime-postgres.test.ts",
+        pattern: "forced: stale outbound claim",
+        preload: "./apps/server/test/drop-desk-delivery-fence.ts",
+        env: POSTGRES_ENV,
+        exitZeroMessage: "the forced desk delivery test passed without the claim token fence",
+        broken: FENCE_BROKEN,
+        requiredOutput: ["drop-desk-delivery-fence: deliveryClaimToken checks left out"],
+        labels: ["desk-delivery-fence"],
+        failedTests: { contains: "forced", count: 1 },
+      },
+    ],
+  },
 ];

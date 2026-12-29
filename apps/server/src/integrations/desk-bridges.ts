@@ -5,9 +5,24 @@ import { injectionNotice, injectionSignals } from "@vanr/core/injection";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { seesSector } from "../decisions/service";
+import {
+  authorizeManualRetry,
+  claimPendingDelivery,
+  cleanupAbandonedDelivery,
+  type DeliveryOwnership,
+  type FencedDeliveryResult,
+  fencedDeliveryLaunch,
+  InboundDuplicateRollbackError,
+  lookupDuplicateInbound,
+  persistInboundConversationMessage,
+  recoverStaleSendingDeliveries,
+  requeueRetryableDelivery,
+  selectDuePendingDeliveryIds,
+  settleOutboundDelivery,
+} from "../desk/delivery";
 import { badRequest, conflict, forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import {
@@ -42,7 +57,6 @@ import {
 import { runDeskDraft } from "./desk-draft";
 import {
   activeImapConn,
-  type EmailFencedResult,
   normalizeEmailAuthServId,
   pollDeskEmailBridgesInternal,
   requireActiveImapConn,
@@ -348,7 +362,7 @@ export async function readStreamBytes(
 const readCapped = async (res: Response) =>
   Buffer.from(await readStreamBytes(res.body, MAX_RESP_BYTES, false)).toString("utf8");
 
-type FencedResult<R = Response> = EmailFencedResult<R>;
+type FencedResult<R = Response> = FencedDeliveryResult<R>;
 
 async function sendReq(
   deps: AppDeps,
@@ -366,7 +380,7 @@ async function sendReq(
     return prep.send();
   };
   const out = runFenced ? await runFenced(launch) : ({ kind: "response", res: await launch() } as const);
-  if (out.kind === "revoked") return out;
+  if (out.kind !== "response") return out;
   if (out.res.status >= 300 && out.res.status < 400) {
     const loc = out.res.headers.get("location");
     out.res.body?.cancel().catch(() => {});
@@ -419,8 +433,12 @@ export function toDeskMessage(row: MsgRow): T.DeskMessage {
     workspaceId: _w,
     attachmentsJson: attachments,
     untrustedMetaJson: untrustedMeta,
+    deliveryAttempt: _da,
+    deliveryClaimToken: _ct,
+    deliveryAttemptsJson: _aj,
     deliveryPayloadJson: _p,
     deliveryClaimedAt: _c,
+    authorizedByUserId: _au,
     createdAt,
     updatedAt,
     ...rest
@@ -945,6 +963,7 @@ export async function testDeskBridge(
       opts,
     );
     if (out.kind === "revoked") return { ok: false, status: null, message: out.reason };
+    if (out.kind === "ownership_lost") return { ok: false, status: null, message: "delivery_ownership_lost" };
     if (out.res.ok) {
       out.res.body?.cancel().catch(() => {});
       return { ok: true, status: out.res.status, message: "Connection verified" };
@@ -1174,6 +1193,8 @@ type SendRes = {
   retryable?: boolean;
   ambiguous?: boolean;
   revoked?: boolean;
+  ownershipLost?: boolean;
+  launched?: boolean;
   deleted?: boolean;
   aborted?: boolean;
   error?: string;
@@ -1278,10 +1299,14 @@ async function sendProviderMessage(
           launched = true;
         },
       );
+      if (out.kind === "ownership_lost")
+        return anySent
+          ? failSend("delivery_ownership_lost", { ambiguous: true, ownershipLost: true, launched: true })
+          : failSend("delivery_ownership_lost", { ownershipLost: true, launched: false });
       if (out.kind === "revoked")
         return anySent
-          ? failSend(out.reason, { ambiguous: true, deleted: out.deleted })
-          : failSend(out.reason, { revoked: true, deleted: out.deleted });
+          ? failSend(out.reason, { ambiguous: true, deleted: out.deleted, launched: true })
+          : failSend(out.reason, { revoked: true, deleted: out.deleted, launched: false });
       if (out.res.ok) {
         out.res.body?.cancel().catch(() => {});
         anySent = true;
@@ -1296,6 +1321,7 @@ async function sendProviderMessage(
       const ambiguous = out.res.status >= 500 || anySent;
       return failSend(errText, {
         status: out.res.status,
+        launched: true,
         ...(retryable ? { retryable: true } : {}),
         ...(ambiguous ? { ambiguous: true } : {}),
       });
@@ -1304,16 +1330,19 @@ async function sendProviderMessage(
         const r = abortReason(err, h?.signal);
         const deleted = r === "bridge_deleted";
         return launched || anySent
-          ? failSend(r, { ambiguous: true, deleted })
-          : failSend(r, { revoked: true, deleted, aborted: true });
+          ? failSend(r, { ambiguous: true, deleted, launched: true })
+          : failSend(r, { revoked: true, deleted, aborted: true, launched: false });
       }
       const pre =
         err instanceof HttpError &&
         ["blocked_host", "redirect_blocked", "invalid_url", "unreachable"].includes(err.code);
-      return failSend(outsideText(err, red), { ambiguous: !(pre || !launched) || anySent });
+      return failSend(outsideText(err, red), {
+        ambiguous: !(pre || !launched) || anySent,
+        launched: launched || anySent,
+      });
     }
   }
-  return { ok: true, status: lastStatus };
+  return { ok: true, status: lastStatus, launched: true };
 }
 
 async function closingReply(db: Db, msg: MsgRow, c: ConvRow): Promise<boolean> {
@@ -1395,112 +1424,47 @@ async function evalLiveGate(
     const revoked = await creatorRevoked(db, b, opts?.lock === true);
     if (revoked) return { ok: false as const, reason: revoked, deleted: false };
   }
+  if (p.authorizedByUserId) {
+    const aq = db
+      .select({ userId: members.userId })
+      .from(members)
+      .where(and(eq(members.workspaceId, b.workspaceId), eq(members.userId, p.authorizedByUserId)))
+      .limit(1);
+    const authorizer = (opts?.lock ? await aq.for("share") : await aq)[0];
+    if (!authorizer) return { ok: false as const, reason: "authorizer_revoked", deleted: false };
+  }
   return { ok: true as const, bridge: b, mailAccount };
 }
 
-const leaseExpired = (now: Date, force?: boolean) =>
-  force
-    ? sql`true`
-    : or(
-        isNull(msgs.deliveryClaimedAt),
-        lte(msgs.deliveryClaimedAt, new Date(now.getTime() - lim.outboundClaimLeaseMs)),
-      );
-
-async function claimPending(deps: AppDeps, id: string, force?: boolean): Promise<MsgRow | null> {
-  if (claims.has(id)) return null;
-  const now = deps.now();
-  const [row] = await deps.db
-    .update(msgs)
-    .set({ deliveryClaimedAt: now, updatedAt: now })
-    .where(
-      and(
-        eq(msgs.id, id),
-        eq(msgs.direction, "outbound"),
-        eq(msgs.deliveryStatus, "pending"),
-        isNotNull(msgs.deliveryPayloadJson),
-        leaseExpired(now, force),
-      ),
-    )
-    .returning();
-  if (!row) return null;
-  claims.add(row.id);
-  return row;
-}
-
-async function fencedLaunch<R>(
+function scheduleOutbound(
   deps: AppDeps,
-  msg: MsgRow,
-  p: DeliveryPayload,
-  url: string | null,
-  prev: number,
-  sig: AbortSignal,
-  launch: () => Promise<R>,
-  onSending: () => void,
-  extraSendingPatch?: Partial<typeof msgs.$inferInsert>,
-  expectedManifestHash?: string,
-): Promise<FencedResult<R>> {
-  const rev = (reason: string, deleted = reason === "bridge_deleted") => ({
-    kind: "revoked" as const,
-    reason,
-    deleted,
-  });
-  if (sig.aborted) return rev(abortReason(null, sig));
-  const stepA = await deps.db.transaction(async (tx) => {
-    const g = await evalLiveGate(tx as unknown as Db, msg, p, { url, lock: true, expectedManifestHash });
-    if (!g.ok) return g;
-    const now = deps.now();
-    await tx
-      .update(msgs)
-      .set({
-        deliveryStatus: "sending",
-        deliveryAttempts: prev + 1,
-        deliveryClaimedAt: now,
-        updatedAt: now,
-        ...extraSendingPatch,
-      })
-      .where(eq(msgs.id, msg.id));
-    return { ok: true as const };
-  });
-  if (!stepA.ok) return rev(stepA.reason, stepA.deleted);
-  onSending();
-  const stepB = await deps.db.transaction(async (tx) => {
-    const fg = await evalLiveGate(tx as unknown as Db, msg, p, { url, lock: true, expectedManifestHash });
-    if (!fg.ok) return rev(fg.reason, fg.deleted);
-    if (sig.aborted) return rev(abortReason(null, sig));
-    const pending = launch();
-    pending.catch(() => {});
-    return { kind: "launched" as const, pending };
-  });
-  if (stepB.kind === "revoked") return stepB;
-  return { kind: "response" as const, res: await stepB.pending };
-}
-
-function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): Promise<void> {
+  claimed: MsgRow,
+  ownership: DeliveryOwnership,
+  opts?: RuntimeOpts,
+): Promise<void> {
   const work = enqueue(
     `desk-out:${claimed.bridgeId}:e${claimed.destinationEpoch}:${claimed.conversationId}`,
     async () => {
       let settled = false;
       let sending = false;
       const finish = async (
-        status: T.DeskDeliveryStatus,
+        status: "sent" | "failed" | "ambiguous" | "revoked",
         attempts: number,
         error: string | null,
-        deleted = false,
+        extra?: { deleted?: boolean; launched?: boolean; httpStatus?: number | null },
       ) => {
         settled = true;
-        if (deleted) return;
-        const [updated] = await deps.db
-          .update(msgs)
-          .set({
-            deliveryStatus: status,
-            deliveryAttempts: attempts,
-            deliveryError: error,
-            deliveryClaimedAt: null,
-            updatedAt: deps.now(),
-          })
-          .where(eq(msgs.id, claimed.id))
-          .returning({ id: msgs.id });
-        if (!updated) return;
+        if (extra?.deleted) return;
+        const outcome = await settleOutboundDelivery(deps.db, ownership, {
+          status,
+          attempts,
+          error,
+          httpStatus: extra?.httpStatus ?? null,
+          launched: extra?.launched === true,
+          leaseMs: lim.outboundClaimLeaseMs,
+          recordedAt: deps.now().toISOString(),
+        });
+        if (!outcome.applied) return;
         emit(deps, claimed.workspaceId, "desk.conversation_updated", {
           conversationId: claimed.conversationId,
           bridgeId: claimed.bridgeId,
@@ -1512,6 +1476,8 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
           return await finish("failed", claimed.deliveryAttempts, "missing_delivery_payload");
         let attempts = claimed.deliveryAttempts;
         let lastErr: string | null = null;
+        let lastStatus: number | null = null;
+        let lastLaunched = false;
         const maxAtt = Math.max(1, lim.maxAttempts);
         if (attempts >= maxAtt) return await finish("failed", attempts, "retry_budget_exhausted");
         let retryStep = 0;
@@ -1519,35 +1485,44 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
           const abort = trackAbort(claimed.bridgeId);
           try {
             const pre = await evalLiveGate(deps.db, claimed, p);
-            if (!pre.ok) return await finish("revoked", attempts, pre.reason, pre.deleted);
+            if (!pre.ok) return await finish("revoked", attempts, pre.reason, { deleted: pre.deleted });
             if (!hitRate(rates.o, pre.bridge.id, deps.now().getTime(), lim.outMax))
               return await finish("failed", attempts, "outbound_rate_limited");
             const prev = attempts;
             const sig = abort.controller.signal;
+            let attemptSending = false;
+            const runFencedFor = <R>(
+              url: string | null,
+              launch: () => Promise<R>,
+              extra?: Partial<typeof msgs.$inferInsert>,
+              expectedManifestHash?: string,
+            ) =>
+              fencedDeliveryLaunch({
+                db: deps.db,
+                ownership,
+                leaseMs: lim.outboundClaimLeaseMs,
+                prevAttempts: prev,
+                alreadySending: attemptSending,
+                signal: sig,
+                abortReason,
+                checkGate: (tx) => evalLiveGate(tx, claimed, p, { url, lock: true, expectedManifestHash }),
+                launch,
+                onSending: () => {
+                  sending = true;
+                  attemptSending = true;
+                },
+                extraSendingPatch: extra,
+              });
             let sent: SendRes;
             if (pre.bridge.provider === "email_imap") {
-              if (!pre.mailAccount)
-                return await finish("revoked", attempts, "mail_connection_unavailable", false);
+              if (!pre.mailAccount) return await finish("revoked", attempts, "mail_connection_unavailable");
               sent = await sendDeskEmailMessage(
                 deps,
                 pre.mailAccount,
                 claimed,
                 p.target,
                 claimed.body,
-                (launch, extra) =>
-                  fencedLaunch(
-                    deps,
-                    claimed,
-                    p,
-                    null,
-                    prev,
-                    sig,
-                    launch,
-                    () => {
-                      sending = true;
-                    },
-                    extra,
-                  ),
+                (launch, extra) => runFencedFor(null, launch, extra),
                 { signal: sig, isAutoReply: p.isAutoReply === true },
               );
             } else {
@@ -1570,22 +1545,18 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
                   isGroup: p.isGroup === true,
                   signal: sig,
                   runFenced: (launch, expectedManifestHash) =>
-                    fencedLaunch(
-                      deps,
-                      claimed,
-                      p,
-                      pre.bridge.baseUrl,
-                      prev,
-                      sig,
-                      launch,
-                      () => {
-                        sending = true;
-                      },
-                      undefined,
-                      expectedManifestHash,
-                    ),
+                    runFencedFor(pre.bridge.baseUrl, launch, undefined, expectedManifestHash),
                 },
               );
+            }
+            if (sent.ownershipLost && !sent.launched) {
+              settled = true;
+              log.info("desk.outbound_ownership_lost", {
+                bridgeId: claimed.bridgeId,
+                messageId: claimed.id,
+                attempt: ownership.attempt,
+              });
+              return;
             }
             if (sent.revoked) {
               const post = sent.aborted ? await evalLiveGate(deps.db, claimed, p) : null;
@@ -1593,14 +1564,28 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
                 "revoked",
                 prev,
                 post && !post.ok ? post.reason : (sent.error ?? "bridge_revoked"),
-                post && !post.ok ? post.deleted : sent.deleted === true,
+                {
+                  deleted: post && !post.ok ? post.deleted : sent.deleted === true,
+                  launched: sent.launched === true,
+                  httpStatus: sent.status,
+                },
               );
             }
             attempts = prev + 1;
-            if (sent.ok) return await finish("sent", attempts, null);
+            lastStatus = sent.status;
+            lastLaunched = sent.launched === true;
+            if (sent.ok)
+              return await finish("sent", attempts, null, {
+                launched: true,
+                httpStatus: sent.status,
+              });
             lastErr = sent.error ?? `HTTP ${sent.status ?? "error"}`;
             if (sent.ambiguous) {
-              await finish("ambiguous", attempts, lastErr, sent.deleted === true);
+              await finish("ambiguous", attempts, lastErr, {
+                deleted: sent.deleted === true,
+                launched: sent.launched === true,
+                httpStatus: sent.status,
+              });
               log.warn("desk.outbound_ambiguous", {
                 bridgeId: claimed.bridgeId,
                 messageId: claimed.id,
@@ -1610,22 +1595,31 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
             }
             if (!sent.retryable || attempts >= maxAtt) break;
             sending = false;
-            await deps.db
-              .update(msgs)
-              .set({ deliveryStatus: "pending", deliveryError: lastErr, updatedAt: deps.now() })
-              .where(and(eq(msgs.id, claimed.id), eq(msgs.deliveryStatus, "sending")));
+            const requeued = await requeueRetryableDelivery(deps.db, ownership, {
+              leaseMs: lim.outboundClaimLeaseMs,
+              error: lastErr,
+              httpStatus: sent.status,
+              recordedAt: deps.now().toISOString(),
+            });
+            if (!requeued) {
+              settled = true;
+              return;
+            }
             try {
               retryStep += 1;
               await sleepAbortable(lim.outboundRetryDelayMs * retryStep, sig);
             } catch (err) {
               const r = abortReason(err, sig);
-              return await finish("revoked", attempts, r, r === "bridge_deleted");
+              return await finish("revoked", attempts, r, { deleted: r === "bridge_deleted" });
             }
           } finally {
             abort.release();
           }
         }
-        await finish("failed", attempts, lastErr ?? "outbound_failed");
+        await finish("failed", attempts, lastErr ?? "outbound_failed", {
+          launched: lastLaunched,
+          httpStatus: lastStatus,
+        });
         log.warn("desk.outbound_failed", {
           bridgeId: claimed.bridgeId,
           messageId: claimed.id,
@@ -1633,21 +1627,7 @@ function scheduleOutbound(deps: AppDeps, claimed: MsgRow, opts?: RuntimeOpts): P
         });
       } finally {
         claims.delete(claimed.id);
-        if (!settled) {
-          const patch = sending
-            ? {
-                deliveryStatus: "ambiguous" as const,
-                deliveryError: "ambiguous_send_after_crash",
-                deliveryClaimedAt: null,
-                updatedAt: deps.now(),
-              }
-            : { deliveryClaimedAt: null, updatedAt: deps.now() };
-          await deps.db
-            .update(msgs)
-            .set(patch)
-            .where(and(eq(msgs.id, claimed.id), eq(msgs.deliveryStatus, sending ? "sending" : "pending")))
-            .catch(() => {});
-        }
+        if (!settled) await cleanupAbandonedDelivery(deps.db, ownership, sending, lim.outboundClaimLeaseMs);
       }
     },
   );
@@ -1661,9 +1641,13 @@ async function dispatchOutbound(
   opts?: RuntimeOpts,
   force?: boolean,
 ): Promise<boolean> {
-  const claimed = await claimPending(deps, id, force);
+  const claimed = await claimPendingDelivery(deps.db, id, {
+    leaseMs: lim.outboundClaimLeaseMs,
+    force,
+    localClaims: claims,
+  });
   if (!claimed) return false;
-  scheduleOutbound(deps, claimed, opts);
+  scheduleOutbound(deps, claimed.row, claimed.ownership, opts);
   return true;
 }
 
@@ -1671,44 +1655,22 @@ export async function recoverPendingDeskDeliveries(
   deps: AppDeps,
   opts?: RuntimeOpts & { limit?: number; forceExpired?: boolean },
 ): Promise<number> {
-  const now = deps.now();
-  const lease = leaseExpired(now, opts?.forceExpired);
   const limit = opts?.limit ?? 50;
-  const stale = await deps.db
-    .select({ id: msgs.id, wsId: msgs.workspaceId, cid: msgs.conversationId, bid: msgs.bridgeId })
-    .from(msgs)
-    .where(and(eq(msgs.direction, "outbound"), eq(msgs.deliveryStatus, "sending"), lease))
-    .orderBy(asc(msgs.createdAt))
-    .limit(limit);
-  for (const r of stale) {
-    if (claims.has(r.id)) continue;
-    const [m] = await deps.db
-      .update(msgs)
-      .set({
-        deliveryStatus: "ambiguous",
-        deliveryError: "ambiguous_send_after_crash",
-        deliveryClaimedAt: null,
-        updatedAt: now,
-      })
-      .where(and(eq(msgs.id, r.id), eq(msgs.deliveryStatus, "sending"), lease))
-      .returning({ id: msgs.id });
-    if (m) emit(deps, r.wsId, "desk.conversation_updated", { conversationId: r.cid, bridgeId: r.bid });
-  }
-  const due = await deps.db
-    .select({ id: msgs.id })
-    .from(msgs)
-    .where(
-      and(
-        eq(msgs.direction, "outbound"),
-        eq(msgs.deliveryStatus, "pending"),
-        isNotNull(msgs.deliveryPayloadJson),
-        lease,
-      ),
-    )
-    .orderBy(asc(msgs.createdAt))
-    .limit(limit);
+  const transitioned = await recoverStaleSendingDeliveries(deps.db, {
+    leaseMs: lim.outboundClaimLeaseMs,
+    limit,
+    forceExpired: opts?.forceExpired,
+    localClaims: claims,
+  });
+  for (const r of transitioned)
+    emit(deps, r.wsId, "desk.conversation_updated", { conversationId: r.cid, bridgeId: r.bid });
+  const due = await selectDuePendingDeliveryIds(deps.db, {
+    leaseMs: lim.outboundClaimLeaseMs,
+    limit,
+    forceExpired: opts?.forceExpired,
+  });
   let count = 0;
-  for (const r of due) if (await dispatchOutbound(deps, r.id, opts, opts?.forceExpired)) count++;
+  for (const id of due) if (await dispatchOutbound(deps, id, opts, opts?.forceExpired)) count++;
   return count;
 }
 
@@ -1800,8 +1762,11 @@ function turnHooks(deps: AppDeps, opts?: RuntimeOpts): DeskTurnHooks {
       });
     },
     async dispatch(messageId) {
-      const claimed = await claimPending(deps, messageId);
-      if (claimed) await scheduleOutbound(deps, claimed, opts);
+      const claimed = await claimPendingDelivery(deps.db, messageId, {
+        leaseMs: lim.outboundClaimLeaseMs,
+        localClaims: claims,
+      });
+      if (claimed) await scheduleOutbound(deps, claimed.row, claimed.ownership, opts);
     },
   };
 }
@@ -1916,99 +1881,60 @@ export async function receiveDeskWebhook(
         ...(notice ? { notice } : {}),
         ...(ev.isGroup ? { isGroup: true } : {}),
       };
-      const out = await enqueue(`desk-in:${bridge.id}:e${bridge.destinationEpoch}:${externalKey}`, () =>
-        deps.db.transaction(async (tx) => {
-          const [locked] = await tx.select().from(bridges).where(eq(bridges.id, bridge.id)).for("share");
-          if (!locked?.enabled) return { kind: "paused" as const };
-          if (locked.version !== bridge.version || locked.destinationEpoch !== bridge.destinationEpoch)
-            return { kind: "revoked" as const };
-          if (locked.provider === "plugin_adapter") {
-            try {
-              await requireActiveDeskPlugin(
-                tx as unknown as Db,
-                locked.workspaceId,
-                locked.pluginInstallationId,
-                {
-                  lock: "share",
-                  expectedManifestHash:
-                    "manifestHash" in parsed && typeof parsed.manifestHash === "string"
-                      ? parsed.manifestHash
-                      : undefined,
-                },
+      const out = await enqueue(
+        `desk-in:${bridge.id}:e${bridge.destinationEpoch}:${externalKey}`,
+        async () => {
+          try {
+            return await deps.db.transaction(async (tx) => {
+              const [locked] = await tx.select().from(bridges).where(eq(bridges.id, bridge.id)).for("share");
+              if (!locked?.enabled) return { kind: "paused" as const };
+              if (locked.version !== bridge.version || locked.destinationEpoch !== bridge.destinationEpoch)
+                return { kind: "revoked" as const };
+              if (locked.provider === "plugin_adapter") {
+                try {
+                  await requireActiveDeskPlugin(
+                    tx as unknown as Db,
+                    locked.workspaceId,
+                    locked.pluginInstallationId,
+                    {
+                      lock: "share",
+                      expectedManifestHash:
+                        "manifestHash" in parsed && typeof parsed.manifestHash === "string"
+                          ? parsed.manifestHash
+                          : undefined,
+                    },
+                  );
+                } catch {
+                  return { kind: "plugin_unavailable" as const };
+                }
+              }
+              const res = await persistInboundConversationMessage(tx as unknown as Db, {
+                bridge: locked,
+                externalMessageId: ev.externalMessageId,
+                externalKey,
+                contactHandle: norm,
+                contactName: ev.senderName,
+                body: ev.text,
+                preview: (ev.text || attachmentSummary(ev.attachments)).slice(0, 160),
+                attachments: ev.attachments ?? [],
+                meta,
+                now: deps.now(),
+              });
+              return res.kind === "created" ? { ...res, bridge: locked } : res;
+            });
+          } catch (err) {
+            if (err instanceof InboundDuplicateRollbackError) {
+              const dup = await lookupDuplicateInbound(
+                deps.db,
+                bridge.id,
+                bridge.destinationEpoch,
+                ev.externalMessageId,
               );
-            } catch {
-              return { kind: "plugin_unavailable" as const };
+              return { kind: "duplicate" as const, cid: dup.cid, mid: dup.mid };
             }
+            throw err;
           }
-          const [dup] = await tx
-            .select({ id: msgs.id, cid: msgs.conversationId })
-            .from(msgs)
-            .where(
-              and(
-                eq(msgs.bridgeId, locked.id),
-                eq(msgs.destinationEpoch, locked.destinationEpoch),
-                eq(msgs.externalMessageId, ev.externalMessageId),
-              ),
-            );
-          if (dup) return { kind: "duplicate" as const, cid: dup.cid, mid: dup.id };
-          const now = deps.now();
-          const preview = (ev.text || attachmentSummary(ev.attachments)).slice(0, 160);
-          const [conv] = await tx
-            .insert(convs)
-            .values({
-              id: newId("ecv"),
-              workspaceId: locked.workspaceId,
-              bridgeId: locked.id,
-              platform: locked.platform,
-              destinationEpoch: locked.destinationEpoch,
-              externalKey,
-              contactName: ev.senderName,
-              contactHandle: norm,
-              unreadCount: 1,
-              lastMessageAt: now,
-              lastMessagePreview: preview,
-              createdAt: now,
-              updatedAt: now,
-            })
-            .onConflictDoUpdate({
-              target: [convs.bridgeId, convs.destinationEpoch, convs.externalKey],
-              set: {
-                ...(ev.senderName ? { contactName: ev.senderName } : {}),
-                status: sql`case when ${convs.status} = 'resolved' then 'open' else ${convs.status} end`,
-                unreadCount: sql`${convs.unreadCount} + 1`,
-                lastMessageAt: now,
-                lastMessagePreview: preview,
-                updatedAt: now,
-              },
-            })
-            .returning();
-          if (!conv) throw new Error("Failed to upsert conversation");
-          const [msg] = await tx
-            .insert(msgs)
-            .values({
-              id: newId("ems"),
-              workspaceId: locked.workspaceId,
-              conversationId: conv.id,
-              bridgeId: locked.id,
-              destinationEpoch: locked.destinationEpoch,
-              direction: "inbound",
-              senderType: "contact",
-              senderId: norm,
-              senderName: ev.senderName,
-              body: ev.text,
-              attachmentsJson: ev.attachments ?? [],
-              externalMessageId: ev.externalMessageId,
-              untrustedMetaJson: meta,
-              deliveryStatus: "received",
-              createdAt: now,
-              updatedAt: now,
-            })
-            .onConflictDoNothing()
-            .returning();
-          return msg
-            ? { kind: "created" as const, bridge: locked, conv, msg }
-            : { kind: "duplicate" as const, cid: conv.id };
-        }),
+        },
       );
       if (out.kind === "paused") return rej(409 as const, "desk.bridge_paused", "This bridge is paused");
       if (out.kind === "plugin_unavailable")
@@ -2194,9 +2120,6 @@ export async function listDeskMessages(
   };
 }
 
-const writableBridge = (deps: AppDeps, wsId: string, conv: ConvRow) =>
-  checkWritableDeskBridge(deps.db, wsId, conv, assertProvider, false);
-
 export function pollDeskEmailBridges(
   deps: AppDeps,
   opts?: RuntimeOpts & { force?: boolean },
@@ -2332,35 +2255,15 @@ export async function retryDeskMessage(
   mid: string,
   opts?: RuntimeOpts,
 ): Promise<T.DeskMessage> {
-  const conv = await deskConversationById(deps.db, me.workspaceId, cid);
-  const bridge = await writableBridge(deps, me.workspaceId, conv);
-  const [existing] = await deps.db
-    .select()
-    .from(msgs)
-    .where(and(eq(msgs.id, mid), eq(msgs.conversationId, conv.id), eq(msgs.workspaceId, me.workspaceId)));
-  if (!existing) throw notFound("Message not found");
-  if (existing.direction !== "outbound" || existing.deliveryStatus !== "failed")
-    throw new HttpError(409, "desk.retry_not_allowed", "Only failed outbound messages can be retried");
-  const { target, isGroup } = await resolveTargetOf(deps.db, conv);
-  const payload: DeliveryPayload = {
-    expectedVersion: bridge.version,
-    target: existing.deliveryPayloadJson?.target ?? target,
-    isGroup: existing.deliveryPayloadJson?.isGroup ?? isGroup,
-    isAutoReply: false,
-  };
-  const [reset] = await deps.db
-    .update(msgs)
-    .set({
-      deliveryStatus: "pending",
-      deliveryAttempts: 0,
-      deliveryError: null,
-      deliveryClaimedAt: null,
-      deliveryPayloadJson: payload,
-      updatedAt: deps.now(),
-    })
-    .where(and(eq(msgs.id, existing.id), eq(msgs.deliveryStatus, "failed")))
-    .returning();
-  if (!reset) throw new HttpError(409, "desk.retry_not_allowed", "Message is no longer failed");
+  const convRef = await deskConversationById(deps.db, me.workspaceId, cid);
+  const { reset, bridge, conv } = await authorizeManualRetry(
+    deps,
+    me,
+    convRef,
+    mid,
+    (tx) => checkWritableDeskBridge(tx, me.workspaceId, convRef, assertProvider, true),
+    resolveTargetOf,
+  );
   emit(deps, me.workspaceId, "desk.conversation_updated", {
     conversationId: conv.id,
     bridgeId: bridge.id,

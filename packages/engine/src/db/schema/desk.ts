@@ -50,12 +50,23 @@ const DELIV = [
   "internal",
 ] as const;
 
+export interface DeskDeliveryAttemptRecord {
+  attempt: number;
+  claimToken: string;
+  outcome: "sent" | "failed" | "ambiguous" | "revoked" | "retryable";
+  status: number | null;
+  error: string | null;
+  lateConfirmation?: boolean;
+  recordedAt: string;
+}
+
 export interface DeskDeliveryPayload {
   expectedVersion: number;
   target: string;
   isGroup?: boolean;
   isAutoReply?: boolean;
   senderId?: string;
+  authorizedByUserId?: string;
 }
 
 export const externalBridges = pgTable(
@@ -211,9 +222,16 @@ export const externalMessages = pgTable(
     untrustedMetaJson: jsonb("untrusted_meta_json").$type<T.DeskUntrustedMeta | null>(),
     deliveryStatus: text("delivery_status", { enum: DELIV }).$type<T.DeskDeliveryStatus>().notNull(),
     deliveryAttempts: integer("delivery_attempts").notNull().default(0),
+    deliveryAttempt: integer("delivery_attempt").notNull().default(0),
+    deliveryClaimToken: text("delivery_claim_token"),
     deliveryError: text("delivery_error"),
     deliveryPayloadJson: jsonb("delivery_payload_json").$type<DeskDeliveryPayload | null>(),
+    deliveryAttemptsJson: jsonb("delivery_attempts_json")
+      .$type<DeskDeliveryAttemptRecord[]>()
+      .notNull()
+      .default([]),
     deliveryClaimedAt: ts("delivery_claimed_at"),
+    authorizedByUserId: text("authorized_by_user_id").references(() => users.id, { onDelete: "set null" }),
     runId: text("run_id"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
@@ -232,6 +250,7 @@ export const externalMessages = pgTable(
       "external_messages_internal_note_status_chk",
       sql`${t.direction} <> 'internal_note' or ${t.deliveryStatus} = 'internal'`,
     ),
+    check("external_messages_delivery_attempt_chk", sql`${t.deliveryAttempt} >= 0`),
     foreignKey({
       name: "external_messages_conversation_tenant_fk",
       columns: [t.workspaceId, t.conversationId, t.bridgeId, t.destinationEpoch],

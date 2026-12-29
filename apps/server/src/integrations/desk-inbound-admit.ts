@@ -140,6 +140,7 @@ export async function saveHumanOutboundDeskMessage(
         destinationEpoch: bridge.destinationEpoch,
         direction: "outbound",
         deliveryStatus: "pending",
+        authorizedByUserId: fields.senderId,
         deliveryPayloadJson: {
           expectedVersion: bridge.version,
           target: target.target,

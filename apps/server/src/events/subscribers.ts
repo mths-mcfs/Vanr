@@ -3,7 +3,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { fromPremiseChallenged } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
-import { deskOutcomes } from "../desk";
+import { deskOutcomes } from "../desk/outcomes";
 import { HttpError } from "../http";
 import { issueRoutines } from "../issues";
 import { log } from "../logger";

@@ -3,7 +3,7 @@ import type { ProcessLaunchInput, ProcessLaunchPort } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
-import { deskOutcomes } from "../src/desk";
+import { deskOutcomes } from "../src/desk/outcomes";
 import { toBusEvent } from "../src/events/bus";
 import { updateDeskBridge } from "../src/integrations/desk-bridges";
 import { bindDeskRuntime, resetDeskRuntimeForTest } from "../src/integrations/desk-compiler";

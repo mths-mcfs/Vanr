@@ -3,9 +3,13 @@ import { isIPv4, isIPv6 } from "node:net";
 import type * as T from "@vanr/contract";
 import { injectionNotice, injectionSignals } from "@vanr/core/injection";
 import { type Db, schema } from "@vanr/engine/db";
-import { newId } from "@vanr/engine/ids";
 import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import {
+  type FencedDeliveryResult,
+  InboundDuplicateRollbackError,
+  persistInboundConversationMessage,
+} from "../desk/delivery";
 import { badRequest, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { fetchImapMessagesChunked, parseFetchedEmail, resolveMailAttachments } from "./desk-email-fetch";
@@ -40,15 +44,15 @@ type EmailMeta = T.DeskUntrustedMeta & {
   emailReferences?: string[];
   emailThreadId?: string;
 };
-export type EmailFencedResult<R> =
-  | { kind: "response"; res: R }
-  | { kind: "revoked"; reason: string; deleted: boolean };
+export type EmailFencedResult<R> = FencedDeliveryResult<R>;
 export interface EmailSendResult {
   ok: boolean;
   status: number | null;
   retryable?: boolean;
   ambiguous?: boolean;
   revoked?: boolean;
+  ownershipLost?: boolean;
+  launched?: boolean;
   deleted?: boolean;
   aborted?: boolean;
   error?: string;
@@ -1253,9 +1257,11 @@ export async function sendDeskEmailMessage(
       },
       { externalMessageId: rfcId },
     );
+    if (out.kind === "ownership_lost")
+      return failEmail("delivery_ownership_lost", { ownershipLost: true, launched: false });
     return out.kind === "revoked"
-      ? failEmail(out.reason, { revoked: true, deleted: out.deleted })
-      : { ok: true, status: 250 };
+      ? failEmail(out.reason, { revoked: true, deleted: out.deleted, launched: false })
+      : { ok: true, status: 250, launched: true };
   } catch (err) {
     if (sentOutOf(err)) {
       log.warn("desk.email_sent_post_error", {
@@ -1263,23 +1269,24 @@ export async function sendDeskEmailMessage(
         messageId: msg.id,
         err: outsideText(err, []),
       });
-      return { ok: true, status: 250 };
+      return { ok: true, status: 250, launched: true };
     }
     if (typeof err === "string" || signal?.aborted) {
       const reason =
         typeof signal?.reason === "string" ? signal.reason : typeof err === "string" ? err : "bridge_revoked";
       const deleted = reason === "bridge_deleted";
       return launched
-        ? failEmail(reason, { ambiguous: true, deleted })
-        : failEmail(reason, { revoked: true, deleted, aborted: true });
+        ? failEmail(reason, { ambiguous: true, deleted, launched: true })
+        : failEmail(reason, { revoked: true, deleted, aborted: true, launched: false });
     }
     if (isMailSendUncertain(err))
       return failEmail(outsideText(err, []) || "Mail delivery outcome unknown", {
         retryable: false,
         ambiguous: true,
+        launched: true,
       });
     const { retryable, message } = classifyEmailError(err);
-    return failEmail(message, { retryable });
+    return failEmail(message, { retryable, launched });
   }
 }
 
@@ -1351,114 +1358,77 @@ async function ingestEmail(
     ...(item.threadId ? { emailThreadId: item.threadId } : {}),
   };
 
-  const out = await hooks.enqueue(`desk-in:${bridge.id}:e${bridge.destinationEpoch}`, () =>
-    deps.db.transaction(async (tx) => {
-      const [b] = await tx.select().from(bridges).where(eq(bridges.id, bridge.id)).for("share");
-      if (!b?.enabled || b.mailConnectionId !== account.id || b.destinationEpoch !== bridge.destinationEpoch)
-        return { kind: "stopped" as const };
-      const scope = and(eq(msgs.bridgeId, b.id), eq(msgs.destinationEpoch, b.destinationEpoch));
-      const scopeCols = { workspaceId: b.workspaceId, bridgeId: b.id, destinationEpoch: b.destinationEpoch };
-      const [dup] = await tx
-        .select({ id: msgs.id })
-        .from(msgs)
-        .where(and(scope, eq(msgs.externalMessageId, uidExtId)));
-      if (dup) return { kind: "duplicate" as const };
-
-      const senderAuthenticated = isSenderAuthenticated(
-        rawHeaders,
-        from,
-        resolveMailAuthTrust(b, account, imapHost),
-      );
-
-      let matchedCid: string | null = null;
-      if (senderAuthenticated && matchRefs.length) {
-        const refMatch = or(
-          inArray(msgs.externalMessageId, matchRefs),
-          inArray(sql`${msgs.untrustedMetaJson}->>'emailMessageId'`, matchRefs),
-        );
-        const [hit] = await tx
-          .select({ cid: msgs.conversationId })
+  const out = await hooks.enqueue(`desk-in:${bridge.id}:e${bridge.destinationEpoch}`, async () => {
+    try {
+      return await deps.db.transaction(async (tx) => {
+        const [b] = await tx.select().from(bridges).where(eq(bridges.id, bridge.id)).for("share");
+        if (
+          !b?.enabled ||
+          b.mailConnectionId !== account.id ||
+          b.destinationEpoch !== bridge.destinationEpoch
+        )
+          return { kind: "stopped" as const };
+        const scope = and(eq(msgs.bridgeId, b.id), eq(msgs.destinationEpoch, b.destinationEpoch));
+        const [dup] = await tx
+          .select({ id: msgs.id })
           .from(msgs)
-          .innerJoin(convs, eq(convs.id, msgs.conversationId))
-          .where(and(scope, eq(msgs.workspaceId, b.workspaceId), eq(convs.contactHandle, from), refMatch))
-          .orderBy(desc(msgs.createdAt), desc(msgs.id))
-          .limit(1);
-        matchedCid = hit?.cid ?? null;
-      }
+          .where(and(scope, eq(msgs.externalMessageId, uidExtId)));
+        if (dup) return { kind: "duplicate" as const };
 
-      const now = deps.now();
-      const preview = body.slice(0, 160);
-      const patch = {
-        ...(name ? { contactName: name } : {}),
-        ...(subj ? { subject: sql`coalesce(${convs.subject}, ${subj})` } : {}),
-        status: sql`case when ${convs.status} = 'resolved' then 'open' else ${convs.status} end`,
-        unreadCount: sql`${convs.unreadCount} + 1`,
-        lastMessageAt: now,
-        lastMessagePreview: preview,
-        updatedAt: now,
-      };
-      const convWhere = matchedCid
-        ? and(
-            eq(convs.id, matchedCid),
-            eq(convs.workspaceId, b.workspaceId),
-            eq(convs.bridgeId, b.id),
-            eq(convs.destinationEpoch, b.destinationEpoch),
-          )
-        : null;
-      let conv = convWhere ? (await tx.update(convs).set(patch).where(convWhere).returning())[0] : undefined;
-      if (!conv) {
+        const senderAuthenticated = isSenderAuthenticated(
+          rawHeaders,
+          from,
+          resolveMailAuthTrust(b, account, imapHost),
+        );
+
+        let matchedCid: string | null = null;
+        if (senderAuthenticated && matchRefs.length) {
+          const refMatch = or(
+            inArray(msgs.externalMessageId, matchRefs),
+            inArray(sql`${msgs.untrustedMetaJson}->>'emailMessageId'`, matchRefs),
+          );
+          const [hit] = await tx
+            .select({ cid: msgs.conversationId })
+            .from(msgs)
+            .innerJoin(convs, eq(convs.id, msgs.conversationId))
+            .where(and(scope, eq(msgs.workspaceId, b.workspaceId), eq(convs.contactHandle, from), refMatch))
+            .orderBy(desc(msgs.createdAt), desc(msgs.id))
+            .limit(1);
+          matchedCid = hit?.cid ?? null;
+        }
+
         const externalKey = senderAuthenticated
           ? fallbackKey(from, normSubject(subj), rootRef)
           : `email-unauth:${account.id}:${uidValidity ?? "-"}:${uid}`;
-        [conv] = await tx
-          .insert(convs)
-          .values({
-            id: newId("ecv"),
-            ...scopeCols,
-            platform: b.platform,
-            externalKey,
-            contactName: name,
-            contactHandle: from,
-            subject: subj || null,
-            unreadCount: 1,
-            lastMessageAt: now,
-            lastMessagePreview: preview,
-            createdAt: now,
-            updatedAt: now,
-          })
-          .onConflictDoUpdate({
-            target: [convs.bridgeId, convs.destinationEpoch, convs.externalKey],
-            set: patch,
-          })
-          .returning();
-      }
-      if (!conv) throw new Error("Failed to upsert email conversation");
-
-      const [msg] = await tx
-        .insert(msgs)
-        .values({
-          id: newId("ems"),
-          ...scopeCols,
-          conversationId: conv.id,
-          direction: "inbound",
-          senderType: "contact",
-          senderId: from,
-          senderName: name,
-          body,
-          attachmentsJson: atts,
+        const persisted = await persistInboundConversationMessage(tx as unknown as Db, {
+          bridge: b,
           externalMessageId: uidExtId,
-          untrustedMetaJson: meta,
-          deliveryStatus: "received",
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoNothing()
-        .returning();
-      return msg
-        ? { kind: "created" as const, bridge: b, conv, msg, senderAuthenticated }
-        : { kind: "duplicate" as const };
-    }),
-  );
+          existingConversationId: matchedCid,
+          externalKey,
+          contactHandle: from,
+          contactName: name,
+          subject: subj || null,
+          body,
+          preview: body.slice(0, 160),
+          attachments: atts,
+          meta,
+          now: deps.now(),
+        });
+        return persisted.kind === "created"
+          ? {
+              kind: "created" as const,
+              bridge: b,
+              conv: persisted.conv,
+              msg: persisted.msg,
+              senderAuthenticated,
+            }
+          : { kind: "duplicate" as const };
+      });
+    } catch (err) {
+      if (err instanceof InboundDuplicateRollbackError) return { kind: "duplicate" as const };
+      throw err;
+    }
+  });
   if (out.kind !== "created") return out.kind;
   await hooks.onCreated(out.bridge, out.conv, out.msg, from, out.senderAuthenticated, inlineBlobs);
   return "created";
