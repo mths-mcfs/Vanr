@@ -4,7 +4,6 @@ import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
-import { checkWritableDeskBridge } from "../integrations/desk-inbound-admit";
 import { log } from "../logger";
 
 const { externalBridges: bridges, externalConversations: convs, externalMessages: msgs } = schema;
@@ -45,11 +44,17 @@ export const deliveryLeaseExpired = (leaseMs: number, force?: boolean) =>
     ? sql`true`
     : or(
         isNull(msgs.deliveryClaimedAt),
-        lte(msgs.deliveryClaimedAt, sql`now() - ${Math.max(1, leaseMs)} * interval '1 millisecond'`),
+        lte(
+          msgs.deliveryClaimedAt,
+          sql`clock_timestamp() - ${Math.max(1, leaseMs)} * interval '1 millisecond'`,
+        ),
       );
 
 const deliveryLeaseLive = (leaseMs: number) =>
-  gt(msgs.deliveryClaimedAt, sql`now() - ${Math.max(1, leaseMs)} * interval '1 millisecond'`);
+  and(
+    isNotNull(msgs.deliveryClaimedAt),
+    gt(msgs.deliveryClaimedAt, sql`clock_timestamp() - ${Math.max(1, leaseMs)} * interval '1 millisecond'`),
+  );
 
 const appendAttemptRecord = (
   existing: readonly DeliveryAttemptRecord[] | null | undefined,
@@ -85,8 +90,8 @@ export async function claimPendingDelivery(
     .set({
       deliveryClaimToken: claimToken,
       deliveryAttempt: sql`${msgs.deliveryAttempt} + 1`,
-      deliveryClaimedAt: sql`now()`,
-      updatedAt: sql`now()`,
+      deliveryClaimedAt: sql`clock_timestamp()`,
+      updatedAt: sql`clock_timestamp()`,
     })
     .where(
       and(
@@ -133,51 +138,67 @@ export async function fencedDeliveryLaunch<R>(input: {
   const stepA = await input.db.transaction(async (tx) => {
     const gate = await input.checkGate(tx as unknown as Db);
     if (!gate.ok) return { kind: "revoked" as const, reason: gate.reason, deleted: gate.deleted };
+    const expectedStatus = input.alreadySending ? "sending" : "pending";
+    const [locked] = await tx
+      .select({ id: msgs.id })
+      .from(msgs)
+      .where(ownedMsgWhere(ownership, expectedStatus))
+      .for("update");
+    if (!locked) return { kind: "ownership_lost" as const };
     const [updated] = await tx
       .update(msgs)
       .set({
         deliveryStatus: "sending",
         ...(input.alreadySending ? {} : { deliveryAttempts: input.prevAttempts + 1 }),
-        deliveryClaimedAt: sql`now()`,
-        updatedAt: sql`now()`,
+        deliveryClaimedAt: sql`clock_timestamp()`,
+        updatedAt: sql`clock_timestamp()`,
         ...input.extraSendingPatch,
       })
-      .where(
-        and(
-          ownedMsgWhere(ownership, input.alreadySending ? "sending" : "pending"),
-          deliveryLeaseLive(leaseMs),
-        ),
-      )
+      .where(and(ownedMsgWhere(ownership, expectedStatus), deliveryLeaseLive(leaseMs)))
       .returning({ id: msgs.id });
     if (!updated) return { kind: "ownership_lost" as const };
     return { kind: "ok" as const };
   });
   if (stepA.kind !== "ok") return stepA;
   input.onSending();
-  const stepB = await input.db.transaction(async (tx) => {
-    const gate = await input.checkGate(tx as unknown as Db);
-    if (!gate.ok) return rev(gate.reason, gate.deleted);
-    const [owned] = await tx
-      .select({ id: msgs.id })
-      .from(msgs)
-      .where(and(ownedMsgWhere(ownership, "sending"), deliveryLeaseLive(leaseMs)))
-      .for("share");
-    if (!owned) return { kind: "ownership_lost" as const };
-    if (signal.aborted) return rev(input.abortReason(null, signal));
-    const pending = input.launch();
-    pending.catch(() => {});
-    return { kind: "launched" as const, pending };
-  });
+  let launchedPromise: Promise<R> | null = null;
+  let stepB:
+    | { kind: "launched" }
+    | { kind: "revoked"; reason: string; deleted: boolean }
+    | { kind: "ownership_lost" };
+  try {
+    stepB = await input.db.transaction(async (tx) => {
+      const gate = await input.checkGate(tx as unknown as Db);
+      if (!gate.ok) return rev(gate.reason, gate.deleted);
+      const [locked] = await tx
+        .select({ id: msgs.id })
+        .from(msgs)
+        .where(ownedMsgWhere(ownership, "sending"))
+        .for("share");
+      if (!locked) return { kind: "ownership_lost" as const };
+      const [live] = await tx
+        .select({ id: msgs.id })
+        .from(msgs)
+        .where(and(ownedMsgWhere(ownership, "sending"), deliveryLeaseLive(leaseMs)));
+      if (!live) return { kind: "ownership_lost" as const };
+      if (signal.aborted) return rev(input.abortReason(null, signal));
+      launchedPromise = input.launch();
+      launchedPromise.catch(() => {});
+      return { kind: "launched" as const };
+    });
+  } catch (err) {
+    if (!launchedPromise) throw err;
+    return { kind: "response" as const, res: await launchedPromise };
+  }
   if (stepB.kind !== "launched") return stepB;
-  return { kind: "response" as const, res: await stepB.pending };
+  if (!launchedPromise) return { kind: "ownership_lost" as const };
+  return { kind: "response" as const, res: await launchedPromise };
 }
 
 export async function requeueRetryableDelivery(
   db: Db,
   ownership: DeliveryOwnership,
-  error: string,
-  httpStatus: number | null,
-  recordedAt: string,
+  input: { leaseMs: number; error: string; httpStatus: number | null; recordedAt: string },
 ): Promise<boolean> {
   return db.transaction(async (tx) => {
     const [cur] = await tx
@@ -202,20 +223,20 @@ export async function requeueRetryableDelivery(
       attempt: ownership.attempt,
       claimToken: ownership.claimToken,
       outcome: "retryable",
-      status: httpStatus,
-      error,
-      recordedAt,
+      status: input.httpStatus,
+      error: input.error,
+      recordedAt: input.recordedAt,
     });
     const [updated] = await tx
       .update(msgs)
       .set({
         deliveryStatus: "pending",
-        deliveryError: error,
-        deliveryClaimedAt: sql`now()`,
+        deliveryError: input.error,
+        deliveryClaimedAt: sql`clock_timestamp()`,
         deliveryAttemptsJson: nextAttempts,
-        updatedAt: sql`now()`,
+        updatedAt: sql`clock_timestamp()`,
       })
-      .where(ownedMsgWhere(ownership, "sending"))
+      .where(and(ownedMsgWhere(ownership, "sending"), deliveryLeaseLive(input.leaseMs)))
       .returning({ id: msgs.id });
     return Boolean(updated);
   });
@@ -230,6 +251,7 @@ export async function settleOutboundDelivery(
     error: string | null;
     httpStatus: number | null;
     launched: boolean;
+    leaseMs: number;
     recordedAt: string;
   },
 ): Promise<DeliverySettlementOutcome> {
@@ -248,10 +270,19 @@ export async function settleOutboundDelivery(
       .for("update");
     if (!cur) return { applied: false, promotedFromAmbiguous: false, status: null };
 
-    const stillOwned =
+    const [liveRow] = await tx
+      .select({
+        live: sql<boolean>`(${msgs.deliveryClaimedAt} is not null and ${msgs.deliveryClaimedAt} > clock_timestamp() - ${Math.max(1, input.leaseMs)} * interval '1 millisecond')`,
+      })
+      .from(msgs)
+      .where(eq(msgs.id, ownership.messageId));
+    const leaseLive = Boolean(liveRow?.live);
+
+    const tokenAndAttemptMatch =
       cur.deliveryClaimToken === ownership.claimToken &&
       cur.deliveryAttempt === ownership.attempt &&
       (cur.deliveryStatus === "pending" || cur.deliveryStatus === "sending");
+    const stillOwned = tokenAndAttemptMatch && leaseLive;
 
     const record: DeliveryAttemptRecord = {
       attempt: ownership.attempt,
@@ -274,14 +305,16 @@ export async function settleOutboundDelivery(
           deliveryClaimToken: null,
           deliveryClaimedAt: null,
           deliveryAttemptsJson: nextAttempts,
-          updatedAt: sql`now()`,
+          updatedAt: sql`clock_timestamp()`,
         })
         .where(ownedMsgWhere(ownership));
       return { applied: true, promotedFromAmbiguous: false, status: input.status };
     }
 
     if (input.status === "sent" && input.launched) {
-      if (cur.deliveryStatus === "ambiguous") {
+      const canPromote =
+        cur.deliveryStatus === "ambiguous" || (tokenAndAttemptMatch && cur.deliveryStatus === "sending");
+      if (canPromote) {
         await tx
           .update(msgs)
           .set({
@@ -291,14 +324,18 @@ export async function settleOutboundDelivery(
             deliveryClaimToken: null,
             deliveryClaimedAt: null,
             deliveryAttemptsJson: nextAttempts,
-            updatedAt: sql`now()`,
+            updatedAt: sql`clock_timestamp()`,
           })
-          .where(and(eq(msgs.id, ownership.messageId), eq(msgs.deliveryStatus, "ambiguous")));
-        return { applied: true, promotedFromAmbiguous: true, status: "sent" };
+          .where(eq(msgs.id, ownership.messageId));
+        return {
+          applied: true,
+          promotedFromAmbiguous: cur.deliveryStatus === "ambiguous",
+          status: "sent",
+        };
       }
       await tx
         .update(msgs)
-        .set({ deliveryAttemptsJson: nextAttempts, updatedAt: sql`now()` })
+        .set({ deliveryAttemptsJson: nextAttempts, updatedAt: sql`clock_timestamp()` })
         .where(eq(msgs.id, ownership.messageId));
       return { applied: false, promotedFromAmbiguous: false, status: cur.deliveryStatus };
     }
@@ -306,7 +343,7 @@ export async function settleOutboundDelivery(
     if (input.launched) {
       await tx
         .update(msgs)
-        .set({ deliveryAttemptsJson: nextAttempts, updatedAt: sql`now()` })
+        .set({ deliveryAttemptsJson: nextAttempts, updatedAt: sql`clock_timestamp()` })
         .where(eq(msgs.id, ownership.messageId));
     }
     return { applied: false, promotedFromAmbiguous: false, status: cur.deliveryStatus };
@@ -317,6 +354,7 @@ export async function cleanupAbandonedDelivery(
   db: Db,
   ownership: DeliveryOwnership,
   sending: boolean,
+  leaseMs: number,
 ): Promise<void> {
   const patch = sending
     ? {
@@ -324,17 +362,21 @@ export async function cleanupAbandonedDelivery(
         deliveryError: "ambiguous_send_after_crash",
         deliveryClaimToken: null,
         deliveryClaimedAt: null,
-        updatedAt: sql`now()`,
+        updatedAt: sql`clock_timestamp()`,
       }
     : {
         deliveryClaimToken: null,
         deliveryClaimedAt: null,
-        updatedAt: sql`now()`,
+        updatedAt: sql`clock_timestamp()`,
       };
   await db
     .update(msgs)
     .set(patch)
-    .where(ownedMsgWhere(ownership, sending ? "sending" : "pending"))
+    .where(
+      sending
+        ? ownedMsgWhere(ownership, "sending")
+        : and(ownedMsgWhere(ownership, "pending"), deliveryLeaseLive(leaseMs)),
+    )
     .catch(() => {});
 }
 
@@ -359,7 +401,7 @@ export async function recoverStaleSendingDeliveries(
         deliveryError: "ambiguous_send_after_crash",
         deliveryClaimToken: null,
         deliveryClaimedAt: null,
-        updatedAt: sql`now()`,
+        updatedAt: sql`clock_timestamp()`,
       })
       .where(and(eq(msgs.id, r.id), eq(msgs.deliveryStatus, "sending"), lease))
       .returning({ id: msgs.id });
@@ -397,7 +439,7 @@ export async function authorizeManualRetry(
     "id" | "workspaceId" | "bridgeId" | "destinationEpoch" | "platform" | "externalKey" | "contactHandle"
   >,
   messageId: string,
-  assertProvider: (platform: T.DeskPlatform, provider: T.DeskProvider) => void,
+  checkWritableBridge: (tx: Db) => Promise<BridgeRow>,
   resolveTarget: (
     db: Db,
     c: Pick<ConvRow, "id" | "workspaceId" | "platform" | "externalKey" | "contactHandle">,
@@ -406,7 +448,7 @@ export async function authorizeManualRetry(
   if (!me.userId?.trim()) throw forbidden("A workspace member is required to authorize manual retry");
   return deps.db.transaction(async (tx) => {
     const db = tx as unknown as Db;
-    const bridge = await checkWritableDeskBridge(db, me.workspaceId, convRef, assertProvider, true);
+    const bridge = await checkWritableBridge(db);
     const [conv] = await tx
       .select()
       .from(convs)
@@ -454,7 +496,7 @@ export async function authorizeManualRetry(
         deliveryClaimedAt: null,
         authorizedByUserId: me.userId,
         deliveryPayloadJson: payload,
-        updatedAt: sql`now()`,
+        updatedAt: sql`clock_timestamp()`,
       })
       .where(and(eq(msgs.id, existing.id), eq(msgs.deliveryStatus, "failed")))
       .returning();

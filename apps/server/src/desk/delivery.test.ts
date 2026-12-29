@@ -193,7 +193,7 @@ describe("Desk outbound ownership, Emenda E3, inbound dedupe and manual retry", 
       expect(stolenRes).toEqual({ kind: "ownership_lost" });
       expect(launchedByStolenA).toBe(false);
 
-      await cleanupAbandonedDelivery(server.deps.db, claimA.ownership, false);
+      await cleanupAbandonedDelivery(server.deps.db, claimA.ownership, false, 60_000);
       const afterStaleCleanup = await msgRow(msgId);
       expect(afterStaleCleanup?.deliveryClaimToken).toBe(claimB.ownership.claimToken);
       expect(afterStaleCleanup?.deliveryAttempt).toBe(2);
@@ -217,13 +217,12 @@ describe("Desk outbound ownership, Emenda E3, inbound dedupe and manual retry", 
       expect(resB).toEqual({ kind: "response", res: "ok" });
       expect(launchedByB).toBe(true);
 
-      const staleRequeue = await requeueRetryableDelivery(
-        server.deps.db,
-        claimA.ownership,
-        "429",
-        429,
-        new Date().toISOString(),
-      );
+      const staleRequeue = await requeueRetryableDelivery(server.deps.db, claimA.ownership, {
+        leaseMs: 60_000,
+        error: "429",
+        httpStatus: 429,
+        recordedAt: new Date().toISOString(),
+      });
       expect(staleRequeue).toBe(false);
 
       const settledB = await settleOutboundDelivery(server.deps.db, claimB.ownership, {
@@ -232,6 +231,7 @@ describe("Desk outbound ownership, Emenda E3, inbound dedupe and manual retry", 
         error: null,
         httpStatus: 200,
         launched: true,
+        leaseMs: 60_000,
         recordedAt: new Date().toISOString(),
       });
       expect(settledB).toEqual({ applied: true, promotedFromAmbiguous: false, status: "sent" });
@@ -242,6 +242,7 @@ describe("Desk outbound ownership, Emenda E3, inbound dedupe and manual retry", 
         error: "stale failure",
         httpStatus: 500,
         launched: true,
+        leaseMs: 60_000,
         recordedAt: new Date().toISOString(),
       });
       expect(lateFailA).toEqual({ applied: false, promotedFromAmbiguous: false, status: "sent" });
@@ -334,6 +335,7 @@ describe("Desk outbound ownership, Emenda E3, inbound dedupe and manual retry", 
           error: "late timeout",
           httpStatus: null,
           launched: true,
+          leaseMs: 1_000,
           recordedAt: new Date().toISOString(),
         },
       );
@@ -399,44 +401,46 @@ describe("Desk outbound ownership, Emenda E3, inbound dedupe and manual retry", 
         .select()
         .from(externalConversations)
         .where(eq(externalConversations.bridgeId, ctx.bridgeId));
+      const emptyChain = (): unknown =>
+        new Proxy(Promise.resolve([]), {
+          get(t, p) {
+            if (p === "then" || p === "catch" || p === "finally") {
+              const fn = Reflect.get(t, p, t);
+              return typeof fn === "function" ? fn.bind(t) : fn;
+            }
+            return () => emptyChain();
+          },
+        });
       await expect(
         server.deps.db.transaction(async (tx) => {
-          const [inserted] = await tx
-            .insert(externalConversations)
-            .values({
-              id: newId("ecv"),
-              workspaceId: ctx.workspaceId,
-              bridgeId: ctx.bridgeId,
-              platform: "whatsapp",
-              destinationEpoch: ctx.bridge.destinationEpoch,
-              externalKey: "chat:5511888880002",
-              contactHandle: "5511888880002",
-              unreadCount: 0,
-              createdAt: now2,
-              updatedAt: now2,
-            })
-            .returning({ id: externalConversations.id });
-          if (!inserted) throw new Error("expected inserted conversation");
-          const [msg] = await tx
-            .insert(externalMessages)
-            .values({
-              id: newId("ems"),
-              workspaceId: ctx.workspaceId,
-              conversationId: inserted.id,
-              bridgeId: ctx.bridgeId,
-              destinationEpoch: ctx.bridge.destinationEpoch,
-              direction: "inbound",
-              senderType: "contact",
-              senderId: "5511888880002",
-              body: "Dup across keys",
-              externalMessageId: "dup-ext-1",
-              deliveryStatus: "received",
-              createdAt: now2,
-              updatedAt: now2,
-            })
-            .onConflictDoNothing()
-            .returning();
-          if (!msg) throw new InboundDuplicateRollbackError();
+          let dupChecks = 0;
+          const proxyTx = new Proxy(tx, {
+            get(target, prop) {
+              if (prop === "select") {
+                return (...args: unknown[]) => {
+                  if (dupChecks === 0) {
+                    dupChecks++;
+                    return emptyChain();
+                  }
+                  return (target.select as (...a: unknown[]) => unknown)(...args);
+                };
+              }
+              const value = Reflect.get(target, prop, target);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+          return persistInboundConversationMessage(proxyTx as unknown as typeof server.deps.db, {
+            bridge: ctx.bridge,
+            externalMessageId: "dup-ext-1",
+            externalKey: "chat:5511888880002",
+            contactHandle: "5511888880002",
+            contactName: "Outro",
+            body: "Dup across keys",
+            preview: "Dup across keys",
+            attachments: [],
+            meta: { source: `external:uazapi:${ctx.bridgeId}:5511888880002` },
+            now: now2,
+          });
         }),
       ).rejects.toBeInstanceOf(InboundDuplicateRollbackError);
 
@@ -445,6 +449,194 @@ describe("Desk outbound ownership, Emenda E3, inbound dedupe and manual retry", 
         .from(externalConversations)
         .where(eq(externalConversations.bridgeId, ctx.bridgeId));
       expect(convsAfterCrossKey).toHaveLength(convsBeforeCrossKey.length);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "clock_timestamp lease expiry during slow gate, pre-recovery expired settlement/requeue, and Step B commit drop preserve delivery invariants",
+    async () => {
+      const ctx = await setupDesk();
+      const convId = newId("ecv");
+      await server.deps.db.insert(externalConversations).values({
+        id: convId,
+        workspaceId: ctx.workspaceId,
+        bridgeId: ctx.bridgeId,
+        platform: "whatsapp",
+        destinationEpoch: ctx.bridge.destinationEpoch,
+        externalKey: "chat:5511999990099",
+        contactHandle: "5511999990099",
+      });
+
+      const makePending = async (body: string) => {
+        const id = newId("ems");
+        await server.deps.db.insert(externalMessages).values({
+          id,
+          workspaceId: ctx.workspaceId,
+          conversationId: convId,
+          bridgeId: ctx.bridgeId,
+          destinationEpoch: ctx.bridge.destinationEpoch,
+          direction: "outbound",
+          senderType: "person",
+          body,
+          deliveryStatus: "pending",
+          deliveryPayloadJson: { expectedVersion: ctx.bridge.version, target: "5511999990099" },
+        });
+        return id;
+      };
+
+      const slowAId = await makePending("slow-step-a");
+      const claimSlowA = await claimPendingDelivery(server.deps.db, slowAId, { leaseMs: 120 });
+      if (!claimSlowA) throw new Error("expected claimSlowA");
+      let launchedSlowA = 0;
+      const slowARes = await fencedDeliveryLaunch({
+        db: server.deps.db,
+        ownership: claimSlowA.ownership,
+        leaseMs: 120,
+        prevAttempts: 0,
+        alreadySending: false,
+        signal: new AbortController().signal,
+        abortReason: () => "aborted",
+        checkGate: async () => {
+          await Bun.sleep(180);
+          return { ok: true };
+        },
+        launch: async () => {
+          launchedSlowA++;
+          return "ok";
+        },
+        onSending: () => {},
+      });
+      expect(slowARes).toEqual({ kind: "ownership_lost" });
+      expect(launchedSlowA).toBe(0);
+      expect((await msgRow(slowAId))?.deliveryStatus).toBe("pending");
+
+      const slowBId = await makePending("slow-step-b");
+      const claimSlowB = await claimPendingDelivery(server.deps.db, slowBId, { leaseMs: 120 });
+      if (!claimSlowB) throw new Error("expected claimSlowB");
+      let gateCalls = 0;
+      let launchedSlowB = 0;
+      const slowBRes = await fencedDeliveryLaunch({
+        db: server.deps.db,
+        ownership: claimSlowB.ownership,
+        leaseMs: 120,
+        prevAttempts: 0,
+        alreadySending: false,
+        signal: new AbortController().signal,
+        abortReason: () => "aborted",
+        checkGate: async () => {
+          gateCalls++;
+          if (gateCalls === 2) await Bun.sleep(180);
+          return { ok: true };
+        },
+        launch: async () => {
+          launchedSlowB++;
+          return "ok";
+        },
+        onSending: () => {},
+      });
+      expect(slowBRes).toEqual({ kind: "ownership_lost" });
+      expect(launchedSlowB).toBe(0);
+
+      const expPendingId = await makePending("expired-unlaunched-revoke");
+      const claimExpPending = await claimPendingDelivery(server.deps.db, expPendingId, { leaseMs: 100 });
+      if (!claimExpPending) throw new Error("expected claimExpPending");
+      await server.deps.db
+        .update(externalMessages)
+        .set({ deliveryClaimedAt: sql`clock_timestamp() - interval '60 seconds'` })
+        .where(eq(externalMessages.id, expPendingId));
+      const rejectedRevoke = await settleOutboundDelivery(server.deps.db, claimExpPending.ownership, {
+        status: "revoked",
+        attempts: 0,
+        error: "bridge_paused",
+        httpStatus: null,
+        launched: false,
+        leaseMs: 100,
+        recordedAt: new Date().toISOString(),
+      });
+      expect(rejectedRevoke).toEqual({ applied: false, promotedFromAmbiguous: false, status: "pending" });
+      expect((await msgRow(expPendingId))?.deliveryStatus).toBe("pending");
+
+      const expSendingId = await makePending("expired-sending-before-recovery");
+      const claimExpSending = await claimPendingDelivery(server.deps.db, expSendingId, { leaseMs: 100 });
+      if (!claimExpSending) throw new Error("expected claimExpSending");
+      await fencedDeliveryLaunch({
+        db: server.deps.db,
+        ownership: claimExpSending.ownership,
+        leaseMs: 60_000,
+        prevAttempts: 0,
+        alreadySending: false,
+        signal: new AbortController().signal,
+        abortReason: () => "aborted",
+        checkGate: async () => ({ ok: true }),
+        launch: async () => "ok",
+        onSending: () => {},
+      });
+      await server.deps.db
+        .update(externalMessages)
+        .set({ deliveryClaimedAt: sql`clock_timestamp() - interval '60 seconds'` })
+        .where(eq(externalMessages.id, expSendingId));
+      const expiredRequeue = await requeueRetryableDelivery(server.deps.db, claimExpSending.ownership, {
+        leaseMs: 100,
+        error: "429",
+        httpStatus: 429,
+        recordedAt: new Date().toISOString(),
+      });
+      expect(expiredRequeue).toBe(false);
+      const expiredAck = await settleOutboundDelivery(server.deps.db, claimExpSending.ownership, {
+        status: "sent",
+        attempts: 1,
+        error: null,
+        httpStatus: 200,
+        launched: true,
+        leaseMs: 100,
+        recordedAt: new Date().toISOString(),
+      });
+      expect(expiredAck).toEqual({ applied: true, promotedFromAmbiguous: false, status: "sent" });
+      const expSendingRow = await msgRow(expSendingId);
+      expect(expSendingRow?.deliveryStatus).toBe("sent");
+      expect(expSendingRow?.deliveryAttemptsJson).toEqual([
+        expect.objectContaining({ outcome: "sent", lateConfirmation: true }),
+      ]);
+
+      const commitDropId = await makePending("step-b-commit-drop");
+      const claimCommitDrop = await claimPendingDelivery(server.deps.db, commitDropId, { leaseMs: 60_000 });
+      if (!claimCommitDrop) throw new Error("expected claimCommitDrop");
+      let txCount = 0;
+      const dropCommitDb = new Proxy(server.deps.db, {
+        get(target, prop) {
+          if (prop === "transaction") {
+            return async (fn: (tx: unknown) => Promise<unknown>) => {
+              txCount++;
+              const res = await target.transaction(fn as never);
+              if (txCount === 2) throw new Error("ECONNRESET");
+              return res;
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      let launchCount = 0;
+      const commitDropRes = await fencedDeliveryLaunch({
+        db: dropCommitDb,
+        ownership: claimCommitDrop.ownership,
+        leaseMs: 60_000,
+        prevAttempts: 0,
+        alreadySending: false,
+        signal: new AbortController().signal,
+        abortReason: () => "aborted",
+        checkGate: async () => ({ ok: true }),
+        launch: async () => {
+          launchCount++;
+          return "accepted-250";
+        },
+        onSending: () => {},
+      });
+      expect(commitDropRes).toEqual({ kind: "response", res: "accepted-250" });
+      expect(launchCount).toBe(1);
+
+      await server.deps.db.delete(externalMessages).where(eq(externalMessages.conversationId, convId));
     },
     SERVER_TEST_MS,
   );
@@ -500,7 +692,7 @@ describe("Desk outbound ownership, Emenda E3, inbound dedupe and manual retry", 
           { ...ctx.member, workspaceId: ctx.workspaceId, userId: "   ", role: "member", handle: "blank" },
           conv,
           failedAutoId,
-          () => {},
+          async () => ctx.bridge,
           async () => ({ target: "5511999990001", isGroup: false }),
         ),
       ).rejects.toMatchObject({ status: 403 });

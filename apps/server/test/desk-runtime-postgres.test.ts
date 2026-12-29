@@ -7,6 +7,7 @@ import postgres from "postgres";
 import {
   claimPendingDelivery,
   fencedDeliveryLaunch,
+  InboundDuplicateRollbackError,
   persistInboundConversationMessage,
   recoverStaleSendingDeliveries,
   settleOutboundDelivery,
@@ -23,7 +24,7 @@ import {
   registerDeskScenarios,
 } from "./desk-runtime-scenarios";
 import { SERVER_TEST_MS, settle, startTestServer } from "./harness";
-import { forcedPair, instrumented, outcome } from "./lock-double";
+import { forcedPair, instrumented, outcome, wrapQuery } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 
 const sent: string[] = [];
@@ -270,6 +271,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           error: null,
           httpStatus: 200,
           launched: true,
+          leaseMs: 1_000,
           recordedAt: new Date().toISOString(),
         });
         const finalRow = await messageRow(server, pending.messageId);
@@ -292,6 +294,150 @@ describe.skipIf(!TEST_POSTGRES_URL)(
             finalStatus: "sent",
           },
         );
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "forced: gate lock held across lease expiry aborts launch via clock_timestamp on Postgres",
+      async () => {
+        const world = await deskWorld(server, model);
+        const pending = await pendingReply(server, world, `LockExp ${world.tag}`);
+        const claim = await claimPendingDelivery(server.deps.db, pending.messageId, { leaseMs: 150 });
+        if (!claim) throw new Error("expected claim");
+
+        let lockedBridge!: () => void;
+        let releaseBridge!: () => void;
+        const bridgeHeld = new Promise<void>((r) => {
+          lockedBridge = r;
+        });
+        const bridgeGo = new Promise<void>((r) => {
+          releaseBridge = r;
+        });
+        const holder = server.deps.db.transaction(async (tx) => {
+          await tx
+            .select({ id: schema.externalBridges.id })
+            .from(schema.externalBridges)
+            .where(eq(schema.externalBridges.id, world.bridgeId))
+            .for("update");
+          lockedBridge();
+          await bridgeGo;
+        });
+        await bridgeHeld;
+
+        let launched = 0;
+        const launchRun = fencedDeliveryLaunch({
+          db: server.deps.db,
+          ownership: claim.ownership,
+          leaseMs: 150,
+          prevAttempts: 0,
+          alreadySending: false,
+          signal: new AbortController().signal,
+          abortReason: () => "aborted",
+          checkGate: async (tx) => {
+            await tx
+              .select({ id: schema.externalBridges.id })
+              .from(schema.externalBridges)
+              .where(eq(schema.externalBridges.id, world.bridgeId))
+              .for("share");
+            return { ok: true };
+          },
+          launch: async () => {
+            launched++;
+            return "ok";
+          },
+          onSending: () => {},
+        });
+
+        await Bun.sleep(250);
+        releaseBridge();
+        await holder;
+
+        const res = await launchRun;
+        const row = await messageRow(server, pending.messageId);
+        expect([res.kind, launched, row?.deliveryStatus]).toEqual(["ownership_lost", 0, "pending"]);
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "forced: concurrent cross-key duplicate inbound rolls back orphan conversation on Postgres",
+      async () => {
+        const world = await deskWorld(server, model);
+        const bridge = await world.bridgeRow();
+        if (!bridge) throw new Error("bridge missing");
+        const extMsgId = `pg-cross-key-${world.tag}`;
+        const keyA = `chat:cross-a-${world.tag}`;
+        const keyB = `chat:cross-b-${world.tag}`;
+        const now = new Date();
+
+        let arrived = 0;
+        let openBarrier!: () => void;
+        const barrier = new Promise<void>((r) => {
+          openBarrier = r;
+        });
+        const runCrossKey = async (externalKey: string, handle: string) => {
+          try {
+            return await server.deps.db.transaction(async (tx) => {
+              let heldOnce = false;
+              const wrapped = new Proxy(tx, {
+                get(target, prop) {
+                  if (prop === "select") {
+                    return (...args: unknown[]) =>
+                      wrapQuery((target.select as (...a: unknown[]) => unknown)(...args), async (q) => {
+                        const sqlStr = typeof q?.toSQL === "function" ? q.toSQL().sql : "";
+                        if (!heldOnce && sqlStr.includes("external_messages")) {
+                          heldOnce = true;
+                          arrived++;
+                          if (arrived === 2) openBarrier();
+                          await barrier;
+                        }
+                      });
+                  }
+                  const value = Reflect.get(target, prop, target);
+                  return typeof value === "function" ? value.bind(target) : value;
+                },
+              });
+              return await persistInboundConversationMessage(wrapped as unknown as Db, {
+                bridge,
+                externalMessageId: extMsgId,
+                externalKey,
+                contactHandle: handle,
+                contactName: "Cross",
+                body: "Same external id",
+                preview: "Same external id",
+                attachments: [],
+                meta: { source: `external:uazapi:${bridge.id}:${handle}` },
+                now,
+              });
+            });
+          } catch (err) {
+            if (err instanceof InboundDuplicateRollbackError) return { kind: "rollback" as const };
+            throw err;
+          }
+        };
+
+        const [resA, resB] = await Promise.all([
+          runCrossKey(keyA, `55117${world.tag.slice(-6)}`),
+          runCrossKey(keyB, `55116${world.tag.slice(-6)}`),
+        ]);
+        const convs = await server.deps.db
+          .select()
+          .from(schema.externalConversations)
+          .where(eq(schema.externalConversations.bridgeId, bridge.id));
+        const msgs = await server.deps.db
+          .select()
+          .from(schema.externalMessages)
+          .where(
+            and(
+              eq(schema.externalMessages.bridgeId, bridge.id),
+              eq(schema.externalMessages.externalMessageId, extMsgId),
+            ),
+          );
+        expect([resA.kind, resB.kind].sort()).toEqual(["created", "rollback"]);
+        expect(convs).toHaveLength(1);
+        expect(convs[0]?.unreadCount).toBe(1);
+        expect(msgs).toHaveLength(1);
       },
       SERVER_TEST_MS,
     );

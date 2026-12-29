@@ -64,7 +64,11 @@ import {
   sendDeskEmailMessage,
   testDeskEmailBridge,
 } from "./desk-email";
-import { admitDeskInboundMessage, saveHumanOutboundDeskMessage } from "./desk-inbound-admit";
+import {
+  admitDeskInboundMessage,
+  checkWritableDeskBridge,
+  saveHumanOutboundDeskMessage,
+} from "./desk-inbound-admit";
 import {
   ingestDeskMessageMedia,
   readDeskAttachmentBlob,
@@ -1457,6 +1461,7 @@ function scheduleOutbound(
           error,
           httpStatus: extra?.httpStatus ?? null,
           launched: extra?.launched === true,
+          leaseMs: lim.outboundClaimLeaseMs,
           recordedAt: deps.now().toISOString(),
         });
         if (!outcome.applied) return;
@@ -1590,13 +1595,12 @@ function scheduleOutbound(
             }
             if (!sent.retryable || attempts >= maxAtt) break;
             sending = false;
-            const requeued = await requeueRetryableDelivery(
-              deps.db,
-              ownership,
-              lastErr,
-              sent.status,
-              deps.now().toISOString(),
-            );
+            const requeued = await requeueRetryableDelivery(deps.db, ownership, {
+              leaseMs: lim.outboundClaimLeaseMs,
+              error: lastErr,
+              httpStatus: sent.status,
+              recordedAt: deps.now().toISOString(),
+            });
             if (!requeued) {
               settled = true;
               return;
@@ -1623,7 +1627,7 @@ function scheduleOutbound(
         });
       } finally {
         claims.delete(claimed.id);
-        if (!settled) await cleanupAbandonedDelivery(deps.db, ownership, sending);
+        if (!settled) await cleanupAbandonedDelivery(deps.db, ownership, sending, lim.outboundClaimLeaseMs);
       }
     },
   );
@@ -2257,7 +2261,7 @@ export async function retryDeskMessage(
     me,
     convRef,
     mid,
-    assertProvider,
+    (tx) => checkWritableDeskBridge(tx, me.workspaceId, convRef, assertProvider, true),
     resolveTargetOf,
   );
   emit(deps, me.workspaceId, "desk.conversation_updated", {
