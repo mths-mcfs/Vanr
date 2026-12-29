@@ -69,22 +69,32 @@ export function deskStepEstimateUsd(
   },
   book: PriceBook = PRICES,
 ): number {
-  const promptTokens = Math.max(
-    0,
-    Math.ceil((req.promptBytes / DESK_ESTIMATE_BYTES_PER_TOKEN) * DESK_CACHE_WRITE_FACTOR),
-  );
-  return costUsd(book, {
+  const baseTokens = Math.max(0, Math.ceil(req.promptBytes / DESK_ESTIMATE_BYTES_PER_TOKEN));
+  const promptOnly = costUsd(book, {
     model: req.model,
     at: req.at,
     usage: {
       inputTokens: 0,
       cachedTokens: 0,
-      cacheWriteTokens: promptTokens,
-      cacheWrite1hTokens: promptTokens,
+      cacheWriteTokens: baseTokens,
+      cacheWrite1hTokens: baseTokens,
+      outputTokens: 0,
+      inferenceGeo: "us",
+    },
+  });
+  const totalBase = costUsd(book, {
+    model: req.model,
+    at: req.at,
+    usage: {
+      inputTokens: 0,
+      cachedTokens: 0,
+      cacheWriteTokens: baseTokens,
+      cacheWrite1hTokens: baseTokens,
       outputTokens: req.maxTokens,
       inferenceGeo: "us",
     },
   });
+  return promptOnly * DESK_CACHE_WRITE_FACTOR + (totalBase - promptOnly);
 }
 
 export function requestBytes(req: Pick<ModelRequest, "system" | "messages" | "tools">): number {

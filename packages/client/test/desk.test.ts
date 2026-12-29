@@ -85,4 +85,32 @@ describe("desk open audience and multimodal attachment schemas", () => {
     expect(s.parse(C.DeskAttachment, attachment)).toEqual(attachment);
     expect(C.DeskAttachment.check({ ...attachment, mediaStatus: "queued" }, "$").ok).toBe(false);
   });
+
+  test("DeskSourceProvenance rejects contradictory published private sources", () => {
+    const validPublished = {
+      kind: "faq_external_official" as const,
+      classification: "published" as const,
+      raisesFlagB: false as const,
+      resourceId: "pg_1",
+    };
+    const validPrivate = {
+      kind: "workspace_secret" as const,
+      classification: "private" as const,
+      raisesFlagB: true as const,
+    };
+    expect(s.parse(C.DeskSourceProvenance, validPublished)).toEqual(validPublished);
+    expect(s.parse(C.DeskSourceProvenance, validPrivate)).toEqual(validPrivate);
+    expect(
+      C.DeskSourceProvenance.check(
+        { kind: "workspace_secret", classification: "published", raisesFlagB: false },
+        "$",
+      ).ok,
+    ).toBe(false);
+    expect(
+      C.DeskSourceProvenance.check(
+        { kind: "faq_external_official", classification: "published", raisesFlagB: true },
+        "$",
+      ).ok,
+    ).toBe(false);
+  });
 });

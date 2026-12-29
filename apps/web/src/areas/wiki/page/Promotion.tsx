@@ -529,6 +529,24 @@ function Findings({ workspaceId, report }: { workspaceId: string; report: WikiPr
       {report.uncheckedNeighbors > 0 && (
         <Callout tone="warning">{t("promotion.unchecked", { count: report.uncheckedNeighbors })}</Callout>
       )}
+      {report.faqBudget && (report.faqBudget.overBudget || report.faqBudget.warning) && (
+        <Callout tone={report.faqBudget.overBudget ? "danger" : "warning"}>
+          {t(
+            report.faqBudget.overBudget
+              ? report.faqBudget.overflowSectorIds.length > 0
+                ? "promotion.faqBudgetOverSectors"
+                : "promotion.faqBudgetOver"
+              : report.faqBudget.overflowSectorIds.length > 0
+                ? "promotion.faqBudgetWarnSectors"
+                : "promotion.faqBudgetWarn",
+            {
+              tokens: report.faqBudget.tokens,
+              limit: report.faqBudget.limit,
+              sectors: report.faqBudget.overflowSectorIds.join(", "),
+            },
+          )}
+        </Callout>
+      )}
       {(report.impactedProcesses.length > 0 || report.impactedBases.length > 0) && (
         <section className="wiki-promotion__section" aria-label={t("promotion.impact")}>
           <h3 className="wiki-promotion__subhead">{t("promotion.impact")}</h3>

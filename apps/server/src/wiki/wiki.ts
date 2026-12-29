@@ -30,6 +30,7 @@ import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { isUniqueViolation, pgCode, pgConstraint } from "../db-errors";
+import { enforceEffectiveOfficialFaqBudget, lockWorkspaceWikiPromotions } from "../desk/faq-budget";
 import { visibleFilesSql } from "../drive/drive";
 import { forbidden, HttpError, notFound } from "../http";
 import { reindex, reindexMany, unindex } from "../search-index";
@@ -43,7 +44,7 @@ import {
   type WikiViewer,
 } from "./access";
 import { logChange } from "./changes";
-import { checkLinks, inboundFor, namesOf, reresolveLinks, syncLinks } from "./links";
+import { checkLinks, inboundFor, namesOf, normalizeTags, reresolveLinks, syncLinks } from "./links";
 
 const {
   domainEvents,
@@ -242,16 +243,6 @@ export function normalizeFolder(folder: string | undefined): string {
     .filter((p) => p && p !== "." && p !== "..")
     .join("/")
     .slice(0, 200);
-}
-
-function normalizeTags(tags: string[] | undefined): string[] {
-  const out = new Set<string>();
-  for (const t of tags ?? []) {
-    const v = t.trim().replace(/^#/, "").toLowerCase().slice(0, 40);
-    if (v) out.add(v);
-    if (out.size === 20) break;
-  }
-  return [...out];
 }
 
 function normalizeAltTitles(aliases: string[] | undefined, title: string): string[] {
@@ -1887,10 +1878,12 @@ export async function patchPage(
   row: WikiRow,
   set: Partial<typeof knowledgePages.$inferInsert>,
   guard?: (tx: Tx, page: WikiRow) => Promise<void>,
+  beforeLock?: (tx: Tx) => Promise<void>,
 ) {
   rejectNul(set);
   const at = deps.now();
   const updated = await writeTx(deps.db, async (tx) => {
+    await beforeLock?.(tx);
     const page = await livePage(tx, row.id);
     await guard?.(tx, page);
     const [changed] = await tx
@@ -2215,6 +2208,7 @@ export async function trashPage(
 
 export async function untrashPage(deps: AppDeps, row: WikiRow, me: WorkspaceMember): Promise<WikiRow> {
   const restored = await writeTx(deps.db, async (tx) => {
+    await lockWorkspaceWikiPromotions(tx, row.workspaceId);
     await deletablePage(tx, row.id, me, true);
     const [r] = await tx
       .update(knowledgePages)
@@ -2222,6 +2216,7 @@ export async function untrashPage(deps: AppDeps, row: WikiRow, me: WorkspaceMemb
       .where(eq(knowledgePages.id, row.id))
       .returning();
     if (!r) throw notFound("Page not found");
+    if (r.access === null) await enforceEffectiveOfficialFaqBudget(tx, r);
     await logChange(tx, {
       page: r,
       action: "restore",

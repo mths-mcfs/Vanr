@@ -1,35 +1,47 @@
 import type * as T from "@vanr/contract";
-import { DESK_WEEKDAYS } from "@vanr/contract";
+import { DESK_PUBLISHED_SOURCE_KINDS, DESK_WEEKDAYS } from "@vanr/contract";
 import { isTimezone, localParts, WEEKDAYS, zonedTime } from "@vanr/core/recurrence";
 import {
   type CalendarSlot,
-  compilePrefix,
   DESK_TOOL_NAMES,
   type DeskTurnContext,
   type DeskTurnOutcome,
   MAX_PREFIX_TOKENS,
-  PrefixTooLargeError,
+  type PrefixTooLargeError,
   prefixTokenLimitForModel,
 } from "@vanr/desk-runtime";
-import { schema } from "@vanr/engine/db";
 import { contextWindowOf, findModel } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
-import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
-import type { AppDeps } from "../context";
-import { HttpError } from "../http";
 import { deskOpenPolicyBody } from "../integrations/desk-audience";
 import { log } from "../logger";
 import {
-  hasActiveOfficialSql,
-  officialColumns,
-  officialDocKindIs,
-  officialRev,
-  officialRevisionJoinOn,
-  type WikiRow,
-} from "../wiki/wiki";
+  checkExternalFaqBudgetForPage,
+  type ExternalFaqBudgetBridge,
+  type ExternalFaqBudgetPage,
+  type ExternalFaqBudgetSector,
+  type ExternalFaqBudgetStatus,
+  enforceEffectiveOfficialFaqBudget,
+  enforceExternalFaqBudget,
+  evaluateExternalFaqBudget,
+  FAQ_BUDGET_WARN_RATIO,
+  lockWorkspaceWikiPromotions,
+  warnExternalFaqBudget,
+} from "./faq-budget";
 
-const { knowledgePages } = schema;
+export {
+  checkExternalFaqBudgetForPage,
+  type ExternalFaqBudgetBridge,
+  type ExternalFaqBudgetPage,
+  type ExternalFaqBudgetSector,
+  type ExternalFaqBudgetStatus,
+  enforceEffectiveOfficialFaqBudget,
+  enforceExternalFaqBudget,
+  evaluateExternalFaqBudget,
+  FAQ_BUDGET_WARN_RATIO,
+  lockWorkspaceWikiPromotions,
+  warnExternalFaqBudget,
+};
 
 export const MAX_DESK_DEBOUNCE_MS = 60_000;
 const MAX_BASES = 10;
@@ -39,7 +51,6 @@ const MAX_CALENDARS = 10;
 export const MAX_DESK_CALENDAR_SLOTS = 50;
 
 export const DEFAULT_DESK_PROCESS_REPLY = "Registrei seu pedido e nossa equipe vai dar retorno por aqui.";
-export const FAQ_BUDGET_WARN_RATIO = 0.85;
 export const MIN_DESK_PREFIX_TOKENS = 500;
 export const DEFAULT_DESK_BUSINESS_HOURS: Readonly<{
   days: readonly T.DeskWeekday[];
@@ -78,7 +89,7 @@ const deskTimezoneSchema = z
   .min(1)
   .max(80)
   .refine(noNul, { message: "must not contain NUL bytes" })
-  .refine(isTimezone, { message: "is not a valid IANA timezone" });
+  .refine(isTimezone, { message: "is not a valid timezone" });
 
 const deskBusinessHoursSchema = z
   .object({
@@ -262,6 +273,58 @@ function parseIsoDateParts(iso: string): { y: number; m: number; d: number } | n
   return { y: Number(m[1]), m: Number(m[2]), d: Number(m[3]) };
 }
 
+function utcOffsetMs(atMs: number, tz: string): number {
+  if (tz === "UTC") return 0;
+  const p = localParts(new Date(atMs), tz);
+  const sec = Math.floor((((atMs % 60_000) + 60_000) % 60_000) / 1_000);
+  const wallUtcMs = Date.UTC(p.y, p.m - 1, p.d, p.hh, p.mm, sec);
+  return wallUtcMs - Math.floor(atMs / 1_000) * 1_000;
+}
+
+function dayBusinessSegments(
+  d: { y: number; m: number; d: number },
+  nextD: { y: number; m: number; d: number },
+  startMinutes: number,
+  endMinutes: number,
+  tz: string,
+): { start: number; end: number }[] {
+  const dayStart = zonedTime(d, 0, 0, tz).getTime();
+  const dayEnd = zonedTime(nextD, 0, 0, tz).getTime();
+  if (dayEnd <= dayStart) return [];
+  const wallStart = Date.UTC(d.y, d.m - 1, d.d, 0, startMinutes);
+  const wallEnd = Date.UTC(d.y, d.m - 1, d.d, 0, endMinutes);
+  const clampSeg = (s: number, e: number, min: number, max: number) => {
+    const start = Math.max(s, min);
+    const end = Math.min(e, max);
+    return end > start ? { start, end } : null;
+  };
+  const off1 = utcOffsetMs(dayStart, tz);
+  const off2 = utcOffsetMs(dayEnd - 60_000, tz);
+  if (off1 === off2) {
+    const seg = clampSeg(wallStart - off1, wallEnd - off1, dayStart, dayEnd);
+    return seg ? [seg] : [];
+  }
+  let lo = dayStart;
+  let hi = dayEnd - 60_000;
+  while (hi - lo > 60_000) {
+    const mid = lo + Math.floor((hi - lo) / 120_000) * 60_000;
+    if (utcOffsetMs(mid, tz) === off1) lo = mid;
+    else hi = mid;
+  }
+  const transition = hi;
+  const raw = [
+    clampSeg(wallStart - off1, wallEnd - off1, dayStart, transition),
+    clampSeg(wallStart - off2, wallEnd - off2, transition, dayEnd),
+  ].filter((s): s is { start: number; end: number } => s !== null);
+  const merged: { start: number; end: number }[] = [];
+  for (const seg of raw) {
+    const prev = merged.at(-1);
+    if (prev && prev.end === seg.start) prev.end = seg.end;
+    else merged.push(seg);
+  }
+  return merged;
+}
+
 export function localBusinessWindows(
   fromIso: string,
   toIso: string,
@@ -276,19 +339,18 @@ export function localBusinessWindows(
   const fromDay = Math.floor(Date.UTC(startParts.y, startParts.m - 1, startParts.d) / DAY_MS);
   const toDay = Math.floor(Date.UTC(endParts.y, endParts.m - 1, endParts.d) / DAY_MS);
   if (toDay < fromDay) return { timezone: hours.timezone, windows: [] };
-  const startHH = Math.floor(hours.startMinutes / 60);
-  const startMM = hours.startMinutes % 60;
-  const endHH = Math.floor(hours.endMinutes / 60);
-  const endMM = hours.endMinutes % 60;
+  const nowMs = now.getTime();
   const windows: { start: Date; end: Date }[] = [];
   for (let day = fromDay; day <= toDay; day++) {
     const dt = new Date(day * DAY_MS);
     const d = { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
     if (!hours.days.includes(weekdayOfDate(d.y, d.m, d.d))) continue;
-    const open = zonedTime(d, startHH, startMM, hours.timezone);
-    const close = zonedTime(d, endHH, endMM, hours.timezone);
-    const clampedStart = new Date(Math.max(open.getTime(), now.getTime()));
-    if (close > clampedStart) windows.push({ start: clampedStart, end: close });
+    const nextDt = new Date((day + 1) * DAY_MS);
+    const nextD = { y: nextDt.getUTCFullYear(), m: nextDt.getUTCMonth() + 1, d: nextDt.getUTCDate() };
+    for (const seg of dayBusinessSegments(d, nextD, hours.startMinutes, hours.endMinutes, hours.timezone)) {
+      const startMs = Math.max(seg.start, nowMs);
+      if (seg.end > startMs) windows.push({ start: new Date(startMs), end: new Date(seg.end) });
+    }
   }
   return { timezone: hours.timezone, windows };
 }
@@ -321,10 +383,14 @@ export function freeSlotsInWindows(
       .sort((a, b) => a.start - b.start);
     let cursor = w.start.getTime();
     for (const b of [...sorted, { start: w.end.getTime(), end: w.end.getTime() }]) {
-      if (b.start - cursor >= minMs) {
+      const slotStart =
+        timezone !== "UTC" && cursor % 1_000 !== 0 ? Math.ceil(cursor / 1_000) * 1_000 : cursor;
+      const slotEnd =
+        timezone !== "UTC" && b.start % 1_000 !== 0 ? Math.floor(b.start / 1_000) * 1_000 : b.start;
+      if (slotEnd - slotStart >= minMs && slotStart < slotEnd) {
         out.push({
-          start: formatLocalIso(new Date(cursor), timezone),
-          end: formatLocalIso(new Date(b.start), timezone),
+          start: formatLocalIso(new Date(slotStart), timezone),
+          end: formatLocalIso(new Date(slotEnd), timezone),
         });
         if (out.length >= maxSlots) break;
       }
@@ -388,137 +454,6 @@ export function prefixTooLargeOutcome(
   };
 }
 
-export interface ExternalFaqBudgetPage {
-  id: string;
-  slug: string;
-  title: string;
-  body: string;
-  sectorId: string | null;
-}
-
-export interface ExternalFaqBudgetStatus {
-  tokens: number;
-  limit: number;
-  warning: boolean;
-  overBudget: boolean;
-  overflowSectorIds: string[];
-}
-
-function measureCompiledFaqTokens(pages: readonly ExternalFaqBudgetPage[], limit: number): number {
-  const faq = pages.map((p) => ({ question: p.title, answer: p.body.trim() }));
-  try {
-    return compilePrefix({ business: "workspace (sector)", persona: "", faq, policies: [] }, limit).tokens;
-  } catch (err) {
-    if (err instanceof PrefixTooLargeError) return err.tokens;
-    throw err;
-  }
-}
-
-export function evaluateExternalFaqBudget(input: {
-  pages: readonly ExternalFaqBudgetPage[];
-  candidate: ExternalFaqBudgetPage;
-  limit?: number;
-}): ExternalFaqBudgetStatus {
-  const limit = input.limit ?? MAX_PREFIX_TOKENS;
-  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-  const merged = [...input.pages.filter((p) => p.id !== input.candidate.id), input.candidate].sort(
-    (a, b) => Number(!!a.sectorId) - Number(!!b.sectorId) || cmp(a.slug, b.slug) || cmp(a.id, b.id),
-  );
-  const globalPages = merged.filter((p) => p.sectorId === null);
-  const scopes: { sectorId: string | null; pages: ExternalFaqBudgetPage[] }[] = [];
-  if (input.candidate.sectorId !== null) {
-    const sid = input.candidate.sectorId;
-    scopes.push({ sectorId: sid, pages: [...globalPages, ...merged.filter((p) => p.sectorId === sid)] });
-  } else {
-    scopes.push({ sectorId: null, pages: globalPages });
-    const sectorIds = [
-      ...new Set(merged.map((p) => p.sectorId).filter((s): s is string => s !== null)),
-    ].sort();
-    for (const sid of sectorIds) {
-      scopes.push({ sectorId: sid, pages: [...globalPages, ...merged.filter((p) => p.sectorId === sid)] });
-    }
-  }
-  let maxTokens = 0;
-  const overflowSectorIds: string[] = [];
-  for (const scope of scopes) {
-    const tokens = measureCompiledFaqTokens(scope.pages, limit);
-    if (tokens > maxTokens) maxTokens = tokens;
-    if (tokens > limit && scope.sectorId !== null) overflowSectorIds.push(scope.sectorId);
-  }
-  return {
-    tokens: maxTokens,
-    limit,
-    warning: maxTokens >= Math.floor(limit * FAQ_BUDGET_WARN_RATIO),
-    overBudget: maxTokens > limit,
-    overflowSectorIds,
-  };
-}
-
-export async function checkExternalFaqBudgetForPage(
-  db: Pick<AppDeps["db"], "select">,
-  page: Pick<WikiRow, "id" | "workspaceId" | "slug" | "title" | "body" | "sectorId" | "docKind"> & {
-    access?: WikiRow["access"];
-  },
-  limit?: number,
-): Promise<ExternalFaqBudgetStatus | null> {
-  if (page.docKind !== "faq_external" || (page.access !== undefined && page.access !== null)) return null;
-  const rows = await db
-    .select({
-      id: knowledgePages.id,
-      slug: knowledgePages.slug,
-      title: officialColumns.title,
-      body: officialColumns.body,
-      sectorId: officialColumns.sectorId,
-    })
-    .from(knowledgePages)
-    .leftJoin(officialRev, officialRevisionJoinOn())
-    .where(
-      and(
-        eq(knowledgePages.workspaceId, page.workspaceId),
-        isNull(knowledgePages.deletedAt),
-        isNull(knowledgePages.access),
-        hasActiveOfficialSql(),
-        officialDocKindIs("faq_external"),
-      ),
-    );
-  return evaluateExternalFaqBudget({ pages: rows, candidate: page, limit });
-}
-
-export function warnExternalFaqBudget(
-  page: Pick<WikiRow, "id" | "workspaceId" | "sectorId">,
-  budget: ExternalFaqBudgetStatus | null,
-): void {
-  if (!budget?.warning) return;
-  log.warn(budget.overBudget ? "wiki.faq_external_over_budget" : "wiki.faq_external_near_budget", {
-    workspaceId: page.workspaceId,
-    sectorId: page.sectorId,
-    pageId: page.id,
-    estimatedSize: budget.tokens,
-    limit: budget.limit,
-    overflowSectorIds: budget.overflowSectorIds,
-  });
-}
-
-export async function enforceExternalFaqBudget(
-  db: Pick<AppDeps["db"], "select">,
-  page: Pick<WikiRow, "id" | "workspaceId" | "slug" | "title" | "body" | "sectorId" | "docKind"> & {
-    access?: WikiRow["access"];
-  },
-  limit?: number,
-): Promise<ExternalFaqBudgetStatus | null> {
-  const budget = await checkExternalFaqBudgetForPage(db, page, limit);
-  if (budget?.overBudget) {
-    throw new HttpError(
-      400,
-      "wiki.faq_external.over_budget",
-      `The external FAQ package (${budget.tokens} tokens) exceeds the desk prefix limit (${budget.limit} tokens)`,
-      { tokens: budget.tokens, limit: budget.limit, overflowSectorIds: budget.overflowSectorIds },
-    );
-  }
-  warnExternalFaqBudget(page, budget);
-  return budget;
-}
-
 export type DeskSourceInput =
   | {
       kind: "faq_external_official";
@@ -571,7 +506,13 @@ export function classifyDeskSource(source: DeskSourceInput | null | undefined): 
 }
 
 export function deskSourceRiskReasons(provenance: T.DeskSourceProvenance): T.RiskReason[] {
-  if (provenance.classification === "published" && !provenance.raisesFlagB) return [];
+  if (
+    (DESK_PUBLISHED_SOURCE_KINDS as readonly string[]).includes(provenance.kind) &&
+    provenance.classification === "published" &&
+    provenance.raisesFlagB === false
+  ) {
+    return [];
+  }
   const label = provenance.resourceId ? `${provenance.kind}:${provenance.resourceId}` : provenance.kind;
   return [{ flag: "B", source: label }];
 }

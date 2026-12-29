@@ -299,7 +299,7 @@ function turnOf(
     if (block.type === "text") content.push({ type: "text", text: block.text });
     else if (block.type === "toolCall") {
       if (message.stopReason === "length")
-        throw new ModelError("invalid_tool_input", "Tool input was cut at max_tokens", usage);
+        throw new ModelError("invalid_tool_input", "Tool input was cut at max_tokens", usage, true);
       if (block.argumentsError) throw new ModelError("invalid_tool_input", block.argumentsError, usage);
       // pi-ai joins OpenAI's two ids as `call|item`; without the first, the result could not name its call.
       if (!block.id.split("|")[0]?.trim())

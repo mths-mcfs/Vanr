@@ -450,7 +450,8 @@ class StreamAssembler {
 }
 
 function mapError(err: unknown, usage?: Usage): unknown {
-  if (err instanceof ModelError) return usage ? new ModelError(err.code, err.message, usage) : err;
+  if (err instanceof ModelError)
+    return usage ? new ModelError(err.code, err.message, usage, err.truncated) : err;
   if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
     return new ModelError("auth", err.message, usage);
   }
@@ -553,12 +554,14 @@ export function anthropicProvider(apiKey: string, opts: { fetch?: typeof fetch }
           paid.push(...paidIterations(usage));
           counted = true;
           billedUsage = attempt ? { ...usage, iterations: [...paid] } : usage;
-          if (assembler.toolInputError) throw assembler.toolInputError;
           const stop = stopOf(assembler.endedWith);
+          if (stop === "max_tokens" && assembler.toolInputError) {
+            throw new ModelError("invalid_tool_input", "Tool input was cut at max_tokens", billedUsage, true);
+          }
+          if (assembler.toolInputError) throw assembler.toolInputError;
           const content = contentOf(blocks);
-          // Tool input cut at the token limit does not run.
           if (stop === "max_tokens" && content.some((c) => c.type === "tool_use")) {
-            throw new ModelError("invalid_tool_input", "Tool input was cut at max_tokens");
+            throw new ModelError("invalid_tool_input", "Tool input was cut at max_tokens", billedUsage, true);
           }
           yield { type: "turn", content, raw: blocks, stop, usage: billedUsage };
           return;

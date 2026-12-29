@@ -294,7 +294,9 @@ export type {
   DeskOpenPolicy,
   DeskOutboundPersona,
   DeskPlatform,
+  DeskPrivateSourceKind,
   DeskProvider,
+  DeskPublishedSourceKind,
   DeskSectorCalendar,
   DeskSectorResources,
   DeskSenderType,
@@ -312,6 +314,7 @@ export {
   DESK_DATA_CLASSIFICATIONS,
   DESK_PLATFORMS,
   DESK_PROVIDERS,
+  DESK_PUBLISHED_SOURCE_KINDS,
   DESK_WEEKDAYS,
 } from "./desk.ts";
 export type {

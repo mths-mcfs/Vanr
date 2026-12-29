@@ -250,6 +250,20 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     steps,
     usage,
   });
+  const handleMaxTokens = (): DeskTurnResult | null => {
+    if (maxTokensRetried || steps >= MAX_STEPS)
+      return finish(
+        runtimeHandoff(
+          "max_tokens",
+          "The model response was truncated by max_tokens and could not be sent.",
+          null,
+        ),
+      );
+    maxTokensRetried = true;
+    if (steps === maxSteps) maxSteps = Math.min(maxSteps + 1, MAX_STEPS);
+    withConciseRetryPrompt(messages);
+    return null;
+  };
 
   while (steps < maxSteps) {
     input.signal.throwIfAborted();
@@ -279,6 +293,11 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
         usage = addUsage(usage, billed);
         await hold.settle(billed);
       } else await hold.release();
+      if (err instanceof ModelError && err.truncated) {
+        const done = handleMaxTokens();
+        if (done) return done;
+        continue;
+      }
       const sentImages = messages[0]?.content.some((c) => c.type === "image");
       if (steps > 1 || !sentImages || !rejectsImages(err)) throw err;
       messages[0] = openingMessage(input, false);
@@ -292,17 +311,8 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     if (turn.stop === "refusal")
       return finish(runtimeHandoff("refusal", "The model declined to answer.", text));
     if (turn.stop === "max_tokens") {
-      if (maxTokensRetried || steps >= MAX_STEPS)
-        return finish(
-          runtimeHandoff(
-            "max_tokens",
-            "The model response was truncated by max_tokens and could not be sent.",
-            null,
-          ),
-        );
-      maxTokensRetried = true;
-      if (steps === maxSteps) maxSteps = Math.min(maxSteps + 1, MAX_STEPS);
-      withConciseRetryPrompt(messages);
+      const done = handleMaxTokens();
+      if (done) return done;
       continue;
     }
     messages.push({ role: "assistant", content: turn.content, raw: turn.raw });

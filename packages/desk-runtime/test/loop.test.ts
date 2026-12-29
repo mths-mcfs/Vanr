@@ -264,6 +264,34 @@ describe("a desk turn", () => {
     expect(run.log.requests[1]?.messages.every((m) => m.role === "user")).toBe(true);
   });
 
+  test("truncated ModelError retries once with concise prompt, settles billed usage, and hands off if truncated again", async () => {
+    const truncated = new ModelError(
+      "invalid_tool_input",
+      "Tool input was cut at max_tokens",
+      usage(40, 1000),
+      true,
+    );
+    const concise = {
+      type: "turn" as const,
+      content: [{ type: "text" as const, text: "Short reply." }],
+      raw: null,
+      stop: "end_turn" as const,
+      usage: usage(45, 10),
+    };
+    const recovered = turn("bread?", { provider: scripted(truncated, concise) });
+    const ok = await recovered.result;
+    expect(ok.outcome).toEqual({ kind: "replied", text: "Short reply." });
+    expect(ok.steps).toBe(2);
+    expect(recovered.log.settled).toEqual([usage(40, 1000), usage(45, 10)]);
+    expect(JSON.stringify(recovered.log.requests[1]?.messages)).toContain("cut off at the token limit");
+
+    const twice = turn("bread?", { provider: scripted(truncated, truncated) });
+    const failed = await twice.result;
+    expect(failed.outcome).toMatchObject({ kind: "handoff", reason: "max_tokens", text: null });
+    expect(failed.steps).toBe(2);
+    expect(twice.log.settled).toEqual([usage(40, 1000), usage(40, 1000)]);
+  });
+
   test("trigger_sector_process discards model free text to prevent unverified promises", async () => {
     const withText = {
       type: "turn" as const,

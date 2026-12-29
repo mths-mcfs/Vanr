@@ -51,6 +51,10 @@ export interface DeskRuntimeForm {
   tools: DeskTool[];
   model: string | null;
   openPolicy: DeskOpenPolicyForm;
+  timezone: string | null;
+  businessHours: T.DeskBusinessHours | null;
+  processReplyTemplate: string | null;
+  prefixTokenLimit: number | null;
 }
 
 const isTool = (v: string): v is DeskTool => (DESK_TOOLS as readonly string[]).includes(v);
@@ -79,6 +83,17 @@ export function formOf(b: T.DeskBridge): DeskRuntimeForm {
       maxNewContactsPerDay: cfg.openPolicy?.maxNewContactsPerDay ?? null,
       pauseOnHumanReply: cfg.openPolicy?.pauseOnHumanReply ?? null,
     },
+    timezone: cfg.timezone ?? null,
+    businessHours: cfg.businessHours
+      ? {
+          ...(cfg.businessHours.timezone !== undefined ? { timezone: cfg.businessHours.timezone } : {}),
+          ...(cfg.businessHours.days !== undefined ? { days: [...cfg.businessHours.days] } : {}),
+          start: cfg.businessHours.start,
+          end: cfg.businessHours.end,
+        }
+      : null,
+    processReplyTemplate: cfg.processReplyTemplate ?? null,
+    prefixTokenLimit: cfg.prefixTokenLimit ?? null,
   };
 }
 
@@ -117,6 +132,10 @@ export function configOf(f: DeskRuntimeForm, audienceMode: T.DeskAudienceMode = 
     tools: DESK_TOOLS.filter((tool) => f.tools.includes(tool)),
     ...(f.model !== null && { model: f.model }),
     ...(openPolicy ? { openPolicy } : {}),
+    ...(f.timezone !== null && { timezone: f.timezone }),
+    ...(f.businessHours !== null && { businessHours: f.businessHours }),
+    ...(f.processReplyTemplate !== null && { processReplyTemplate: f.processReplyTemplate }),
+    ...(f.prefixTokenLimit !== null && { prefixTokenLimit: f.prefixTokenLimit }),
   };
 }
 
@@ -260,6 +279,10 @@ export function rebaseFormWithConflicts(
       tools: rebaseSet(was.tools, f.tools, now.tools),
       model: pick("model"),
       openPolicy,
+      timezone: pick("timezone"),
+      businessHours: pick("businessHours"),
+      processReplyTemplate: pick("processReplyTemplate"),
+      prefixTokenLimit: pick("prefixTokenLimit"),
     },
     baseConflicts: bases.conflicts,
   };

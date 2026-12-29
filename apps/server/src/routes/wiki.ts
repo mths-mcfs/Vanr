@@ -17,6 +17,7 @@ import { and, desc, eq, gte, ilike, inArray, isNotNull, isNull, or, sql } from "
 import type { Context, Hono } from "hono";
 import { type ZodType, z } from "zod";
 import type { AppEnv, Ctx, WorkspaceMember } from "../context";
+import { enforceEffectiveOfficialFaqBudget, lockWorkspaceWikiPromotions } from "../desk/faq-budget";
 import { type Form, readFormFile } from "../drive/drive";
 import {
   badRequest,
@@ -29,7 +30,7 @@ import {
   readQuery,
 } from "../http";
 import { unindex } from "../search-index";
-import { audienceWithin, parseAccess, readablePagesSql } from "../wiki/access";
+import { accessInput, audienceWithin, parseAccess, readablePagesSql } from "../wiki/access";
 import {
   annotationsOf,
   createComment,
@@ -228,18 +229,6 @@ function readPage<T>(c: Ctx, me: WorkspaceMember, fn: (db: Db, row: WikiRow) => 
 function pageView(c: Ctx, me: WorkspaceMember, slug: string): Promise<WikiPage> {
   return snapshot(c.get("deps").db, async (tx) => toPage(tx, await pageBySlug(tx, viewerOf(me), slug), me));
 }
-
-const accessInput = z.union([
-  z.null(),
-  z.object({ kind: z.literal("channel"), channelId: z.string().min(1).max(64) }).strict(),
-  z
-    .object({
-      kind: z.literal("private"),
-      userIds: z.array(z.string().min(1).max(64)).max(200),
-      agentIds: z.array(z.string().min(1).max(64)).max(100),
-    })
-    .strict(),
-]);
 
 const anchorInput = z
   .object({
@@ -1169,9 +1158,11 @@ export function registerWiki(app: Hono<AppEnv>) {
       slug ? { access: next, slug } : { access: next },
       async (tx, p) => {
         await accessManagerOnly(me.userId)(tx, p);
+        if (p.access !== null && next === null) await enforceEffectiveOfficialFaqBudget(tx, p);
         // Unindex in the same commit so a failed reindex omits the page rather than leaking the old audience.
         await unindex(tx, deps, { kind: "wiki", id: p.id });
       },
+      next === null ? (tx) => lockWorkspaceWikiPromotions(tx, row.workspaceId) : undefined,
     );
     // Recheck live connections still attached to the previous slug.
     if (updated.slug !== row.slug) await deps.wikiLive.recheckPage(row);

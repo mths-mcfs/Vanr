@@ -780,6 +780,8 @@ export async function saveDeskOutcome(
         )
         .limit(1);
       if (newer) return fenced("superseded");
+      if (result.outcome.kind === "triggered_process" && !input.processIds.has(result.outcome.process))
+        return fenced("bridge_config_changed");
 
       const eventIds = await insertOutcomeEvents(tx, {
         snap,

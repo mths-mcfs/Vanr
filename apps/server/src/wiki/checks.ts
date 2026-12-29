@@ -24,7 +24,11 @@ import {
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import type { AppDeps } from "../context";
-import { checkExternalFaqBudgetForPage, type ExternalFaqBudgetStatus } from "../desk/context";
+import {
+  checkExternalFaqBudgetForPage,
+  type ExternalFaqBudgetStatus,
+  faqBudgetFingerprint,
+} from "../desk/faq-budget";
 import { HttpError } from "../http";
 import { log } from "../logger";
 import { dbAccess, embedderFor, rowsOf } from "../search-index";
@@ -395,7 +399,7 @@ export function promotionReportHash(
         uncheckedNeighbors: r.uncheckedNeighbors,
         brokenLinks: broken,
         contradictions,
-        ...(r.faqBudget?.overBudget ? { faqBudgetOver: true } : {}),
+        ...(r.faqBudget ? { faqBudget: faqBudgetFingerprint(r.faqBudget) } : {}),
       }),
     )
     .digest("hex");

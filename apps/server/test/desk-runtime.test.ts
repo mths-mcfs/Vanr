@@ -10,6 +10,7 @@ import {
   deskStepEstimateUsd,
   freeSlots,
   resetDeskRuntimeForTest,
+  saveDeskOutcome,
 } from "../src/integrations/desk-compiler";
 import type { RunningServer } from "../src/server";
 import { type ScriptedDesk, scriptedDesk, seedDeskSector } from "./desk-kit";
@@ -121,6 +122,70 @@ describe("bridge binding validation", () => {
         "agent",
       ]);
       expect(reply?.deliveryPayloadJson).toMatchObject({ isAutoReply: true });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "saveDeskOutcome fences triggered_process when processIds lacks the mapping",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      const bridgeRow = await world.bridgeRow();
+      if (!bridgeRow) throw new Error("missing bridge");
+      await world.post("[[handoff:customer_request:noop]]");
+      await server.deps.runtime.settle();
+      const [conv] = await server.deps.db
+        .select()
+        .from(schema.externalConversations)
+        .where(eq(schema.externalConversations.bridgeId, bridgeRow.id));
+      if (!conv) throw new Error("missing conversation");
+      const msgId = newId("ems");
+      const now = new Date();
+      await server.deps.db.insert(schema.externalMessages).values({
+        id: msgId,
+        workspaceId: world.workspaceId,
+        conversationId: conv.id,
+        bridgeId: bridgeRow.id,
+        destinationEpoch: conv.destinationEpoch,
+        direction: "inbound",
+        senderType: "contact",
+        body: "Start process",
+        deliveryStatus: "received",
+        createdAt: now,
+        updatedAt: now,
+      });
+      await server.deps.db
+        .update(schema.externalConversations)
+        .set({ autoReplyOverride: "on" })
+        .where(eq(schema.externalConversations.id, conv.id));
+      const beforeEvents = await world.events("desk.process_requested");
+      const beforeOutbound = await world.outbound();
+      const saved = await saveDeskOutcome(server.deps, {
+        snap: {
+          workspaceId: world.workspaceId,
+          bridgeId: bridgeRow.id,
+          version: bridgeRow.version,
+          epoch: bridgeRow.destinationEpoch,
+          sectorId: world.sectorId,
+          conversationId: conv.id,
+        },
+        out: { sectorName: "Sales", target: "+5511999999999", isGroup: false },
+        batch: [{ id: msgId, createdAt: now, senderId: "contact_1" }],
+        result: {
+          outcome: {
+            kind: "triggered_process",
+            process: "intake",
+            summary: "Book visit",
+            fields: {},
+            text: null,
+          },
+          leadFields: {},
+        },
+        processIds: new Map(),
+      });
+      expect(saved).toEqual({ kind: "fenced", reason: "bridge_config_changed" });
+      expect(await world.events("desk.process_requested")).toHaveLength(beforeEvents.length);
+      expect(await world.outbound()).toHaveLength(beforeOutbound.length);
     },
     SERVER_TEST_MS,
   );

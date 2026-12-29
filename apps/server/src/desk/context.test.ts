@@ -59,6 +59,8 @@ describe("desk context & guardrails", () => {
       { prefixTokenLimit: MAX_PREFIX_TOKENS + 1 },
     ];
     for (const bad of invalidCases) expect(deskConfigBody.safeParse(bad).success).toBe(false);
+    const badTz = deskConfigBody.safeParse({ timezone: "Mars/Olympus" });
+    expect(badTz.success ? "" : badTz.error.issues[0]?.message).toBe("is not a valid timezone");
   });
 
   test("builds dynamic turn context with local date, weekday, timezone and open/closed status", () => {
@@ -114,6 +116,67 @@ describe("desk context & guardrails", () => {
     expect(formatLocalIso(new Date("2026-12-29T12:00:00.000Z"), "UTC")).toBe("2026-12-29T12:00:00.000Z");
   });
 
+  test("handles DST fall-back and spring-forward without exposing closed local hours", () => {
+    const fallBackMid = localBusinessWindows(
+      "2027-11-07",
+      "2027-11-07",
+      new Date("2027-11-07T06:05:00.000Z"),
+      { timezone: "America/New_York", businessHours: { days: ["SU"], start: "01:30", end: "03:00" } },
+    );
+    expect(fallBackMid.windows).toEqual([
+      {
+        start: new Date("2027-11-07T06:30:00.000Z"),
+        end: new Date("2027-11-07T08:00:00.000Z"),
+      },
+    ]);
+    const fallBackSlots = freeSlotsInWindows([], fallBackMid.windows, 30 * 60_000, 10, fallBackMid.timezone);
+    expect(fallBackSlots).toEqual([{ start: "2027-11-07T01:30:00-05:00", end: "2027-11-07T03:00:00-05:00" }]);
+
+    const fallBackFull = localBusinessWindows(
+      "2027-11-07",
+      "2027-11-07",
+      new Date("2027-11-07T04:00:00.000Z"),
+      { timezone: "America/New_York", businessHours: { days: ["SU"], start: "01:30", end: "03:00" } },
+    );
+    expect(fallBackFull.windows).toEqual([
+      {
+        start: new Date("2027-11-07T05:30:00.000Z"),
+        end: new Date("2027-11-07T06:00:00.000Z"),
+      },
+      {
+        start: new Date("2027-11-07T06:30:00.000Z"),
+        end: new Date("2027-11-07T08:00:00.000Z"),
+      },
+    ]);
+
+    const springForward = localBusinessWindows(
+      "2027-03-14",
+      "2027-03-14",
+      new Date("2027-03-14T05:00:00.000Z"),
+      { timezone: "America/New_York", businessHours: { days: ["SU"], start: "01:30", end: "04:00" } },
+    );
+    expect(springForward.windows).toEqual([
+      {
+        start: new Date("2027-03-14T06:30:00.000Z"),
+        end: new Date("2027-03-14T08:00:00.000Z"),
+      },
+    ]);
+  });
+
+  test("rounds slot starts up to whole seconds for non-UTC timezones after sub-second busy endings", () => {
+    const slots = freeSlotsInWindows(
+      [{ start: new Date("2026-12-29T10:00:00.000Z"), end: new Date("2026-12-29T10:45:00.950Z") }],
+      [{ start: new Date("2026-12-29T09:00:00.000Z"), end: new Date("2026-12-29T12:00:00.000Z") }],
+      30 * 60_000,
+      10,
+      "Europe/London",
+    );
+    expect(slots).toEqual([
+      { start: "2026-12-29T09:00:00+00:00", end: "2026-12-29T10:00:00+00:00" },
+      { start: "2026-12-29T10:45:01+00:00", end: "2026-12-29T12:00:00+00:00" },
+    ]);
+  });
+
   test("ignores model free text on triggered_process and uses configured or default template", () => {
     const triggered = {
       kind: "triggered_process" as const,
@@ -146,6 +209,20 @@ describe("desk context & guardrails", () => {
       1_000_000;
     expect(estimate).toBeGreaterThan(realCold1h);
     expect(estimate).toBeLessThan(0.01);
+
+    const subCliff = deskStepEstimateUsd(
+      { model: "claude-haiku-5-5", promptBytes: 208_214, maxTokens: 1000, at },
+      PRICES,
+    );
+    expect(subCliff).toBeCloseTo(0.02345365, 6);
+    expect(subCliff).toBeLessThan(0.03);
+
+    const longPrompt = deskStepEstimateUsd(
+      { model: "claude-haiku-5-5", promptBytes: 330_000, maxTokens: 1000, at },
+      PRICES,
+    );
+    expect(longPrompt).toBeCloseTo(0.18425, 6);
+    expect(longPrompt).toBeGreaterThan(0.18);
   });
 
   test("resolves model-aware prefix limit and evaluates FAQ budget warnings and overflows across sectors", () => {
@@ -187,6 +264,57 @@ describe("desk context & guardrails", () => {
     });
     expect(globalOverflow.overBudget).toBe(true);
     expect(globalOverflow.overflowSectorIds).toEqual(["sec_sales"]);
+
+    const baseWithoutPersona = evaluateExternalFaqBudget({
+      pages: [],
+      candidate: { id: "p1", slug: "fit", title: "Fit", body: "a".repeat(2_100), sectorId: "sec_1" },
+      workspaceName: "Acme",
+      sectors: [{ id: "sec_1", name: "Sales" }],
+      bridges: [
+        {
+          sectorId: "sec_1",
+          outboundPersona: { name: "Lia", tone: null },
+          deskConfig: { prefixTokenLimit: 1_000 },
+          model: "claude-haiku-5-5",
+        },
+      ],
+    });
+    const withLongTone = evaluateExternalFaqBudget({
+      pages: [],
+      candidate: { id: "p1", slug: "fit", title: "Fit", body: "a".repeat(2_100), sectorId: "sec_1" },
+      workspaceName: "Acme",
+      sectors: [{ id: "sec_1", name: "Sales" }],
+      bridges: [
+        {
+          sectorId: "sec_1",
+          outboundPersona: { name: "Lia", tone: "t".repeat(200) },
+          deskConfig: { prefixTokenLimit: 1_000 },
+          model: "claude-haiku-5-5",
+        },
+      ],
+    });
+    expect(baseWithoutPersona.overBudget).toBe(false);
+    expect(withLongTone.overBudget).toBe(true);
+    expect(withLongTone.overflowSectorIds).toEqual(["sec_1"]);
+
+    const smallBridge = evaluateExternalFaqBudget({
+      pages: [],
+      candidate: { id: "p1", slug: "faq", title: "FAQ", body: "b".repeat(2_100), sectorId: "sec_small" },
+      workspaceName: "Acme",
+      sectors: [{ id: "sec_small", name: "Compact" }],
+      bridges: [
+        {
+          sectorId: "sec_small",
+          outboundPersona: null,
+          deskConfig: { prefixTokenLimit: 500 },
+          model: "claude-haiku-5-5",
+        },
+      ],
+    });
+    expect(smallBridge.overBudget).toBe(true);
+    expect(smallBridge.limit).toBe(500);
+    expect(smallBridge.tokens).toBeGreaterThan(500);
+    expect(smallBridge.overflowSectorIds).toEqual(["sec_small"]);
   });
 
   test("classifies published vs private Desk sources fail-closed (E5)", () => {
@@ -250,5 +378,12 @@ describe("desk context & guardrails", () => {
       expect(p.raisesFlagB).toBe(true);
       expect(deskSourceRiskReasons(p)).toEqual([{ flag: "B", source: expect.any(String) }]);
     }
+
+    const contradictory = {
+      kind: "workspace_secret",
+      classification: "published",
+      raisesFlagB: false,
+    } as unknown as Parameters<typeof deskSourceRiskReasons>[0];
+    expect(deskSourceRiskReasons(contradictory)).toEqual([{ flag: "B", source: "workspace_secret" }]);
   });
 });

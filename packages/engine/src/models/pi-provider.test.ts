@@ -332,10 +332,14 @@ describe("failures", () => {
 
   test("a tool input that was cut or isn't JSON doesn't run, and keeps what it cost", async () => {
     answers = [() => sse(openaiCall('{"q":"re', "incomplete")), () => sse(openaiCall('{"q":'))];
-    for (let i = 0; i < 2; i++) {
-      const err = await failure("openai", request("gpt-6-luna"));
-      expect([err.code, err.usage?.outputTokens]).toEqual(["invalid_tool_input", 50]);
-    }
+    const cut = await failure("openai", request("gpt-6-luna"));
+    expect([cut.code, cut.usage?.outputTokens, cut.truncated]).toEqual(["invalid_tool_input", 50, true]);
+    const malformed = await failure("openai", request("gpt-6-luna"));
+    expect([malformed.code, malformed.usage?.outputTokens, malformed.truncated]).toEqual([
+      "invalid_tool_input",
+      50,
+      undefined,
+    ]);
   });
 
   test("a failure the provider billed keeps its usage, and one it didn't has none", async () => {
