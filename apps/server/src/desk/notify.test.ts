@@ -1146,4 +1146,180 @@ describe("desk notifications & ACL recipient resolution", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "redacts decisionId on list, route mutations, and realtime events after sector membership is removed while assignment persists",
+    async () => {
+      const t = await setupDeskTeam({ assigned: "member" });
+      if (!t.sectorId) throw new Error("expected sectorId");
+      const decisionId = newId("dec");
+      await server.deps.db.insert(schema.decisionItems).values({
+        id: decisionId,
+        workspaceId: t.workspaceId,
+        sectorId: t.sectorId,
+        kind: "desk_handoff",
+        status: "pending",
+        title: "Handoff",
+        summary: "Needs person",
+        subjectKind: "desk_conversation",
+        subjectId: t.conversationId,
+        payload: { conversationId: t.conversationId, bridgeId: t.bridgeId, sectorId: t.sectorId },
+      });
+
+      await notifyDeskHandoff(server.deps, {
+        workspaceId: t.workspaceId,
+        conversationId: t.conversationId,
+        bridgeId: t.bridgeId,
+        sectorId: t.sectorId,
+        decisionId,
+        eventId: "dev_dec_live_acl",
+        reason: "customer_request",
+        summary: "Needs person",
+      });
+
+      const beforeRevoke = await listNotifications(server.deps.db, {
+        workspaceId: t.workspaceId,
+        userId: t.member.user.id,
+        filter: "all",
+        limit: 10,
+        now: clock,
+      });
+      expect(beforeRevoke.items[0]?.source.decisionId).toBe(decisionId);
+      const noticeId = beforeRevoke.items[0]?.id;
+      if (!noticeId) throw new Error("expected noticeId");
+
+      await server.deps.db
+        .delete(sectorMembers)
+        .where(
+          and(
+            eq(sectorMembers.workspaceId, t.workspaceId),
+            eq(sectorMembers.sectorId, t.sectorId),
+            eq(sectorMembers.userId, t.member.user.id),
+          ),
+        );
+
+      const afterRevoke = await listNotifications(server.deps.db, {
+        workspaceId: t.workspaceId,
+        userId: t.member.user.id,
+        filter: "all",
+        limit: 10,
+        now: clock,
+      });
+      expect(afterRevoke.items).toHaveLength(1);
+      expect(afterRevoke.items[0]?.source.conversationId).toBe(t.conversationId);
+      expect(afterRevoke.items[0]?.source.decisionId).toBeUndefined();
+
+      const realtimeEvents: Record<string, unknown>[] = [];
+      const origToUser = server.deps.hub.toUser.bind(server.deps.hub);
+      server.deps.hub.toUser = (wsId, uid, event) => {
+        if (wsId === t.workspaceId && uid === t.member.user.id && event.type === "notification.shown") {
+          realtimeEvents.push(event as Record<string, unknown>);
+        }
+        return origToUser(wsId, uid, event);
+      };
+      try {
+        const readRes = await call(t.member, "POST", `${t.w}/notifications/${noticeId}/read`, { read: true });
+        expect(readRes.status).toBe(200);
+        expect(readRes.body.source.conversationId).toBe(t.conversationId);
+        expect(readRes.body.source.decisionId).toBeUndefined();
+        const shown = realtimeEvents[0]?.notification as { source?: Record<string, unknown> } | undefined;
+        expect(shown?.source?.conversationId).toBe(t.conversationId);
+        expect(shown?.source?.decisionId).toBeUndefined();
+      } finally {
+        server.deps.hub.toUser = origToUser;
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "subsequent Desk event with earlier or equal automatic SLA preserves a pending manual reminder",
+    async () => {
+      const t = await setupDeskTeam({ withLead: true });
+      await server.deps.db.insert(notificationSettings).values({
+        workspaceId: t.workspaceId,
+        userId: t.lead.user.id,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          push: true,
+          email: false,
+          kinds: { desk_handoff: { push: false } },
+        },
+      });
+      await notifyDeskHandoff(server.deps, {
+        workspaceId: t.workspaceId,
+        conversationId: t.conversationId,
+        bridgeId: t.bridgeId,
+        sectorId: t.sectorId,
+        eventId: "dev_manual_keep_1",
+        reason: "customer_request",
+        summary: "First handoff",
+      });
+      const [initial] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.workspaceId, t.workspaceId),
+            eq(notifications.userId, t.lead.user.id),
+            eq(notifications.groupKey, `desk_handoff:${t.conversationId}`),
+          ),
+        );
+      if (!initial) throw new Error("expected initial notification");
+
+      const manualAt = new Date(clock.getTime() + 60 * 60_000);
+      const setManual = await call(t.lead, "POST", `${t.w}/notifications/${initial.id}/remind`, {
+        at: manualAt.toISOString(),
+      });
+      expect(setManual.status).toBe(200);
+
+      await notifyDeskHandoff(server.deps, {
+        workspaceId: t.workspaceId,
+        conversationId: t.conversationId,
+        bridgeId: t.bridgeId,
+        sectorId: t.sectorId,
+        eventId: "dev_manual_keep_2_earlier",
+        reason: "customer_request",
+        summary: "Second handoff with earlier 15m auto SLA",
+      });
+      const [afterEarlier] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(eq(notifications.id, initial.id));
+      expect(afterEarlier?.remindAt?.toISOString()).toBe(manualAt.toISOString());
+      expect("autoReminder" in (afterEarlier?.source ?? {})).toBe(false);
+
+      clock = new Date(manualAt.getTime() - DESK_HANDOFF_SLA_MS);
+      await notifyDeskHandoff(server.deps, {
+        workspaceId: t.workspaceId,
+        conversationId: t.conversationId,
+        bridgeId: t.bridgeId,
+        sectorId: t.sectorId,
+        eventId: "dev_manual_keep_3_equal",
+        reason: "customer_request",
+        summary: "Third handoff with equal auto SLA",
+      });
+      const [afterEqual] = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(eq(notifications.id, initial.id));
+      expect(afterEqual?.remindAt?.toISOString()).toBe(manualAt.toISOString());
+      expect("autoReminder" in (afterEqual?.source ?? {})).toBe(false);
+
+      clock = new Date(manualAt.getTime() + 1_000);
+      await notificationTick(server.deps);
+      const reminderDeliveries = await server.deps.db
+        .select()
+        .from(notificationDeliveries)
+        .where(
+          and(
+            eq(notificationDeliveries.notificationId, initial.id),
+            eq(notificationDeliveries.channel, "push"),
+            eq(notificationDeliveries.cause, "reminder"),
+          ),
+        );
+      expect(reminderDeliveries).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
 });

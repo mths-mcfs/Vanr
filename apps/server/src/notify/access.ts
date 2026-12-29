@@ -1,9 +1,10 @@
+import { can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, type SQL, sql } from "drizzle-orm";
+import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { canAccessDeskConversationById, visibleDeskConversationsSql } from "../desk/access";
 import { seesIssue, visibleIssuesSql } from "../work-access";
 
-const { notifications, issues, externalConversations } = schema;
+const { decisionItems, externalConversations, issues, members, notifications, sectorMembers } = schema;
 type NotificationRow = typeof notifications.$inferSelect;
 
 export const DESK_NOTIFICATION_KINDS = ["desk_handoff", "desk_gap", "desk_delivery_failed"] as const;
@@ -76,4 +77,69 @@ export async function seesNotificationIssue(
   row: Pick<NotificationRow, "workspaceId" | "userId" | "kind" | "source">,
 ): Promise<boolean> {
   return (await seesNotificationSource(db, row)).ok;
+}
+
+export async function sanitizeNotificationRows<
+  R extends Pick<NotificationRow, "workspaceId" | "userId" | "source">,
+>(db: Db, rows: readonly R[]): Promise<R[]> {
+  const decisionIds = [
+    ...new Set(
+      rows
+        .map((r) => (typeof r.source.decisionId === "string" ? r.source.decisionId.trim() : ""))
+        .filter((id) => id.length > 0),
+    ),
+  ];
+  if (decisionIds.length === 0) return [...rows];
+
+  const workspaceIds = [...new Set(rows.map((r) => r.workspaceId))];
+  const userIds = [...new Set(rows.map((r) => r.userId))];
+
+  const [decisions, wsMembers, secMembers] = await Promise.all([
+    db
+      .select({
+        id: decisionItems.id,
+        workspaceId: decisionItems.workspaceId,
+        sectorId: decisionItems.sectorId,
+      })
+      .from(decisionItems)
+      .where(and(inArray(decisionItems.workspaceId, workspaceIds), inArray(decisionItems.id, decisionIds))),
+    db
+      .select({ workspaceId: members.workspaceId, userId: members.userId, role: members.role })
+      .from(members)
+      .where(and(inArray(members.workspaceId, workspaceIds), inArray(members.userId, userIds))),
+    db
+      .select({
+        workspaceId: sectorMembers.workspaceId,
+        userId: sectorMembers.userId,
+        sectorId: sectorMembers.sectorId,
+      })
+      .from(sectorMembers)
+      .where(and(inArray(sectorMembers.workspaceId, workspaceIds), inArray(sectorMembers.userId, userIds))),
+  ]);
+
+  const decisionByKey = new Map(decisions.map((d) => [`${d.workspaceId}|${d.id}`, d.sectorId]));
+  const memberRoleByKey = new Map(wsMembers.map((m) => [`${m.workspaceId}|${m.userId}`, m.role]));
+  const sectorsByKey = new Map<string, Set<string>>();
+  for (const sm of secMembers) {
+    const k = `${sm.workspaceId}|${sm.userId}`;
+    const set = sectorsByKey.get(k) ?? new Set<string>();
+    set.add(sm.sectorId);
+    sectorsByKey.set(k, set);
+  }
+
+  return rows.map((row) => {
+    const rawDecisionId = row.source.decisionId;
+    if (typeof rawDecisionId !== "string" || rawDecisionId.trim().length === 0) return row;
+    const role = memberRoleByKey.get(`${row.workspaceId}|${row.userId}`);
+    const sectorId = decisionByKey.get(`${row.workspaceId}|${rawDecisionId.trim()}`);
+    const canSee =
+      role !== undefined &&
+      sectorId !== undefined &&
+      (can(role, "configure") ||
+        sectorId === null ||
+        sectorsByKey.get(`${row.workspaceId}|${row.userId}`)?.has(sectorId) === true);
+    if (canSee) return row;
+    const { decisionId: _dropped, ...restSource } = row.source;
+    return { ...row, source: restSource };
+  });
 }

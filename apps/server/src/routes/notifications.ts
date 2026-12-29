@@ -14,6 +14,7 @@ import {
   publishNotification,
   publishNotifications,
   reclassify,
+  sanitizeNotificationRows,
   seesNotificationIssue,
   toNotification,
 } from "../notify/notifications";
@@ -84,7 +85,8 @@ async function change(
     .returning();
   if (!row) throw notFound("Notification not found");
   await publishNotification(deps, row);
-  return row;
+  const [sanitized] = await sanitizeNotificationRows(deps.db, [row]);
+  return sanitized ?? row;
 }
 
 export function registerNotifications(app: Hono<AppEnv>) {

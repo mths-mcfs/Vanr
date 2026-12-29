@@ -1384,11 +1384,14 @@ describe("ingestDeskMessageMedia and awaitPendingDeskMedia (PGlite)", () => {
       { kind: "image", name: "fail.png", mimeType: "image/png", mediaStatus: "pending" },
     ]);
     const failBlobs = memoryBlobs();
+    let failCalls = 0;
     const failingDb = new Proxy(opened.db, {
       get(target, prop) {
         if (prop === "transaction") {
-          return async () => {
-            throw new Error("simulated_db_failure");
+          return async (...args: Parameters<typeof opened.db.transaction>) => {
+            failCalls++;
+            if (failCalls === 1) throw new Error("simulated_db_failure");
+            return target.transaction(...args);
           };
         }
         const value = Reflect.get(target, prop, target);
@@ -1479,12 +1482,52 @@ describe("ingestDeskMessageMedia and awaitPendingDeskMedia (PGlite)", () => {
       { kind: "image", name: "commit-drop.png", mimeType: "image/png", mediaStatus: "pending" },
     ]);
     const uncertainWinBlobs = memoryBlobs();
+    let commitDropCalls = 0;
+    let recoveryLockMode: string | null = null;
+    let pendingCommit: (() => Promise<unknown>) | null = null;
     const commitDropDb = new Proxy(opened.db, {
       get(target, prop) {
         if (prop === "transaction") {
           return async (...args: Parameters<typeof opened.db.transaction>) => {
-            await target.transaction(...args);
-            throw new Error("connection_lost_after_commit");
+            commitDropCalls++;
+            if (commitDropCalls === 1) {
+              pendingCommit = () => target.transaction(...args);
+              throw new Error("connection_lost_during_commit");
+            }
+            const [fn] = args;
+            const deferredTx = {
+              select: (...selectArgs: Parameters<typeof opened.db.select>) => ({
+                from: (table: Parameters<ReturnType<typeof opened.db.select>["from"]>[0]) => ({
+                  where: (
+                    cond: Parameters<ReturnType<ReturnType<typeof opened.db.select>["from"]>["where"]>[0],
+                  ) =>
+                    Object.assign(
+                      target
+                        .select(...selectArgs)
+                        .from(table)
+                        .where(cond),
+                      {
+                        for: async (mode: "share" | "update") => {
+                          recoveryLockMode = mode;
+                          if (pendingCommit) {
+                            const run = pendingCommit;
+                            pendingCommit = null;
+                            await run();
+                          }
+                          return target.transaction((realTx) =>
+                            realTx
+                              .select(...selectArgs)
+                              .from(table)
+                              .where(cond)
+                              .for(mode),
+                          );
+                        },
+                      },
+                    ),
+                }),
+              }),
+            };
+            return fn(deferredTx as unknown as Parameters<typeof fn>[0]);
           };
         }
         const value = Reflect.get(target, prop, target);
@@ -1502,7 +1545,8 @@ describe("ingestDeskMessageMedia and awaitPendingDeskMedia (PGlite)", () => {
         apiToken: "tok",
         inlineBlobs: [pngBytes],
       }),
-    ).rejects.toThrow("connection_lost_after_commit");
+    ).rejects.toThrow("connection_lost_during_commit");
+    expect(recoveryLockMode === "share" || recoveryLockMode === "update").toBe(true);
     expect(await uncertainWinBlobs.keys()).toHaveLength(1);
     const readable = await readDeskAttachmentBlob(
       { ...deps, blobs: uncertainWinBlobs } as AppDeps,

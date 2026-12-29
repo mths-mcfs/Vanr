@@ -664,15 +664,18 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
       if (txUncertain) {
         let persistedTokens: Set<string> | null = null;
         try {
-          const [row] = await deps.db
-            .select({ attachmentsJson: msgs.attachmentsJson })
-            .from(msgs)
-            .where(and(eq(msgs.workspaceId, input.workspaceId), eq(msgs.id, input.messageId)));
-          persistedTokens = new Set(
-            (row?.attachmentsJson ?? [])
-              .map((item) => item.storedBlobToken)
-              .filter((token): token is string => typeof token === "string" && token.length > 0),
-          );
+          persistedTokens = await deps.db.transaction(async (tx) => {
+            const [row] = await tx
+              .select({ attachmentsJson: msgs.attachmentsJson })
+              .from(msgs)
+              .where(and(eq(msgs.workspaceId, input.workspaceId), eq(msgs.id, input.messageId)))
+              .for("share");
+            return new Set(
+              (row?.attachmentsJson ?? [])
+                .map((item) => item.storedBlobToken)
+                .filter((token): token is string => typeof token === "string" && token.length > 0),
+            );
+          });
         } catch {
           persistedTokens = null;
         }

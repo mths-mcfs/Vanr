@@ -12,13 +12,13 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
-import { accessibleSourceSql, seesNotificationIssue } from "./access";
+import { accessibleSourceSql, sanitizeNotificationRows, seesNotificationIssue } from "./access";
 import { drainDeliveries, scheduleDeliveries } from "./delivery";
 import { reclassifyNotifications } from "./reclassify";
 import { requestEnded, requestStates, waitingKeyOf } from "./requests";
 import { settingsFor } from "./settings";
 
-export { accessibleSourceSql, seesNotificationIssue } from "./access";
+export { accessibleSourceSql, sanitizeNotificationRows, seesNotificationIssue } from "./access";
 
 const { notifications } = schema;
 type Row = typeof notifications.$inferSelect;
@@ -126,8 +126,9 @@ async function publishCounts(deps: AppDeps, workspaceId: string, userId: string)
 
 export async function publishNotifications(deps: AppDeps, rows: Row[]) {
   const now = deps.now();
+  const sanitized = await sanitizeNotificationRows(deps.db, rows);
   const people = new Map<string, { workspaceId: string; userId: string }>();
-  for (const row of rows) {
+  for (const row of sanitized) {
     const hidden =
       !!row.doneAt ||
       (!!row.mutedUntil && row.mutedUntil > now) ||
@@ -189,14 +190,25 @@ function classifyFor(input: NotifyInput, waiting: boolean, settings: Notificatio
   );
 }
 
-const nextReminder = (old: Date | null, next: Date | null | undefined, at: Date, reopened: boolean) =>
-  next === undefined
-    ? reopened
-      ? null
-      : old
-    : next && !reopened && old && old > at && old < next
-      ? old
-      : next;
+const nextReminder = (
+  old: Date | null,
+  oldAuto: boolean,
+  next: Date | null | undefined,
+  nextAuto: boolean,
+  at: Date,
+  reopened: boolean,
+): { remindAt: Date | null; autoReminder: boolean } => {
+  if (next === undefined) {
+    return reopened ? { remindAt: null, autoReminder: false } : { remindAt: old, autoReminder: oldAuto };
+  }
+  if (!reopened && old && old > at && !oldAuto && nextAuto) {
+    return { remindAt: old, autoReminder: false };
+  }
+  if (next && !reopened && old && old > at && old < next) {
+    return { remindAt: old, autoReminder: oldAuto };
+  }
+  return { remindAt: next, autoReminder: Boolean(next && nextAuto) };
+};
 
 const cancelsSnooze = (kind: NotificationKind) => kind !== "reaction";
 
@@ -250,20 +262,14 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
         const waiting = input.waiting ?? (reopened ? false : old.waiting);
         const c = classifyFor(input, waiting, settings);
         const snoozed = old.mutedUntil && old.mutedUntil > at ? old.mutedUntil : null;
-        const remindAt = nextReminder(old.remindAt, input.remindAt, at, reopened);
-        const keptOldRemindAt =
-          !reopened &&
-          old.remindAt !== null &&
-          remindAt !== null &&
-          remindAt.getTime() === old.remindAt.getTime() &&
-          (input.remindAt === undefined ||
-            (input.remindAt !== null && old.remindAt > at && old.remindAt < input.remindAt));
-        const isAutoReminder =
-          remindAt === null
-            ? false
-            : keptOldRemindAt
-              ? old.source.autoReminder === true
-              : Boolean(input.autoReminder);
+        const { remindAt, autoReminder: isAutoReminder } = nextReminder(
+          old.remindAt,
+          old.source.autoReminder === true,
+          input.remindAt,
+          Boolean(input.autoReminder),
+          at,
+          reopened,
+        );
         const { autoReminder: _inputAuto, ...cleanInputSource } = input.source as Record<string, unknown>;
         const { autoReminder: _oldAuto, ...cleanOldSource } = old.source;
         const baseSource = input.replaceSource
@@ -602,5 +608,6 @@ export async function listNotifications(
     rows.length > input.limit && last
       ? `${last.waiting ? "1" : "0"}|${last.updatedAt.toISOString()}|${last.id}`
       : null;
-  return { items: page.map(toNotification), nextCursor };
+  const sanitized = await sanitizeNotificationRows(db, page);
+  return { items: sanitized.map(toNotification), nextCursor };
 }
