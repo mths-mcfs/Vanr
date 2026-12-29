@@ -20,7 +20,6 @@ import { openPluginSecretValues } from "../plugins/secrets";
 import { sectorStopped } from "../sectors";
 import {
   checkOpenDailyContactCap,
-  checkOpenSenderRateLimit,
   evaluateAudienceGate,
   MAX_ALLOWLIST_ENTRIES,
   MAX_BLOCKLIST_ENTRIES,
@@ -50,6 +49,11 @@ import {
   testDeskEmailBridge,
 } from "./desk-email";
 import {
+  admitDeskInboundMessage,
+  checkWritableDeskBridge,
+  saveHumanOutboundDeskMessage,
+} from "./desk-inbound-admit";
+import {
   ingestDeskMessageMedia,
   readDeskAttachmentBlob,
   scheduleDeskMediaIngest,
@@ -59,7 +63,6 @@ import {
   buildProviderSendRequests,
   type InboundEvent,
   MAX_TEXT,
-  normalizeKind,
   type OutboundRequest,
   parseWhatsAppPayload,
   rec,
@@ -1714,55 +1717,27 @@ async function saveMsg(
     typeof msgs.$inferInsert,
     "id" | "workspaceId" | "conversationId" | "bridgeId" | "destinationEpoch" | "createdAt" | "updatedAt"
   >,
-  touch?: { unreadZero?: boolean; pauseAutoReply?: boolean },
 ): Promise<MsgRow> {
   const now = deps.now();
-  let pausedAutoReply = false;
-  const row = await deps.db.transaction(async (tx) => {
-    const [inserted] = await tx
-      .insert(msgs)
-      .values({
-        id: newId("ems"),
-        workspaceId: c.workspaceId,
-        conversationId: c.id,
-        bridgeId: c.bridgeId,
-        destinationEpoch: c.destinationEpoch,
-        createdAt: now,
-        updatedAt: now,
-        ...fields,
-      })
-      .returning();
-    if (!inserted) throw new Error("Failed to insert Desk message");
-    if (touch) {
-      const [touched] = await tx
-        .update(convs)
-        .set({
-          lastMessageAt: now,
-          lastMessagePreview: (inserted.body || attachmentSummary(inserted.attachmentsJson)).slice(0, 160),
-          ...(touch.unreadZero ? { unreadCount: 0 } : {}),
-          ...(touch.pauseAutoReply
-            ? {
-                autoReplyOverride: sql`case when ${convs.autoReplyOverride} = 'inherit' then 'off' else ${convs.autoReplyOverride} end`,
-              }
-            : {}),
-          updatedAt: now,
-        })
-        .where(byConv(c.workspaceId, c.id))
-        .returning({ id: convs.id, autoReplyOverride: convs.autoReplyOverride });
-      if (!touched) throw notFound("Conversation not found");
-      pausedAutoReply = Boolean(touch.pauseAutoReply && touched.autoReplyOverride === "off");
-    }
-    return inserted;
-  });
-  if (pausedAutoReply)
-    cancelDeskConversationTurns(deps, c.bridgeId, c.destinationEpoch, c.id, "human_replied");
+  const [row] = await deps.db
+    .insert(msgs)
+    .values({
+      id: newId("ems"),
+      workspaceId: c.workspaceId,
+      conversationId: c.id,
+      bridgeId: c.bridgeId,
+      destinationEpoch: c.destinationEpoch,
+      createdAt: now,
+      updatedAt: now,
+      ...fields,
+    })
+    .returning();
+  if (!row) throw new Error("Failed to insert Desk message");
   emit(deps, c.workspaceId, "desk.message_created", {
     conversationId: c.id,
     messageId: row.id,
     bridgeId: c.bridgeId,
   });
-  if (touch)
-    emit(deps, c.workspaceId, "desk.conversation_updated", { conversationId: c.id, bridgeId: c.bridgeId });
   return row;
 }
 
@@ -1771,18 +1746,8 @@ function turnHooks(deps: AppDeps, opts?: RuntimeOpts): DeskTurnHooks {
     async admit(b, c) {
       const { target, isGroup } = await resolveTargetOf(deps.db, c);
       if (!evaluateAudienceGate(b, target, isGroup).ok) return null;
-      if (b.audienceMode === "open") {
-        if (!(await checkOpenDailyContactCap(deps.db, b, c, deps.now())).ok) return null;
-        if (
-          !(
-            await checkOpenSenderRateLimit(deps, b, target, {
-              preserveCase: b.provider === "plugin_adapter",
-              take: true,
-            })
-          ).ok
-        )
-          return null;
-      }
+      if (b.audienceMode === "open" && !(await checkOpenDailyContactCap(deps.db, b, c, deps.now())).ok)
+        return null;
       if (b.provider === "email_imap" && !(await activeImapConn(deps.db, b.workspaceId, b.mailConnectionId)))
         return null;
       if (b.provider === "plugin_adapter") {
@@ -2065,9 +2030,14 @@ export async function receiveDeskWebhook(
         conversationId: out.conv.id,
         bridgeId: out.bridge.id,
       });
+      const hasMedia = out.msg.attachmentsJson.length > 0;
+      const wantsReply = deskAutoReplies(out.bridge) && autoReplyOn(out.bridge, out.conv);
+      if (!hasMedia && !wantsReply) continue;
       const target = targetOf(out.conv);
       const isGroup = ev.isGroup ?? target.isGroup;
-      if (out.msg.attachmentsJson.length > 0 && evaluateAudienceGate(out.bridge, target.target, isGroup).ok)
+      const admitted = await admitDeskInboundMessage(deps, out.bridge, out.conv, target.target, isGroup);
+      if (!admitted.ok) continue;
+      if (hasMedia)
         scheduleDeskMediaIngest(deps, {
           workspaceId: out.bridge.workspaceId,
           messageId: out.msg.id,
@@ -2219,27 +2189,8 @@ export async function listDeskMessages(
   };
 }
 
-async function writableBridge(deps: AppDeps, wsId: string, conv: ConvRow) {
-  const bridge = await deskBridgeById(deps.db, wsId, conv.bridgeId);
-  assertProvider(bridge.platform, bridge.provider);
-  if (!bridge.enabled) throw new HttpError(409, "desk.bridge_paused", "This bridge is paused");
-  if (bridge.destinationEpoch !== conv.destinationEpoch)
-    throw new HttpError(409, "desk.destination_changed", "Conversation belongs to a previous destination");
-  if (bridge.provider === "email_imap" && !(await activeImapConn(deps.db, wsId, bridge.mailConnectionId)))
-    throw new HttpError(409, "desk.mail_connection_unavailable", "The linked mail connection is unavailable");
-  if (bridge.provider === "plugin_adapter") {
-    try {
-      await requireActiveDeskPlugin(deps.db, wsId, bridge.pluginInstallationId);
-    } catch (err) {
-      throw new HttpError(
-        409,
-        "desk.plugin_unavailable",
-        err instanceof Error ? err.message : "The linked plugin is unavailable",
-      );
-    }
-  }
-  return bridge;
-}
+const writableBridge = (deps: AppDeps, wsId: string, conv: ConvRow) =>
+  checkWritableDeskBridge(deps.db, wsId, conv, assertProvider, false);
 
 export function pollDeskEmailBridges(
   deps: AppDeps,
@@ -2251,7 +2202,7 @@ export function pollDeskEmailBridges(
       pollMs: lim.mailPollMs,
       maxPerPoll: lim.mailMaxPerPoll,
       enqueue,
-      onCreated: (bridge, conv, msg, senderId, senderAuthenticated, inlineBlobs) => {
+      onCreated: async (bridge, conv, msg, senderId, senderAuthenticated, inlineBlobs) => {
         emit(deps, bridge.workspaceId, "desk.message_created", {
           conversationId: conv.id,
           messageId: msg.id,
@@ -2261,7 +2212,15 @@ export function pollDeskEmailBridges(
           conversationId: conv.id,
           bridgeId: bridge.id,
         });
-        if (msg.attachmentsJson.length > 0 && evaluateAudienceGate(bridge, senderId, false).ok)
+        const hasMedia = msg.attachmentsJson.length > 0;
+        const wantsReply = deskAutoReplies(bridge) && autoReplyOn(bridge, conv);
+        if (!hasMedia && !wantsReply) return;
+        const admitted = await admitDeskInboundMessage(deps, bridge, conv, senderId, false, {
+          requireSenderAuth: true,
+          senderAuthenticated,
+        });
+        if (!admitted.ok) return;
+        if (hasMedia)
           scheduleDeskMediaIngest(deps, {
             workspaceId: bridge.workspaceId,
             messageId: msg.id,
@@ -2273,7 +2232,7 @@ export function pollDeskEmailBridges(
             fetch: opts?.fetch,
             resolve: opts?.resolve,
           });
-        if (senderAuthenticated) queueAutoReply(deps, bridge, conv, msg.id, opts);
+        queueAutoReply(deps, bridge, conv, msg.id, opts);
       },
     },
     opts,
@@ -2327,29 +2286,24 @@ export async function createDeskMessage(
     return toDeskMessage(
       await saveMsg(deps, conv, { ...base, direction: "internal_note", deliveryStatus: "internal" }),
     );
-  const bridge = await writableBridge(deps, me.workspaceId, conv);
-  if (
-    bridge.provider === "instagram_meta" &&
-    attachmentsJson.some((a) => normalizeKind(a.kind) === "document")
-  )
-    throw badRequest("Instagram attachments must be image, audio or video", { field: "attachments" });
-  if (bridge.provider === "email_imap" && attachmentsJson.length > 0)
-    throw badRequest("Email bridges do not support outbound URL attachments yet", {
-      field: "attachments",
-    });
-  const { target, isGroup } = await resolveTargetOf(deps.db, conv);
-  const pauseAutoReply = shouldPauseOnHumanReply(bridge);
-  const msg = await saveMsg(
+  const target = await resolveTargetOf(deps.db, conv);
+  const { msg, bridge, pausedAutoReply } = await saveHumanOutboundDeskMessage(
     deps,
+    me.workspaceId,
     conv,
-    {
-      ...base,
-      direction: "outbound",
-      deliveryStatus: "pending",
-      deliveryPayloadJson: { expectedVersion: bridge.version, target, isGroup, isAutoReply: false },
-    },
-    { unreadZero: true, pauseAutoReply },
+    base,
+    target,
+    assertProvider,
+    shouldPauseOnHumanReply,
   );
+  if (pausedAutoReply)
+    cancelDeskConversationTurns(deps, bridge.id, bridge.destinationEpoch, conv.id, "human_replied");
+  emit(deps, me.workspaceId, "desk.message_created", {
+    conversationId: conv.id,
+    messageId: msg.id,
+    bridgeId: bridge.id,
+  });
+  emit(deps, me.workspaceId, "desk.conversation_updated", { conversationId: conv.id, bridgeId: bridge.id });
   await dispatchOutbound(deps, msg.id, opts);
   return toDeskMessage(msg);
 }

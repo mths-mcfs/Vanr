@@ -8,6 +8,7 @@ import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { badRequest, HttpError, notFound } from "../http";
 import { log } from "../logger";
+import { fetchImapMessagesChunked, parseFetchedEmail, resolveMailAttachments } from "./desk-email-fetch";
 import { type MailAccountRow, sentOutOf, transmitMail, withImap } from "./mail";
 import {
   advanceComposioCursor,
@@ -21,13 +22,7 @@ import {
   readMessage,
 } from "./mail-composio";
 import { isAddress } from "./mail-rules";
-import {
-  alignMailAttachments,
-  buildMail,
-  type ParsedMail,
-  type ParsedMailWithAttachments,
-  parseMailWithAttachments,
-} from "./mime";
+import { buildMail, type ParsedMail, type ParsedMailWithAttachments } from "./mime";
 import { outsideText } from "./outside-text";
 import { isMailSendUncertain, SmtpError } from "./smtp";
 
@@ -69,7 +64,7 @@ export interface EmailPollHooks {
     senderId: string,
     senderAuth: boolean,
     inlineBlobs?: readonly (Uint8Array | null)[],
-  ) => void;
+  ) => void | Promise<void>;
 }
 
 const MAX_TEXT = 16_000;
@@ -1312,6 +1307,7 @@ async function ingestEmail(
     raw: string;
     mail: ParsedMail | ParsedMailWithAttachments;
     threadId?: string | null;
+    truncated?: boolean;
   },
   hooks: EmailPollHooks,
 ): Promise<"created" | "duplicate" | "skipped" | "stopped"> {
@@ -1326,7 +1322,7 @@ async function ingestEmail(
   )
     return "skipped";
   const subj = oneLine(mail.subject).slice(0, 240);
-  const { attachments: atts, inlineBlobs } = alignMailAttachments(mail);
+  const { attachments: atts, inlineBlobs } = resolveMailAttachments(mail, item.truncated);
   const body = (
     mail.text.trim() ||
     atts.map((a) => `[attachment: ${a.name ?? "file"}]`).join(" ") ||
@@ -1464,73 +1460,13 @@ async function ingestEmail(
     }),
   );
   if (out.kind !== "created") return out.kind;
-  hooks.onCreated(out.bridge, out.conv, out.msg, from, out.senderAuthenticated, inlineBlobs);
+  await hooks.onCreated(out.bridge, out.conv, out.msg, from, out.senderAuthenticated, inlineBlobs);
   return "created";
 }
 
 type PollStep =
-  | { kind: "msg"; uid: number; raw: string; mail: ParsedMailWithAttachments }
+  | { kind: "msg"; uid: number; raw: string; mail: ParsedMailWithAttachments; truncated: boolean }
   | { kind: "expunged"; uid: number };
-
-function sanitizeQuotedBareEolForMime(buf: Buffer): Buffer {
-  if (buf.length < 2 || buf[0] === 0x0a || (buf[0] === 0x0d && buf[1] === 0x0a)) return buf;
-  const crlfEnd = buf.indexOf("\r\n\r\n");
-  const lfEnd = buf.indexOf("\n\n");
-  const useCrlf =
-    crlfEnd !== -1 && (lfEnd === -1 || crlfEnd < lfEnd)
-      ? true
-      : lfEnd !== -1
-        ? buf.subarray(0, lfEnd).includes("\r\n")
-        : buf.includes("\r\n");
-  if (!useCrlf) return buf;
-  const sep = crlfEnd !== -1 ? crlfEnd : buf.length;
-  let copy: Buffer | null = null;
-  let depth = 0;
-  let inQuote = false;
-  let inLiteral = false;
-  const skipQuotedPair = (i: number): number => {
-    const next = buf[i + 1];
-    if (next === 0x0d && buf[i + 2] === 0x0a) {
-      return buf[i + 3] === 0x20 || buf[i + 3] === 0x09 ? i + 3 : i;
-    }
-    if (next === 0x0a || next === 0x0d) {
-      if (!copy) copy = Buffer.from(buf);
-      copy[i + 1] = 0x20;
-    }
-    return i + 1;
-  };
-  for (let i = 0; i < sep; i++) {
-    const b = buf[i];
-    if (b === 0x0d && buf[i + 1] === 0x0a) {
-      const next = buf[i + 2];
-      if (next !== 0x20 && next !== 0x09) {
-        depth = 0;
-        inQuote = false;
-        inLiteral = false;
-      }
-      i++;
-      continue;
-    }
-    if (depth > 0) {
-      if (b === 0x5c && i + 1 < sep) i = skipQuotedPair(i);
-      else if (b === 0x28) depth++;
-      else if (b === 0x29) depth--;
-    } else if (inQuote) {
-      if (b === 0x5c && i + 1 < sep) i = skipQuotedPair(i);
-      else if (b === 0x22) inQuote = false;
-    } else if (inLiteral) {
-      if (b === 0x5c && i + 1 < sep) i = skipQuotedPair(i);
-      else if (b === 0x5d) inLiteral = false;
-    } else if (b === 0x22) {
-      inQuote = true;
-    } else if (b === 0x5b) {
-      inLiteral = true;
-    } else if (b === 0x28) {
-      depth = 1;
-    }
-  }
-  return copy ?? buf;
-}
 
 async function pollOneComposio(
   deps: AppDeps,
@@ -1710,18 +1646,13 @@ async function pollOne(deps: AppDeps, bridge: BridgeRow, account: MailAccountRow
     if (!fresh.length)
       return { uidValidity, imapHost, baseline: null as number | null, steps: [] as PollStep[] };
     const batch = fresh.slice(0, Math.max(1, hooks.maxPerPoll));
-    const fetched = await imap.fetch(batch, 5 * 1024 * 1024);
+    const fetched = await fetchImapMessagesChunked(imap, batch);
     const byUid = new Map(fetched.map((m) => [m.uid, m]));
     const steps: PollStep[] = [];
     for (const uid of batch) {
       const m = byUid.get(uid);
       if (m) {
-        steps.push({
-          kind: "msg",
-          uid,
-          raw: m.raw.toString("latin1"),
-          mail: await parseMailWithAttachments(sanitizeQuotedBareEolForMime(m.raw)),
-        });
+        steps.push({ kind: "msg", uid, ...(await parseFetchedEmail(m.raw)) });
         continue;
       }
       const stillPresent = await imap.search({ uid: `${uid}:${uid}` });

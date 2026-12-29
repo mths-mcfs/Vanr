@@ -3,7 +3,6 @@ import type * as T from "@vanr/contract";
 import type { ActorRef, FaqCompilerPort, SectorBudgetPort } from "@vanr/contract";
 import { effectiveFilter, filterKind } from "@vanr/core/bases/view";
 import type { PropDef } from "@vanr/core/props";
-import { estimateUsd, type PriceBook, utf8Bytes } from "@vanr/core/usage";
 import {
   batchIdempotencyKey,
   type CalendarQuery,
@@ -28,8 +27,7 @@ import {
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { DEFAULT_MODEL, findModel, utilityModelFor } from "@vanr/engine/models/catalog";
-import { PRICES } from "@vanr/engine/models/prices";
-import type { ModelProvider, ModelRequest } from "@vanr/engine/models/types";
+import type { ModelProvider } from "@vanr/engine/models/types";
 import { and, asc, desc, eq, gte, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { workspaceBudgetScope } from "../agents";
@@ -50,6 +48,17 @@ import {
   modelSupportsVision,
   prepareTurnInboundMedia,
 } from "./desk-inbound-media";
+import {
+  DESK_CACHE_WRITE_FACTOR,
+  DeskCancelTracker,
+  deskStepEstimateUsd,
+  faqEntries,
+  IMAGE_PROMPT_BYTES,
+  personaText,
+  requestBytes,
+} from "./desk-turn-helpers";
+
+export { DESK_CACHE_WRITE_FACTOR, deskStepEstimateUsd, IMAGE_PROMPT_BYTES, requestBytes };
 
 const {
   calendarEntries,
@@ -347,22 +356,6 @@ const PREFIX_CACHE_MAX = 256;
 const prefixes = new Map<string, CompiledPrefix>();
 const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
 
-function faqEntries(text: string): { question: string; answer: string }[] {
-  const out: { question: string; answer: string }[] = [];
-  for (const part of text.split(/^## /m)) {
-    const nl = part.indexOf("\n");
-    const question = (nl < 0 ? part : part.slice(0, nl)).trim();
-    const answer = nl < 0 ? "" : part.slice(nl + 1).trim();
-    if (question && answer) out.push({ question, answer });
-  }
-  return out;
-}
-
-function personaText(p: T.DeskOutboundPersona | null): string {
-  if (!p) return "";
-  return [`Reply as ${p.name}.`, p.tone ? `Tone: ${p.tone}.` : ""].filter(Boolean).join(" ");
-}
-
 export async function compileDeskPrefix(
   deps: AppDeps,
   input: {
@@ -399,23 +392,6 @@ export async function compileDeskPrefix(
   prefixes.set(key, compiled);
   return compiled;
 }
-
-export const DESK_CACHE_WRITE_FACTOR = 2;
-
-export function deskStepEstimateUsd(
-  req: {
-    model: string;
-    promptBytes: number;
-    maxTokens: number;
-    at: Date;
-  },
-  book: PriceBook = PRICES,
-): number {
-  return estimateUsd(book, { ...req, promptBytes: req.promptBytes * DESK_CACHE_WRITE_FACTOR });
-}
-
-export const requestBytes = (req: Pick<ModelRequest, "system" | "messages" | "tools">) =>
-  utf8Bytes(req.system) + utf8Bytes(JSON.stringify(req.messages)) + utf8Bytes(JSON.stringify(req.tools));
 
 function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel): ReserveStep {
   const ports = portsOf(deps);
@@ -1015,6 +991,8 @@ export interface DeskTurnHooks {
 interface Item {
   id: string;
   version: number;
+  cancelGen: number;
+  bridgeCancelGen: number;
 }
 
 interface Lane {
@@ -1042,6 +1020,7 @@ class DeskRuntime {
   private readonly queues = new Map<number, DebounceQueue<Item>>();
   private readonly lanes = new Map<string, Lane>();
   private readonly cancels = new Map<string, AbortController>();
+  private readonly cancelTracker = new DeskCancelTracker();
   private readonly waiters = new Map<string, Set<{ id: string; done: () => void }>>();
   private closed = false;
 
@@ -1060,17 +1039,21 @@ class DeskRuntime {
     const queued = this.queueFor(deskDebounceMs(bridge)).push(key, {
       id: messageId,
       version: bridge.version,
+      ...this.cancelTracker.stamp(bridge.id, key),
     });
     if (queued) this.deps.runtime.track(this.answered(key, messageId), "desk.auto_reply");
     return queued;
   }
 
   cancelBridge(bridgeId: string, reason: string): void {
+    this.cancelTracker.cancelBridge(bridgeId);
     this.abortCancel(`b:${bridgeId}`, reason);
   }
 
   cancelConversation(bridgeId: string, epoch: number, conversationId: string, reason: string): void {
-    this.abortCancel(`c:${bridgeId}:e${epoch}:${conversationId}`, reason);
+    const key = `${bridgeId}:e${epoch}:${conversationId}`;
+    this.cancelTracker.cancelConversation(key);
+    this.abortCancel(`c:${key}`, reason);
   }
 
   close(): void {
@@ -1145,12 +1128,17 @@ class DeskRuntime {
   private async run(queue: DebounceQueue<Item>, batch: DebounceBatch<Item>): Promise<void> {
     const lane = this.lanes.get(batch.key);
     if (!lane) return;
+    const freshItems = this.cancelTracker.filterFresh(lane.bridgeId, batch.key, batch.items);
+    if (!freshItems.length) {
+      this.release(batch.key, false);
+      return;
+    }
     const cancel = this.cancelSignal(`b:${lane.bridgeId}`);
     const convKey = `c:${batch.key}`;
     const convCancel = this.cancelSignal(convKey);
     const signal = AbortSignal.any([batch.signal, cancel, convCancel, AbortSignal.timeout(TURN_TIMEOUT_MS)]);
     try {
-      await runTurn(this.deps, lane, batch, signal, () => queue.fence(batch));
+      await runTurn(this.deps, lane, freshItems, signal, () => !signal.aborted && queue.fence(batch));
     } catch (err) {
       if (batch.signal.aborted) throw err;
       if (cancel.aborted || convCancel.aborted) return;
@@ -1220,7 +1208,7 @@ const isInbound = (m: Pick<MsgRow, "direction">) => m.direction === "inbound";
 async function runTurn(
   deps: AppDeps,
   lane: Lane,
-  batch: DebounceBatch<Item>,
+  items: readonly Item[],
   signal: AbortSignal,
   fence: () => boolean,
 ): Promise<void> {
@@ -1233,7 +1221,7 @@ async function runTurn(
     .from(convs)
     .where(and(eq(convs.workspaceId, lane.workspaceId), eq(convs.id, lane.conversationId)));
   if (!bridge || !conv || conv.bridgeId !== bridge.id) return;
-  const fresh = batch.items.filter((i) => i.version === bridge.version);
+  const fresh = items.filter((i) => i.version === bridge.version);
   if (!fresh.length) return;
   if (!deskAutoReplies(bridge) || !bridge.sectorId) return;
   if (bridge.destinationEpoch !== lane.epoch || conv.destinationEpoch !== lane.epoch) return;
@@ -1341,7 +1329,7 @@ async function runTurn(
         },
         leadFields: {},
       };
-  if (!fence()) return;
+  if (signal.aborted || !fence()) return;
   const saved = await saveDeskOutcome(deps, { snap, out, batch: inbound, result, processIds });
   if (saved.kind !== "saved") {
     log.info("desk.turn_dropped", {
