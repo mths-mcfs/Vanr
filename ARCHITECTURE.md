@@ -10,24 +10,24 @@ Dependencies flow from shared contracts and pure logic toward runtime shells and
 | --- | --- |
 | `packages/contract` | Shared API/data contracts, schemas and crypto primitives. No runtime or database dependencies. |
 | `packages/product` | Product metadata shared by server, runner, desktop and manifests. |
-| `packages/core` | Pure, browser-safe domain logic: wiki links and props, formulas, command policy, effects gate, process specs, recurrence, search queries. |
-| `packages/engine` | Server-only database schema and Drizzle migrations (`packages/engine/drizzle`), search, sealing, blobs, usage contracts, runner protocol and update signing. |
+| `packages/core` | Pure, browser-safe domain logic: wiki links and props, formulas, command policy, effects gate, process specs, recurrence, runner protocol and search queries. |
+| `packages/engine` | Server-only database schema and Drizzle migrations (`packages/engine/drizzle`), search, sealing, blobs, usage contracts and runner update signing. |
 | `packages/liquid-glass` | Visual WebGL2 layer loaded lazily by UI surfaces that use it. |
 | `packages/ui` | Shared React components, styles and the component gallery (`bun run --cwd packages/ui gallery:build`). |
 | `packages/client` | Typed HTTP/realtime client and React hooks consumed by the web app and tests. `src/contract-schemas.ts` is generated. |
-| `packages/desk-runtime` | Runtime bridge used by the desktop shell. |
+| `packages/desk-runtime` | Server-side Desk runtime used by `apps/server` for support bridges and Desk integrations (distinct from `apps/desktop`). |
 | `apps/server` | Hono HTTP/WebSocket API, Better Auth, Drizzle persistence, DBOS durable workflows, runner pairing, integrations and agent runtime. |
 | `apps/web` | React + Vite client served by the server from `WEB_DIST`, or by the dev proxy. |
 | `apps/runner` | Runner CLI and sandboxed executor, bundled as `vanr-runner.mjs` for Node.js 22+ or Bun. |
-| `apps/desktop` | Electrobun native desktop shell with setup/pairing UI and embedded runner. |
+| `apps/desktop` | Electrobun native desktop shell packaging the setup/pairing view and embedded runner, loading the configured Vanr server URL. |
 
 Boundary rules:
 
 - `@vanr/contract`, `@vanr/product` and `@vanr/core` stay free of Node-only and database imports so browser and server can share them.
-- `@vanr/engine` is server-side infrastructure (schema, migrations, search, sealing, runner protocol). Browser packages never import it or `apps/server`.
+- `@vanr/engine` and `@vanr/desk-runtime` are server-side infrastructure (schema, migrations, search, sealing, update signing, Desk runtime). Browser packages and `apps/desktop` never import them or `apps/server`.
 - `apps/server` composes `@vanr/engine`, `@vanr/core`, `@vanr/contract`, `@vanr/product` and `@vanr/desk-runtime`.
 - `apps/web` composes `@vanr/client`, `@vanr/contract`, `@vanr/core`, `@vanr/product`, `@vanr/ui` and the lazy `@vanr/liquid-glass` layer.
-- `apps/runner` and `apps/desktop` share contracts, product metadata and pure core logic without importing server routes or the web app.
+- `apps/runner` shares contracts, product metadata and pure core logic; `apps/desktop` composes `@vanr/contract`, `@vanr/product`, Electrobun and the built runner bundle without importing server routes or the web app.
 - Generated artifacts such as `packages/client/src/contract-schemas.ts` and Drizzle migration metadata are not edited by hand.
 
 ## Server domains (`apps/server/src/`)
@@ -62,13 +62,13 @@ Server conventions:
 - Routes validate inputs, call one domain function and map its result or typed error. Authorization and resource lookup live in domain guards reused by routes, jobs and tools.
 - Domain modules own transactions and locks. Database tables and migrations live in `@vanr/engine`; domain code imports the Drizzle schema from `@vanr/engine/db`.
 - Background work flows through the `outbox`, domain events and DBOS workflows; long-running agent, process, routine and runner work lives in its own domain folder.
-- Co-locate tests with the module in `apps/server/src/**` or place cross-cutting scenario tests in `apps/server/test/**`. Route tables are registered from `routes/` into the Hono app in `server.ts`.
+- Co-locate tests with the module in `apps/server/src/**` or place cross-cutting scenario tests in `apps/server/test/**`. Route tables are registered from `routes/` into the Hono app in `app.ts`.
 - Prefer extracting a focused submodule over growing a file past the architecture limits described below.
 
 ### Request and agent flow
 
-1. `server.ts` builds the dependency object (`AppDeps` from `context.ts`), starts storage and background workers, and wires the Hono app.
-2. HTTP and WebSocket requests pass authentication and workspace scoping before reaching a route in `routes/`.
+1. `server.ts` builds the dependency object (`AppDeps` from `context.ts`), starts storage and background workers, wires the Hono app created in `app.ts` for HTTP requests, and handles WebSocket upgrades directly.
+2. In `app.ts`, session middleware runs on `/api/v1/*` and `registerWorkspaceScope` enforces workspace scoping for workspace routes, with two explicit bypasses that use their own auth paths: signed webhooks (`/api/v1/hooks/*`, `/api/v1/webhooks/bridges/*`, verified by signature) and `/api/v1/plugin-api/*` (authenticated by the plugin gateway). WebSocket upgrades bypass Hono: browser realtime (`/api/v1/realtime`), wiki collab and whiteboard collab verify origin and session during upgrade in `server.ts`, whereas runner sockets (`/api/v1/runners/connect`) upgrade first and authenticate during the subsequent `hello` handshake.
 3. A route validates input and calls a domain module. The domain module applies its fail-closed guard, transaction or lock, writes through Drizzle and records domain events or outbox work.
 4. `realtime/` delivers live updates to connected browsers; workers consume outbox entries, run processes and routines, and persist state transitions.
 5. An agent turn enters through `runtime/`, calls tools through the effects gate, sends sandboxed commands to `runners/`, and records messages, tool calls, memory writes and usage against the same domain guards.
@@ -88,7 +88,7 @@ Server conventions:
 
 The web app uses React and Vite and talks to the server through `@vanr/client`. `apps/web/src/app/areas.ts` maps each area (`chat`, `wiki`, `files`, `work`, `agents`, `control`, `sectors`, `processes`, `decisions`, `debates`, `desk`, `shell`, `account`) to a lazy `import()` of its `areas/<area>/module.ts`. A route loads only its area module, so heavy editors, calendars, graph views and whiteboards stay out of unrelated screens.
 
-Each area owns its screens, hooks, components and co-located CSS under `areas/<area>/` (for example `areas/wiki/styles/` and `areas/work/`), keeping styles next to the markup that uses them. Shared UI primitives live in `@vanr/ui`; shared API contracts and hooks live in `@vanr/client` and `@vanr/contract`. The desktop app embeds the same web build and runner bundle through Electrobun and `@vanr/desk-runtime`.
+Each area owns its screens, hooks, components and co-located CSS under `areas/<area>/` (for example `areas/wiki/styles/` and `areas/work/`), keeping styles next to the markup that uses them. Shared UI primitives live in `@vanr/ui`; shared API contracts and hooks live in `@vanr/client` and `@vanr/contract`. The desktop app (`apps/desktop`) packages the Electrobun setup/pairing shell and local runner bundle, then loads the configured Vanr server URL rather than bundling the web app directly.
 
 ## Testing and CI
 

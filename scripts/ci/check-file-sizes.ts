@@ -55,14 +55,20 @@ export function evaluateFileSizes(
   const errors: string[] = [];
   const paths = [...new Set([...Object.keys(counts), ...Object.keys(baseline)])].sort();
   for (const path of paths) {
-    const lines = counts[path];
-    const cap = baseline[path];
+    const lines = Object.hasOwn(counts, path) ? counts[path] : undefined;
+    const cap = Object.hasOwn(baseline, path) ? baseline[path] : undefined;
     if (cap === undefined) {
       if (lines !== undefined && lines > maxLines) {
         errors.push(
           `${path}: ${lines} lines exceeds the ${maxLines}-line limit; extract a focused submodule before adding this file`,
         );
       }
+      continue;
+    }
+    if (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap <= maxLines) {
+      errors.push(
+        `${path}: invalid baseline cap (${String(cap)}); must be an integer greater than ${maxLines}`,
+      );
       continue;
     }
     if (lines === undefined) {
@@ -84,10 +90,28 @@ export function evaluateFileSizes(
   return errors;
 }
 
+export function parseBaseline(raw: unknown, maxLines = MAX_LINES): FileSizeBaseline {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error(
+      `invalid baseline format in ${BASELINE_PATH}: expected a JSON object mapping paths to integer line limits`,
+    );
+  }
+  const baseline: FileSizeBaseline = {};
+  for (const [path, cap] of Object.entries(raw)) {
+    if (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap <= maxLines) {
+      throw new Error(
+        `invalid baseline cap for ${path} in ${BASELINE_PATH}: expected an integer greater than ${maxLines}`,
+      );
+    }
+    baseline[path] = cap;
+  }
+  return baseline;
+}
+
 function readBaseline(root: string): FileSizeBaseline {
   const file = join(root, BASELINE_PATH);
   if (!existsSync(file)) throw new Error(`missing baseline file ${BASELINE_PATH}`);
-  return JSON.parse(readFileSync(file, "utf8")) as FileSizeBaseline;
+  return parseBaseline(JSON.parse(readFileSync(file, "utf8")));
 }
 
 export function formatBaseline(baseline: FileSizeBaseline): string {
@@ -103,7 +127,13 @@ async function main(): Promise<number> {
     console.log(`check-file-sizes: wrote ${Object.keys(baseline).length} files to ${BASELINE_PATH}`);
     return 0;
   }
-  const baseline = readBaseline(ROOT);
+  let baseline: FileSizeBaseline;
+  try {
+    baseline = readBaseline(ROOT);
+  } catch (err) {
+    console.error(`FAIL ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
   const errors = evaluateFileSizes(counts, baseline);
   if (errors.length > 0) {
     for (const error of errors) console.error(`FAIL ${error}`);

@@ -7,7 +7,9 @@ import {
   collectFileSizes,
   countLines,
   evaluateFileSizes,
+  formatBaseline,
   MAX_LINES,
+  parseBaseline,
 } from "./check-file-sizes.ts";
 
 const ROOT = resolve(import.meta.dir, "../..");
@@ -129,30 +131,84 @@ describe("evaluateFileSizes", () => {
       "apps/z.ts",
     ]);
   });
+  test.each([
+    ["string cap", "invalid"],
+    ["object cap", {}],
+    ["Infinity cap", Number.POSITIVE_INFINITY],
+    ["NaN cap", Number.NaN],
+    ["float cap", 800.5],
+    ["cap at limit", 800],
+    ["negative cap", -10],
+  ])("rejects malformed baseline %s instead of allowing growth", (_label, badCap) => {
+    const errors = evaluateFileSizes(
+      { "apps/server/src/wiki/wiki.ts": 3474 },
+      { "apps/server/src/wiki/wiki.ts": badCap as unknown as number },
+    );
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(
+      /apps\/server\/src\/wiki\/wiki\.ts: invalid baseline cap \(.*\); must be an integer greater than 800/,
+    );
+  });
+});
+
+describe("parseBaseline", () => {
+  test.each([
+    ["null", null],
+    ["array", []],
+    ["string", "nope"],
+    ["number", 123],
+    ["boolean", true],
+  ])("rejects non-object baseline root (%s)", (_label, raw) => {
+    expect(() => parseBaseline(raw)).toThrow(/invalid baseline format/);
+  });
+
+  test.each([
+    ["string", "invalid"],
+    ["object", {}],
+    ["null", null],
+    ["Infinity", Number.POSITIVE_INFINITY],
+    ["NaN", Number.NaN],
+    ["float", 801.5],
+    ["at limit", 800],
+    ["zero", 0],
+    ["negative", -1],
+  ])("rejects invalid cap value (%s)", (_label, cap) => {
+    expect(() => parseBaseline({ "apps/server/src/wiki/wiki.ts": cap })).toThrow(
+      /invalid baseline cap for apps\/server\/src\/wiki\/wiki\.ts/,
+    );
+  });
+
+  test("accepts valid integer caps above the limit", () => {
+    expect(parseBaseline({ "apps/a.ts": 801, "apps/b.ts": 1200 })).toEqual({
+      "apps/a.ts": 801,
+      "apps/b.ts": 1200,
+    });
+    expect(parseBaseline({ "apps/a.ts": 11 }, 10)).toEqual({ "apps/a.ts": 11 });
+  });
 });
 
 describe("buildBaseline", () => {
   test("keeps only files above the limit, sorted by path", () => {
-    expect(
-      buildBaseline({
-        "apps/z.ts": 901,
-        "apps/a.ts": 900,
-        "apps/small.ts": 800,
-      }),
-    ).toEqual({ "apps/a.ts": 900, "apps/z.ts": 901 });
+    const baseline = buildBaseline({
+      "apps/z.ts": 901,
+      "apps/a.ts": 900,
+      "apps/small.ts": 800,
+    });
+    expect(Object.keys(baseline)).toEqual(["apps/a.ts", "apps/z.ts"]);
+    expect(formatBaseline(baseline)).toBe('{\n  "apps/a.ts": 900,\n  "apps/z.ts": 901\n}\n');
   });
 });
 
 describe("repository integration", () => {
   test("the real repository passes the size ratchet", () => {
     const counts = collectFileSizes(ROOT);
-    const baseline = JSON.parse(readFileSync(join(ROOT, BASELINE_PATH), "utf8")) as Record<string, number>;
+    const baseline = parseBaseline(JSON.parse(readFileSync(join(ROOT, BASELINE_PATH), "utf8")));
     expect(evaluateFileSizes(counts, baseline)).toEqual([]);
   });
 
   test("the baseline matches every production file above the limit", () => {
     const counts = collectFileSizes(ROOT);
-    const baseline = JSON.parse(readFileSync(join(ROOT, BASELINE_PATH), "utf8")) as Record<string, number>;
+    const baseline = parseBaseline(JSON.parse(readFileSync(join(ROOT, BASELINE_PATH), "utf8")));
     const overLimit = Object.entries(counts)
       .filter(([, lines]) => lines > MAX_LINES)
       .map(([path]) => path)
