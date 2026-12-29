@@ -270,8 +270,11 @@ export function DeskRuntimeDialog({
               <RuntimeTuning
                 model={f.model}
                 debounceMs={f.debounceMs}
+                audienceMode={opened.audienceMode}
+                openPolicy={f.openPolicy}
                 onModelChange={(model) => set({ model })}
                 onDebounceChange={(debounceMs) => set({ debounceMs })}
+                onOpenPolicyChange={(openPolicy) => set({ openPolicy })}
               />
             )}
           </fieldset>

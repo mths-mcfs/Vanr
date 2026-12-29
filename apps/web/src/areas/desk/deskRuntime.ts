@@ -14,6 +14,11 @@ export const DEFAULT_DEBOUNCE_MS = 1_500;
 export const MAX_DEBOUNCE_MS = 60_000;
 export const DEBOUNCE_PRESETS = [0, 1_500, 3_000, 5_000, 10_000, 30_000] as const;
 
+export const DEFAULT_OPEN_MSGS_PER_MIN = 10;
+export const MAX_OPEN_MSGS_PER_MIN = 120;
+export const DEFAULT_OPEN_NEW_CONTACTS_PER_DAY = 100;
+export const MAX_OPEN_NEW_CONTACTS_PER_DAY = 10_000;
+
 export const MAX_BASES = 10;
 export const MAX_VIEWS = 10;
 export const MAX_COLUMNS = 50;
@@ -27,6 +32,12 @@ export const isDerivedColumn = (d: Pick<T.BasePropDef, "type">) =>
   d.type === "relation" || d.type === "formula" || d.type === "rollup";
 export const isSearchableColumn = (d: Pick<T.BasePropDef, "type">) => d.type === "text" || d.type === "url";
 
+export interface DeskOpenPolicyForm {
+  maxMessagesPerContactPerMin: number | null;
+  maxNewContactsPerDay: number | null;
+  pauseOnHumanReply: boolean;
+}
+
 export interface DeskRuntimeForm {
   sectorId: string | null;
   intakeProcessId: string | null;
@@ -36,6 +47,7 @@ export interface DeskRuntimeForm {
   debounceMs: number | null;
   tools: DeskTool[];
   model: string | null;
+  openPolicy: DeskOpenPolicyForm;
 }
 
 const isTool = (v: string): v is DeskTool => (DESK_TOOLS as readonly string[]).includes(v);
@@ -59,6 +71,11 @@ export function formOf(b: T.DeskBridge): DeskRuntimeForm {
     debounceMs: cfg.debounceMs ?? null,
     tools: (cfg.tools ?? []).filter(isTool),
     model: cfg.model ?? null,
+    openPolicy: {
+      maxMessagesPerContactPerMin: cfg.openPolicy?.maxMessagesPerContactPerMin ?? null,
+      maxNewContactsPerDay: cfg.openPolicy?.maxNewContactsPerDay ?? null,
+      pauseOnHumanReply: cfg.openPolicy?.pauseOnHumanReply ?? b.audienceMode === "open",
+    },
   };
 }
 
@@ -68,18 +85,31 @@ export function personaOf(f: DeskRuntimeForm): T.DeskOutboundPersona | null {
   return { name, signature: f.persona.signature.trim() || null, tone: f.persona.tone.trim() || null };
 }
 
-export function configOf(f: DeskRuntimeForm): T.DeskConfig {
+export function openPolicyOf(
+  f: DeskRuntimeForm,
+  audienceMode: T.DeskAudienceMode,
+): T.DeskOpenPolicy | undefined {
+  const p = f.openPolicy;
+  const defaultPause = audienceMode === "open";
+  const out: T.DeskOpenPolicy = {};
+  if (p.maxMessagesPerContactPerMin !== null) out.maxMessagesPerContactPerMin = p.maxMessagesPerContactPerMin;
+  if (p.maxNewContactsPerDay !== null) out.maxNewContactsPerDay = p.maxNewContactsPerDay;
+  if (p.pauseOnHumanReply !== defaultPause) out.pauseOnHumanReply = p.pauseOnHumanReply;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function configOf(f: DeskRuntimeForm, audienceMode: T.DeskAudienceMode = "allowlist"): T.DeskConfig {
+  const openPolicy = openPolicyOf(f, audienceMode);
   return {
     bases: f.bases,
     calendarAvailability: f.calendarIds.length ? { calendarIds: f.calendarIds } : null,
     ...(f.debounceMs !== null && { debounceMs: f.debounceMs }),
     tools: DESK_TOOLS.filter((tool) => f.tools.includes(tool)),
-    // The server takes the whole config: a model left out would be cleared.
     ...(f.model !== null && { model: f.model }),
+    ...(openPolicy ? { openPolicy } : {}),
   };
 }
 
-/** What the form must fix before it saves, as message keys. */
 export type FormProblem =
   | "deskRuntime.persona.nameRequired"
   | "deskRuntime.grants.baseIncomplete"
@@ -87,7 +117,9 @@ export type FormProblem =
   | "deskRuntime.grants.tooManyViews"
   | "deskRuntime.grants.tooManyColumns"
   | "deskRuntime.grants.tooManyCalendars"
-  | "deskRuntime.debounce.outOfRange";
+  | "deskRuntime.debounce.outOfRange"
+  | "deskRuntime.openPolicy.perMinOutOfRange"
+  | "deskRuntime.openPolicy.dailyCapOutOfRange";
 
 export function problemsOf(f: DeskRuntimeForm): FormProblem[] {
   const out: FormProblem[] = [];
@@ -104,6 +136,20 @@ export function problemsOf(f: DeskRuntimeForm): FormProblem[] {
     (!Number.isInteger(f.debounceMs) || f.debounceMs < 0 || f.debounceMs > MAX_DEBOUNCE_MS)
   )
     out.push("deskRuntime.debounce.outOfRange");
+  if (
+    f.openPolicy.maxMessagesPerContactPerMin !== null &&
+    (!Number.isInteger(f.openPolicy.maxMessagesPerContactPerMin) ||
+      f.openPolicy.maxMessagesPerContactPerMin < 1 ||
+      f.openPolicy.maxMessagesPerContactPerMin > MAX_OPEN_MSGS_PER_MIN)
+  )
+    out.push("deskRuntime.openPolicy.perMinOutOfRange");
+  if (
+    f.openPolicy.maxNewContactsPerDay !== null &&
+    (!Number.isInteger(f.openPolicy.maxNewContactsPerDay) ||
+      f.openPolicy.maxNewContactsPerDay < 1 ||
+      f.openPolicy.maxNewContactsPerDay > MAX_OPEN_NEW_CONTACTS_PER_DAY)
+  )
+    out.push("deskRuntime.openPolicy.dailyCapOutOfRange");
   return out;
 }
 
@@ -116,7 +162,8 @@ export function patchOf(b: T.DeskBridge, f: DeskRuntimeForm): T.UpdateDeskBridge
   if (f.intakeProcessId !== before.intakeProcessId || f.sectorId !== before.sectorId)
     body.intakeProcessId = f.sectorId ? f.intakeProcessId : null;
   if (!same(personaOf(f), personaOf(before))) body.outboundPersona = personaOf(f);
-  if (!same(configOf(f), configOf(before))) body.deskConfig = configOf(f);
+  if (!same(configOf(f, b.audienceMode), configOf(before, b.audienceMode)))
+    body.deskConfig = configOf(f, b.audienceMode);
   return body;
 }
 
@@ -199,6 +246,7 @@ export function rebaseFormWithConflicts(
       debounceMs: pick("debounceMs"),
       tools: rebaseSet(was.tools, f.tools, now.tools),
       model: pick("model"),
+      openPolicy: pick("openPolicy"),
     },
     baseConflicts: bases.conflicts,
   };

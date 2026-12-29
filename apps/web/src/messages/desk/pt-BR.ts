@@ -61,6 +61,17 @@ export default {
   "stream.delivery.revoked": "Revogada",
   "stream.retry": "Tentar novamente",
   "stream.retrySent": "Mensagem reenviada.",
+  "stream.attachment.kind.audio": "Mensagem de áudio",
+  "stream.attachment.kind.image": "Imagem",
+  "stream.attachment.kind.document": "Documento",
+  "stream.attachment.kind.other": "Anexo",
+  "stream.attachment.processing": "Processando mídia...",
+  "stream.attachment.transcript": "Transcrição",
+  "stream.attachment.viewDocumentText": "Ver texto extraído do documento",
+  "stream.attachment.transcriptionUnavailable": "Transcrição de áudio indisponível",
+  "stream.attachment.tooLarge": "Arquivo acima do limite",
+  "stream.attachment.unsupported": "Tipo de arquivo não suportado",
+  "stream.attachment.failed": "Não foi possível processar o anexo",
   "composer.mode.outbound": "Responder ao cliente",
   "composer.mode.internal_note": "Nota interna",
   "composer.placeholder.outbound": "Escreva uma resposta para o cliente...",
@@ -190,8 +201,23 @@ export default {
   "bridges.dialog.mailStale":
     "A caixa IMAP vinculada anteriormente não está mais ativa. Escolha uma caixa ativa para salvar.",
   "bridges.dialog.mailLink": "Conectar em Fontes de dados",
+  "bridges.audience.allowlist": "Apenas lista",
+  "bridges.audience.open": "Atendimento aberto",
+  "bridges.dialog.audienceMode": "Quem recebe respostas automáticas",
+  "bridges.dialog.audienceAllowlistHint":
+    "Só contatos listados abaixo recebem respostas automáticas. Os demais ainda chegam para o time.",
+  "bridges.dialog.audienceOpenHint":
+    "Conversas individuais de contatos externos novos recebem respostas automáticas direto.",
+  "bridges.dialog.audienceOpenWarning":
+    "O atendimento aberto responde contatos individuais desconhecidos usando o orçamento do setor. Grupos continuam bloqueados, salvo se listados abaixo.",
   "bridges.dialog.allowlist": "Remetentes permitidos (um por linha)",
-  "bridges.dialog.allowlistHint": "Opcional. Vazio aceita qualquer remetente.",
+  "bridges.dialog.allowlistHint": "Só os contatos listados recebem respostas automáticas.",
+  "bridges.dialog.allowlistGroups": "Grupos permitidos (opcional, um por linha)",
+  "bridges.dialog.allowlistGroupsHint":
+    "Conversas individuais já estão abertas. Liste IDs de grupo aqui se quiser resposta automática em grupos.",
+  "bridges.dialog.blocklist": "Remetentes bloqueados (opcional, um por linha)",
+  "bridges.dialog.blocklistHint":
+    "Contatos bloqueados nunca recebem resposta automática, mesmo no modo aberto.",
   "bridges.dialog.save": "Salvar ponte",
   "bridges.dialog.create": "Criar ponte",
   "bridges.created": "Ponte criada.",
@@ -324,6 +350,17 @@ export default {
   "deskRuntime.debounce.customLabel": "Espera (milissegundos)",
   "deskRuntime.debounce.customHint": "De 0 a {max} ms.",
   "deskRuntime.debounce.outOfRange": "Informe um número inteiro de milissegundos entre 0 e 60000.",
+  "deskRuntime.openPolicy.pauseOnHuman": "Pausar IA quando uma pessoa responder",
+  "deskRuntime.openPolicy.pauseOnHumanHint":
+    "Desliga a resposta automática na conversa assim que alguém do time responder ao cliente.",
+  "deskRuntime.openPolicy.perMinLabel": "Máximo de mensagens por contato por minuto",
+  "deskRuntime.openPolicy.perMinHint":
+    "Padrão {default} (1 a {max}). Evita rajadas de um mesmo contato externo.",
+  "deskRuntime.openPolicy.perMinOutOfRange": "Informe um número inteiro entre 1 e 120.",
+  "deskRuntime.openPolicy.dailyCapLabel": "Máximo de contatos novos em 24 horas",
+  "deskRuntime.openPolicy.dailyCapHint":
+    "Padrão {default} (1 a {max}). Limita novas conversas automáticas por dia.",
+  "deskRuntime.openPolicy.dailyCapOutOfRange": "Informe um número inteiro entre 1 e 10000.",
   "deskRuntime.tools.label": "Ações",
   "deskRuntime.tools.lead":
     "Só ações de atendimento ao cliente. As ferramentas do espaço de trabalho nunca ficam disponíveis aqui.",

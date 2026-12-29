@@ -10,6 +10,7 @@ import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { useSession } from "../../session/react.tsx";
+import { AttachmentList } from "./AttachmentList.tsx";
 import { ConversationStatus, SectorIdentity } from "./ConversationStatusChips.tsx";
 import { PlatformIcon } from "./PlatformIcon.tsx";
 
@@ -108,8 +109,6 @@ export function StreamPane({
   const people = useApiQuery("getPeople", { workspaceId }).data ?? [];
 
   const conv = convQuery.data;
-  // A draft runs on the bridge's sector, its key and budget: only the sector's members and workspace admins ask for
-  // one (the server refuses anyone else), and a bridge bound to no sector has no one to write it.
   const admin = can(role, "configure");
   const meId = useSession().me?.user.id ?? "";
   const draftSectorId =
@@ -119,8 +118,6 @@ export function StreamPane({
     { workspaceId, sectorId: draftSectorId ?? "" },
     { enabled: draftSectorId !== null && !admin },
   );
-  // A failed refetch keeps the last list beside its error: a 403 (taken out of the sector since) means outside at
-  // once, so the list is trusted only while no error stands. Any other failure is said apart, with a retry.
   const inSector = !sectorMembers.isError && sectorMembers.data?.some((m) => m.userId === meId) === true;
   const drafting: "ok" | "no_sector" | "outside" | "checking" | "unchecked" =
     draftSectorId === null
@@ -650,16 +647,13 @@ export function StreamPane({
                         <span>{t("stream.internalLabel")}</span>
                       </p>
                     )}
-                    <p className="desk-msg__body">{m.body}</p>
-                    {m.attachments.length > 0 && (
-                      <ul className="desk-msg__files">
-                        {m.attachments.map((a) => (
-                          <li key={`${a.id ?? ""}:${a.url ?? ""}:${a.name ?? ""}:${a.kind}:${a.size ?? 0}`}>
-                            {a.name ?? a.kind}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
+                    {m.body && <p className="desk-msg__body">{m.body}</p>}
+                    <AttachmentList
+                      workspaceId={workspaceId}
+                      conversationId={conversationId}
+                      messageId={m.id}
+                      attachments={m.attachments}
+                    />
                     <p className="desk-msg__meta">
                       <span>{m.senderName ?? contactTitle}</span>
                       {m.senderType === "agent" && <span>{t("stream.automatic")}</span>}
