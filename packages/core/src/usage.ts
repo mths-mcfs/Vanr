@@ -1,6 +1,48 @@
 // Usage ledger and budget cap contract: reserve atomically across scopes before calling a model,
 // then settle (idempotently) at actual cost or release on failure.
-import { ModelError, type Usage, type UsageIteration } from "./models/types";
+
+export interface Usage {
+  inputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  /** Part of `cacheWriteTokens` written to the 1 h cache (costs 2x the input, against 1.25x for 5 min). */
+  cacheWrite1hTokens?: number;
+  /** `fast`: fast mode (higher price). Any other value but `standard` is charged as `fast`. */
+  speed?: string;
+  inferenceGeo?: string;
+  serviceTier?: string;
+  /** Top-level `usage` covers only the executor; ledger writes one line per iteration. */
+  iterations?: UsageIteration[];
+  /** What the provider says it billed for the whole call (OpenRouter): the ledger charges it, not the list price. */
+  reportedCostUsd?: number;
+}
+
+export interface UsageIteration extends Omit<Usage, "iterations" | "reportedCostUsd"> {
+  type: string;
+  model?: string;
+}
+
+export type ModelErrorCode =
+  | "auth"
+  | "rate_limit"
+  | "overloaded"
+  | "bad_request"
+  | "network"
+  | "invalid_tool_input"
+  | "invalid_response"
+  | "fake_failure";
+
+export class ModelError extends Error {
+  constructor(
+    readonly code: ModelErrorCode,
+    message: string,
+    readonly usage?: Usage,
+  ) {
+    super(message);
+    this.name = "ModelError";
+  }
+}
 
 export type UsageSource =
   | "chat"

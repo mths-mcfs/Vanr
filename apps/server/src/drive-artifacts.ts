@@ -3,9 +3,9 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import fontkit from "@pdf-lib/fontkit";
 import type { ActorRef } from "@vanr/contract";
-import { protectCell } from "@vanr/engine/bases/csv";
-import { SNIFF_BYTES, sniffType } from "@vanr/engine/file-type";
-import { isStorable } from "@vanr/engine/props";
+import { protectCell } from "@vanr/core/bases/csv";
+import { SNIFF_BYTES, sniffType } from "@vanr/core/file-type";
+import { isStorable } from "@vanr/core/props";
 import {
   BorderStyle,
   Document,

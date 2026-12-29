@@ -1,12 +1,12 @@
 import { posix } from "node:path";
-import { type ComputerAction, SCREEN } from "@vanr/engine/models/computer";
 import type {
   ExecResult,
   ListResult,
   NetworkPolicyFrame,
   OpArgs,
   ReadResult,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
+import { type ComputerAction, SCREEN } from "@vanr/engine/models/computer";
 import { outsideText } from "../integrations/outside-text";
 import { ToolInputError } from "../runtime/tools";
 

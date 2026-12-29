@@ -1,3 +1,5 @@
+import { parse as parseYaml } from "yaml";
+
 const SKILL_FIELDS = [
   "name",
   "description",
@@ -29,7 +31,7 @@ export function parseSkillMd(text: string): ParsedSkillMd {
     return { ok: false, problems: ["SKILL.md frontmatter not properly closed with ---"] };
   let data: unknown;
   try {
-    data = Bun.YAML.parse(head);
+    data = parseYaml(head);
   } catch (err) {
     return {
       ok: false,

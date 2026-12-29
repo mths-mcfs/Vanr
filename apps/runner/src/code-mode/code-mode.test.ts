@@ -22,14 +22,14 @@ import fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sealSecret } from "@vanr/contract";
-import { judgeCommand, judgePath, normalizePath } from "@vanr/engine/command-policy";
+import { judgeCommand, judgePath, normalizePath } from "@vanr/core/command-policy";
 import {
   type ApprovalPolicyFrame,
   type CodeModeResult,
   codeModeResult,
   MAX_CODE_MODE_LOGS,
   type NetworkPolicyFrame,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { Access, inside, realExisting } from "../access";
 import { codeModeOp, type OpContext } from "../ops";
 import { serialize } from "../outbound";

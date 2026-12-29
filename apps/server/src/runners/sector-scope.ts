@@ -1,7 +1,7 @@
 // Server-derived sector scopes for runner requests; never construct from untrusted input or model arguments.
 import type { SectorPolicy } from "@vanr/contract";
+import { MAX_SECTOR_FOLDERS, MAX_SECTOR_SECRETS, type SectorScope } from "@vanr/core/runner-protocol";
 import { type Db, schema } from "@vanr/engine/db";
-import { MAX_SECTOR_FOLDERS, MAX_SECTOR_SECRETS, type SectorScope } from "@vanr/engine/runner-protocol";
 import { and, type Column, eq, inArray, isNull } from "drizzle-orm";
 
 declare const checked: unique symbol;

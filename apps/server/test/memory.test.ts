@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { InstructionVersion, Memory, MemoryVersion } from "@vanr/contract";
+import { MEMORY_STORE_MAX_ITEMS } from "@vanr/core/memory";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { MEMORY_STORE_MAX_ITEMS } from "@vanr/engine/memory";
 import { and, eq } from "drizzle-orm";
 import { createMemory } from "../src/agent-memory";
 import type { RunningServer } from "../src/server";

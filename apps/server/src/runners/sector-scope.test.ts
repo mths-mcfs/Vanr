@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { MAX_SECTOR_FOLDERS, MAX_SECTOR_SECRETS } from "@vanr/core/runner-protocol";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
-import { MAX_SECTOR_FOLDERS, MAX_SECTOR_SECRETS } from "@vanr/engine/runner-protocol";
 import { eq } from "drizzle-orm";
 import { createWorkspace } from "../members";
 import {

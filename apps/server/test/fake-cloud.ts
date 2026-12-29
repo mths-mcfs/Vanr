@@ -11,8 +11,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
+import type { ExecResult, NetworkPolicyFrame, OpArgs } from "@vanr/core/runner-protocol";
 import { SCREEN } from "@vanr/engine/models/computer";
-import type { ExecResult, NetworkPolicyFrame, OpArgs } from "@vanr/engine/runner-protocol";
 import {
   CLOUD_HOME,
   type CloudCallOpts,

@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { join } from "node:path";
-import type { HarnessEvent, HarnessTurnResult } from "@vanr/engine/runner-protocol";
+import type { HarnessEvent, HarnessTurnResult } from "@vanr/core/runner-protocol";
 import { z } from "zod";
 import { RunnerError } from "./access";
 import { cliEnv } from "./cli";

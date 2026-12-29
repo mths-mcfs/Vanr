@@ -1,3 +1,4 @@
+import type { Usage } from "@vanr/core/usage";
 import {
   addUsage,
   billedUsage,
@@ -6,7 +7,6 @@ import {
   type ModelMessage,
   type ModelProvider,
   type ModelRequest,
-  type Usage,
 } from "@vanr/engine/models/types";
 import { advance, type FunnelEvent, stageGuidance } from "./funnel";
 import { type CompiledPrefix, neutralize } from "./prompt-cache";

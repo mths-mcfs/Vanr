@@ -1,6 +1,6 @@
 // Drive text extraction in Worker: counts inflated stream bytes (ignores lying zip headers) to stop zip bombs.
 
-import { isTextual, isZipDocument } from "@vanr/engine/file-type";
+import { isTextual, isZipDocument } from "@vanr/core/file-type";
 import { Unzip, UnzipInflate, zipSync } from "fflate";
 
 export interface Page {

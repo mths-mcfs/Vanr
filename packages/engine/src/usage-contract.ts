@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import type { Usage } from "./models/types";
 import {
   type BudgetScope,
   type ModelCall,
   type PriceBook,
   RESERVATION_TTL_MS,
+  type Usage,
   type UsageLedger,
-} from "./usage";
+} from "@vanr/core/usage";
 
 export const CONTRACT_PRICES: PriceBook = {
   at: (model) =>

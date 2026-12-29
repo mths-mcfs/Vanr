@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ActorRef, DebateClaim, SectorBudgetPort } from "@vanr/contract";
+import { answerKey } from "@vanr/core/debate-protocol";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
-import { answerKey } from "@vanr/engine/debate-protocol";
 import { newId } from "@vanr/engine/ids";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import { emptyUsage, ModelError, type ModelRequest } from "@vanr/engine/models/types";

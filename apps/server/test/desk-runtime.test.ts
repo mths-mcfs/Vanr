@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { estimateUsd } from "@vanr/core/usage";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { PRICES } from "@vanr/engine/models/prices";
-import { estimateUsd } from "@vanr/engine/usage";
 import { eq } from "drizzle-orm";
 import {
   bindDeskRuntime,

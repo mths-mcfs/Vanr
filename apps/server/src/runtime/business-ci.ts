@@ -1,5 +1,5 @@
 // Pre-gate sector Business CI: can only tighten gate (block/gap); non-sector channels skip it.
-import type { GateCall } from "@vanr/engine/effects";
+import type { GateCall } from "@vanr/core/effects";
 import { utilityModelFor } from "@vanr/engine/models/catalog";
 import { businessCIPorts, evaluateBusinessCI } from "../ci/evaluator";
 import { fromKnowledgeGap } from "../decisions/projectors";

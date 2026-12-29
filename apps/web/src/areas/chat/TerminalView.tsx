@@ -6,8 +6,8 @@ import {
   TERMINAL_INPUT_MAX_BYTES,
   TERMINAL_ROWS_MAX,
   TERMINAL_ROWS_MIN,
-} from "@vanr/engine/runner-protocol";
-import { TERMINAL_SIZE } from "@vanr/engine/terminal";
+} from "@vanr/core/runner-protocol";
+import { TERMINAL_SIZE } from "@vanr/core/terminal";
 import { Terminal } from "@xterm/xterm";
 import { type KeyboardEvent, useEffect, useRef } from "react";
 import type { StepTerminal } from "./live.ts";

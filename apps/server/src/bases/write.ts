@@ -1,8 +1,8 @@
 // Lock order: databases (asc id) -> sources -> rows/views/chunks; stale rows use SKIP LOCKED.
 import type { ActorRef, BaseViewType } from "@vanr/contract";
-import { keyBetween, keysBetween } from "@vanr/engine/bases/position";
-import { linkedValues, rollupReadable } from "@vanr/engine/bases/rollup";
-import { summaryFns } from "@vanr/engine/bases/summary";
+import { keyBetween, keysBetween } from "@vanr/core/bases/position";
+import { linkedValues, rollupReadable } from "@vanr/core/bases/rollup";
+import { summaryFns } from "@vanr/core/bases/summary";
 import {
   checkFilter,
   effectiveFilter,
@@ -12,10 +12,8 @@ import {
   type QuickFilter,
   type ViewConfig,
   viewConfigSchema,
-} from "@vanr/engine/bases/view";
-import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
-import { evaluateRow, planFormulas, resultTypeOf, rewritePropRefs } from "@vanr/engine/formula";
-import { newId, randomId } from "@vanr/engine/ids";
+} from "@vanr/core/bases/view";
+import { evaluateRow, planFormulas, resultTypeOf, rewritePropRefs } from "@vanr/core/formula";
 import {
   applyProps,
   COMPUTED_TYPES,
@@ -25,7 +23,9 @@ import {
   type Props,
   parsePropText,
   rawText,
-} from "@vanr/engine/props";
+} from "@vanr/core/props";
+import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
+import { newId, randomId } from "@vanr/engine/ids";
 import { and, asc, count, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { pgCode } from "../db-errors";

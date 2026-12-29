@@ -1,5 +1,5 @@
 // GitHub repo reader: restricted to github.com via injected fetchExternal (SSRF guard).
-import { parseSkillMd, validateSkillFrontmatter } from "@vanr/engine/skill-md";
+import { parseSkillMd, validateSkillFrontmatter } from "@vanr/core/skill-md";
 import { z } from "zod";
 import { badRequest, HttpError } from "./http";
 

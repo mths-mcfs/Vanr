@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { AgentAction } from "@vanr/contract";
+import { RiskTracker } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
-import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";

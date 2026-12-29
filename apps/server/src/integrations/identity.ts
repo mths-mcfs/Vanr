@@ -5,7 +5,7 @@ import type {
   IdentityConnectInput,
   IdentityConnectStart,
 } from "@vanr/contract";
-import { ALL_CONNECTIONS } from "@vanr/engine/action-credential";
+import { ALL_CONNECTIONS } from "@vanr/core/action-credential";
 import type { Db } from "@vanr/engine/db";
 import { schema } from "@vanr/engine/db";
 import { and, eq, inArray, isNull, ne } from "drizzle-orm";

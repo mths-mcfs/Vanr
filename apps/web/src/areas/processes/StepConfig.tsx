@@ -1,5 +1,5 @@
 import { useApiQuery } from "@vanr/client/react";
-import { SECTOR_WORKER_TOOLS, type SectorWorkerTool } from "@vanr/engine/process-spec";
+import { SECTOR_WORKER_TOOLS, type SectorWorkerTool } from "@vanr/core/process-spec";
 import { Checkbox, Field } from "@vanr/ui";
 import { useMessages } from "../../i18n/react.tsx";
 import { ChoiceField, IdListField, JsonField, NumberField, TextField } from "./fields.tsx";

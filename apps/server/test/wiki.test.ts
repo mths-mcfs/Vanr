@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { WikiPropDef } from "@vanr/contract";
+import type { Viewer } from "@vanr/core/search";
+import { resolveTarget } from "@vanr/core/wiki/links";
+import { VAULT_ATTACHMENTS, VAULT_NOTES } from "@vanr/core/wiki/vault-fixture";
 import { type Db, schema } from "@vanr/engine/db";
-import type { Viewer } from "@vanr/engine/search";
-import { resolveTarget } from "@vanr/engine/wiki/links";
-import { VAULT_ATTACHMENTS, VAULT_NOTES } from "@vanr/engine/wiki/vault-fixture";
 import { and, eq, sql } from "drizzle-orm";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import * as Y from "yjs";

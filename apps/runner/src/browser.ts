@@ -1,4 +1,4 @@
-import type { AgentRef, RunnerFrame, RunnerOp } from "@vanr/engine/runner-protocol";
+import type { AgentRef, RunnerFrame, RunnerOp } from "@vanr/core/runner-protocol";
 
 export interface BrowserDriver {
   handle(

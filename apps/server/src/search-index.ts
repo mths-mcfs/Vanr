@@ -1,6 +1,5 @@
 // Postgres search index: reindex locks source rows FOR SHARE; hide/delete unindexes in the same tx.
 import type { ActorRef } from "@vanr/contract";
-import { type Db, schema } from "@vanr/engine/db";
 import {
   type Embedder,
   fakeEmbedder,
@@ -8,10 +7,8 @@ import {
   localReranker,
   type Reranker,
   voyageEmbedder,
-} from "@vanr/engine/embeddings";
-import type { ChunkInput, SearchFilters, SourceKind, SourceRef, Viewer } from "@vanr/engine/search";
-import type { GraphEdge } from "@vanr/engine/search-graph";
-import { PgSearchIndex, type SearchAccess, type UpsertEntry } from "@vanr/engine/search-pg";
+} from "@vanr/core/embeddings";
+import type { ChunkInput, SearchFilters, SourceKind, SourceRef, Viewer } from "@vanr/core/search";
 import {
   chunkText,
   type HasFacet,
@@ -19,10 +16,13 @@ import {
   type ParsedQuery,
   type TextPart,
   textFacets,
-} from "@vanr/engine/search-query";
-import { fold } from "@vanr/engine/text";
-import { resolveTarget, slugify, stripMd } from "@vanr/engine/wiki/links";
-import { stripWikiMentions } from "@vanr/engine/wiki/mentions";
+} from "@vanr/core/search-query";
+import { fold } from "@vanr/core/text";
+import { resolveTarget, slugify, stripMd } from "@vanr/core/wiki/links";
+import { stripWikiMentions } from "@vanr/core/wiki/mentions";
+import { type Db, schema } from "@vanr/engine/db";
+import type { GraphEdge } from "@vanr/engine/search-graph";
+import { PgSearchIndex, type SearchAccess, type UpsertEntry } from "@vanr/engine/search-pg";
 import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { type Names, namesOf, type RowRow, rowChunks, type TableRow } from "./bases/core";
 import type { Config } from "./config";

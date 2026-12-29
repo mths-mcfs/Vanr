@@ -6,7 +6,7 @@ import type {
   Sector,
   SectorMember,
 } from "@vanr/contract";
-import { validateProcessSpec } from "@vanr/engine/process-spec";
+import { validateProcessSpec } from "@vanr/core/process-spec";
 import type { FakeServer } from "../../../dev/fake-server.ts";
 import type { ProcessSpec } from "./spec.ts";
 

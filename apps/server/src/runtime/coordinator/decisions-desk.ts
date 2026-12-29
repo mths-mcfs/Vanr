@@ -6,8 +6,8 @@ import {
   type RiskReason,
   type UpdateDeskBridgeInput,
 } from "@vanr/contract";
+import { isStorable } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
-import { isStorable } from "@vanr/engine/props";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { WorkspaceMember } from "../../context";

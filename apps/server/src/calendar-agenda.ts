@@ -1,6 +1,6 @@
 import type { CalendarRange, RoutineTarget } from "@vanr/contract";
+import { occurrences } from "@vanr/core/recurrence";
 import { schema } from "@vanr/engine/db";
-import { occurrences } from "@vanr/engine/recurrence";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import { seesSpend } from "./agents";
 import type { AppDeps, WorkspaceMember } from "./context";

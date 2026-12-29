@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isMainThread } from "node:worker_threads";
-import type { RunnerTool } from "@vanr/engine/runner-protocol";
+import type { RunnerTool } from "@vanr/core/runner-protocol";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
 import { isRunnerTool, isToolEnabled, rejectedFolder, setTool } from "./access";

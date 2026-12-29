@@ -1,6 +1,6 @@
+import { contentSha256 } from "@vanr/core/memory";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { contentSha256 } from "@vanr/engine/memory";
 import { contextWindowOf } from "@vanr/engine/models/catalog";
 import { estimateTokens } from "@vanr/engine/models/tool-tokens";
 import type { ModelContent, ModelMessage, ToolSpec } from "@vanr/engine/models/types";

@@ -1,11 +1,11 @@
 // Wiki health & promotion checks; orphans/broken links compute per viewer, contradictions store page pairs. Unchecked neighbors block promotion.
 import { createHash } from "node:crypto";
 import type { WikiCheckFinding, WikiCheckReport, WikiDocKind, WikiPolicySpec } from "@vanr/contract";
+import { type Embedder, embedderStorageKey } from "@vanr/core/embeddings";
+import { utf8Bytes } from "@vanr/core/usage";
 import { type Db, schema } from "@vanr/engine/db";
-import { type Embedder, embedderStorageKey } from "@vanr/engine/embeddings";
 import { utilityModelFor } from "@vanr/engine/models/catalog";
 import { emptyUsage, type ModelProvider, type Usage } from "@vanr/engine/models/types";
-import { utf8Bytes } from "@vanr/engine/usage";
 import {
   and,
   asc,

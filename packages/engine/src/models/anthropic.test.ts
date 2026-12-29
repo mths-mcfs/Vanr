@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type Anthropic from "@anthropic-ai/sdk";
-import { costUsd } from "../usage";
+import { costUsd } from "@vanr/core/usage";
 import { anthropicProvider, usageOf } from "./anthropic";
 import { PRICES } from "./prices";
 import { ModelError, type ModelEvent } from "./types";

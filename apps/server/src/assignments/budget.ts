@@ -1,7 +1,7 @@
 // Caps: USD ledger (`assignment`), plus runner job time and steps (unbilled here, not USD 0).
 import type { AssignmentUsage } from "@vanr/contract";
+import type { BudgetScope } from "@vanr/core/usage";
 import { schema } from "@vanr/engine/db";
-import type { BudgetScope } from "@vanr/engine/usage";
 import { and, count, eq, inArray, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 

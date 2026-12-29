@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { NotificationSettings } from "@vanr/contract";
+import { DEFAULT_SETTINGS } from "@vanr/core/notify-rules";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { DEFAULT_SETTINGS } from "@vanr/engine/notify-rules";
 import { and, eq } from "drizzle-orm";
 import { createWorkspace, joinWorkspace } from "../src/members";
 import { notificationTick, notify } from "../src/notifications";

@@ -9,15 +9,15 @@ import {
   type RunnerAccess,
   type RunnerCli,
 } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
-import { newId } from "@vanr/engine/ids";
 import {
   ACP_HARNESS_FEATURE,
   opArgs,
   RUNNER_PROTOCOL,
   RUNNER_TOOLS,
   runnerFrame,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
+import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { Access, RunnerError } from "@vanr/runner/access";
 import { CliWatch } from "@vanr/runner/cli";
 import { Harnesses } from "@vanr/runner/harness";

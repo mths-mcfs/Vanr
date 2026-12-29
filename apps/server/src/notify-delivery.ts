@@ -1,8 +1,8 @@
 // Out-of-app push/email delivery: claims due rows via `FOR UPDATE SKIP LOCKED` and re-checks state/preferences before sending.
 import type { AppNotification, NotificationSettings } from "@vanr/contract";
+import { dueAt, silenceUntil, wantsChannel } from "@vanr/core/notify-rules";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { dueAt, silenceUntil, wantsChannel } from "@vanr/engine/notify-rules";
 import { PRODUCT } from "@vanr/product";
 import { and, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { canReadChannel } from "./channels";

@@ -1,5 +1,5 @@
 import type { PluginCard } from "@vanr/contract";
-import { parsePluginCard } from "@vanr/engine/plugin-card";
+import { parsePluginCard } from "@vanr/core/plugin-card";
 import { blocksOf, isSafeHref } from "./body.tsx";
 import type { LiveStep } from "./live.ts";
 

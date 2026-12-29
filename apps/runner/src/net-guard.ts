@@ -1,6 +1,6 @@
 import { lookup } from "node:dns/promises";
 import net from "node:net";
-import { type AddressKind, addressAllowed, parseIp } from "@vanr/engine/net-address";
+import { type AddressKind, addressAllowed, parseIp } from "@vanr/core/net-address";
 
 const HEAD_MAX = 32 * 1024;
 const CONNECT_TIMEOUT_MS = 15_000;

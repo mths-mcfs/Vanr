@@ -15,7 +15,7 @@ import {
   SECTOR_PRINCIPAL_FEATURE,
   SECTOR_PRINCIPAL_OPS,
   type SectorScope,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { Access, agentDir, type Principal, RunnerError, sectorPrincipal } from "./access";
 import { featuresOf, RunnerClient } from "./client";
 import { type LedgerRun, OpLedger } from "./op-ledger";

@@ -1,7 +1,7 @@
 import type { ActorRef, BaseLinkedRow, CalendarEvent, FileKind, Memory, MemoryScope } from "@vanr/contract";
+import { isTextual } from "@vanr/core/file-type";
+import { isStorable } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
-import { isTextual } from "@vanr/engine/file-type";
-import { isStorable } from "@vanr/engine/props";
 import { and, desc, eq, ilike, isNull, or } from "drizzle-orm";
 import { visibleTo } from "./agent-memory";
 import { agentInWorkspace } from "./agents";

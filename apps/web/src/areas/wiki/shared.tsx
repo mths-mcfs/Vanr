@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import type { ActorRef, Role, WikiPageSummary } from "@vanr/contract";
-import { resolveTarget } from "@vanr/engine/wiki/links";
+import { resolveTarget } from "@vanr/core/wiki/links";
 import { AgentSigil, Avatar } from "@vanr/ui";
 import { useCallback, useMemo } from "react";
 import { useMessages } from "../../i18n/react.tsx";

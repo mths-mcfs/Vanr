@@ -1,5 +1,5 @@
+import { RiskTracker } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
-import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import type { CommandSandbox } from "@vanr/runner/sandbox";
 import { eq } from "drizzle-orm";

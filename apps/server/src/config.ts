@@ -1,4 +1,4 @@
-import { assertLoopbackUrl, type LocalRerankProtocol } from "@vanr/engine/embeddings";
+import { assertLoopbackUrl, type LocalRerankProtocol } from "@vanr/core/embeddings";
 import { publicKeyFor } from "@vanr/engine/runner-update";
 import { z } from "zod";
 

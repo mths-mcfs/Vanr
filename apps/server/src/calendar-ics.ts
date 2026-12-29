@@ -1,10 +1,10 @@
 // Outgoing token-hashed ICS feeds and incoming SSRF-guarded ICS/CalDAV busy-time sync.
 import { createHash, randomBytes } from "node:crypto";
 import type { CalendarFeed, OutsideCalendar, OutsideCalendarInput } from "@vanr/contract";
+import { busyFromIcs, type IcsEvent, IcsIncompleteError, toIcs } from "@vanr/core/ics";
+import { occurrences, RecurrenceBudgetError } from "@vanr/core/recurrence";
 import { schema } from "@vanr/engine/db";
-import { busyFromIcs, type IcsEvent, IcsIncompleteError, toIcs } from "@vanr/engine/ics";
 import { newId } from "@vanr/engine/ids";
-import { occurrences, RecurrenceBudgetError } from "@vanr/engine/recurrence";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { and, asc, count, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { agentNames } from "./agents";

@@ -4,6 +4,7 @@
 // - `/memories/workspace/...`: read-only for agents (changes via proposal or admin)
 // Sector and process precedents are stored memories too, but never exposed as model folders.
 import type { MemoryScope } from "@vanr/contract";
+import { sha256Hex } from "./crypto";
 import type { RiskTracker, RunRisk } from "./effects";
 
 export type VirtualMemoryScope = Extract<MemoryScope, "agent" | "person" | "workspace">;
@@ -73,9 +74,7 @@ export function utf8Bytes(text: string): number {
 }
 
 export function contentSha256(text: string): string {
-  const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update(text);
-  return hasher.digest("hex");
+  return sha256Hex(text);
 }
 
 /** Flag-A writes route to the review queue so untrusted reads cannot poison trusted memory. */

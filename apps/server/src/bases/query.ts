@@ -1,7 +1,7 @@
 // Mirrors `rowMatches` oracle in SQL; values are parameterized and identifiers schema-validated.
 import type { ActorRef, BaseAggregateResult } from "@vanr/contract";
-import { NOT_FINITE } from "@vanr/engine/bases/rollup";
-import { type ChartAgg, type SummaryFn, summaryFns } from "@vanr/engine/bases/summary";
+import { NOT_FINITE } from "@vanr/core/bases/rollup";
+import { type ChartAgg, type SummaryFn, summaryFns } from "@vanr/core/bases/summary";
 import {
   cellOf,
   checkFilter,
@@ -17,10 +17,10 @@ import {
   type RowView,
   resolveDay,
   type Sort,
-} from "@vanr/engine/bases/view";
+} from "@vanr/core/bases/view";
+import { parseIso } from "@vanr/core/formula/values";
+import type { PropDef } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
-import { parseIso } from "@vanr/engine/formula/values";
-import type { PropDef } from "@vanr/engine/props";
 import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { HttpError } from "../http";

@@ -1,10 +1,10 @@
 // Agent-owned mailboxes: inbound webhook mail never wakes the agent or posts to channels; outbound goes through the approval gate and daily quota.
 import type { AgentMailInbox, AgentMailInboxMessage, AgentMailInboxView } from "@vanr/contract";
-import { effectiveLevel } from "@vanr/engine/action-credential";
+import { effectiveLevel } from "@vanr/core/action-credential";
+import type { Preview } from "@vanr/core/effects";
+import { injectionNotice } from "@vanr/core/injection";
 import { schema } from "@vanr/engine/db";
-import type { Preview } from "@vanr/engine/effects";
 import { newId, randomId } from "@vanr/engine/ids";
-import { injectionNotice } from "@vanr/engine/injection";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { agentInWorkspace, requireAgentEditor } from "../agents";

@@ -9,9 +9,9 @@ import type {
   HarnessExecutor,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { assignmentWorkState } from "@vanr/core/work-state";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { assignmentWorkState } from "@vanr/engine/work-state";
 import { and, asc, eq, inArray, max, or, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import { type AgentRow, seesSpend } from "../agents";

@@ -1,20 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { MODELS } from "../../engine/src/models/catalog";
+import { customPriceBook, PRICE_LIST, PRICE_TABLE, PRICES } from "../../engine/src/models/prices";
+import { CONTRACT_PRICES, ledgerContract } from "../../engine/src/usage-contract";
 import { fakeEmbedder, voyageEmbedder } from "./embeddings";
-import { MODELS } from "./models/catalog";
-import { customPriceBook, PRICE_LIST, PRICE_TABLE, PRICES } from "./models/prices";
-import type { Usage } from "./models/types";
 import {
   type BudgetScope,
   costUsd,
   datedPriceBook,
   estimateUsd,
   memoryLedger,
+  type Usage,
   usageLines,
   utf8Bytes,
 } from "./usage";
-import { CONTRACT_PRICES, ledgerContract } from "./usage-contract";
 
 ledgerContract("memory", () => memoryLedger(CONTRACT_PRICES));
 
@@ -95,7 +94,9 @@ describe("price per call", () => {
   });
 
   test("the recorded list version is the installed one", async () => {
-    const dir = dirname(dirname(fileURLToPath(import.meta.resolve("@pydantic/genai-prices"))));
+    const dir = dirname(
+      dirname(Bun.resolveSync("@pydantic/genai-prices", resolve(import.meta.dir, "../../engine/src"))),
+    );
     const { version } = await Bun.file(join(dir, "package.json")).json();
     expect(PRICE_LIST).toBe(`genai-prices-${version}`);
   });

@@ -1,9 +1,9 @@
 // Cost upper bounds using reservation pricing (prompt UTF-8 worst-case bytes as cache-write + max output); channel routines use recent ledger actuals.
 import type { RoutineEstimate } from "@vanr/contract";
+import { estimateUsd, utf8Bytes } from "@vanr/core/usage";
 import { type Db, schema } from "@vanr/engine/db";
 import { DEFAULT_MODEL } from "@vanr/engine/models/catalog";
 import { PRICES } from "@vanr/engine/models/prices";
-import { estimateUsd, utf8Bytes } from "@vanr/engine/usage";
 import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { AgentRow } from "./agents";
 import {

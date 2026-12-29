@@ -7,7 +7,7 @@ import {
   opArgs,
   type RunnerOp,
   type StoredSecretInfo,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import type { Jobs } from "./jobs";
 import type {
   codeEvalOp,

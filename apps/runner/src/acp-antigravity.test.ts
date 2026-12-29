@@ -19,7 +19,7 @@ import {
   type RunnerFrame,
   runnerFrame,
   serverFrame,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { Access, isToolEnabled, RunnerError, reduceRunnerAccess } from "./access";
 import { ACP_PRESETS, detectAcpExecutors, getAcpPreset } from "./acp-presets";
 import { CliWatch, cliEnv, reservedSecretName } from "./cli";

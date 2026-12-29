@@ -1,9 +1,9 @@
 // Obsidian zip import/export; counts real decompressed bytes (zip bomb) and rejects traversal paths (zip slip).
 import type { ActorRef, WikiAttachment, WikiVaultImportResult } from "@vanr/contract";
+import { formatFrontmatter, splitFrontmatter, vaultMeta } from "@vanr/core/wiki/frontmatter";
+import { bodyTags } from "@vanr/core/wiki/links";
+import { frontmatterToProps, propsToFrontmatter } from "@vanr/core/wiki/props-vault";
 import { schema } from "@vanr/engine/db";
-import { formatFrontmatter, splitFrontmatter, vaultMeta } from "@vanr/engine/wiki/frontmatter";
-import { bodyTags } from "@vanr/engine/wiki/links";
-import { frontmatterToProps, propsToFrontmatter } from "@vanr/engine/wiki/props-vault";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Unzip, UnzipInflate, Zip, ZipDeflate } from "fflate";
 import type { AppDeps } from "./context";

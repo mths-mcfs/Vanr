@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Memory, MemoryVersion, PrecedentWrite } from "@vanr/contract";
+import { contentSha256, MEMORY_ITEM_MAX_BYTES } from "@vanr/core/memory";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { contentSha256, MEMORY_ITEM_MAX_BYTES } from "@vanr/engine/memory";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import postgres from "postgres";
 import {

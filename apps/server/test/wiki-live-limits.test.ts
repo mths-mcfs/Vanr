@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/core/wiki/milkdown";
 import { schema } from "@vanr/engine/db";
-import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
 import { eq } from "drizzle-orm";
 import * as Y from "yjs";
 import type { RunningServer } from "../src/server";

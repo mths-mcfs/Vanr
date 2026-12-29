@@ -1,7 +1,7 @@
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
 import type { HarnessExecutor, RunnerCli } from "@vanr/contract";
-import { DOMAIN_RE, type RunnerTool } from "@vanr/engine/runner-protocol";
+import { DOMAIN_RE, type RunnerTool } from "@vanr/core/runner-protocol";
 import type { AcpConfig } from "./config";
 import {
   CLI_DOMAINS,

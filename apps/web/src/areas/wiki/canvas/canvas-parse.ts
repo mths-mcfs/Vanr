@@ -1,6 +1,6 @@
 // Strict JSON Canvas 1.0 parser and viewer-scoped resolver (https://jsoncanvas.org/spec/1.0/).
 import type { File as DriveFile, WikiAttachment, WikiPageSummary } from "@vanr/contract";
-import { resolveTarget } from "@vanr/engine/wiki/links";
+import { resolveTarget } from "@vanr/core/wiki/links";
 import { z } from "zod";
 import type { GraphHandleSide, GraphNodeTone } from "../../work/GraphCanvas.tsx";
 

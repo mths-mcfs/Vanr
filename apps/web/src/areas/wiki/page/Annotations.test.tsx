@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { anchorAt } from "@vanr/engine/wiki/anchor";
+import { anchorAt } from "@vanr/core/wiki/anchor";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 import { FakeCollabSocket } from "../../../../test/live-socket.ts";
 import { trimPicked } from "../editor/Editor.tsx";

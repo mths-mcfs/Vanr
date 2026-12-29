@@ -1,5 +1,6 @@
 // Effect gate (K0-K3) and risk flags (A untrusted, B secret, C external); never allows A+B+C without a person.
 import type { EffectClass, EffectPreview, GateReason, RiskReason } from "@vanr/contract";
+import { sha256Hex } from "./crypto";
 
 export const EFFECT_CLASSES = ["K0", "K1", "K2", "K3"] as const satisfies readonly EffectClass[];
 
@@ -158,9 +159,7 @@ export function canonicalJson(value: unknown): string {
 
 /** SHA-256 (hex) of tool + canonical payload. */
 export function payloadHash(tool: string, input: unknown): string {
-  const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update(`${tool}\n${canonicalJson(input)}`);
-  return hasher.digest("hex");
+  return sha256Hex(`${tool}\n${canonicalJson(input)}`);
 }
 
 export function approvalMatches(approvedHash: string, tool: string, input: unknown): boolean {

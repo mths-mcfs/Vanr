@@ -6,7 +6,7 @@ import type {
   PrecedentPort,
   SectorBudgetPort,
 } from "@vanr/contract";
-import type { Filter } from "@vanr/engine/bases/view";
+import type { Filter } from "@vanr/core/bases/view";
 import {
   type BusinessCIAction,
   type BusinessCIOutcome,
@@ -16,10 +16,10 @@ import {
   policySpecSchema,
   runsWithoutPerson,
   type SemanticVerdict,
-} from "@vanr/engine/business-ci";
+} from "@vanr/core/business-ci";
+import { canonicalJson, type RunRisk } from "@vanr/core/effects";
+import type { PropDef } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
-import { canonicalJson, type RunRisk } from "@vanr/engine/effects";
-import type { PropDef } from "@vanr/engine/props";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { precedentPort } from "../agent-memory";
 import { tableIn } from "../bases/core";

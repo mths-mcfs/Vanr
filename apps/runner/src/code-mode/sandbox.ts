@@ -10,7 +10,7 @@ import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MAX_CODE_MODE_LOGS } from "@vanr/engine/runner-protocol";
+import { MAX_CODE_MODE_LOGS } from "@vanr/core/runner-protocol";
 // Side-effect import forces Bun.build to bundle child.ts and QuickJS WASM.
 import "./child";
 import {

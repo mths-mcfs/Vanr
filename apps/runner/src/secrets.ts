@@ -24,8 +24,8 @@ import {
   openSecret,
   type SealedBox,
 } from "@vanr/contract";
-import { secretBrowserBinding } from "@vanr/engine/browser-policy";
-import type { AgentRef, SectorScope, StoredSecretInfo } from "@vanr/engine/runner-protocol";
+import { secretBrowserBinding } from "@vanr/core/browser-policy";
+import type { AgentRef, SectorScope, StoredSecretInfo } from "@vanr/core/runner-protocol";
 import { z } from "zod";
 import { agentDir, type Principal, RunnerError } from "./access";
 import { reservedSecretName } from "./cli";

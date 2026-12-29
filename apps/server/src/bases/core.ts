@@ -10,11 +10,11 @@ import {
   type BaseView,
   can,
 } from "@vanr/contract";
+import { planFormulas } from "@vanr/core/formula";
+import { normalizeProps, type PropActor, type PropDef, type Props, propText } from "@vanr/core/props";
+import type { ChunkInput } from "@vanr/core/search";
+import { textFacets } from "@vanr/core/search-query";
 import { type Db, schema } from "@vanr/engine/db";
-import { planFormulas } from "@vanr/engine/formula";
-import { normalizeProps, type PropActor, type PropDef, type Props, propText } from "@vanr/engine/props";
-import type { ChunkInput } from "@vanr/engine/search";
-import { textFacets } from "@vanr/engine/search-query";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, notFound } from "../http";

@@ -9,9 +9,9 @@ import type {
   WikiTxWriterPort,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { applyEdits, editFailureMessage } from "@vanr/core/wiki-edit";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { type DecisionRow, fromWikiPromoteConflict } from "./decisions/projectors";

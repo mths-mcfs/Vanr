@@ -9,9 +9,9 @@ import type {
   ReactionCount,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { channelName } from "@vanr/core/text";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { channelName } from "@vanr/engine/text";
 import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";

@@ -1,14 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { EMBED_DIMS, fakeEmbedder, localEmbedder } from "@vanr/core/embeddings";
+import type { AccessWorld, ChunkInput, SourceRef, Viewer } from "@vanr/core/search";
 import { type SQL, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle as drizzlePostgres } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { z } from "zod";
 import { type Db, MIGRATIONS_DIR, type OpenDb, openDb, schema } from "./db";
-import { EMBED_DIMS, fakeEmbedder, localEmbedder } from "./embeddings";
-import type { AccessWorld, ChunkInput, SourceRef, Viewer } from "./search";
 import { searchContract } from "./search-contract";
 import { PgSearchIndex, worldAccess } from "./search-pg";
 

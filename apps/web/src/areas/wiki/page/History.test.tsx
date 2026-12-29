@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { WikiDiff } from "@vanr/contract";
-import { diffText } from "@vanr/engine/wiki/diff";
+import { diffText } from "@vanr/core/wiki/diff";
 import { newServer, renderApp, TEST_NOW } from "../../../../test/app.tsx";
 import { FakeCollabSocket } from "../../../../test/live-socket.ts";
 import {

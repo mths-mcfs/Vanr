@@ -6,10 +6,10 @@ import type {
   InjectionSignal,
   SiteRule,
 } from "@vanr/contract";
-import { type BrowserDriver, type BrowserPolicy, DEFAULT_BROWSER_LEVEL } from "@vanr/engine/browser-policy";
+import { type BrowserDriver, type BrowserPolicy, DEFAULT_BROWSER_LEVEL } from "@vanr/core/browser-policy";
+import type { BlockedLoad } from "@vanr/core/runner-protocol";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import type { BlockedLoad } from "@vanr/engine/runner-protocol";
 import { and, desc, eq, gt, inArray, lt, or } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";

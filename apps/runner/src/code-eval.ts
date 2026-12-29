@@ -1,6 +1,6 @@
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-import type { CodeEvalResult } from "@vanr/engine/runner-protocol";
-import { cutText } from "@vanr/engine/text";
+import type { CodeEvalResult } from "@vanr/core/runner-protocol";
+import { cutText } from "@vanr/core/text";
 import { RunnerError } from "./access";
 import { StreamMasker } from "./secrets";
 

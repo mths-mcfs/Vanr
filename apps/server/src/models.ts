@@ -2,6 +2,7 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { type CredentialProvider, type CustomModelSpec, PERMISSIONS } from "@vanr/contract";
+import { addressKind, parseIp } from "@vanr/core/net-address";
 import { type Db, schema } from "@vanr/engine/db";
 import { anthropicProvider } from "@vanr/engine/models/anthropic";
 import {
@@ -13,7 +14,6 @@ import {
 import { fakeProvider } from "@vanr/engine/models/fake";
 import { customProvider, type PiProviderKind, piProvider } from "@vanr/engine/models/pi-provider";
 import type { ModelProvider } from "@vanr/engine/models/types";
-import { addressKind, parseIp } from "@vanr/engine/net-address";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AgentRow } from "./agents";
 import type { Config } from "./config";

@@ -7,7 +7,7 @@ import {
   extractProseBlockText,
   proseNodeBlockType,
   provenanceBlockHash,
-} from "@vanr/engine/wiki/provenance-hash";
+} from "@vanr/core/wiki/provenance-hash";
 
 export { extractProseBlockText };
 

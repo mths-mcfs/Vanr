@@ -1,8 +1,8 @@
 import { useApiQuery } from "@vanr/client/react";
 import type { Channel, DirectoryMember, Message, WikiPageSummary } from "@vanr/contract";
-import { type AnswerPick, whoAnswers } from "@vanr/engine/reply-rule";
-import { parseMentions } from "@vanr/engine/text";
-import { parseWikiLinks, stripMd } from "@vanr/engine/wiki/links";
+import { type AnswerPick, whoAnswers } from "@vanr/core/reply-rule";
+import { parseMentions } from "@vanr/core/text";
+import { parseWikiLinks, stripMd } from "@vanr/core/wiki/links";
 import { AgentSigil, Avatar, Chip, Icon, Menu, MenuContent, MenuItem, MenuTrigger } from "@vanr/ui";
 import {
   ArrowUp,

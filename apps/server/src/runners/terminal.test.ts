@@ -2,15 +2,15 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { schema } from "@vanr/engine/db";
-import { newId } from "@vanr/engine/ids";
 import {
   INTERACTIVE_TERMINAL_FEATURE,
   RUNNER_PROTOCOL,
   type ServerFrame,
   serverFrame,
   TERMINAL_INPUT_MAX_BYTES,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
+import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { RunnerClient } from "../../../runner/src/client";

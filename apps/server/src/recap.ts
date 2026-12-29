@@ -1,9 +1,9 @@
 // Source-cited conversation recap; drops invented citations and renders plain text (no markdown image leaks).
 import type { ActorRef, Recap, RecapPoint, RecapSource } from "@vanr/contract";
+import { utf8Bytes } from "@vanr/core/usage";
 import { schema } from "@vanr/engine/db";
 import { utilityModelFor } from "@vanr/engine/models/catalog";
 import { emptyUsage, type Usage } from "@vanr/engine/models/types";
-import { utf8Bytes } from "@vanr/engine/usage";
 import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { agentNames } from "./agents";
 import { readableChannel } from "./channels";

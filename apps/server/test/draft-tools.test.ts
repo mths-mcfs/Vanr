@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { RiskTracker } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
-import { RiskTracker } from "@vanr/engine/effects";
 import { eq, sql } from "drizzle-orm";
 import { ALL_ASSIGNMENT_TOOLS } from "../src/assignments/tools";
 import { INBOX_TOOLS } from "../src/integrations/agent-mail-inbox";

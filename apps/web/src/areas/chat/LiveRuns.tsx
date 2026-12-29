@@ -1,5 +1,5 @@
 import { useApiQuery } from "@vanr/client/react";
-import { plainTerminal } from "@vanr/engine/terminal";
+import { plainTerminal } from "@vanr/core/terminal";
 import { Icon, Spinner } from "@vanr/ui";
 import { Check, ChevronRight } from "lucide-react";
 import { type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";

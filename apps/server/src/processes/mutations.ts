@@ -1,10 +1,10 @@
 // Step mutations run in the motor tx under route access/lock rules; unknown ops fail closed.
 import { type ActorRef, can, type MemoryKind, type RecurrenceRule } from "@vanr/contract";
+import { MemoryPathError } from "@vanr/core/memory";
+import { isStorable, type PropDef } from "@vanr/core/props";
+import { isTimezone } from "@vanr/core/recurrence";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { MemoryPathError } from "@vanr/engine/memory";
-import { isStorable, type PropDef } from "@vanr/engine/props";
-import { isTimezone } from "@vanr/engine/recurrence";
 import { and, asc, eq, inArray, isNull, ne, or } from "drizzle-orm";
 import { z } from "zod";
 import { type Author, changeMemory, memoryFilePath, memoryTxWriter, storeOf } from "../agent-memory";

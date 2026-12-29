@@ -1,6 +1,6 @@
 import type { ActorRef, FileKind } from "@vanr/contract";
+import { isSafeInline, isTextual, SNIFF_BYTES, sniffType } from "@vanr/core/file-type";
 import { schema } from "@vanr/engine/db";
-import { isSafeInline, isTextual, SNIFF_BYTES, sniffType } from "@vanr/engine/file-type";
 import { and, desc, eq, ilike, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";

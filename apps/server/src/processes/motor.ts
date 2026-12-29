@@ -13,8 +13,7 @@ import type {
   RiskReason,
   SectorBudgetPort,
 } from "@vanr/contract";
-import { type BusinessCIOutcome, worstOutcome } from "@vanr/engine/business-ci";
-import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
+import { type BusinessCIOutcome, worstOutcome } from "@vanr/core/business-ci";
 import {
   type GateCall,
   gate,
@@ -22,14 +21,15 @@ import {
   payloadHash,
   type RiskFlag,
   type RiskTracker,
-} from "@vanr/engine/effects";
-import { newId } from "@vanr/engine/ids";
+} from "@vanr/core/effects";
 import {
   type ProcessSpec,
   type ProcessStep,
   type SectorWorkerTool,
   validateProcessSpec,
-} from "@vanr/engine/process-spec";
+} from "@vanr/core/process-spec";
+import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { and, eq, inArray, isNull, ne, notInArray, or, type SQL, sql } from "drizzle-orm";
 import { isPublicChannel } from "../channels";
 import type { AppDeps } from "../context";

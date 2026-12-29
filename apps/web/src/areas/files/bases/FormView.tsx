@@ -3,7 +3,7 @@ import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, useApiMutation } from "@vanr/client/react";
 import type { Base, BaseLinkedRow, BasePropDef, BaseRow } from "@vanr/contract";
-import { applyProps, type PropDef } from "@vanr/engine/props";
+import { applyProps, type PropDef } from "@vanr/core/props";
 import { Button, Callout, Field, Input, useToast } from "@vanr/ui";
 import { useEffect, useId, useRef, useState } from "react";
 import { z } from "zod";

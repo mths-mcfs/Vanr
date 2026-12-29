@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { RiskTracker } from "@vanr/core/effects";
+import { contentSha256 } from "@vanr/core/memory";
 import { schema } from "@vanr/engine/db";
-import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
-import { contentSha256 } from "@vanr/engine/memory";
 import { eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
 import { reinstatePrincipal, swapPrincipal } from "../test/principal";

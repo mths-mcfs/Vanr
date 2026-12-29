@@ -19,7 +19,7 @@ import {
   SITE_PATTERN,
   SITES_MAX,
   sensitiveCategory,
-} from "@vanr/engine/browser-policy";
+} from "@vanr/core/browser-policy";
 import {
   Button,
   Callout,

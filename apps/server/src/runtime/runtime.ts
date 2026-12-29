@@ -1,11 +1,23 @@
 // At most one live run per (agent, channel, thread); reserves worst-case budget pre-call.
 
 import type { ActiveRun, HandledStatus, Message, MessageMeta, RunStatus } from "@vanr/contract";
-import { actionCredential, type CredentialRef } from "@vanr/engine/action-credential";
+import { actionCredential, type CredentialRef } from "@vanr/core/action-credential";
+import { breakerOpen, type GateDecision, RiskTracker } from "@vanr/core/effects";
+import { untrustedSources } from "@vanr/core/memory";
+import { storableText } from "@vanr/core/props";
+import { TERMINAL_MAX } from "@vanr/core/terminal";
+import { parseMentions } from "@vanr/core/text";
+import {
+  type BudgetScope,
+  estimateUsd,
+  type PriceBook,
+  type Reservation,
+  type UsageSource,
+  utf8Bytes,
+} from "@vanr/core/usage";
+import { toolDetail } from "@vanr/core/work-state";
 import { schema } from "@vanr/engine/db";
-import { breakerOpen, type GateDecision, RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
-import { untrustedSources } from "@vanr/engine/memory";
 import {
   ADVISOR_MAX_TOKENS,
   advisorPairOk,
@@ -30,18 +42,6 @@ import {
   type ToolSpec,
   type Usage,
 } from "@vanr/engine/models/types";
-import { storableText } from "@vanr/engine/props";
-import { TERMINAL_MAX } from "@vanr/engine/terminal";
-import { parseMentions } from "@vanr/engine/text";
-import {
-  type BudgetScope,
-  estimateUsd,
-  type PriceBook,
-  type Reservation,
-  type UsageSource,
-  utf8Bytes,
-} from "@vanr/engine/usage";
-import { toolDetail } from "@vanr/engine/work-state";
 import { PRODUCT } from "@vanr/product";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { failInterruptedAgentJobs } from "../agent-lab";

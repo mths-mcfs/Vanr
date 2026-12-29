@@ -10,8 +10,8 @@ import {
   type ProposalTrailEntry,
   type RiskReason,
 } from "@vanr/contract";
+import { contentSha256 } from "@vanr/core/memory";
 import { type Db, schema } from "@vanr/engine/db";
-import { contentSha256 } from "@vanr/engine/memory";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   changeMemory,

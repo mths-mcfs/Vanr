@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { FileDetail } from "@vanr/contract";
+import { SNIFF_BYTES, sniffType } from "@vanr/core/file-type";
 import { schema } from "@vanr/engine/db";
-import { SNIFF_BYTES, sniffType } from "@vanr/engine/file-type";
 import { eq } from "drizzle-orm";
 import ExcelJS from "exceljs";
 import { unzipSync } from "fflate";

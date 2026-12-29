@@ -7,7 +7,7 @@ import {
   type CodeModeResult,
   MAX_CODE_MODE_LOGS,
   type NetworkPolicyFrame,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { inside, RunnerError, realExisting } from "../access";
 import type { OpContext } from "../ops";
 import { maskSecrets } from "../secrets";

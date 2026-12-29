@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
-import type { NetworkPolicyFrame } from "@vanr/engine/runner-protocol";
+import type { NetworkPolicyFrame } from "@vanr/core/runner-protocol";
 import { sandboxed } from "./ops";
 import {
   type CommandSandbox,

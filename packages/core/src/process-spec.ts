@@ -734,7 +734,7 @@ export function applyDocEditToSpec(
   );
 }
 
-const CODE_HEAD = 'import type { ProcessSpec } from "@vanr/engine/process-spec";\n\nexport default ';
+const CODE_HEAD = 'import type { ProcessSpec } from "@vanr/core/process-spec";\n\nexport default ';
 const CODE_TAIL = " satisfies ProcessSpec;\n";
 
 /** The spec as a typed module. The body is plain JSON, so reading it back never runs code. */

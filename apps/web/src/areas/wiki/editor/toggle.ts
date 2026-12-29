@@ -3,7 +3,7 @@ import type { Node as ProseMirrorNode } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey, TextSelection } from "@milkdown/kit/prose/state";
 import type { EditorView, NodeView } from "@milkdown/kit/prose/view";
 import { $prose, $view } from "@milkdown/kit/utils";
-import { toggleNode, toggleSummaryNode } from "@vanr/engine/wiki/milkdown";
+import { toggleNode, toggleSummaryNode } from "@vanr/core/wiki/milkdown";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 

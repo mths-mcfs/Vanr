@@ -1,4 +1,4 @@
-import { headings as extractMarkdownHeadings } from "@vanr/engine/wiki/links";
+import { headings as extractMarkdownHeadings } from "@vanr/core/wiki/links";
 import { Button, Icon } from "@vanr/ui";
 import { ChevronRight, List } from "lucide-react";
 import { type RefObject, useEffect, useState } from "react";

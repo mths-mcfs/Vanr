@@ -9,12 +9,12 @@ import type {
   BaseView,
   BaseViewConfig,
 } from "@vanr/contract";
-import { keyBetween } from "@vanr/engine/bases/position";
-import { filterKind, OPS_BY_KIND } from "@vanr/engine/bases/view";
-import { previewFormula } from "@vanr/engine/formula";
-import { rewritePropRefs } from "@vanr/engine/formula/syntax";
-import { parseIso, typeName } from "@vanr/engine/formula/values";
-import type { PropDef } from "@vanr/engine/props";
+import { keyBetween } from "@vanr/core/bases/position";
+import { filterKind, OPS_BY_KIND } from "@vanr/core/bases/view";
+import { previewFormula } from "@vanr/core/formula";
+import { rewritePropRefs } from "@vanr/core/formula/syntax";
+import { parseIso, typeName } from "@vanr/core/formula/values";
+import type { PropDef } from "@vanr/core/props";
 import { dateTimeFormat, numberFormat } from "../../../i18n/format.ts";
 
 export type Names = (actor: ActorRef) => string;

@@ -9,8 +9,7 @@ import type {
   MessageMeta,
   RiskReason,
 } from "@vanr/contract";
-import { type CredentialRef, effectiveLevel } from "@vanr/engine/action-credential";
-import { type Db, schema } from "@vanr/engine/db";
+import { type CredentialRef, effectiveLevel } from "@vanr/core/action-credential";
 import {
   type Destination,
   type GateCall,
@@ -22,14 +21,15 @@ import {
   type RiskTracker,
   rememberable,
   reviewable,
-} from "@vanr/engine/effects";
+} from "@vanr/core/effects";
+import { contentSha256, memoryWriteNeedsReview, untrustedSources } from "@vanr/core/memory";
+import { storableText } from "@vanr/core/props";
+import type { SourceKind, Viewer } from "@vanr/core/search";
+import { parseQuery, textOf } from "@vanr/core/search-query";
+import { PLAN_STEP_STATUSES, PLAN_TOOL } from "@vanr/core/work-state";
+import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { contentSha256, memoryWriteNeedsReview, untrustedSources } from "@vanr/engine/memory";
 import type { SearchResultBlock, ToolImage, ToolSpec } from "@vanr/engine/models/types";
-import { storableText } from "@vanr/engine/props";
-import type { SourceKind, Viewer } from "@vanr/engine/search";
-import { parseQuery, textOf } from "@vanr/engine/search-query";
-import { PLAN_STEP_STATUSES, PLAN_TOOL } from "@vanr/engine/work-state";
 import { and, desc, eq, inArray, isNull, lt, lte, or, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import {

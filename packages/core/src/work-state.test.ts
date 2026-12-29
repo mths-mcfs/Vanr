@@ -1,10 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { PlanItemStatus } from "@vanr/contract";
-import { runs } from "./db/schema/agents";
-import { assignments, type PlanItemStatusRow } from "./db/schema/assignments";
-import { debates } from "./db/schema/content";
-import { runnerJobs } from "./db/schema/runners";
-import { issueSessions, routineExecutions } from "./db/schema/work";
+import { schema } from "../../engine/src/db";
 import {
   activitiesFromSteps,
   assignmentWorkState,
@@ -22,6 +18,9 @@ import {
   WORK_STATE_VISUAL,
   WORK_STATES,
 } from "./work-state";
+
+const { runs, assignments, debates, runnerJobs, issueSessions, routineExecutions } = schema;
+type PlanItemStatusRow = NonNullable<(typeof assignments.$inferInsert)["plan"]>["items"][number]["status"];
 
 describe("work states", () => {
   test("every status stored in the database has a state (the type's list is the schema's)", () => {

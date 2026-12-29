@@ -7,7 +7,7 @@ import type {
   PluginScope,
   PluginToolInvokeResult,
 } from "@vanr/contract";
-import { parsePluginCard } from "@vanr/engine/plugin-card";
+import { parsePluginCard } from "@vanr/core/plugin-card";
 import {
   Button,
   Callout,

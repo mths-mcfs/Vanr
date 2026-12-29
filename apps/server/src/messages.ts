@@ -10,9 +10,9 @@ import type {
   ReplyRef,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { parseMentions } from "@vanr/core/text";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { parseMentions } from "@vanr/engine/text";
 import { and, asc, eq, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { type ChannelRow, writableChannel } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";

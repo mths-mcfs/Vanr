@@ -1,8 +1,8 @@
-import { judgeScreen } from "@vanr/engine/command-policy";
+import { judgeScreen } from "@vanr/core/command-policy";
+import type { OpArgs } from "@vanr/core/runner-protocol";
+import { TERMINAL_SIZE } from "@vanr/core/terminal";
 import { schema } from "@vanr/engine/db";
 import { COMPUTER_ACTIONS, COMPUTER_TOOL, COMPUTER_TOOLSET, SCREEN } from "@vanr/engine/models/computer";
-import type { OpArgs } from "@vanr/engine/runner-protocol";
-import { TERMINAL_SIZE } from "@vanr/engine/terminal";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { lockActiveAgent } from "../agent-memory";

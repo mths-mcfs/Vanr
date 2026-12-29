@@ -1,6 +1,6 @@
 import type { ConflictingMemory, Memory, MemoryReview } from "@vanr/contract";
+import { contentSha256 } from "@vanr/core/memory";
 import { type Db, schema } from "@vanr/engine/db";
-import { contentSha256 } from "@vanr/engine/memory";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { type MemoryRow, visibleTo } from "./agent-memory";
 import { readableChannelsSql } from "./channels";

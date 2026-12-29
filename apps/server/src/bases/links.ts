@@ -1,9 +1,9 @@
 // Lock order: notices -> dependent source -> rows (`SKIP LOCKED`). Rollups stop after one hop.
-import { type LinkedRow, type LinkedTable, rollupReadable, rollupType } from "@vanr/engine/bases/rollup";
+import { type LinkedRow, type LinkedTable, rollupReadable, rollupType } from "@vanr/core/bases/rollup";
+import { planFormulas, propFType, resultTypeOf } from "@vanr/core/formula";
+import type { PropDef, PropError, Props } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
-import { planFormulas, propFType, resultTypeOf } from "@vanr/engine/formula";
 import { newId } from "@vanr/engine/ids";
-import type { PropDef, PropError, Props } from "@vanr/engine/props";
 import { and, asc, count, eq, inArray, notInArray, type SQL, sql } from "drizzle-orm";
 import { normalizeRowProps, type RowRow, relationTableIds, type TableRow, type Tx } from "./core";
 

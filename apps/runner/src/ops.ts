@@ -29,8 +29,8 @@ import {
   type TerminalState,
   VALIDATE_RUN_DEFAULT_SECONDS,
   type ValidateRunResult,
-} from "@vanr/engine/runner-protocol";
-import { plainTerminal } from "@vanr/engine/terminal";
+} from "@vanr/core/runner-protocol";
+import { plainTerminal } from "@vanr/core/terminal";
 import {
   type Access,
   agentDir,

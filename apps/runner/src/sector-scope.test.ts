@@ -21,7 +21,7 @@ import {
   type SectorScope,
   STAGING_OVERLAY_FEATURE,
   VALIDATE_RUN_FEATURE,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { compareVersions } from "@vanr/engine/runner-update";
 import { Access, agentDir, type Principal, RunnerError, sectorPrincipal } from "./access";
 import { CdpBrowser } from "./cdp";

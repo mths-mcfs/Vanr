@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { BrowserPolicy } from "@vanr/engine/browser-policy";
+import type { BrowserPolicy } from "@vanr/core/browser-policy";
 import {
   CODE_MODE_FEATURE,
   INTERACTIVE_TERMINAL_FEATURE,
@@ -10,7 +10,7 @@ import {
   runnerFrame,
   type ServerFrame,
   serverFrame,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import type { Access } from "./access";
 import { CdpBrowser } from "./cdp";
 import { Cdp, CdpTimeout } from "./cdp-connection";

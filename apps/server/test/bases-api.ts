@@ -15,7 +15,7 @@ import type {
   BaseView,
   BaseViewType,
 } from "@vanr/contract";
-import { type Filter, rowMatches } from "@vanr/engine/bases/view";
+import { type Filter, rowMatches } from "@vanr/core/bases/view";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import { queryRows } from "../src/bases/query";

@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, w
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { RunnerAccess } from "@vanr/contract";
-import { DOMAIN_RE } from "@vanr/engine/runner-protocol";
+import { DOMAIN_RE } from "@vanr/core/runner-protocol";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
 

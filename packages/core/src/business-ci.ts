@@ -1,6 +1,7 @@
 import type { EffectClass } from "@vanr/contract";
 import { z } from "zod";
 import { filterSchema } from "./bases/view";
+import { sha256Hex } from "./crypto";
 import {
   canonicalJson,
   EFFECT_CLASSES,
@@ -250,9 +251,7 @@ export function businessCICacheKey(
     },
   );
   const body = canonicalJson(JSON.parse(json));
-  const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update(`business-ci/v1\n${body}`);
-  return hasher.digest("hex");
+  return sha256Hex(`business-ci/v1\n${body}`);
 }
 
 export interface SemanticVerdict {

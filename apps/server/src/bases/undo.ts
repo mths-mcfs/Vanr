@@ -1,6 +1,6 @@
 import type { ActorRef } from "@vanr/contract";
+import type { Props } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
-import type { Props } from "@vanr/engine/props";
 import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps } from "../context";

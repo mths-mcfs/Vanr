@@ -3,7 +3,7 @@ import type { Node, ResolvedPos } from "@milkdown/kit/prose/model";
 import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
 import { Decoration, DecorationSet } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
-import { applyEdits } from "@vanr/engine/wiki-edit";
+import { applyEdits } from "@vanr/core/wiki-edit";
 
 export type ProposedChange = { key: string; oldStr: string; newStr: string };
 export type Proposed = { body: string; changes: readonly ProposedChange[] };

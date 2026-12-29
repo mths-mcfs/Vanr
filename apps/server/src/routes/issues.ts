@@ -10,8 +10,8 @@ import type {
   IssuePatch,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { parseMentions } from "@vanr/core/text";
 import { schema } from "@vanr/engine/db";
-import { parseMentions } from "@vanr/engine/text";
 import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";

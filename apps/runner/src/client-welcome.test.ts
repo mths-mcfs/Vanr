@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type RunnerFrame, runnerFrame, type ServerFrame, serverFrame } from "@vanr/engine/runner-protocol";
+import { type RunnerFrame, runnerFrame, type ServerFrame, serverFrame } from "@vanr/core/runner-protocol";
 import type { BrowserDriver } from "./browser";
 import { RunnerClient } from "./client";
 import { writeConfig } from "./config";

@@ -1,4 +1,4 @@
-import { RiskTracker } from "@vanr/engine/effects";
+import { RiskTracker } from "@vanr/core/effects";
 import { newId } from "@vanr/engine/ids";
 import type { AgentRow } from "../src/agents";
 import type { ChannelRow } from "../src/channels";

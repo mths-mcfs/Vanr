@@ -2,7 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type KeyPrefix, prefixKey, useApiMutation, useApiQuery, useVanrClient } from "@vanr/client/react";
 import { can, type WikiPageSummary } from "@vanr/contract";
-import { stripMd } from "@vanr/engine/wiki/links";
+import { stripMd } from "@vanr/core/wiki/links";
 import {
   Button,
   Callout,

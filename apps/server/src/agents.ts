@@ -9,9 +9,9 @@ import {
   type AgentRole,
   can,
 } from "@vanr/contract";
+import type { BudgetScope } from "@vanr/core/usage";
 import { type Db, schema } from "@vanr/engine/db";
 import { findModel } from "@vanr/engine/models/catalog";
-import type { BudgetScope } from "@vanr/engine/usage";
 import { and, count, eq, gte, inArray, isNotNull, isNull, notInArray, or, sql, sum } from "drizzle-orm";
 import type { Hono } from "hono";
 import { readableChannelsSql } from "./channels";

@@ -18,7 +18,7 @@ import {
 } from "@milkdown/kit/preset/gfm";
 import { TextSelection } from "@milkdown/kit/prose/state";
 import { deleteColumn, deleteRow, deleteTable, selectedRect } from "@milkdown/kit/prose/tables";
-import { wikiRawNode } from "@vanr/engine/wiki/milkdown";
+import { wikiRawNode } from "@vanr/core/wiki/milkdown";
 import {
   AlertTriangle,
   AlignCenter,

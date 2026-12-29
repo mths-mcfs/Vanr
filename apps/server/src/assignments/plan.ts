@@ -1,7 +1,7 @@
 // `writePlan` locks the assignment row for atomic edits; only the verifier writes `passes`.
 import type { AssignmentActorRef, AssignmentPlanItem } from "@vanr/contract";
+import { planItemWorkState } from "@vanr/core/work-state";
 import { schema } from "@vanr/engine/db";
-import { planItemWorkState } from "@vanr/engine/work-state";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { HttpError } from "../http";

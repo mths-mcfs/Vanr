@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { chunkText } from "@vanr/core/search-query";
 import { boostWithGraph, type GraphEdge, pageRank, titleHeadingBoost } from "./search-graph";
-import { chunkText } from "./search-query";
 
 describe("pageRank on graphology DirectedGraph", () => {
   test("hub page with incoming links outranks leaf pages, mass sums to 1, self-loops and duplicates ignored", () => {

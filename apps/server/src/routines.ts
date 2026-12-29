@@ -23,10 +23,10 @@ import {
   type RoutineWouldDo,
   type SectorMemberRole,
 } from "@vanr/contract";
+import { canonicalJson } from "@vanr/core/effects";
+import { occurrences, validateRule } from "@vanr/core/recurrence";
 import { type Db, schema } from "@vanr/engine/db";
-import { canonicalJson } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
-import { occurrences, validateRule } from "@vanr/engine/recurrence";
 import { PRODUCT } from "@vanr/product";
 import {
   and,

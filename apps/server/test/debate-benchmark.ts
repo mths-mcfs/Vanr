@@ -1,5 +1,4 @@
 import type { DebateCalibration, DebateStyle } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
 import {
   benchmarkDefault,
   calibrationTable,
@@ -7,7 +6,8 @@ import {
   type PairedComparison,
   pairedComparison,
   seededRng,
-} from "@vanr/engine/debate-protocol";
+} from "@vanr/core/debate-protocol";
+import { schema } from "@vanr/engine/db";
 import {
   emptyUsage,
   type ModelContent,

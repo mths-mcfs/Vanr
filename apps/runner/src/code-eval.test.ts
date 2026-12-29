@@ -8,7 +8,7 @@ import {
   type RunnerFrame,
   runnerFrame,
   type ServerFrame,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { Access } from "./access";
 import { BUNDLE_NAME, bundleRunner } from "./bundle";
 import { writeConfig } from "./config";

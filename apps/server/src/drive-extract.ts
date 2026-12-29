@@ -1,5 +1,5 @@
 // Drive extraction queue: claims with SKIP LOCKED, extracts off-thread with deadline, reclaims stale claims after 10 min.
-import { schema } from "@vanr/engine/db";
+
 import {
   isLegacyOffice,
   isOffice,
@@ -7,7 +7,8 @@ import {
   isZipDocument,
   SNIFF_BYTES,
   sniffType,
-} from "@vanr/engine/file-type";
+} from "@vanr/core/file-type";
+import { schema } from "@vanr/engine/db";
 import { randomId } from "@vanr/engine/ids";
 import { and, asc, eq, exists, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import sharp from "sharp";

@@ -1,5 +1,5 @@
 import type { CredentialProvider } from "@vanr/contract";
-import { costUsd } from "../usage";
+import { costUsd } from "@vanr/core/usage";
 import { PRICES } from "./prices";
 import type { ModelProvider, Usage } from "./types";
 

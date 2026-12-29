@@ -1,6 +1,6 @@
 import type { CloudEnvironmentUsage } from "@vanr/contract";
+import type { NetworkPolicyFrame, OpArgs } from "@vanr/core/runner-protocol";
 import { type Db, schema } from "@vanr/engine/db";
-import type { NetworkPolicyFrame, OpArgs } from "@vanr/engine/runner-protocol";
 import { and, eq, isNotNull, isNull, like, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";

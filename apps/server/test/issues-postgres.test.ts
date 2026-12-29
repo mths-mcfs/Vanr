@@ -1,8 +1,8 @@
 // VANR_TEST_DROP_LOCKS=1 removes locks; CI expects LOCK_OUTCOME_MISMATCH.
 import { describe, expect, spyOn, test } from "bun:test";
+import { contentSha256 } from "@vanr/core/memory";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { contentSha256 } from "@vanr/engine/memory";
 import { and, asc, eq, sql } from "drizzle-orm";
 import postgres from "postgres";
 import { changeMemory, createMemory, memoryVersionsOf, restoreMemory } from "../src/agent-memory";

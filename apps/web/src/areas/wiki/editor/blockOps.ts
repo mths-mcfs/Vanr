@@ -2,7 +2,7 @@ import { toggleMark } from "@milkdown/kit/prose/commands";
 import { Fragment, type Mark, type Node as ProseMirrorNode, type Schema } from "@milkdown/kit/prose/model";
 import { type EditorState, Selection, TextSelection } from "@milkdown/kit/prose/state";
 import type { EditorView } from "@milkdown/kit/prose/view";
-import { formatWikiMention, isValidMentionId, isWikiMentionKind } from "@vanr/engine/wiki/mentions";
+import { formatWikiMention, isValidMentionId, isWikiMentionKind } from "@vanr/core/wiki/mentions";
 import { openForcedSlashMeta } from "./plugins.ts";
 
 export type InlineMarkKind = "strong" | "emphasis" | "strike_through" | "inlineCode" | "highlight";

@@ -1,7 +1,7 @@
 // Wiki read ACL (`readablePagesSql` and `canReadPage` share parity; agent-for-person intersects both).
 import type { ActorRef, WikiAccessInput, WikiAccess as WikiAccessView } from "@vanr/contract";
+import type { ChunkScope } from "@vanr/core/search";
 import { type Db, schema } from "@vanr/engine/db";
-import type { ChunkScope } from "@vanr/engine/search";
 import { and, eq, inArray, isNull, type SQL, sql } from "drizzle-orm";
 import {
   agentChannelsSql,

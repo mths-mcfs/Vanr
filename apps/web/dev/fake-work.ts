@@ -1,7 +1,7 @@
 import type * as T from "@vanr/contract";
-import { nextRuns, occurrences } from "@vanr/engine/recurrence";
-import { describeRule as describeRulePhrase, parseRulePhrase } from "@vanr/engine/recurrence-text";
-import { parseMentions } from "@vanr/engine/text";
+import { nextRuns, occurrences } from "@vanr/core/recurrence";
+import { describeRule as describeRulePhrase, parseRulePhrase } from "@vanr/core/recurrence-text";
+import { parseMentions } from "@vanr/core/text";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 import { FakeIssueExtras, type IssueKit, isClosed } from "./fake-issues.ts";
 

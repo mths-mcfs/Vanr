@@ -9,7 +9,7 @@ import {
 } from "@milkdown/kit/core";
 import type { Node } from "@milkdown/kit/prose/model";
 import { TextSelection } from "@milkdown/kit/prose/state";
-import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/core/wiki/milkdown";
 import en from "../../../messages/wiki/en.ts";
 import ptBR from "../../../messages/wiki/pt-BR.ts";
 import { filterSlash, SLASH_CATEGORIES, type SlashId, type SlashItem, type SlashPlace } from "./slash.ts";
