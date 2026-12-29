@@ -232,6 +232,13 @@
       "when": 1798530831706,
       "tag": "0032_desk_open_audience",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1798575581021,
+      "tag": "0033_desk_delivery_ownership",
+      "breakpoints": true
     }
   ]
 }

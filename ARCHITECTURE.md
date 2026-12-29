@@ -48,6 +48,7 @@ Boundary rules:
 | `bases/` | Structured databases, rows, links, queries, writes, I/O and undo. |
 | `assignments/` | Assignment engine, budgets, lifecycle, proofs, verification and tools. |
 | `decisions/` | Decision queue, coverage and projectors. |
+| `desk/` | Desk domain: outcomes, outbound delivery ownership, fencing, retries and customer support workflows. |
 | `integrations/` | Connectors, mail, OAuth, GitHub, SQL guards, network policy, storage, desk bridges and media adapters. |
 | `plugins/` | Plugin service, sandbox, secrets, events, agent tools, skills, desk adapters and API gateway. |
 | `realtime/` | WebSocket hub, browser sockets, AG-UI events, signals and coverage tracking. |
@@ -83,6 +84,7 @@ Server conventions:
 - **Postgres lock mutants:** `scripts/ci/mutants.ts` and `scripts/ci/run-mutant-check.ts` re-run forced lock and race tests with locks disabled or weakened; each mutant must fail for the expected outcome. CI runs the full mutant matrix against a real Postgres with pgvector.
 - **File-size ratchet:** `scripts/ci/check-file-sizes.ts` enforces `MAX_LINES = 800` for production `.ts`/`.tsx` files. New files cannot exceed 800 lines; legacy files listed in `scripts/ci/file-size-baseline.json` cannot grow and must be removed from the baseline once they shrink to 800 or fewer. Run `bun scripts/ci/check-file-sizes.ts --write-baseline` only to refresh legacy caps after a deliberate shrink or move.
 - **Fail-closed configuration:** production settings are validated strictly in `apps/server/src/config.ts`; missing secrets or unsafe URLs fail startup instead of silently degrading.
+- **Desk operational destination:** every message admitted into Desk has a durable, verifiable and authorized operational destination — replied, `no_reply` with an audited reason, or a person notified; `log.warn` is never a terminal state. Outbound delivery requires claim ownership (`delivery_claim_token` and monotonic `delivery_attempt` checked against database time) before HTTP launch while preserving late post-launch gateway confirmations (`ambiguous → sent`) without regressing confirmed deliveries.
 
 ## Observability and multi-instance evolution
 

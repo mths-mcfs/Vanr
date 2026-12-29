@@ -1,4 +1,3 @@
-// Desk runtime outcomes (untrusted, source desk:<bridgeId>); never act on customer text without a person or intake process.
 import {
   can,
   type DeskConversationRuntime,
@@ -7,14 +6,14 @@ import {
 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, desc, eq, inArray, isNull, ne, or, type SQL, sql } from "drizzle-orm";
-import type { AppDeps, WorkspaceMember } from "./context";
-import { type DecisionInput, fromDeskHandoff, fromKnowledgeGap } from "./decisions/projectors";
-import { enqueueDecision } from "./decisions/service";
-import type { BusEvent, Subscriber } from "./events/bus";
-import { notFound } from "./http";
-import { log } from "./logger";
-import { decisionChanged } from "./realtime/signals";
-import { externalFaqPages } from "./wiki/official";
+import type { AppDeps, WorkspaceMember } from "../context";
+import { type DecisionInput, fromDeskHandoff, fromKnowledgeGap } from "../decisions/projectors";
+import { enqueueDecision } from "../decisions/service";
+import type { BusEvent, Subscriber } from "../events/bus";
+import { notFound } from "../http";
+import { log } from "../logger";
+import { decisionChanged } from "../realtime/signals";
+import { externalFaqPages } from "../wiki/official";
 
 const {
   dbDatabases,
@@ -85,7 +84,6 @@ async function runtimeConversation(db: Db, event: BusEvent): Promise<Conv | null
   return conv ?? null;
 }
 
-/** Dedupes by event ID in payload after resolution, and by `dedupeKey` while open. */
 async function queueOnce(deps: AppDeps, event: BusEvent, conv: Conv, item: DecisionInput) {
   const { db } = deps;
   const sectorId = event.sectorId as string;
@@ -147,7 +145,6 @@ async function startIntake(deps: AppDeps, launcher: ProcessLaunchPort, event: Bu
   const p = event.payload;
   const processId = str(p.processId);
   if (!processId) return;
-  // Re-check bridge bindings and allowed tool before starting intake.
   const [bridge] = await deps.db
     .select({
       sectorId: bridges.sectorId,

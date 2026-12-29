@@ -1063,6 +1063,69 @@ const deskOpenAudience: MigrationDelta = {
   ],
 };
 
+const deskDeliveryOwnership: MigrationDelta = {
+  columns: [
+    {
+      table: "external_messages",
+      name: "authorized_by_user_id",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+    {
+      table: "external_messages",
+      name: "delivery_attempt",
+      type: "integer",
+      notNull: true,
+      default: "0",
+      collation: null,
+    },
+    {
+      table: "external_messages",
+      name: "delivery_attempts_json",
+      type: "jsonb",
+      notNull: true,
+      default: "'[]'::jsonb",
+      collation: null,
+    },
+    {
+      table: "external_messages",
+      name: "delivery_claim_token",
+      type: "text",
+      notNull: false,
+      default: null,
+      collation: null,
+    },
+  ],
+  constraints: [
+    {
+      table: "external_messages",
+      name: "external_messages_authorized_by_user_id_users_id_fk",
+      type: "f",
+      definition: "FOREIGN KEY (authorized_by_user_id) REFERENCES users(id) ON DELETE SET NULL",
+    },
+    {
+      table: "external_messages",
+      name: "external_messages_delivery_attempt_chk",
+      type: "c",
+      definition: "CHECK ((delivery_attempt >= 0))",
+    },
+    {
+      table: "external_messages",
+      name: "external_messages_delivery_attempt_not_null",
+      type: "n",
+      definition: "NOT NULL delivery_attempt",
+    },
+    {
+      table: "external_messages",
+      name: "external_messages_delivery_attempts_json_not_null",
+      type: "n",
+      definition: "NOT NULL delivery_attempts_json",
+    },
+  ],
+};
+
 const additions: MigrationDelta[] = [
   basesRelations,
   wikiAnnotations,
@@ -1096,6 +1159,7 @@ const additions: MigrationDelta[] = [
   agentRepositoriesNullable,
   pluginsSystem,
   deskOpenAudience,
+  deskDeliveryOwnership,
 ];
 
 const sections = [
@@ -2929,6 +2993,79 @@ describe("the migrations", () => {
           "insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, blocklist_json) values ('eb_null_bl', 'w1', 'whatsapp', 'uazapi', 'NullBL', 's', 'h5', null)",
           "23502",
         ],
+      ] as const) {
+        await expect(pg.exec(bad)).rejects.toMatchObject({ code });
+      }
+    } finally {
+      await pg.close();
+    }
+  }, 20_000);
+
+  test("0033 upgrades 0032 cleanly, adds delivery ownership defaults, enforces checks and sets authorized_by_user_id null on user delete", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const { entries } = await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json();
+      const tags: string[] = entries.map((e: { tag: string }) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const target = tags.find((t) => t.startsWith("0033_")) ?? "";
+      expect(target).toStartWith("0033_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1');
+        insert into users (id, name, email) values ('u_auth', 'Auth', 'auth@desk.test');
+        insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash)
+          values ('eb_1', 'w1', 'whatsapp', 'uazapi', 'Main', 's', 'h1');
+        insert into external_conversations (id, workspace_id, bridge_id, platform, destination_epoch, external_key, contact_handle)
+          values ('ec_1', 'w1', 'eb_1', 'whatsapp', 1, 'k1', 'h1');
+        insert into external_messages (id, workspace_id, conversation_id, bridge_id, destination_epoch, direction, sender_type, body, delivery_status)
+          values ('em_legacy', 'w1', 'ec_1', 'eb_1', 1, 'outbound', 'agent', 'Hi', 'pending');
+      `);
+      await run(target);
+      expect(
+        (
+          await pg.query(
+            "select id, delivery_attempt, delivery_claim_token, delivery_attempts_json, authorized_by_user_id from external_messages where id = 'em_legacy'",
+          )
+        ).rows,
+      ).toEqual([
+        {
+          id: "em_legacy",
+          delivery_attempt: 0,
+          delivery_claim_token: null,
+          delivery_attempts_json: [],
+          authorized_by_user_id: null,
+        },
+      ]);
+      await pg.exec(`
+        update external_messages
+        set delivery_attempt = 2, delivery_claim_token = 'dcl_1', authorized_by_user_id = 'u_auth'
+        where id = 'em_legacy';
+      `);
+      await pg.exec("delete from users where id = 'u_auth'");
+      expect(
+        (
+          await pg.query(
+            "select delivery_attempt, delivery_claim_token, authorized_by_user_id from external_messages where id = 'em_legacy'",
+          )
+        ).rows,
+      ).toEqual([{ delivery_attempt: 2, delivery_claim_token: "dcl_1", authorized_by_user_id: null }]);
+      for (const [bad, code] of [
+        ["update external_messages set delivery_attempt = -1 where id = 'em_legacy'", "23514"],
+        ["update external_messages set delivery_attempt = null where id = 'em_legacy'", "23502"],
+        ["update external_messages set delivery_attempts_json = null where id = 'em_legacy'", "23502"],
+        ["update external_messages set authorized_by_user_id = 'u_missing' where id = 'em_legacy'", "23503"],
       ] as const) {
         await expect(pg.exec(bad)).rejects.toMatchObject({ code });
       }

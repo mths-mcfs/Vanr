@@ -9,7 +9,7 @@ import {
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
-import { deskConversationRuntime, deskSectorResources } from "../desk";
+import { deskConversationRuntime, deskSectorResources } from "../desk/outcomes";
 import { errorBody, HttpError, param, readJson, readQuery } from "../http";
 import { imageResponse } from "../images";
 import * as desk from "../integrations/desk-bridges";

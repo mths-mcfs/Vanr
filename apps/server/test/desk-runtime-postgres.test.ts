@@ -1,7 +1,16 @@
 // Save fence locks sector/bridge FOR SHARE and conversation FOR NO KEY UPDATE.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { schema } from "@vanr/engine/db";
-import { eq, sql } from "drizzle-orm";
+import { type Db, schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
+import { and, eq, sql } from "drizzle-orm";
+import postgres from "postgres";
+import {
+  claimPendingDelivery,
+  fencedDeliveryLaunch,
+  persistInboundConversationMessage,
+  recoverStaleSendingDeliveries,
+  settleOutboundDelivery,
+} from "../src/desk/delivery";
 import { recoverPendingDeskDeliveries } from "../src/integrations/desk-bridges";
 import { bindDeskRuntime, resetDeskRuntimeForTest, saveDeskOutcome } from "../src/integrations/desk-compiler";
 import type { RunningServer } from "../src/server";
@@ -14,6 +23,7 @@ import {
   registerDeskScenarios,
 } from "./desk-runtime-scenarios";
 import { SERVER_TEST_MS, settle, startTestServer } from "./harness";
+import { forcedPair, instrumented, outcome } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 
 const sent: string[] = [];
@@ -30,11 +40,14 @@ describe.skipIf(!TEST_POSTGRES_URL)(
   () => {
     let server: RunningServer;
     let model: ScriptedDesk;
+    let admin: postgres.Sql;
     beforeAll(async () => {
+      const url = await testDatabaseUrl("desk_rt");
+      admin = postgres(url, { max: 1, onnotice: () => {} });
       server = await startTestServer({
         fetchExternal: okFetch,
         env: {
-          DATABASE_URL: await testDatabaseUrl("desk_rt"),
+          DATABASE_URL: url,
           ALLOW_PRIVATE_NETWORKS: "true",
           ALLOW_PLAINTEXT_INTEGRATIONS: "true",
         },
@@ -45,6 +58,7 @@ describe.skipIf(!TEST_POSTGRES_URL)(
     afterAll(async () => {
       resetDeskRuntimeForTest(server.deps);
       await server?.stop();
+      await admin?.end({ timeout: 5 });
     }, SERVER_TEST_MS);
 
     registerDeskScenarios(() => ({ server, model, sent }));
@@ -112,6 +126,172 @@ describe.skipIf(!TEST_POSTGRES_URL)(
         const row = await messageRow(server, pending.messageId);
         expect([row?.deliveryStatus, row?.deliveryError]).toEqual(["revoked", "bridge_unbound"]);
         expect(sent.some((b) => b.includes(`Locked ${send.tag}`))).toBe(false);
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "forced: concurrent duplicate inbound webhooks increment unreadCount once on Postgres",
+      async () => {
+        const world = await deskWorld(server, model);
+        const bridge = await world.bridgeRow();
+        if (!bridge) throw new Error("bridge missing");
+        const convId = newId("ecv");
+        const key = `chat:pg-dup-${world.tag}`;
+        await server.deps.db.insert(schema.externalConversations).values({
+          id: convId,
+          workspaceId: world.workspaceId,
+          bridgeId: bridge.id,
+          platform: bridge.platform,
+          destinationEpoch: bridge.destinationEpoch,
+          externalKey: key,
+          contactHandle: `55119${world.tag.slice(-6)}`,
+          unreadCount: 0,
+        });
+
+        const extMsgId = `pg-dup-msg-${world.tag}`;
+        const run = await forcedPair(
+          admin,
+          "desk-inbound-dup",
+          "select",
+          (_side, hooks) => {
+            const db = instrumented(server.deps.db, hooks);
+            return db.transaction((tx) =>
+              persistInboundConversationMessage(tx as unknown as Db, {
+                bridge,
+                externalMessageId: extMsgId,
+                externalKey: key,
+                contactHandle: `55119${world.tag.slice(-6)}`,
+                contactName: "Dup",
+                body: "Hello duplicate",
+                preview: "Hello duplicate",
+                attachments: [],
+                meta: { source: `external:uazapi:${bridge.id}:dup` },
+                now: new Date(),
+              }),
+            );
+          },
+          { match: "external_conversations" },
+        );
+
+        const [conv] = await server.deps.db
+          .select()
+          .from(schema.externalConversations)
+          .where(eq(schema.externalConversations.id, convId));
+        const rows = await server.deps.db
+          .select()
+          .from(schema.externalMessages)
+          .where(
+            and(
+              eq(schema.externalMessages.bridgeId, bridge.id),
+              eq(schema.externalMessages.externalMessageId, extMsgId),
+            ),
+          );
+        outcome(
+          "desk-inbound-dup",
+          {
+            kinds: [run.a.kind, run.b.kind].sort(),
+            unreadCount: conv?.unreadCount ?? -1,
+            messageCount: rows.length,
+          },
+          {
+            kinds: ["created", "duplicate"],
+            unreadCount: 1,
+            messageCount: 1,
+          },
+        );
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "forced: stale outbound claim cannot launch after lease takeover and Emenda E3 promotes late post-launch acceptance",
+      async () => {
+        const world = await deskWorld(server, model);
+        const pending = await pendingReply(server, world, `Fence ${world.tag}`);
+        const claimA = await claimPendingDelivery(server.deps.db, pending.messageId, { leaseMs: 60_000 });
+        if (!claimA) throw new Error("expected claimA");
+
+        await server.deps.db
+          .update(schema.externalMessages)
+          .set({ deliveryClaimedAt: sql`now() - interval '120 seconds'` })
+          .where(eq(schema.externalMessages.id, pending.messageId));
+
+        const claimB = await claimPendingDelivery(server.deps.db, pending.messageId, { leaseMs: 60_000 });
+        if (!claimB) throw new Error("expected claimB");
+
+        let launchedA = 0;
+        let launchedB = 0;
+        const staleRes = await fencedDeliveryLaunch({
+          db: server.deps.db,
+          ownership: claimA.ownership,
+          leaseMs: 60_000,
+          prevAttempts: 0,
+          alreadySending: false,
+          signal: new AbortController().signal,
+          abortReason: () => "aborted",
+          checkGate: async () => ({ ok: true }),
+          launch: async () => {
+            launchedA++;
+            return "a";
+          },
+          onSending: () => {},
+        });
+        const freshRes = await fencedDeliveryLaunch({
+          db: server.deps.db,
+          ownership: claimB.ownership,
+          leaseMs: 60_000,
+          prevAttempts: 0,
+          alreadySending: false,
+          signal: new AbortController().signal,
+          abortReason: () => "aborted",
+          checkGate: async () => ({ ok: true }),
+          launch: async () => {
+            launchedB++;
+            return "b";
+          },
+          onSending: () => {},
+        });
+
+        await server.deps.db
+          .update(schema.externalMessages)
+          .set({ deliveryClaimedAt: sql`now() - interval '120 seconds'` })
+          .where(eq(schema.externalMessages.id, pending.messageId));
+        const staleRecovered = await recoverStaleSendingDeliveries(server.deps.db, {
+          leaseMs: 1_000,
+          limit: 50,
+        });
+        expect(staleRecovered.map((r) => r.id)).toContain(pending.messageId);
+        expect((await messageRow(server, pending.messageId))?.deliveryStatus).toBe("ambiguous");
+
+        const promoted = await settleOutboundDelivery(server.deps.db, claimB.ownership, {
+          status: "sent",
+          attempts: 1,
+          error: null,
+          httpStatus: 200,
+          launched: true,
+          recordedAt: new Date().toISOString(),
+        });
+        const finalRow = await messageRow(server, pending.messageId);
+        outcome(
+          "desk-delivery-fence",
+          {
+            staleKind: staleRes.kind,
+            freshKind: freshRes.kind,
+            launchedA,
+            launchedB,
+            promotedFromAmbiguous: promoted.promotedFromAmbiguous,
+            finalStatus: finalRow?.deliveryStatus ?? null,
+          },
+          {
+            staleKind: "ownership_lost",
+            freshKind: "response",
+            launchedA: 0,
+            launchedB: 1,
+            promotedFromAmbiguous: true,
+            finalStatus: "sent",
+          },
+        );
       },
       SERVER_TEST_MS,
     );
