@@ -634,13 +634,16 @@ describe("readiness race, cluster safety, and AI metrics completeness", () => {
               DATABASE_URL: "postgres://cluster-double.invalid/vanr",
               INSTANCE_MODE: "cluster",
               INSTANCE_ID: "replica-b",
-              REALTIME_BROKER: "postgres",
+              REALTIME_BROKER: "memory",
               SIGNUP_OPEN: "false",
             },
             engine: "local",
             steps: clusterSteps,
           });
           try {
+            expect(
+              (replicaB.deps.hub as unknown as { authorizeDelivery: unknown }).authorizeDelivery,
+            ).toBeFunction();
             const [runAfter] = await sharedDb.db
               .select({ status: schema.runs.status })
               .from(schema.runs)

@@ -560,7 +560,11 @@ describe("realtime broker", () => {
       },
     };
 
-    const allowedAccess = new Set<string>(["u_delayed:ch_delayed", "u_revoked:ch_priv"]);
+    const allowedAccess = new Set<string>([
+      "u_delayed:ch_delayed",
+      "u_revoked_local:ch_local",
+      "u_revoked_remote:ch_remote",
+    ]);
     const authorizeDelivery = async (ws: BrowserSocket, target: { channelId?: string }) =>
       target.channelId ? allowedAccess.has(`${ws.data.userId}:${target.channelId}`) : true;
 
@@ -579,23 +583,29 @@ describe("realtime broker", () => {
     expect(deliveredKinds).toEqual(["drop_user", "channel"]);
     expect(remote.frames).toEqual([{ type: "unsubscribed", channelId: "ch_delayed" }]);
 
-    const revokedOnB = await connectTo(hubB, "w1", "u_revoked", "s_revoked");
-    hubB.subscribe(revokedOnB.socket, "ch_priv");
+    const revokedLocal = await connectTo(hubB, "w1", "u_revoked_local", "s_revoked_local");
+    hubB.subscribe(revokedLocal.socket, "ch_local");
+    const revokedRemote = await connectTo(hubB, "w1", "u_revoked_remote", "s_revoked_remote");
+    hubB.subscribe(revokedRemote.socket, "ch_remote");
 
     failRevocation = true;
-    allowedAccess.delete("u_revoked:ch_priv");
-    await hubA.dropUser("w1", "u_revoked", "ch_priv");
+    allowedAccess.delete("u_revoked_local:ch_local");
+    allowedAccess.delete("u_revoked_remote:ch_remote");
+    await hubA.dropUser("w1", "u_revoked_local", "ch_local");
+    await hubA.dropUser("w1", "u_revoked_remote", "ch_remote");
 
-    hubB.toChannel("ch_priv", { type: "message.posted", secret: "from-replica-b" });
-    hubC.toChannel("ch_priv", { type: "message.posted", secret: "from-replica-c" });
+    hubB.toChannel("ch_local", { type: "message.posted", secret: "from-replica-b" });
+    hubC.toChannel("ch_remote", { type: "message.posted", secret: "from-replica-c" });
     await settle();
 
-    expect(revokedOnB.frames).toEqual([{ type: "unsubscribed", channelId: "ch_priv" }]);
-    expect(JSON.stringify(revokedOnB.frames)).not.toContain("from-replica-b");
-    expect(JSON.stringify(revokedOnB.frames)).not.toContain("from-replica-c");
+    expect(revokedLocal.frames).toEqual([{ type: "unsubscribed", channelId: "ch_local" }]);
+    expect(revokedRemote.frames).toEqual([{ type: "unsubscribed", channelId: "ch_remote" }]);
+    expect(JSON.stringify(revokedLocal.frames)).not.toContain("from-replica-b");
+    expect(JSON.stringify(revokedRemote.frames)).not.toContain("from-replica-c");
 
     remote.ws.close();
-    revokedOnB.ws.close();
+    revokedLocal.ws.close();
+    revokedRemote.ws.close();
     await hubA.close();
     await hubB.close();
     await hubC.close();

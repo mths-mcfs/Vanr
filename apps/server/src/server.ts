@@ -243,12 +243,13 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   if (broker) undo.push(() => broker.close());
   const mailer = createMailer(config.mail, opts.memoryMail);
   let depsRef: AppDeps | null = null;
-  const hub = broker
-    ? new Hub({
-        broker,
-        authorizeDelivery: (ws, target) => (depsRef ? canDeliverToSocket(depsRef, ws, target) : false),
-      })
-    : new Hub();
+  const hub =
+    broker || config.cluster.mode === "cluster"
+      ? new Hub({
+          ...(broker ? { broker } : {}),
+          authorizeDelivery: (ws, target) => (depsRef ? canDeliverToSocket(depsRef, ws, target) : false),
+        })
+      : new Hub();
   undo.push(() => hub.close());
   let readinessState: ReadinessState = "starting";
   let handler: (req: Request, srv: Bun.Server<SocketData>) => Response | Promise<Response> = (req) => {

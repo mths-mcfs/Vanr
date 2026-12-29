@@ -509,9 +509,10 @@ export class Hub implements Publisher {
       return;
     }
     const run = this.deliveryQueue.then(async () => {
+      const targetChannel = channelId ?? target.channelId;
       for (const ws of sockets) {
         if (!this.byWorkspace.get(ws.data.workspaceId)?.has(ws)) continue;
-        if (target.kind === "channel" && channelId && !ws.data.channels.has(channelId)) continue;
+        if (target.kind === "channel" && targetChannel && !ws.data.channels.has(targetChannel)) continue;
         let allowed = false;
         try {
           allowed = await authorizer(ws, target);
@@ -520,14 +521,14 @@ export class Hub implements Publisher {
           allowed = false;
         }
         if (!allowed) {
-          if (channelId && ws.data.channels.has(channelId)) {
-            this.unsubscribe(ws, channelId);
-            send(ws, JSON.stringify({ type: "unsubscribed", channelId }));
+          if (targetChannel && ws.data.channels.has(targetChannel)) {
+            this.unsubscribe(ws, targetChannel);
+            send(ws, JSON.stringify({ type: "unsubscribed", channelId: targetChannel }));
           }
           continue;
         }
         if (!this.byWorkspace.get(ws.data.workspaceId)?.has(ws)) continue;
-        if (target.kind === "channel" && channelId && !ws.data.channels.has(channelId)) continue;
+        if (target.kind === "channel" && targetChannel && !ws.data.channels.has(targetChannel)) continue;
         send(ws, frame);
         if (channelId !== undefined && seq !== undefined) this.noteSent(ws, channelId, seq);
       }
@@ -602,13 +603,14 @@ export class Hub implements Publisher {
         resync: true,
         reason: "evicted",
       });
-      for (const ws of this.byChannel.get(envelope.channelId) ?? []) {
-        if (envelope.exceptUserId && ws.data.userId === envelope.exceptUserId) continue;
-        send(ws, frame);
-      }
+      const sockets = [...(this.byChannel.get(envelope.channelId) ?? [])].filter(
+        (ws) => !(envelope.exceptUserId && ws.data.userId === envelope.exceptUserId),
+      );
+      this.dispatchFrames(sockets, { kind: "channel", channelId: envelope.channelId }, frame);
       return;
     }
     if (envelope.scope === "user" && envelope.workspaceId && envelope.userId) {
+      const sockets = [...(this.byUser.get(`${envelope.workspaceId}:${envelope.userId}`) ?? [])];
       if (envelope.channelId) {
         const seq = this.bumpChannelForResync(envelope.channelId);
         const channelFrame = JSON.stringify({
@@ -620,18 +622,33 @@ export class Hub implements Publisher {
           reason: "evicted",
         });
         const fallbackFrame = JSON.stringify({ type: "resync", scope: "user" });
-        for (const ws of this.byUser.get(`${envelope.workspaceId}:${envelope.userId}`) ?? []) {
-          send(ws, ws.data.channels.has(envelope.channelId) ? channelFrame : fallbackFrame);
-        }
+        const subscribed = sockets.filter((ws) => ws.data.channels.has(envelope.channelId as string));
+        const unsubscribed = sockets.filter((ws) => !ws.data.channels.has(envelope.channelId as string));
+        const target: DeliveryTarget = {
+          kind: "user",
+          workspaceId: envelope.workspaceId,
+          userId: envelope.userId,
+          channelId: envelope.channelId,
+        };
+        this.dispatchFrames(subscribed, target, channelFrame);
+        this.dispatchFrames(unsubscribed, target, fallbackFrame);
         return;
       }
       const frame = JSON.stringify({ type: "resync", scope: "user" });
-      for (const ws of this.byUser.get(`${envelope.workspaceId}:${envelope.userId}`) ?? []) send(ws, frame);
+      this.dispatchFrames(
+        sockets,
+        { kind: "user", workspaceId: envelope.workspaceId, userId: envelope.userId },
+        frame,
+      );
       return;
     }
     if (envelope.scope === "workspace" && envelope.workspaceId) {
       const frame = JSON.stringify({ type: "resync", scope: "workspace" });
-      for (const ws of this.byWorkspace.get(envelope.workspaceId) ?? []) send(ws, frame);
+      this.dispatchFrames(
+        [...(this.byWorkspace.get(envelope.workspaceId) ?? [])],
+        { kind: "workspace", workspaceId: envelope.workspaceId },
+        frame,
+      );
     }
   }
 
