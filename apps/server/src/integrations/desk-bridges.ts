@@ -32,6 +32,8 @@ import {
   autoReplyOn,
   cancelDeskBridgeTurns,
   cancelDeskConversationTurns,
+  captureDeskCancelStamp,
+  type DeskCancelStamp,
   type DeskTurnHooks,
   deskAutoReplies,
   queueDeskTurn,
@@ -1811,6 +1813,7 @@ function queueAutoReply(
   messageId: string,
   opts?: RuntimeOpts,
   isGroupHint?: boolean,
+  cancelStamp?: DeskCancelStamp,
 ) {
   const t = targetOf(conv);
   if (
@@ -1819,7 +1822,7 @@ function queueAutoReply(
     !evaluateAudienceGate(bridge, t.target, isGroupHint ?? t.isGroup).ok
   )
     return false;
-  return queueDeskTurn(deps, turnHooks(deps, opts), bridge, conv, messageId);
+  return queueDeskTurn(deps, turnHooks(deps, opts), bridge, conv, messageId, cancelStamp);
 }
 
 export async function receiveDeskWebhook(
@@ -2033,6 +2036,7 @@ export async function receiveDeskWebhook(
       const hasMedia = out.msg.attachmentsJson.length > 0;
       const wantsReply = deskAutoReplies(out.bridge) && autoReplyOn(out.bridge, out.conv);
       if (!hasMedia && !wantsReply) continue;
+      const cancelStamp = captureDeskCancelStamp(deps, out.bridge, out.conv);
       const target = targetOf(out.conv);
       const isGroup = ev.isGroup ?? target.isGroup;
       const admitted = await admitDeskInboundMessage(deps, out.bridge, out.conv, target.target, isGroup);
@@ -2049,7 +2053,8 @@ export async function receiveDeskWebhook(
           fetch: opts?.fetch,
           resolve: opts?.resolve,
         });
-      if (queueAutoReply(deps, out.bridge, out.conv, out.msg.id, opts, isGroup)) autoReplyQueued = true;
+      if (queueAutoReply(deps, out.bridge, out.conv, out.msg.id, opts, isGroup, cancelStamp))
+        autoReplyQueued = true;
     }
     return processed === 0 && dups > 0
       ? {
@@ -2215,6 +2220,7 @@ export function pollDeskEmailBridges(
         const hasMedia = msg.attachmentsJson.length > 0;
         const wantsReply = deskAutoReplies(bridge) && autoReplyOn(bridge, conv);
         if (!hasMedia && !wantsReply) return;
+        const cancelStamp = captureDeskCancelStamp(deps, bridge, conv);
         const admitted = await admitDeskInboundMessage(deps, bridge, conv, senderId, false, {
           requireSenderAuth: true,
           senderAuthenticated,
@@ -2232,7 +2238,7 @@ export function pollDeskEmailBridges(
             fetch: opts?.fetch,
             resolve: opts?.resolve,
           });
-        queueAutoReply(deps, bridge, conv, msg.id, opts);
+        queueAutoReply(deps, bridge, conv, msg.id, opts, undefined, cancelStamp);
       },
     },
     opts,

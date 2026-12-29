@@ -1303,4 +1303,224 @@ describe("Desk Codex R1 regression coverage", () => {
     });
     expect(est).toBeLessThan(0.05);
   });
+
+  test(
+    "drops stale auto-reply and blocks media ingest when paused/re-enabled or blocklisted during async admission",
+    async () => {
+      const t = await setupWorkspace();
+      const created = await t.mkBridge({});
+      expect(created.status).toBe(201);
+      const bid: string = created.body.bridge.id;
+      const hook: string = created.body.tokenizedWebhookUrl;
+
+      const seed = (await (
+        await postHook(hook, uazText("adm-seed", "5511912340001", "[[reply:Inicial]]"))
+      ).json()) as { conversationId: string };
+      await settle(server);
+
+      const origStore = server.deps.rateLimitStore;
+      let hitTake!: () => void;
+      let releaseTake!: () => void;
+      const resetGate = () => {
+        const hitP = new Promise<void>((r) => {
+          hitTake = r;
+        });
+        const relP = new Promise<void>((r) => {
+          releaseTake = r;
+        });
+        return { hitP, relP };
+      };
+      try {
+        const gate1 = resetGate();
+        let armed = true;
+        server.deps.rateLimitStore = {
+          async check() {
+            return { ok: true, count: 0, limit: 100, retryAfterMs: 0 };
+          },
+          async take(key) {
+            if (armed && key.startsWith("desk:open:sender:")) {
+              armed = false;
+              hitTake();
+              await gate1.relP;
+            }
+            return { ok: true, count: 1, limit: 100, retryAfterMs: 0 };
+          },
+        };
+
+        const req1 = postHook(hook, uazText("adm-hold-1", "5511912340001", "[[reply:stale-during-admit]]"));
+        await gate1.hitP;
+        expect(
+          (
+            await call(t.member, "POST", `${t.w}/desk/conversations/${seed.conversationId}/messages`, {
+              direction: "outbound",
+              body: "Humano pausou na admissao",
+            })
+          ).status,
+        ).toBe(201);
+        expect(
+          (
+            await call(t.member, "PATCH", `${t.w}/desk/conversations/${seed.conversationId}`, {
+              autoReplyOverride: "inherit",
+            })
+          ).status,
+        ).toBe(200);
+        releaseTake();
+
+        const res1 = await req1;
+        expect(res1.status).toBe(200);
+        expect(((await res1.json()) as { autoReplyQueued: boolean }).autoReplyQueued).toBe(false);
+        await settle(server);
+        const out1 = (await t.msgsOf(seed.conversationId)).filter((m) => m.direction === "outbound");
+        expect(out1.map((m) => [m.senderType, m.body])).toEqual([
+          ["agent", "Inicial"],
+          ["person", "Humano pausou na admissao"],
+        ]);
+
+        const gate2 = resetGate();
+        armed = true;
+        let mediaCalls = 0;
+        mediaHandler = () => {
+          mediaCalls++;
+          return new Response("ignored", { status: 200, headers: { "content-type": "text/plain" } });
+        };
+        server.deps.rateLimitStore = {
+          async check() {
+            return { ok: true, count: 0, limit: 100, retryAfterMs: 0 };
+          },
+          async take(key) {
+            if (armed && key.startsWith("desk:open:sender:")) {
+              armed = false;
+              hitTake();
+              await gate2.relP;
+            }
+            return { ok: true, count: 1, limit: 100, retryAfterMs: 0 };
+          },
+        };
+
+        const imgPayload = JSON.stringify({
+          message: {
+            messageid: "adm-blk-1",
+            chatid: "5511912340002@s.whatsapp.net",
+            sender: "5511912340002",
+            senderName: "Bloqueado",
+            text: "[[reply:nao-deve-rodar]]",
+            document: {
+              url: "https://cdn.example/blocked.txt",
+              filename: "blocked.txt",
+              mimetype: "text/plain",
+            },
+          },
+        });
+        const req2 = postHook(hook, imgPayload);
+        await gate2.hitP;
+        expect((await t.patchBridge(bid, { blocklist: ["5511912340002"] })).status).toBe(200);
+        releaseTake();
+
+        const res2 = await req2;
+        expect(res2.status).toBe(200);
+        const body2 = (await res2.json()) as { conversationId: string; autoReplyQueued: boolean };
+        expect(body2.autoReplyQueued).toBe(false);
+        await settle(server);
+        expect(mediaCalls).toBe(0);
+        expect((await t.msgsOf(body2.conversationId)).filter((m) => m.direction === "outbound")).toHaveLength(
+          0,
+        );
+      } finally {
+        server.deps.rateLimitStore = origStore;
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "aborts outcome persistence when conversation is paused and re-enabled while waiting for sector lock",
+    async () => {
+      const t = await setupWorkspace();
+      const created = await t.mkBridge({});
+      expect(created.status).toBe(201);
+      const hook: string = created.body.tokenizedWebhookUrl;
+
+      const res = await postHook(
+        hook,
+        uazText("save-lock-1", "5511912340003", "[[hold:save-lock-model]] [[reply:stale-save-lock]]"),
+      );
+      expect(res.status).toBe(202);
+      const { conversationId } = (await res.json()) as { conversationId: string };
+      await model.held("save-lock-model");
+
+      const origTx = server.deps.db.transaction;
+      const origSettle = server.deps.ledger.settle;
+      let enteredSave!: () => void;
+      const enteredSaveP = new Promise<void>((r) => {
+        enteredSave = r;
+      });
+      let releaseSave!: () => void;
+      const releaseSaveP = new Promise<void>((r) => {
+        releaseSave = r;
+      });
+      let trapNext = false;
+      let savedOutcome: unknown = null;
+      server.deps.ledger.settle = (async (...args: Parameters<typeof origSettle>) => {
+        const res = await origSettle.apply(server.deps.ledger, args);
+        trapNext = true;
+        return res;
+      }) as typeof origSettle;
+      (server.deps.db as { transaction: typeof origTx }).transaction = function (
+        this: unknown,
+        ...args: Parameters<typeof origTx>
+      ) {
+        if (trapNext) {
+          trapNext = false;
+          enteredSave();
+          return releaseSaveP.then(async () => {
+            const result = await origTx.apply(this, args);
+            savedOutcome = result;
+            return result;
+          });
+        }
+        return origTx.apply(this, args);
+      } as typeof origTx;
+
+      try {
+        model.release("save-lock-model");
+        await enteredSaveP;
+
+        expect(
+          (
+            await call(t.member, "POST", `${t.w}/desk/conversations/${conversationId}/messages`, {
+              direction: "outbound",
+              body: "Humano assumiu no lock",
+            })
+          ).status,
+        ).toBe(201);
+        expect(
+          (
+            await call(t.member, "PATCH", `${t.w}/desk/conversations/${conversationId}`, {
+              autoReplyOverride: "inherit",
+            })
+          ).status,
+        ).toBe(200);
+        releaseSave();
+        await settle(server);
+
+        expect(savedOutcome).toEqual({ kind: "fenced", reason: "turn_canceled" });
+        const out = (await t.msgsOf(conversationId)).filter((m) => m.direction === "outbound");
+        expect(out.map((m) => [m.senderType, m.body])).toEqual([["person", "Humano assumiu no lock"]]);
+        const events = await server.deps.db
+          .select({ id: schema.domainEvents.id })
+          .from(schema.domainEvents)
+          .where(
+            and(
+              eq(schema.domainEvents.workspaceId, t.workspaceId),
+              eq(schema.domainEvents.subjectId, conversationId),
+            ),
+          );
+        expect(events).toHaveLength(0);
+      } finally {
+        server.deps.ledger.settle = origSettle;
+        (server.deps.db as { transaction: typeof origTx }).transaction = origTx;
+      }
+    },
+    SERVER_TEST_MS,
+  );
 });

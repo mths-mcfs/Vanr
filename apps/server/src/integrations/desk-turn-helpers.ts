@@ -1,10 +1,47 @@
 import type * as T from "@vanr/contract";
 import { estimateUsd, type PriceBook, utf8Bytes } from "@vanr/core/usage";
+import type { DebounceClock } from "@vanr/desk-runtime";
 import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelRequest } from "@vanr/engine/models/types";
 
 export const DESK_CACHE_WRITE_FACTOR = 2;
 export const IMAGE_PROMPT_BYTES = 5000;
+
+export type DeskFenceReason =
+  | "bridge_deleted"
+  | "bridge_paused"
+  | "bridge_config_changed"
+  | "sector_paused"
+  | "conversation_deleted"
+  | "auto_reply_disabled"
+  | "turn_canceled"
+  | "superseded";
+
+export type DeskSaved =
+  | { kind: "saved"; messageId: string | null; eventIds: string[] }
+  | { kind: "fenced"; reason: DeskFenceReason }
+  | { kind: "duplicate" };
+
+export interface DeskOutboundTarget {
+  sectorName: string;
+  target: string;
+  isGroup: boolean;
+}
+
+export const unrefClock: DebounceClock = {
+  now: () => Date.now(),
+  setTimeout: (fn, ms) => {
+    const t = setTimeout(fn, ms);
+    (t as { unref?: () => void }).unref?.();
+    return t;
+  },
+  clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+};
+
+export function withSignature(text: string, persona: T.DeskOutboundPersona | null): string {
+  const sig = persona?.signature?.trim();
+  return sig ? `${text}\n\n${sig}` : text;
+}
 
 export function faqEntries(text: string): { question: string; answer: string }[] {
   const out: { question: string; answer: string }[] = [];
@@ -84,9 +121,13 @@ export class DeskCancelTracker {
     this.bridgeGen.set(bridgeId, (this.bridgeGen.get(bridgeId) ?? 0) + 1);
   }
 
-  filterFresh<T extends DeskCancelStamp>(bridgeId: string, convKey: string, items: readonly T[]): T[] {
+  isFresh(bridgeId: string, convKey: string, stamp: DeskCancelStamp): boolean {
     const minConv = this.convGen.get(convKey) ?? 0;
     const minBridge = this.bridgeGen.get(bridgeId) ?? 0;
-    return items.filter((item) => item.cancelGen >= minConv && item.bridgeCancelGen >= minBridge);
+    return stamp.cancelGen >= minConv && stamp.bridgeCancelGen >= minBridge;
+  }
+
+  filterFresh<T extends DeskCancelStamp>(bridgeId: string, convKey: string, items: readonly T[]): T[] {
+    return items.filter((item) => this.isFresh(bridgeId, convKey, item));
   }
 }

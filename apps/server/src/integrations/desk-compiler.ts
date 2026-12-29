@@ -50,15 +50,30 @@ import {
 } from "./desk-inbound-media";
 import {
   DESK_CACHE_WRITE_FACTOR,
+  type DeskCancelStamp,
   DeskCancelTracker,
+  type DeskFenceReason,
+  type DeskOutboundTarget,
+  type DeskSaved,
   deskStepEstimateUsd,
   faqEntries,
   IMAGE_PROMPT_BYTES,
   personaText,
   requestBytes,
+  unrefClock,
+  withSignature,
 } from "./desk-turn-helpers";
 
-export { DESK_CACHE_WRITE_FACTOR, deskStepEstimateUsd, IMAGE_PROMPT_BYTES, requestBytes };
+export {
+  DESK_CACHE_WRITE_FACTOR,
+  type DeskCancelStamp,
+  type DeskFenceReason,
+  type DeskOutboundTarget,
+  type DeskSaved,
+  deskStepEstimateUsd,
+  IMAGE_PROMPT_BYTES,
+  requestBytes,
+};
 
 const {
   calendarEntries,
@@ -712,32 +727,7 @@ export async function deskToolsetFor(
   return { toolset, processIds: new Map(process ? [[INTAKE_KEY, process.id]] : []) };
 }
 
-export type DeskFenceReason =
-  | "bridge_deleted"
-  | "bridge_paused"
-  | "bridge_config_changed"
-  | "sector_paused"
-  | "conversation_deleted"
-  | "auto_reply_disabled"
-  | "superseded";
-
-export type DeskSaved =
-  | { kind: "saved"; messageId: string | null; eventIds: string[] }
-  | { kind: "fenced"; reason: DeskFenceReason }
-  | { kind: "duplicate" };
-
 class DuplicateBatch extends Error {}
-
-function withSignature(text: string, persona: T.DeskOutboundPersona | null): string {
-  const sig = persona?.signature?.trim();
-  return sig ? `${text}\n\n${sig}` : text;
-}
-
-export interface DeskOutboundTarget {
-  sectorName: string;
-  target: string;
-  isGroup: boolean;
-}
 
 export async function saveDeskOutcome(
   deps: AppDeps,
@@ -747,6 +737,7 @@ export async function saveDeskOutcome(
     batch: readonly Pick<MsgRow, "id" | "createdAt" | "senderId">[];
     result: Pick<DeskTurnResult, "outcome" | "leadFields">;
     processIds: ReadonlyMap<string, string>;
+    signal?: AbortSignal;
   },
 ): Promise<DeskSaved> {
   const { snap, out, batch, result } = input;
@@ -811,6 +802,7 @@ export async function saveDeskOutcome(
         .where(and(eq(msgs.conversationId, c.id), eq(msgs.runId, key)))
         .limit(1);
       if (already) return { kind: "duplicate" };
+      if (input.signal?.aborted) return fenced("turn_canceled");
       if (!autoReplyOn(b, c)) return fenced("auto_reply_disabled");
       const [newer] = await tx
         .select({ id: msgs.id })
@@ -897,6 +889,7 @@ async function insertOutcomeEvents(
     batchIds: string[];
     result: Pick<DeskTurnResult, "outcome" | "leadFields">;
     processIds: ReadonlyMap<string, string>;
+    signal?: AbortSignal;
   },
 ): Promise<string[]> {
   const { snap, key, result } = input;
@@ -1006,16 +999,6 @@ interface Lane {
 const TURN_TIMEOUT_MS = 120_000;
 const HISTORY = 30;
 
-const unrefClock: DebounceClock = {
-  now: () => Date.now(),
-  setTimeout: (fn, ms) => {
-    const t = setTimeout(fn, ms);
-    (t as { unref?: () => void }).unref?.();
-    return t;
-  },
-  clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
-};
-
 class DeskRuntime {
   private readonly queues = new Map<number, DebounceQueue<Item>>();
   private readonly lanes = new Map<string, Lane>();
@@ -1026,9 +1009,20 @@ class DeskRuntime {
 
   constructor(private readonly deps: AppDeps) {}
 
-  push(bridge: BridgeRow, conv: ConvRow, messageId: string, hooks: DeskTurnHooks): boolean {
+  stamp(bridgeId: string, epoch: number, conversationId: string): DeskCancelStamp {
+    return this.cancelTracker.stamp(bridgeId, `${bridgeId}:e${epoch}:${conversationId}`);
+  }
+
+  push(
+    bridge: BridgeRow,
+    conv: ConvRow,
+    messageId: string,
+    hooks: DeskTurnHooks,
+    stamp?: DeskCancelStamp,
+  ): boolean {
     if (this.closed) return false;
     const key = `${bridge.id}:e${bridge.destinationEpoch}:${conv.id}`;
+    if (stamp && !this.cancelTracker.isFresh(bridge.id, key, stamp)) return false;
     this.lanes.set(key, {
       workspaceId: bridge.workspaceId,
       bridgeId: bridge.id,
@@ -1039,7 +1033,7 @@ class DeskRuntime {
     const queued = this.queueFor(deskDebounceMs(bridge)).push(key, {
       id: messageId,
       version: bridge.version,
-      ...this.cancelTracker.stamp(bridge.id, key),
+      ...(stamp ?? this.cancelTracker.stamp(bridge.id, key)),
     });
     if (queued) this.deps.runtime.track(this.answered(key, messageId), "desk.auto_reply");
     return queued;
@@ -1161,15 +1155,24 @@ function runtimeOf(deps: AppDeps): DeskRuntime {
   return r;
 }
 
+export function captureDeskCancelStamp(
+  deps: AppDeps,
+  bridge: Pick<BridgeRow, "id" | "destinationEpoch">,
+  conv: Pick<ConvRow, "id">,
+): DeskCancelStamp {
+  return runtimeOf(deps).stamp(bridge.id, bridge.destinationEpoch, conv.id);
+}
+
 export function queueDeskTurn(
   deps: AppDeps,
   hooks: DeskTurnHooks,
   bridge: BridgeRow,
   conv: ConvRow,
   messageId: string,
+  cancelStamp?: DeskCancelStamp,
 ) {
   if (!deskAutoReplies(bridge)) return false;
-  return runtimeOf(deps).push(bridge, conv, messageId, hooks);
+  return runtimeOf(deps).push(bridge, conv, messageId, hooks, cancelStamp);
 }
 
 export function cancelDeskBridgeTurns(deps: Pick<AppDeps, "config">, bridgeId: string, reason: string): void {
@@ -1330,7 +1333,7 @@ async function runTurn(
         leadFields: {},
       };
   if (signal.aborted || !fence()) return;
-  const saved = await saveDeskOutcome(deps, { snap, out, batch: inbound, result, processIds });
+  const saved = await saveDeskOutcome(deps, { snap, out, batch: inbound, result, processIds, signal });
   if (saved.kind !== "saved") {
     log.info("desk.turn_dropped", {
       bridgeId: bridge.id,

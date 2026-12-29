@@ -35,6 +35,16 @@ export async function admitDeskInboundMessage(
       take: true,
     });
     if (!rate.ok) return { ok: false, reason: rate.reason };
+    const [live] = await deps.db
+      .select()
+      .from(bridges)
+      .where(and(eq(bridges.id, bridge.id), eq(bridges.workspaceId, bridge.workspaceId)));
+    if (!live) return { ok: false, reason: "bridge_deleted" };
+    if (!live.enabled) return { ok: false, reason: "bridge_paused" };
+    if (live.destinationEpoch !== bridge.destinationEpoch)
+      return { ok: false, reason: "destination_changed" };
+    const liveGate = evaluateAudienceGate(live, target, isGroup);
+    if (!liveGate.ok) return liveGate;
   }
   return { ok: true };
 }
