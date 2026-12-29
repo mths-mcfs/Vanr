@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type * as T from "@vanr/contract";
+import { MAX_DESK_ATTACHMENT_TEXT_CHARS, MAX_DESK_TURN_IMAGES } from "@vanr/desk-runtime";
 import { memoryBlobs } from "@vanr/engine/blobs";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -31,7 +32,7 @@ import {
   toDeskRuntimeAttachments,
   transcribeDeskAudio,
 } from "./desk-inbound-media";
-import type { NetPolicy } from "./net";
+import { guardedFetch, type NetPolicy } from "./net";
 
 const PUBLIC_POLICY: NetPolicy = {
   allowPrivate: false,
@@ -517,7 +518,9 @@ describe("transcribeDeskAudio", () => {
     ["https://api.openai.com/v1", "/v1/audio/transcriptions"],
     ["https://api.groq.com/openai/v1/", "/openai/v1/audio/transcriptions"],
     ["https://stt.example.com/custom/endpoint", "/custom/endpoint"],
-  ])("formats desk.transcription endpoint for %s", async (configuredUrl, expectedPath) => {
+    ["https://stt.example.com/custom?foo=bar/", "/custom?foo=bar/"],
+    ["https://api.openai.com/v1?key=123", "/v1/audio/transcriptions?key=123"],
+  ])("formats desk.transcription endpoint for %s", async (configuredUrl, expectedTarget) => {
     let seenUrl = "";
     let seenModel: unknown = null;
     let seenAuth: string | undefined;
@@ -542,9 +545,57 @@ describe("transcribeDeskAudio", () => {
       }),
     });
     expect(res).toEqual({ ok: true, text: "transcribed" });
-    expect(new URL(seenUrl).pathname).toBe(expectedPath);
+    const parsed = new URL(seenUrl);
+    expect(`${parsed.pathname}${parsed.search}`).toBe(expectedTarget);
     expect(seenModel).toBe("whisper-large-v3");
     expect(seenAuth).toBe("Bearer stt-key");
+  });
+
+  test("unwraps guardedFetch for local whisperUrl while rejecting redirects and still blocking private desk.transcription", async () => {
+    const calls: Array<{ url: string; redirect: RequestInit["redirect"] }> = [];
+    const mockRaw = fakeFetch(async (target, init) => {
+      calls.push({ url: String(target), redirect: init?.redirect });
+      if (calls.length === 2) {
+        return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:9001/next" } });
+      }
+      return new Response(JSON.stringify({ text: "local ok" }));
+    });
+    const guarded = guardedFetch(mockRaw, false, PRIVATE_DNS_POLICY.resolve, false);
+
+    const whisperDeps = makeFakeDeps({
+      env: { WHISPER_URL: "http://127.0.0.1:9000/" },
+      fetchExternal: guarded,
+    }).deps;
+    const ok = await transcribeDeskAudio(whisperDeps, {
+      bytes: new Uint8Array([79, 103, 103, 83]),
+      mimeType: "audio/ogg",
+      fileName: "voice.ogg",
+      signal: new AbortController().signal,
+    });
+    expect(ok).toEqual({ ok: true, text: "local ok" });
+    expect(calls[0]).toEqual({ url: "http://127.0.0.1:9000/inference", redirect: "manual" });
+
+    const redirected = await transcribeDeskAudio(whisperDeps, {
+      bytes: new Uint8Array([79, 103, 103, 83]),
+      mimeType: "audio/ogg",
+      fileName: "voice.ogg",
+      signal: new AbortController().signal,
+    });
+    expect(redirected).toEqual({ ok: false, code: "transcription_failed" });
+    expect(calls).toHaveLength(2);
+
+    const deskDeps = makeFakeDeps({
+      env: { DESK_TRANSCRIPTION_URL: "https://internal.example.com/v1" },
+      fetchExternal: guarded,
+    }).deps;
+    const blocked = await transcribeDeskAudio(deskDeps, {
+      bytes: new Uint8Array([79, 103, 103, 83]),
+      mimeType: "audio/ogg",
+      fileName: "voice.ogg",
+      signal: new AbortController().signal,
+    });
+    expect(blocked).toEqual({ ok: false, code: "transcription_failed" });
+    expect(calls).toHaveLength(2);
   });
 
   test("blocks private host, redirects, invalid JSON and HTTP failures on desk.transcription", async () => {
@@ -701,6 +752,26 @@ describe("processAttachmentBytes", () => {
       expect(ok.mediaStatus).toBe("ready");
       expect(ok.extractedText?.startsWith("helloworld\n")).toBe(true);
       expect(ok.extractedText?.length).toBe(MAX_DESK_EXTRACTED_CHARS);
+      expect(MAX_DESK_EXTRACTED_CHARS).toBe(MAX_DESK_ATTACHMENT_TEXT_CHARS);
+    } finally {
+      bindDeskMediaTranscriber(config, null);
+    }
+
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    bindDeskMediaTranscriber(config, async () => `${"x".repeat(MAX_DESK_EXTRACTED_CHARS - 1)}😀`);
+    try {
+      const boundary = await processAttachmentBytes(deps, {
+        workspaceId: "ws_1",
+        messageId: "ems_3",
+        index: 1,
+        attachment: { kind: "audio", name: "emoji.opus", mimeType: "audio/opus" },
+        bytes: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+        signal: new AbortController().signal,
+      });
+      expect(boundary.mediaStatus).toBe("ready");
+      expect(boundary.extractedText?.length).toBe(MAX_DESK_EXTRACTED_CHARS - 1);
+      expect(boundary.extractedText?.length).toBeLessThanOrEqual(MAX_DESK_EXTRACTED_CHARS);
+      expect(loneSurrogate.test(boundary.extractedText ?? "")).toBe(false);
     } finally {
       bindDeskMediaTranscriber(config, null);
     }
@@ -1008,7 +1079,42 @@ describe("ingestDeskMessageMedia and awaitPendingDeskMedia (PGlite)", () => {
     expect(events).toEqual([]);
   });
 
-  test("preserves winning attachments and blob when another worker finalizes concurrently", async () => {
+  test("skips external fetches when bridge epoch is already stale before ingest starts", async () => {
+    const msgId = await seedMessage([
+      {
+        kind: "image",
+        name: "photo.png",
+        mimeType: "image/png",
+        url: "https://uaz.example.com/photo.png",
+        mediaStatus: "pending",
+      },
+    ]);
+    await opened.db
+      .update(schema.externalBridges)
+      .set({ destinationEpoch: 2 })
+      .where(eq(schema.externalBridges.id, bridgeId));
+    let fetchCalls = 0;
+    const { deps, blobs, events } = makeFakeDeps({ db: opened.db });
+    const result = await ingestDeskMessageMedia(deps, {
+      workspaceId: wsId,
+      messageId: msgId,
+      expectedEpoch: 1,
+      provider: "uazapi",
+      baseUrl: "https://uaz.example.com",
+      apiToken: "tok",
+      resolve: PUBLIC_POLICY.resolve,
+      fetch: fakeFetch(async () => {
+        fetchCalls++;
+        return new Response(pngBytes, { headers: { "content-type": "image/png" } });
+      }),
+    });
+    expect(fetchCalls).toBe(0);
+    expect(result[0]?.mediaStatus).toBe("pending");
+    expect(await blobs.get(deskMediaBlobKey(wsId, msgId, 0))).toBeNull();
+    expect(events).toEqual([]);
+  });
+
+  test("preserves winning attachments and blob bytes when another worker finalizes concurrently", async () => {
     const msgId = await seedMessage([
       {
         kind: "image",
@@ -1019,6 +1125,8 @@ describe("ingestDeskMessageMedia and awaitPendingDeskMedia (PGlite)", () => {
       },
     ]);
     const { deps, blobs, events } = makeFakeDeps({ db: opened.db });
+    const key = deskMediaBlobKey(wsId, msgId, 0);
+    const winnerBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
     const winning: T.DeskAttachment[] = [
       {
         kind: "image",
@@ -1026,10 +1134,11 @@ describe("ingestDeskMessageMedia and awaitPendingDeskMedia (PGlite)", () => {
         mimeType: "image/png",
         mediaStatus: "ready",
         storedMimeType: "image/jpeg",
-        size: 123,
+        size: winnerBytes.byteLength,
       },
     ];
     const mockFetch = (async () => {
+      await blobs.put(key, winnerBytes, "image/jpeg");
       await opened.db
         .update(schema.externalMessages)
         .set({ attachmentsJson: winning })
@@ -1048,8 +1157,144 @@ describe("ingestDeskMessageMedia and awaitPendingDeskMedia (PGlite)", () => {
       fetch: mockFetch,
     });
     expect(result).toEqual(winning);
-    expect(await blobs.get(deskMediaBlobKey(wsId, msgId, 0))).not.toBeNull();
+    expect(Array.from((await blobs.get(key))?.bytes ?? [])).toEqual(Array.from(winnerBytes));
     expect(events).toEqual([]);
+  });
+
+  test("preserves winning blob bytes when bridge epoch advances after winner finalized", async () => {
+    const msgId = await seedMessage([
+      {
+        kind: "image",
+        name: "photo.png",
+        mimeType: "image/png",
+        url: "https://uaz.example.com/photo.png",
+        mediaStatus: "pending",
+      },
+    ]);
+    const { deps, blobs, events } = makeFakeDeps({ db: opened.db });
+    const key = deskMediaBlobKey(wsId, msgId, 0);
+    const winnerBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe1, 9, 8, 7, 6]);
+    const winning: T.DeskAttachment[] = [
+      {
+        kind: "image",
+        name: "photo.png",
+        mimeType: "image/png",
+        mediaStatus: "ready",
+        storedMimeType: "image/jpeg",
+        size: winnerBytes.byteLength,
+      },
+    ];
+    const mockFetch = (async () => {
+      await blobs.put(key, winnerBytes, "image/jpeg");
+      await opened.db
+        .update(schema.externalMessages)
+        .set({ attachmentsJson: winning })
+        .where(eq(schema.externalMessages.id, msgId));
+      await opened.db
+        .update(schema.externalBridges)
+        .set({ destinationEpoch: 2 })
+        .where(eq(schema.externalBridges.id, bridgeId));
+      return new Response(pngBytes, { headers: { "content-type": "image/png" } });
+    }) as unknown as typeof fetch;
+
+    const result = await ingestDeskMessageMedia(deps, {
+      workspaceId: wsId,
+      messageId: msgId,
+      expectedEpoch: 1,
+      provider: "uazapi",
+      baseUrl: "https://uaz.example.com",
+      apiToken: "tok",
+      resolve: PUBLIC_POLICY.resolve,
+      fetch: mockFetch,
+    });
+    expect(result[0]?.mediaStatus).toBe("pending");
+    expect(Array.from((await blobs.get(key))?.bytes ?? [])).toEqual(Array.from(winnerBytes));
+    expect(events).toEqual([]);
+  });
+
+  test("preserves pending attachments on pre-aborted and mid-flight aborted ingest calls for retry", async () => {
+    const msgId = await seedMessage([
+      { kind: "image", name: "photo.png", mimeType: "image/png", mediaStatus: "pending" },
+      { kind: "document", name: "note.txt", mimeType: "text/plain", mediaStatus: "pending" },
+      {
+        kind: "document",
+        name: "remote.txt",
+        mimeType: "text/plain",
+        url: "https://uaz.example.com/remote.txt",
+        mediaStatus: "pending",
+      },
+    ]);
+    const { deps, blobs, events } = makeFakeDeps({ db: opened.db });
+    let fetchCalls = 0;
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const inlineBlobs = [pngBytes, new TextEncoder().encode("inline doc"), null];
+
+    const first = await ingestDeskMessageMedia(deps, {
+      workspaceId: wsId,
+      messageId: msgId,
+      expectedEpoch: 1,
+      provider: "uazapi",
+      baseUrl: "https://uaz.example.com",
+      apiToken: "tok",
+      inlineBlobs,
+      signal: preAborted.signal,
+      resolve: PUBLIC_POLICY.resolve,
+      fetch: fakeFetch(async () => {
+        fetchCalls++;
+        return new Response("remote ok", { headers: { "content-type": "text/plain" } });
+      }),
+    });
+    expect(fetchCalls).toBe(0);
+    expect(first.every((a) => a.mediaStatus === "pending")).toBe(true);
+    expect(await blobs.get(deskMediaBlobKey(wsId, msgId, 0))).toBeNull();
+    expect(events).toEqual([]);
+
+    const midFlight = new AbortController();
+    const second = await ingestDeskMessageMedia(deps, {
+      workspaceId: wsId,
+      messageId: msgId,
+      expectedEpoch: 1,
+      provider: "uazapi",
+      baseUrl: "https://uaz.example.com",
+      apiToken: "tok",
+      inlineBlobs,
+      signal: midFlight.signal,
+      resolve: PUBLIC_POLICY.resolve,
+      fetch: fakeFetch(async () => {
+        fetchCalls++;
+        midFlight.abort();
+        throw new DOMException("Aborted", "AbortError");
+      }),
+    });
+    expect(fetchCalls).toBe(1);
+    expect(second.every((a) => a.mediaStatus === "pending")).toBe(true);
+    expect(await blobs.get(deskMediaBlobKey(wsId, msgId, 0))).toBeNull();
+    const [afterAbort] = await opened.db
+      .select()
+      .from(schema.externalMessages)
+      .where(eq(schema.externalMessages.id, msgId));
+    expect(afterAbort?.attachmentsJson.every((a) => a.mediaStatus === "pending")).toBe(true);
+
+    const retry = await ingestDeskMessageMedia(deps, {
+      workspaceId: wsId,
+      messageId: msgId,
+      expectedEpoch: 1,
+      provider: "uazapi",
+      baseUrl: "https://uaz.example.com",
+      apiToken: "tok",
+      inlineBlobs,
+      resolve: PUBLIC_POLICY.resolve,
+      fetch: fakeFetch(async () => {
+        fetchCalls++;
+        return new Response("remote ok", { headers: { "content-type": "text/plain" } });
+      }),
+    });
+    expect(fetchCalls).toBe(2);
+    expect(retry.every((a) => a.mediaStatus === "ready")).toBe(true);
+    expect(retry[1]?.extractedText).toBe("inline doc");
+    expect(retry[2]?.extractedText).toBe("remote ok");
+    expect(await blobs.get(deskMediaBlobKey(wsId, msgId, 0))).not.toBeNull();
   });
 
   test("readDeskAttachmentBlob serves ready image blobs and rejects bad indices, cross-tenant, and non-image or missing slots", async () => {
@@ -1287,6 +1532,98 @@ describe("desk media bridge helpers", () => {
     expect(alreadyReady[0]?.attachmentsJson[0]?.mediaStatus).toBe("ready");
     expect(loads).toBe(2);
     expect(ingestCalls).toEqual([]);
+
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("turn_cancelled"));
+    loads = 0;
+    ingestCalls = [];
+    await expect(
+      prepareTurnInboundMedia(
+        async () => {
+          loads++;
+          return [{ id: "m1", attachmentsJson: [{ kind: "image", mediaStatus: "pending" }] }];
+        },
+        async (id) => {
+          ingestCalls.push(id);
+        },
+        preAborted.signal,
+      ),
+    ).rejects.toThrow("turn_cancelled");
+    expect(loads).toBe(0);
+    expect(ingestCalls).toEqual([]);
+
+    const midAbort = new AbortController();
+    loads = 0;
+    ingestCalls = [];
+    await expect(
+      prepareTurnInboundMedia(
+        async () => {
+          loads++;
+          return [
+            { id: "m1", attachmentsJson: [{ kind: "image", mediaStatus: "pending" }] },
+            { id: "m2", attachmentsJson: [{ kind: "audio", mediaStatus: "pending" }] },
+          ];
+        },
+        async (id) => {
+          ingestCalls.push(id);
+          midAbort.abort(new Error("stopped_mid_batch"));
+        },
+        midAbort.signal,
+      ),
+    ).rejects.toThrow("stopped_mid_batch");
+    expect(ingestCalls).toEqual(["m1"]);
+    expect(loads).toBe(2);
+  });
+
+  test("buildDeskTurnBatch caps blob reads at MAX_DESK_TURN_IMAGES and reports omitted images", async () => {
+    const { deps, blobs } = makeFakeDeps();
+    const keys: string[] = [];
+    for (const [id, slot] of [
+      ["m1", 0],
+      ["m1", 1],
+      ["m2", 0],
+      ["m2", 2],
+      ["m3", 0],
+      ["m3", 1],
+    ] as const) {
+      await blobs.put(deskMediaBlobKey("ws_1", id, slot), new Uint8Array([slot + 1]), "image/jpeg");
+    }
+    const origGet = blobs.get.bind(blobs);
+    blobs.get = async (key: string) => {
+      keys.push(key);
+      return origGet(key);
+    };
+    const at = new Date("2026-12-29T10:00:00Z");
+    const readyImg = { kind: "image", mediaStatus: "ready" as const, storedMimeType: "image/jpeg" };
+    const batch = await buildDeskTurnBatch(deps, "ws_1", [
+      { id: "m1", body: "First", createdAt: at, attachmentsJson: [readyImg, readyImg] },
+      {
+        id: "m2",
+        body: "Second",
+        createdAt: at,
+        attachmentsJson: [
+          readyImg,
+          { kind: "image", mediaStatus: "ready", storedMimeType: "image/svg+xml" },
+          readyImg,
+          { kind: "image", mediaStatus: "failed", storedMimeType: "image/jpeg" },
+        ],
+      },
+      { id: "m3", body: "Third", createdAt: at, attachmentsJson: [readyImg, readyImg] },
+    ]);
+
+    expect(keys).toEqual([
+      deskMediaBlobKey("ws_1", "m1", 0),
+      deskMediaBlobKey("ws_1", "m1", 1),
+      deskMediaBlobKey("ws_1", "m2", 0),
+      deskMediaBlobKey("ws_1", "m2", 2),
+    ]);
+    expect(keys).toHaveLength(MAX_DESK_TURN_IMAGES);
+    expect(batch.flatMap((m) => m.images ?? [])).toHaveLength(MAX_DESK_TURN_IMAGES);
+    expect(batch[0]?.text).toBe("First");
+    expect(batch[1]?.text).toBe("Second");
+    expect(batch[2]?.text).toBe(
+      `Third\n[2 more image(s) from the customer were omitted: only the first ${MAX_DESK_TURN_IMAGES} are attached]`,
+    );
   });
 });
 

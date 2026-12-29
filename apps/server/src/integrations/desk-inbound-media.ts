@@ -1,22 +1,43 @@
 import type * as T from "@vanr/contract";
 import { isTextual, isZipDocument, SNIFF_BYTES, sniffType } from "@vanr/core/file-type";
 import { injectionNotice, injectionSignals } from "@vanr/core/injection";
-import { type DeskInbound, type DeskInboundAttachment, MAX_DESK_TURN_IMAGES } from "@vanr/desk-runtime";
+import { storableText } from "@vanr/core/props";
+import { MAX_DESK_ATTACHMENT_TEXT_CHARS } from "@vanr/desk-runtime";
 import { schema } from "@vanr/engine/db";
-import { IMAGE_MEDIA_TYPES, type ImageMediaType } from "@vanr/engine/models/types";
 import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
 import type { AppDeps } from "../context";
 import { extractInWorker, MAX_AUDIO_BYTES, WHISPER_TIMEOUT_MS } from "../drive/extract";
-import { badRequest, HttpError, notFound } from "../http";
-import { attachmentSummary } from "./desk-media";
-import { type NetPolicy, netPolicy, preparePinnedRequest, type Resolver, raceSignal } from "./net";
+import { HttpError } from "../http";
+import { deskMediaBlobKey, hasPendingDeskMedia } from "./desk-inbound-media-helpers";
+import {
+  type NetPolicy,
+  netPolicy,
+  preparePinnedRequest,
+  type Resolver,
+  raceSignal,
+  rawFetchOf,
+} from "./net";
+
+export {
+  buildDeskTurnBatch,
+  type DeskModelImage,
+  deskMediaBlobKey,
+  formatDeskExtractedText,
+  formatDeskHistoryText,
+  hasPendingDeskMedia,
+  loadDeskMessageImages,
+  loadDeskMessageImagesByMessage,
+  modelSupportsVision,
+  readDeskAttachmentBlob,
+  toDeskRuntimeAttachments,
+} from "./desk-inbound-media-helpers";
 
 const { externalBridges: bridges, externalMessages: msgs } = schema;
 
 export const MAX_DESK_MEDIA_BYTES = 10 * 1024 * 1024;
 export const MAX_DESK_IMAGE_DIM = 1280;
-export const MAX_DESK_EXTRACTED_CHARS = 12_000;
+export const MAX_DESK_EXTRACTED_CHARS = MAX_DESK_ATTACHMENT_TEXT_CHARS;
 export const MAX_DESK_ATTACHMENTS_PROCESSED = 5;
 export const DESK_MEDIA_TIMEOUT_MS = 15_000;
 
@@ -24,21 +45,11 @@ const MAX_IMAGE_INPUT_PIXELS = 40_000_000;
 const MAX_META_JSON_BYTES = 16 * 1024;
 const MAX_TRANSCRIPTION_RESP_BYTES = 1024 * 1024;
 const MAX_MERGED_SIGNALS = 5;
-const SAFE_KEY_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const IMAGE_TYPE_RE = /^image\/(png|jpeg|gif|webp|avif|bmp|heic)$/;
 const AUDIO_TYPE_RE = /^audio\/(mpeg|wav|ogg|mp4|webm|flac)$/;
 const ANY_AUDIO_MIME_RE = /^audio\/[a-z0-9.+-]+$/;
 const META_PROVIDERS = new Set<T.DeskProvider>(["whatsapp_cloud", "instagram_meta", "messenger_meta"]);
 const META_TOKEN_HOSTS = new Set(["graph.facebook.com", "graph.instagram.com", "lookaside.fbsbx.com"]);
-const MODEL_IMAGE_TYPES = new Set<string>(IMAGE_MEDIA_TYPES);
-const TEXT_ONLY_MODELS = new Set([
-  "deepseek-flash",
-  "deepseek-v4-pro",
-  "codestral-2508",
-  "mercury-2",
-  "mercury-2.5",
-  "mercury-3",
-]);
 
 export type DeskTranscribeFn = (input: {
   bytes: Uint8Array;
@@ -76,11 +87,6 @@ export interface DownloadProviderAttachmentInput {
   resolve?: Resolver;
 }
 
-export interface DeskModelImage {
-  mediaType: ImageMediaType;
-  data: string;
-}
-
 export interface IngestDeskMediaInput {
   workspaceId: string;
   messageId: string;
@@ -98,33 +104,25 @@ export interface IngestDeskMediaInput {
 const boundTranscribers = new WeakMap<object, DeskTranscribeFn>();
 const inFlightMedia = new Map<string, { workspaceId: string; promise: Promise<T.DeskAttachment[]> }>();
 
-export function deskMediaBlobKey(workspaceId: string, messageId: string, index: number): string {
-  if (!SAFE_KEY_ID.test(workspaceId)) throw new Error("Invalid workspaceId for desk media blob key");
-  if (!SAFE_KEY_ID.test(messageId)) throw new Error("Invalid messageId for desk media blob key");
-  if (!Number.isInteger(index) || index < 0 || index > 9) {
-    throw new Error("Invalid attachment index for desk media blob key");
-  }
-  return `desk-media/${workspaceId}/${messageId}/${index}`;
-}
-
 export function bindDeskMediaTranscriber(config: object, fn: DeskTranscribeFn | null): void {
   if (fn) boundTranscribers.set(config, fn);
   else boundTranscribers.delete(config);
 }
 
 function cleanExtractedText(raw: string): string {
+  const clean = storableText(raw);
   let out = "";
   let started = false;
-  for (const ch of raw) {
+  for (const ch of clean) {
     const code = ch.charCodeAt(0);
-    const keep = code === 9 || code === 10 || code === 13 || (code >= 32 && code !== 127);
+    const keep = ch.length > 1 || code === 9 || code === 10 || code === 13 || (code >= 32 && code !== 127);
     if (!keep) continue;
     if (!started) {
       if (code === 9 || code === 10 || code === 13 || code === 32) continue;
       started = true;
     }
+    if (out.length + ch.length > MAX_DESK_EXTRACTED_CHARS) break;
     out += ch;
-    if (out.length >= MAX_DESK_EXTRACTED_CHARS) break;
   }
   return out.trimEnd();
 }
@@ -253,16 +251,23 @@ export async function transcribeDeskAudio(
     let res: Response;
     if (whisperUrl) {
       form.set("language", "auto");
-      res = await fetchFn(`${whisperUrl.replace(/\/+$/, "")}/inference`, {
+      const endpoint = new URL(whisperUrl);
+      endpoint.pathname = `${endpoint.pathname.replace(/\/+$/, "")}/inference`;
+      res = await rawFetchOf(fetchFn)(endpoint.toString(), {
         method: "POST",
         body: form,
         signal,
+        redirect: "manual",
       });
     } else {
       const cfg = deskTranscription as NonNullable<typeof deskTranscription>;
       form.set("model", cfg.model);
-      const trimmed = cfg.url.replace(/\/+$/, "");
-      const endpoint = /\/(?:openai\/)?v1$/i.test(trimmed) ? `${trimmed}/audio/transcriptions` : trimmed;
+      const parsedUrl = new URL(cfg.url);
+      const pathname = parsedUrl.pathname.replace(/\/+$/, "");
+      parsedUrl.pathname = /\/(?:openai\/)?v1$/i.test(pathname)
+        ? `${pathname}/audio/transcriptions`
+        : pathname;
+      const endpoint = parsedUrl.toString();
       const policy: NetPolicy = {
         ...netPolicy(deps.config.integrations),
         ...(input.resolve ? { resolve: input.resolve } : {}),
@@ -336,25 +341,24 @@ export async function downloadProviderAttachment(
   return pinnedGetBytes(fetchFn, targetUrl, headers, policy, signal, MAX_DESK_MEDIA_BYTES, "media_too_large");
 }
 
-export async function processAttachmentBytes(
-  deps: Pick<AppDeps, "config" | "blobs" | "fetchExternal">,
+type PreparedAttachment = { attachment: T.DeskAttachment; imageBytes?: Uint8Array };
+
+async function prepareAttachmentBytes(
+  deps: Pick<AppDeps, "config" | "fetchExternal">,
   input: {
-    workspaceId: string;
-    messageId: string;
-    index: number;
     attachment: T.DeskAttachment;
     bytes: Uint8Array;
     signal: AbortSignal;
     fetch?: typeof fetch;
     resolve?: Resolver;
   },
-): Promise<T.DeskAttachment> {
+): Promise<PreparedAttachment> {
   const base = stripMediaError(input.attachment);
   if (input.bytes.byteLength > MAX_DESK_MEDIA_BYTES) {
-    return { ...base, mediaStatus: "failed", mediaError: "media_too_large" };
+    return { attachment: { ...base, mediaStatus: "failed", mediaError: "media_too_large" } };
   }
   if (input.bytes.byteLength === 0) {
-    return { ...base, mediaStatus: "unsupported", mediaError: "unsupported_type" };
+    return { attachment: { ...base, mediaStatus: "unsupported", mediaError: "unsupported_type" } };
   }
   const fileName = input.attachment.name ?? "file";
   const sniffed = sniffType(input.bytes.subarray(0, SNIFF_BYTES), fileName);
@@ -373,14 +377,12 @@ export async function processAttachmentBytes(
         .jpeg({ quality: 82 })
         .toBuffer();
       const out = new Uint8Array(processed);
-      await deps.blobs.put(
-        deskMediaBlobKey(input.workspaceId, input.messageId, input.index),
-        out,
-        "image/jpeg",
-      );
-      return { ...base, mediaStatus: "ready", storedMimeType: "image/jpeg", size: out.byteLength };
+      return {
+        attachment: { ...base, mediaStatus: "ready", storedMimeType: "image/jpeg", size: out.byteLength },
+        imageBytes: out,
+      };
     } catch {
-      return { ...base, mediaStatus: "failed", mediaError: "image_processing_failed" };
+      return { attachment: { ...base, mediaStatus: "failed", mediaError: "image_processing_failed" } };
     }
   }
 
@@ -399,12 +401,16 @@ export async function processAttachmentBytes(
     });
     if (!result.ok) {
       return {
-        ...base,
-        mediaStatus: result.code === "transcription_unavailable" ? "unsupported" : "failed",
-        mediaError: result.code,
+        attachment: {
+          ...base,
+          mediaStatus: result.code === "transcription_unavailable" ? "unsupported" : "failed",
+          mediaError: result.code,
+        },
       };
     }
-    return { ...base, mediaStatus: "ready", extractedText: cleanExtractedText(result.text) };
+    return {
+      attachment: { ...base, mediaStatus: "ready", extractedText: cleanExtractedText(result.text) },
+    };
   }
 
   if (
@@ -414,7 +420,7 @@ export async function processAttachmentBytes(
     isTextual(resolvedType)
   ) {
     if (input.signal.aborted) {
-      return { ...base, mediaStatus: "failed", mediaError: "extraction_failed" };
+      return { attachment: { ...base, mediaStatus: "failed", mediaError: "extraction_failed" } };
     }
     try {
       const pages = await raceSignal(
@@ -425,13 +431,47 @@ export async function processAttachmentBytes(
         .map((page) => page.markdown.trim())
         .filter(Boolean)
         .join("\n\n");
-      return { ...base, mediaStatus: "ready", extractedText: cleanExtractedText(joined) };
+      return {
+        attachment: { ...base, mediaStatus: "ready", extractedText: cleanExtractedText(joined) },
+      };
     } catch {
-      return { ...base, mediaStatus: "failed", mediaError: "extraction_failed" };
+      return { attachment: { ...base, mediaStatus: "failed", mediaError: "extraction_failed" } };
     }
   }
 
-  return { ...base, mediaStatus: "unsupported", mediaError: "unsupported_type" };
+  return { attachment: { ...base, mediaStatus: "unsupported", mediaError: "unsupported_type" } };
+}
+
+export async function processAttachmentBytes(
+  deps: Pick<AppDeps, "config" | "blobs" | "fetchExternal">,
+  input: {
+    workspaceId: string;
+    messageId: string;
+    index: number;
+    attachment: T.DeskAttachment;
+    bytes: Uint8Array;
+    signal: AbortSignal;
+    fetch?: typeof fetch;
+    resolve?: Resolver;
+  },
+): Promise<T.DeskAttachment> {
+  const prepared = await prepareAttachmentBytes(deps, input);
+  if (prepared.imageBytes) {
+    try {
+      await deps.blobs.put(
+        deskMediaBlobKey(input.workspaceId, input.messageId, input.index),
+        prepared.imageBytes,
+        "image/jpeg",
+      );
+    } catch {
+      return {
+        ...stripMediaError(input.attachment),
+        mediaStatus: "failed",
+        mediaError: "image_processing_failed",
+      };
+    }
+  }
+  return prepared.attachment;
 }
 
 function mergeUntrustedMeta(
@@ -469,11 +509,22 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
   if (!current.some(isPending)) return current;
 
   const signal = input.signal ?? new AbortController().signal;
+  if (signal.aborted) return current;
+
+  const [initialBridge] = await deps.db
+    .select({ id: bridges.id, destinationEpoch: bridges.destinationEpoch })
+    .from(bridges)
+    .where(and(eq(bridges.workspaceId, input.workspaceId), eq(bridges.id, initial.bridgeId)));
+  if (!initialBridge || initialBridge.destinationEpoch !== input.expectedEpoch) {
+    return current;
+  }
+
   const policy = netPolicy(deps.config.integrations);
   const next = current.map((item) => ({ ...item }));
-  const writtenKeys: string[] = [];
+  const pendingBlobs = new Map<number, Uint8Array>();
 
   for (let i = 0; i < current.length; i++) {
+    if (signal.aborted) return current;
     const attachment = current[i];
     if (!attachment || !isPending(attachment)) continue;
     if (i >= MAX_DESK_ATTACHMENTS_PROCESSED) {
@@ -500,27 +551,26 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
         fetch: input.fetch ?? deps.fetchExternal,
         resolve: input.resolve,
       });
+      if (signal.aborted) return current;
       if (!downloaded.ok) {
         next[i] = { ...stripMediaError(attachment), mediaStatus: "failed", mediaError: downloaded.code };
         continue;
       }
       bytes = downloaded.bytes;
     }
-    const processed = await processAttachmentBytes(deps, {
-      workspaceId: input.workspaceId,
-      messageId: input.messageId,
-      index: i,
+    const prepared = await prepareAttachmentBytes(deps, {
       attachment,
       bytes,
       signal,
       fetch: input.fetch,
       resolve: input.resolve,
     });
-    if (processed.mediaStatus === "ready" && processed.storedMimeType) {
-      writtenKeys.push(deskMediaBlobKey(input.workspaceId, input.messageId, i));
-    }
-    next[i] = processed;
+    if (signal.aborted) return current;
+    if (prepared.imageBytes) pendingBlobs.set(i, prepared.imageBytes);
+    next[i] = prepared.attachment;
   }
+
+  if (signal.aborted) return current;
 
   const saved = await deps.db.transaction(async (tx) => {
     const [bridge] = await tx
@@ -538,10 +588,12 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
     if (!locked || locked.destinationEpoch !== input.expectedEpoch) return { status: "stale" as const };
 
     let updatedAny = false;
+    const wonIndices: number[] = [];
     const merged = locked.attachmentsJson.map((existing, i) => {
       const candidate = next[i];
       if (isPending(existing) && candidate && !isPending(candidate)) {
         updatedAny = true;
+        wonIndices.push(i);
         return candidate;
       }
       return existing;
@@ -565,6 +617,20 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
       .set({ attachmentsJson: merged, untrustedMetaJson: nextMeta, updatedAt: deps.now() })
       .where(eq(msgs.id, locked.id));
 
+    const writtenKeys: string[] = [];
+    try {
+      for (const i of wonIndices) {
+        const imageBytes = pendingBlobs.get(i);
+        if (!imageBytes) continue;
+        const key = deskMediaBlobKey(input.workspaceId, input.messageId, i);
+        await deps.blobs.put(key, imageBytes, "image/jpeg");
+        writtenKeys.push(key);
+      }
+    } catch (err) {
+      for (const key of writtenKeys) await deps.blobs.delete(key).catch(() => {});
+      throw err;
+    }
+
     return {
       status: "updated" as const,
       conversationId: locked.conversationId,
@@ -573,10 +639,7 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
     };
   });
 
-  if (saved.status === "stale") {
-    for (const key of writtenKeys) await deps.blobs.delete(key).catch(() => {});
-    return current;
-  }
+  if (saved.status === "stale") return current;
   if (saved.status === "noop") return saved.attachments;
 
   deps.hub.toWorkspace(input.workspaceId, {
@@ -591,6 +654,7 @@ export function ingestDeskMessageMedia(
   deps: AppDeps,
   input: IngestDeskMediaInput,
 ): Promise<T.DeskAttachment[]> {
+  if (input.signal?.aborted) return runIngestDeskMedia(deps, input);
   const existing = inFlightMedia.get(input.messageId);
   if (existing && existing.workspaceId === input.workspaceId) return existing.promise;
   if (existing) return runIngestDeskMedia(deps, input);
@@ -615,10 +679,6 @@ export async function awaitPendingDeskMedia(
   );
 }
 
-export function hasPendingDeskMedia(attachments: readonly T.DeskAttachment[]): boolean {
-  return attachments.some((item) => isPending(item));
-}
-
 export function scheduleDeskMediaIngest(deps: AppDeps, input: IngestDeskMediaInput): void {
   deps.runtime.track(
     ingestDeskMessageMedia(deps, input).catch(() => {}),
@@ -631,139 +691,24 @@ export async function prepareTurnInboundMedia<M extends { id: string; attachment
   ingest: ((messageId: string, signal: AbortSignal) => Promise<void>) | undefined,
   signal: AbortSignal,
 ): Promise<M[]> {
+  signal.throwIfAborted();
   let inbound = await load();
   if (!inbound.some((m) => m.attachmentsJson.length > 0)) return inbound;
   await awaitPendingDeskMedia(
     inbound.map((m) => m.id),
     signal,
   );
+  signal.throwIfAborted();
   inbound = await load();
   let ran = false;
   for (const m of inbound) {
     if (hasPendingDeskMedia(m.attachmentsJson) && ingest) {
+      signal.throwIfAborted();
       await ingest(m.id, signal);
       ran = true;
     }
   }
-  return ran ? load() : inbound;
-}
-
-export function toDeskRuntimeAttachments(attachments: readonly T.DeskAttachment[]): DeskInboundAttachment[] {
-  return attachments.map((item) => ({
-    kind: item.kind,
-    ...(item.name ? { name: item.name } : {}),
-    status: item.mediaStatus ?? "pending",
-    ...(item.extractedText ? { extractedText: item.extractedText } : {}),
-    ...(item.mediaError ? { error: item.mediaError } : {}),
-  }));
-}
-
-export function formatDeskExtractedText(
-  attachments: readonly T.DeskAttachment[],
-  maxPerAttachment = 4_000,
-): string {
-  const parts: string[] = [];
-  for (const item of attachments) {
-    if (item.mediaStatus !== "ready" || !item.extractedText?.trim()) continue;
-    const label =
-      item.kind === "audio" || item.kind === "voice" ? "audio transcript" : item.name || item.kind;
-    parts.push(`[${label}: ${item.extractedText.trim().slice(0, maxPerAttachment)}]`);
-  }
-  return parts.join("\n");
-}
-
-export function formatDeskHistoryText(body: string, attachments: readonly T.DeskAttachment[]): string {
-  return [body || attachmentSummary(attachments), formatDeskExtractedText(attachments)]
-    .filter(Boolean)
-    .join("\n");
-}
-
-export async function buildDeskTurnBatch(
-  deps: Pick<AppDeps, "blobs">,
-  workspaceId: string,
-  inbound: readonly { id: string; body: string; createdAt: Date; attachmentsJson: T.DeskAttachment[] }[],
-): Promise<DeskInbound[]> {
-  const imagesByMsg = await loadDeskMessageImagesByMessage(
-    deps,
-    workspaceId,
-    inbound.map((m) => ({ id: m.id, attachments: m.attachmentsJson })),
-    MAX_DESK_TURN_IMAGES,
-  );
-  return inbound.map((m) => ({
-    id: m.id,
-    text: m.body || attachmentSummary(m.attachmentsJson),
-    at: m.createdAt,
-    images: imagesByMsg.get(m.id),
-    attachments: toDeskRuntimeAttachments(m.attachmentsJson),
-  }));
-}
-
-export async function readDeskAttachmentBlob(
-  deps: Pick<AppDeps, "db" | "blobs">,
-  workspaceId: string,
-  conversationId: string,
-  messageId: string,
-  rawIndex: string,
-): Promise<{ bytes: Uint8Array; contentType: string }> {
-  if (!/^[0-9]$/.test(rawIndex)) throw badRequest("Invalid attachment index", { field: "index" });
-  const index = Number(rawIndex);
-  const [msg] = await deps.db
-    .select({ id: msgs.id, attachmentsJson: msgs.attachmentsJson })
-    .from(msgs)
-    .where(
-      and(eq(msgs.id, messageId), eq(msgs.conversationId, conversationId), eq(msgs.workspaceId, workspaceId)),
-    );
-  const att = msg?.attachmentsJson[index];
-  if (!msg || !att || att.mediaStatus !== "ready" || !att.storedMimeType?.startsWith("image/"))
-    throw notFound("Attachment not found");
-  const blob = await deps.blobs.get(deskMediaBlobKey(workspaceId, msg.id, index));
-  if (!blob) throw notFound("Attachment not found");
-  return blob;
-}
-
-export async function loadDeskMessageImagesByMessage(
-  deps: Pick<AppDeps, "blobs">,
-  workspaceId: string,
-  messages: readonly { id: string; attachments: readonly T.DeskAttachment[] }[],
-  maxImages = 4,
-): Promise<Map<string, DeskModelImage[]>> {
-  const out = new Map<string, DeskModelImage[]>();
-  if (maxImages <= 0) return out;
-  let total = 0;
-  for (const msg of messages) {
-    for (const [index, attachment] of msg.attachments.entries()) {
-      if (total >= maxImages) return out;
-      if (attachment.mediaStatus !== "ready" || !attachment.storedMimeType) continue;
-      if (!MODEL_IMAGE_TYPES.has(attachment.storedMimeType)) continue;
-      let key: string;
-      try {
-        key = deskMediaBlobKey(workspaceId, msg.id, index);
-      } catch {
-        continue;
-      }
-      const blob = await deps.blobs.get(key);
-      if (!blob) continue;
-      const list = out.get(msg.id) ?? [];
-      list.push({
-        mediaType: attachment.storedMimeType as ImageMediaType,
-        data: Buffer.from(blob.bytes).toString("base64"),
-      });
-      out.set(msg.id, list);
-      total++;
-    }
-  }
-  return out;
-}
-
-export async function loadDeskMessageImages(
-  deps: Pick<AppDeps, "blobs">,
-  workspaceId: string,
-  messages: readonly { id: string; attachments: readonly T.DeskAttachment[] }[],
-  maxImages = 4,
-): Promise<DeskModelImage[]> {
-  return [...(await loadDeskMessageImagesByMessage(deps, workspaceId, messages, maxImages)).values()].flat();
-}
-
-export function modelSupportsVision(modelId: string, _providerKind: string): boolean {
-  return !TEXT_ONLY_MODELS.has(modelId.trim().toLowerCase());
+  if (!ran) return inbound;
+  signal.throwIfAborted();
+  return load();
 }

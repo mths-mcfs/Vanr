@@ -293,9 +293,133 @@ describe("alignMailAttachments", () => {
       { kind: "file", name: "oversized.bin" },
       { kind: "image", name: "photo.png", mimeType: "image/png", size: 2 },
       { kind: "audio", name: "voice.ogg", mimeType: "audio/ogg", size: 3 },
-      { kind: "file", name: "doc.pdf", mimeType: longMime.slice(0, 120), size: 1 },
+      { kind: "file", name: "doc.pdf", mimeType: "application/octet-stream", size: 1 },
       { kind: "file", name: "extra.txt" },
     ]);
     expect(aligned.inlineBlobs).toEqual([null, imgBytes, audioBytes, pdfBytes, null]);
+  });
+
+  test("sanitizes invalid or NUL Content-Type values and truncates names without lone surrogates", async () => {
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    const rawWithNulMime = [
+      "From: ana@customer.test",
+      "To: agent@corp.test",
+      "Subject: Bad MIME",
+      "MIME-Version: 1.0",
+      'Content-Type: multipart/mixed; boundary="b1"',
+      "",
+      "--b1",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "body",
+      "--b1",
+      "Content-Type: image/pn\u0000g",
+      'Content-Disposition: attachment; filename="bad.bin"',
+      "",
+      "abc",
+      "--b1",
+      "Content-Type: application/pdf\u0000; name=x.pdf",
+      'Content-Disposition: attachment; filename="x.pdf"',
+      "",
+      "def",
+      "--b1--",
+      "",
+    ].join("\r\n");
+
+    const parsed = await parseMailWithAttachments(rawWithNulMime);
+    expect(parsed.attachmentBlobs).toHaveLength(2);
+    expect(parsed.attachmentBlobs[0]?.mimeType).toBe("application/octet-stream");
+    expect(parsed.attachmentBlobs[1]?.mimeType).toBe("application/octet-stream");
+
+    const edgeEmojiName = `${"a".repeat(199)}😀`;
+    const aligned = alignMailAttachments({
+      ...baseMail,
+      attachments: [
+        edgeEmojiName,
+        `${"b".repeat(198)}😀`,
+        "nul\u0000name.txt",
+        "bad\uD800surrogate.txt",
+        "m.bin",
+        "r.bin",
+        "ctrl.bin",
+        "n.bin",
+      ],
+      attachmentBlobs: [
+        { index: 0, filename: edgeEmojiName, mimeType: "image/png", bytes: new Uint8Array([1]), size: 1 },
+        { index: 4, filename: "m.bin", mimeType: "multipart/mixed", bytes: new Uint8Array([2]), size: 1 },
+        { index: 5, filename: "r.bin", mimeType: "message/rfc822", bytes: new Uint8Array([3]), size: 1 },
+        {
+          index: 6,
+          filename: "ctrl.bin",
+          mimeType: "text/plain\r\nX: 1",
+          bytes: new Uint8Array([4]),
+          size: 1,
+        },
+        { index: 7, filename: "n.bin", mimeType: "image/pn\u0000g", bytes: new Uint8Array([5]), size: 1 },
+      ],
+    });
+    expect(aligned.attachments[0]?.name).toBe("a".repeat(199));
+    expect(aligned.attachments[0]?.name.length).toBeLessThanOrEqual(200);
+    expect(loneSurrogate.test(aligned.attachments[0]?.name ?? "")).toBe(false);
+    expect(aligned.attachments[1]?.name).toBe(`${"b".repeat(198)}😀`);
+    expect(aligned.attachments[1]?.name.length).toBe(200);
+    expect(aligned.attachments[2]?.name).toBe("nulname.txt");
+    expect(aligned.attachments[3]?.name).toBe("bad\uFFFDsurrogate.txt");
+    expect(loneSurrogate.test(aligned.attachments[3]?.name ?? "")).toBe(false);
+    expect(aligned.attachments[4]?.mimeType).toBe("application/octet-stream");
+    expect(aligned.attachments[5]?.mimeType).toBe("application/octet-stream");
+    expect(aligned.attachments[6]?.mimeType).toBe("application/octet-stream");
+    expect(aligned.attachments[7]?.mimeType).toBe("application/octet-stream");
+  });
+
+  test("aligns duplicate filenames and post-sanitization collisions by slot index", async () => {
+    const dupRaw = buildMail({
+      ...MAIL,
+      attachments: [
+        { filename: "notes.txt", contentType: "text/plain", content: "1234567890" },
+        { filename: "notes.txt", contentType: "text/plain", content: "ok" },
+      ],
+    });
+    const dupParsed = await parseMailWithAttachments(dupRaw, {
+      maxAttachmentBytes: 5,
+      maxTotalBytes: 100,
+      maxAttachments: 5,
+    });
+    const dupAligned = alignMailAttachments(dupParsed);
+    expect(dupParsed.attachments).toEqual(["notes.txt", "notes.txt"]);
+    expect(dupAligned.inlineBlobs).toEqual([null, new TextEncoder().encode("ok")]);
+
+    const collisionRaw = [
+      "From: ana@customer.test",
+      "To: agent@corp.test",
+      "Subject: Collision",
+      "MIME-Version: 1.0",
+      'Content-Type: multipart/mixed; boundary="b2"',
+      "",
+      "--b2",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "body",
+      "--b2",
+      "Content-Type: text/plain",
+      'Content-Disposition: attachment; filename="a/report.txt"',
+      "",
+      "1234567890",
+      "--b2",
+      "Content-Type: text/plain",
+      'Content-Disposition: attachment; filename="b/report.txt"',
+      "",
+      "tiny",
+      "--b2--",
+      "",
+    ].join("\r\n");
+    const collisionParsed = await parseMailWithAttachments(collisionRaw, {
+      maxAttachmentBytes: 5,
+      maxTotalBytes: 100,
+      maxAttachments: 5,
+    });
+    const collisionAligned = alignMailAttachments(collisionParsed);
+    expect(collisionParsed.attachments).toEqual(["report.txt", "report.txt"]);
+    expect(collisionAligned.inlineBlobs).toEqual([null, new TextEncoder().encode("tiny")]);
   });
 });

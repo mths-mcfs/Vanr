@@ -1,5 +1,6 @@
 // Email parsing/building (RFC 5322 + MIME): sender and filename checks read raw headers to fail closed where postal-mime does not.
 import { randomBytes } from "node:crypto";
+import { storableText } from "@vanr/core/props";
 import PostalMime, { decodeWords } from "postal-mime";
 import { HttpError } from "../http";
 
@@ -19,6 +20,7 @@ export interface ParsedMail {
 }
 
 export interface MailInboundAttachment {
+  index?: number;
   filename: string;
   mimeType: string;
   bytes: Uint8Array;
@@ -32,6 +34,36 @@ export interface ParsedMailWithAttachments extends ParsedMail {
 const DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES = 25 * 1024 * 1024;
 const DEFAULT_MAX_ATTACHMENTS = 5;
+const MIME_TOKEN = /^[A-Za-z0-9!#$&^_.+-]+$/;
+
+function truncateUtf16(raw: string, max: number): string {
+  const clean = storableText(raw);
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
+function normalizeInboundMimeType(raw: string | undefined): string {
+  if (!raw || storableText(raw) !== raw) return "application/octet-stream";
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if ((code < 0x20 && code !== 0x09) || code === 0x7f) return "application/octet-stream";
+  }
+  const base = raw.split(";")[0]?.trim().toLowerCase() ?? "";
+  const slash = base.indexOf("/");
+  if (slash <= 0 || slash !== base.lastIndexOf("/") || base.length > 120) {
+    return "application/octet-stream";
+  }
+  const type = base.slice(0, slash);
+  const subtype = base.slice(slash + 1);
+  if (!type || !subtype || type.length > 127 || subtype.length > 127) {
+    return "application/octet-stream";
+  }
+  if (!MIME_TOKEN.test(type) || !MIME_TOKEN.test(subtype)) return "application/octet-stream";
+  if (type === "multipart" || type === "message") return "application/octet-stream";
+  return base;
+}
 
 function headersOf(raw: string): Map<string, string> {
   const norm = raw.replace(/\r\n/g, "\n");
@@ -235,7 +267,7 @@ export function htmlToText(html: string): string {
 /** Strips path traversal and control characters from untrusted attachment names. */
 export function attachmentName(raw: string | null | undefined): string {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what is removed
-  const decoded = decodeWords(raw ?? "").replace(/[\u0000-\u001f\u007f]/g, "");
+  const decoded = storableText(decodeWords(raw ?? "")).replace(/[\u0000-\u001f\u007f]/g, "");
   const base = decoded.split(/[/\\]/).pop()?.trim() ?? "";
   return base && base !== "." && base !== ".." ? base : "anexo";
 }
@@ -444,8 +476,9 @@ async function bodyOf(
       if (totalBytes + bytes.byteLength > blobOpts.maxTotalBytes) continue;
       totalBytes += bytes.byteLength;
       attachmentBlobs.push({
+        index: i,
         filename: attachments[i] ?? "anexo",
-        mimeType: file.type || "application/octet-stream",
+        mimeType: normalizeInboundMimeType(file.type),
         bytes,
         size: bytes.byteLength,
       });
@@ -491,19 +524,33 @@ export function alignMailAttachments(mail: ParsedMail | ParsedMailWithAttachment
   inlineBlobs?: (Uint8Array | null)[];
 } {
   const blobs = "attachmentBlobs" in mail ? mail.attachmentBlobs : undefined;
+  const useIndex = Boolean(blobs?.some((blob) => blob.index !== undefined));
+  const byIndex = new Map<number, MailInboundAttachment>();
+  if (useIndex && blobs) {
+    for (const blob of blobs) {
+      if (blob.index !== undefined && !byIndex.has(blob.index)) byIndex.set(blob.index, blob);
+    }
+  }
   const attachments: { kind: string; name: string; mimeType?: string; size?: number }[] = [];
   const inlineBlobs: (Uint8Array | null)[] = [];
   let cursor = 0;
-  for (const rawName of mail.attachments.slice(0, 10)) {
-    const candidate = blobs?.[cursor];
-    const matched = candidate && candidate.filename === rawName ? candidate : null;
-    if (matched) cursor++;
-    const mime = matched?.mimeType;
+  for (const [i, rawName] of mail.attachments.slice(0, 10).entries()) {
+    let matched: MailInboundAttachment | null = null;
+    if (useIndex) {
+      matched = byIndex.get(i) ?? null;
+    } else {
+      const candidate = blobs?.[cursor];
+      if (candidate && candidate.filename === rawName) {
+        matched = candidate;
+        cursor++;
+      }
+    }
+    const mime = matched ? normalizeInboundMimeType(matched.mimeType) : undefined;
     const kind = mime?.startsWith("image/") ? "image" : mime?.startsWith("audio/") ? "audio" : "file";
     attachments.push({
       kind,
-      name: rawName.slice(0, 200),
-      ...(mime ? { mimeType: mime.slice(0, 120) } : {}),
+      name: truncateUtf16(rawName, 200),
+      ...(mime ? { mimeType: mime } : {}),
       ...(matched ? { size: matched.size } : {}),
     });
     inlineBlobs.push(matched ? matched.bytes : null);
@@ -552,8 +599,6 @@ const asciiFilenameFallback = (name: string): string => {
 
 const rfc2231Filename = (name: string): string =>
   `UTF-8''${encodeURIComponent(name).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
-
-const MIME_TOKEN = /^[A-Za-z0-9!#$&^_.+-]+$/;
 
 const safeAttachmentContentType = (raw: string): string => {
   assertHeaderValue("content-type", raw);
