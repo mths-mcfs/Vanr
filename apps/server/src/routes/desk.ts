@@ -1,5 +1,6 @@
 import type * as T from "@vanr/contract";
 import {
+  DESK_AUDIENCE_MODES,
   DESK_AUTO_REPLY_OVERRIDES,
   DESK_CONVERSATION_STATUSES,
   DESK_PLATFORMS,
@@ -10,6 +11,7 @@ import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
 import { deskConversationRuntime, deskSectorResources } from "../desk";
 import { errorBody, HttpError, param, readJson, readQuery } from "../http";
+import { imageResponse } from "../images";
 import * as desk from "../integrations/desk-bridges";
 import { deskConfigBody, deskPersonaBody } from "../integrations/desk-compiler";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
@@ -35,7 +37,9 @@ const bridgeBase = {
   clientToken: s(500, 0),
   webhookSecret: s(500, 16),
   verifyToken: s(500, 16),
+  audienceMode: z.enum(DESK_AUDIENCE_MODES),
   allowlist: z.array(s(160)).max(desk.MAX_ALLOWLIST_ENTRIES),
+  blocklist: z.array(s(160)).max(desk.MAX_BLOCKLIST_ENTRIES),
   autoReplyEnabled: z.boolean(),
   enabled: z.boolean(),
   sectorId: s(80).nullable(),
@@ -88,7 +92,6 @@ const listMsgsQuery = z.object({
 });
 const createDraftBody = z
   .object({
-    // Still accepted from older clients and ignored: the bridge's sector writes the draft.
     agentId: s(80).optional(),
     instruction: s(2000, 0).optional(),
     saveAsNote: z.boolean().optional(),
@@ -282,6 +285,21 @@ export function registerDesk(app: Hono<AppEnv>) {
           ),
         },
         201,
+      ),
+    ),
+  );
+  app.get(
+    `${C}/:conversationId/messages/:messageId/attachments/:index`,
+    mem(async (d, me, c) =>
+      imageResponse(
+        await desk.getDeskAttachmentBlob(
+          d,
+          me,
+          param(c, "conversationId"),
+          param(c, "messageId"),
+          param(c, "index"),
+        ),
+        c.req.header("if-none-match"),
       ),
     ),
   );

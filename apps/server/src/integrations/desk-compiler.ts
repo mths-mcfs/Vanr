@@ -1,4 +1,3 @@
-// Desk runtime wired to the workspace: bridges reply for one sector behind generation and row-lock fences, using only granted read-only projections.
 import { createHash } from "node:crypto";
 import type * as T from "@vanr/contract";
 import type { ActorRef, FaqCompilerPort, SectorBudgetPort } from "@vanr/contract";
@@ -44,7 +43,13 @@ import { badRequest } from "../http";
 import { log } from "../logger";
 import { sectorBudget, sectorStopped } from "../sectors";
 import { faqCompiler } from "../wiki/official";
-import { attachmentSummary } from "./desk-media";
+import { deskOpenPolicyBody } from "./desk-audience";
+import {
+  buildDeskTurnBatch,
+  formatDeskHistoryText,
+  modelSupportsVision,
+  prepareTurnInboundMedia,
+} from "./desk-inbound-media";
 
 const {
   calendarEntries,
@@ -121,6 +126,7 @@ export const deskConfigBody = z
       .max(DESK_TOOL_NAMES.length)
       .refine((xs) => new Set(xs).size === xs.length, { message: "must not repeat" })
       .optional(),
+    openPolicy: deskOpenPolicyBody.optional(),
   })
   .strict();
 
@@ -148,7 +154,6 @@ function normPersona(p: z.output<typeof deskPersonaBody> | null): T.DeskOutbound
   return { name: p.name, signature: p.signature || null, tone: p.tone || null };
 }
 
-/** Reads other Bases, which the sector may not: never granted, never projected. */
 const derived = (d: PropDef) => d.type === "relation" || d.type === "formula" || d.type === "rollup";
 const searchable = (d: PropDef) => !derived(d) && filterKind(d) === "text";
 
@@ -201,7 +206,6 @@ async function checkDeskConfig(db: Db, workspaceId: string, raw: T.DeskConfig): 
   return cfg;
 }
 
-/** Validates binding fields; intake processes require a sector, matching the foreign key shape. */
 export async function resolveDeskBinding(
   db: Db,
   workspaceId: string,
@@ -309,7 +313,6 @@ export interface DeskRuntimePorts {
 
 const bound = new WeakMap<object, Partial<DeskRuntimePorts>>();
 
-/** Binds desk runtime ports for these deps; rebinding the clock takes effect after `resetDeskRuntimeForTest`. */
 export function bindDeskRuntime(
   deps: Pick<AppDeps, "config">,
   ports: Partial<DeskRuntimePorts> | null,
@@ -360,11 +363,6 @@ function personaText(p: T.DeskOutboundPersona | null): string {
   return [`Reply as ${p.name}.`, p.tone ? `Tone: ${p.tone}.` : ""].filter(Boolean).join(" ");
 }
 
-/**
- * The bridge's system prefix: the sector's `faq_external` package, the persona and the sector, compiled once per
- * `(workspace, sector, FAQ hash, persona and sector hash)`, so the same inputs reuse the same bytes and the provider's
- * cache keeps hitting.
- */
 export async function compileDeskPrefix(
   deps: AppDeps,
   input: {
@@ -384,7 +382,6 @@ export async function compileDeskPrefix(
     .where(eq(workspaces.id, input.workspaceId));
   const business = `${ws?.name ?? "the business"} (${input.sector.name})`;
   const persona = personaText(input.persona);
-  // The sector's description is internal: only its external FAQ speaks to customers.
   const policies: string[] = [];
   const key = [
     input.workspaceId,
@@ -403,11 +400,6 @@ export async function compileDeskPrefix(
   return compiled;
 }
 
-/**
- * A desk call's worst case. `estimateUsd` prices every prompt token as a 5 min cache write, but desk-runtime asks for
- * the 1 h cache (`cacheTtl: "1h"`), whose writes cost twice that: the prompt is counted twice, so the reservation
- * never falls short of the bill.
- */
 export const DESK_CACHE_WRITE_FACTOR = 2;
 
 export function deskStepEstimateUsd(
@@ -425,7 +417,6 @@ export function deskStepEstimateUsd(
 export const requestBytes = (req: Pick<ModelRequest, "system" | "messages" | "tools">) =>
   utf8Bytes(req.system) + utf8Bytes(JSON.stringify(req.messages)) + utf8Bytes(JSON.stringify(req.tools));
 
-/** Checks sector pause/cap and reserves desk spend against the sector and workspace (no agent actor). */
 function reserveStep(deps: AppDeps, snap: Snapshot, model: DeskModel): ReserveStep {
   const ports = portsOf(deps);
   return async (req) => {
@@ -541,7 +532,6 @@ async function baseReachable(
 
 const CELL_MAX = 500;
 
-/** Searches only granted views and primitive text columns; excludes relation, formula, and rollup columns. */
 export async function deskCatalogSearch(
   deps: AppDeps,
   snap: Snapshot,
@@ -550,7 +540,6 @@ export async function deskCatalogSearch(
 ): Promise<DeskRow[]> {
   const bridge = await liveBridge(deps.db, snap);
   const now = deps.now().getTime();
-  // Empty actor ensures "me" filters match no rows.
   const me: ActorRef = { type: "person", id: "" };
   const out: DeskRow[] = [];
   const seen = new Set<string>();
@@ -644,7 +633,6 @@ export function freeSlots(
   return out;
 }
 
-/** Returns free slots only (no event metadata); incomplete outside calendars yield no slots. */
 export async function deskCalendarCheck(
   deps: AppDeps,
   snap: Snapshot,
@@ -694,7 +682,6 @@ export async function deskCalendarCheck(
           or(
             sql`${calendarEntries.createdBy} @> ${person}::jsonb`,
             sql`${calendarEntries.participants} @> ${`[${person}]`}::jsonb`,
-            // An event with no one named is the whole workspace's.
             sql`not (${calendarEntries.participants} @> '[{"type":"person"}]'::jsonb)`,
           ),
           lt(calendarEntries.start, to),
@@ -776,7 +763,6 @@ export interface DeskOutboundTarget {
   isGroup: boolean;
 }
 
-/** Saves a fenced outcome in canonical lock order (`sector -> bridge -> conversation`), deduped by batch key. */
 export async function saveDeskOutcome(
   deps: AppDeps,
   input: {
@@ -885,7 +871,6 @@ export async function saveDeskOutcome(
             bridgeId: c.bridgeId,
             destinationEpoch: c.destinationEpoch,
             direction: "outbound",
-            // Written by the desk's model for the sector: no agent of the workspace sent it.
             senderType: "agent",
             senderId: null,
             senderName: persona?.name ?? out.sectorName,
@@ -910,7 +895,6 @@ export async function saveDeskOutcome(
             .set({ lastMessageAt: now, lastMessagePreview: msg.body.slice(0, 160), updatedAt: now })
             .where(eq(convs.id, c.id));
       }
-      // Handoffs and gaps wait for a person; budget exhaustion pauses only until renewal.
       const o = result.outcome;
       if (o.kind === "handoff" || o.kind === "gap")
         await tx
@@ -945,7 +929,6 @@ async function insertOutcomeEvents(
     sectorId: snap.sectorId,
     subjectKind: "desk_conversation",
     subjectId: snap.conversationId,
-    // Null actor so routines do not skip these desk events as agent-authored.
     actor: null,
     untrusted: true,
     source: `desk:${snap.bridgeId}`,
@@ -1025,6 +1008,7 @@ async function knownLeadFields(db: Db, snap: Snapshot): Promise<Record<string, s
 
 export interface DeskTurnHooks {
   admit(bridge: BridgeRow, conv: ConvRow): Promise<Omit<DeskOutboundTarget, "sectorName"> | null>;
+  ingestMedia?(bridge: BridgeRow, conv: ConvRow, messageId: string, signal: AbortSignal): Promise<void>;
   dispatch(messageId: string): Promise<void>;
 }
 
@@ -1082,8 +1066,11 @@ class DeskRuntime {
   }
 
   cancelBridge(bridgeId: string, reason: string): void {
-    this.cancels.get(bridgeId)?.abort(reason);
-    this.cancels.delete(bridgeId);
+    this.abortCancel(`b:${bridgeId}`, reason);
+  }
+
+  cancelConversation(bridgeId: string, epoch: number, conversationId: string, reason: string): void {
+    this.abortCancel(`c:${bridgeId}:e${epoch}:${conversationId}`, reason);
   }
 
   close(): void {
@@ -1126,7 +1113,6 @@ class DeskRuntime {
   }
 
   private release(key: string, all: boolean): void {
-    // After the queue's own bookkeeping for the finished turn, which runs in the promise callbacks before this.
     setTimeout(() => {
       const set = this.waiters.get(key);
       if (!set) return;
@@ -1142,11 +1128,16 @@ class DeskRuntime {
     }, 0);
   }
 
-  private cancelSignal(bridgeId: string): AbortSignal {
-    let c = this.cancels.get(bridgeId);
+  private abortCancel(key: string, reason: string): void {
+    this.cancels.get(key)?.abort(reason);
+    this.cancels.delete(key);
+  }
+
+  private cancelSignal(key: string): AbortSignal {
+    let c = this.cancels.get(key);
     if (!c) {
       c = new AbortController();
-      this.cancels.set(bridgeId, c);
+      this.cancels.set(key, c);
     }
     return c.signal;
   }
@@ -1154,15 +1145,18 @@ class DeskRuntime {
   private async run(queue: DebounceQueue<Item>, batch: DebounceBatch<Item>): Promise<void> {
     const lane = this.lanes.get(batch.key);
     if (!lane) return;
-    const cancel = this.cancelSignal(lane.bridgeId);
-    const signal = AbortSignal.any([batch.signal, cancel, AbortSignal.timeout(TURN_TIMEOUT_MS)]);
+    const cancel = this.cancelSignal(`b:${lane.bridgeId}`);
+    const convKey = `c:${batch.key}`;
+    const convCancel = this.cancelSignal(convKey);
+    const signal = AbortSignal.any([batch.signal, cancel, convCancel, AbortSignal.timeout(TURN_TIMEOUT_MS)]);
     try {
       await runTurn(this.deps, lane, batch, signal, () => queue.fence(batch));
     } catch (err) {
       if (batch.signal.aborted) throw err;
-      if (cancel.aborted) return;
+      if (cancel.aborted || convCancel.aborted) return;
       throw err;
     } finally {
+      if (this.cancels.get(convKey)?.signal === convCancel) this.cancels.delete(convKey);
       this.release(batch.key, false);
     }
   }
@@ -1194,14 +1188,20 @@ export function cancelDeskBridgeTurns(deps: Pick<AppDeps, "config">, bridgeId: s
   runtimes.get(deps.config)?.cancelBridge(bridgeId, reason);
 }
 
+export function cancelDeskConversationTurns(
+  deps: Pick<AppDeps, "config">,
+  bridgeId: string,
+  epoch: number,
+  conversationId: string,
+  reason: string,
+): void {
+  runtimes.get(deps.config)?.cancelConversation(bridgeId, epoch, conversationId, reason);
+}
+
 export async function deskRuntimeIdle(deps: Pick<AppDeps, "config">): Promise<void> {
   await runtimes.get(deps.config)?.idle();
 }
 
-/**
- * Shutdown: stops every timer, aborts every turn not yet fenced and drops what was queued, then waits for the turns
- * already past the fence to save and send, before the bus, the motor and the database stop under them.
- */
 export async function stopDeskRuntime(deps: Pick<AppDeps, "config">): Promise<void> {
   const rt = runtimes.get(deps.config);
   rt?.close();
@@ -1248,23 +1248,28 @@ async function runTurn(
   const out: DeskOutboundTarget = { ...admitted, sectorName: sector.name };
   signal.throwIfAborted();
 
-  const inbound = await deps.db
-    .select()
-    .from(msgs)
-    .where(
-      and(
-        eq(msgs.workspaceId, conv.workspaceId),
-        eq(msgs.conversationId, conv.id),
-        eq(msgs.direction, "inbound"),
-        inArray(
-          msgs.id,
-          fresh.map((i) => i.id),
-        ),
-      ),
-    )
-    .orderBy(asc(msgs.createdAt), asc(msgs.id));
+  const ingest = lane.hooks.ingestMedia;
+  const freshIds = fresh.map((i) => i.id);
+  const inbound = await prepareTurnInboundMedia(
+    () =>
+      deps.db
+        .select()
+        .from(msgs)
+        .where(
+          and(
+            eq(msgs.workspaceId, conv.workspaceId),
+            eq(msgs.conversationId, conv.id),
+            eq(msgs.direction, "inbound"),
+            inArray(msgs.id, freshIds),
+          ),
+        )
+        .orderBy(asc(msgs.createdAt), asc(msgs.id)),
+    ingest ? (messageId, s) => ingest(bridge, conv, messageId, s) : undefined,
+    signal,
+  );
   const last = inbound.at(-1);
   if (!last) return;
+  const inboundIds = inbound.map((m) => m.id);
   const earlier = (
     await deps.db
       .select()
@@ -1273,10 +1278,7 @@ async function runTurn(
         and(
           eq(msgs.conversationId, conv.id),
           ne(msgs.direction, "internal_note"),
-          notInArray(
-            msgs.id,
-            inbound.map((m) => m.id),
-          ),
+          notInArray(msgs.id, inboundIds),
           lt(msgs.createdAt, last.createdAt),
         ),
       )
@@ -1285,7 +1287,7 @@ async function runTurn(
   ).reverse();
   const history: DeskHistoryEntry[] = earlier.map((m) => ({
     from: isInbound(m) ? "customer" : "support",
-    text: m.body || attachmentSummary(m.attachmentsJson),
+    text: formatDeskHistoryText(m.body, m.attachmentsJson),
   }));
   const stage: FunnelStage = earlier.some((m) => !isInbound(m)) ? "discovery" : "greeting";
 
@@ -1315,7 +1317,6 @@ async function runTurn(
     throw err;
   });
   const { toolset, processIds } = await deskToolsetFor(deps, bridge, snap);
-  // An external FAQ past the desk's prompt budget can't be sent: a person answers instead of no one.
   if (!prefix) log.warn("desk.prefix_too_large", { bridgeId: bridge.id, sectorId: sector.id });
   const result: Pick<DeskTurnResult, "outcome" | "leadFields"> = prefix
     ? await runDeskTurn({
@@ -1324,15 +1325,12 @@ async function runTurn(
         prefix,
         tools: toolset,
         history,
-        batch: inbound.map((m) => ({
-          id: m.id,
-          text: m.body || attachmentSummary(m.attachmentsJson),
-          at: m.createdAt,
-        })),
+        batch: await buildDeskTurnBatch(deps, conv.workspaceId, inbound),
         stage,
         known: await knownLeadFields(deps.db, snap),
         reserve: reserveStep(deps, snap, model),
         signal,
+        supportsVision: modelSupportsVision(model.model, model.provider.kind),
       })
     : {
         outcome: {
