@@ -219,7 +219,7 @@ const WRITES: Record<string, How> = {
   "runners/cloud.ts withCloud: update(agentEnvironments)": {
     books: "the machine and its session, from a tool runTool let through",
   },
-  "runtime/runtime.ts notifyBudget: update(agents)": { books: "the month's budget notice" },
+  "runtime/budget.ts notifyBudget: update(agents)": { books: "the month's budget notice" },
   "standing-rules.ts matchRule: update(approvalRules)": { books: "a rule's use counter" },
   "standing-rules.ts rememberRule: insert(approvalRules)": { locked: "inside the approval's agent lock" },
   "standing-rules.ts revokeRule: update(approvalRules)": { ends: "revokes" },
