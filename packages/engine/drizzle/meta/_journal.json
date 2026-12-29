@@ -225,6 +225,13 @@
       "when": 1798443201551,
       "tag": "0031_plugins_system",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1798530831706,
+      "tag": "0032_desk_open_audience",
+      "breakpoints": true
     }
   ]
 }

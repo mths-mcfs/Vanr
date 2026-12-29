@@ -1,10 +1,30 @@
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";
+import { badPathParam } from "../http.ts";
 import * as s from "../schema.ts";
 
 const B = "/api/v1/workspaces/:workspaceId/desk/bridges" as const;
 const C0 = "/api/v1/workspaces/:workspaceId/desk/conversations" as const;
+
+export function deskAttachmentUrl(
+  workspaceId: string,
+  conversationId: string,
+  messageId: string,
+  index: number,
+): string {
+  if (
+    badPathParam(workspaceId) !== null ||
+    badPathParam(conversationId) !== null ||
+    badPathParam(messageId) !== null
+  ) {
+    throw new RangeError("Desk attachment URL requires valid path identifiers");
+  }
+  if (!Number.isSafeInteger(index) || index < 0) {
+    throw new RangeError("Desk attachment index must be a non-negative safe integer");
+  }
+  return `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/desk/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/attachments/${index}`;
+}
 
 export const desk = {
   listDeskBridges: e("GET", B, s.field("bridges", s.array(C.DeskBridge))),

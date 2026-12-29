@@ -93,10 +93,15 @@ const EnvSchema = z.object({
   E2B_API_KEY: z.string().min(1).optional(),
   /** The machine's template: `desktop` has a screen, for screen control. */
   E2B_TEMPLATE: z.string().min(1).default("desktop"),
-  /** Gotenberg (LibreOffice) for the PDF preview of docx, xlsx and pptx. Without it, the preview is the extracted text. */
   GOTENBERG_URL: z.string().url().optional(),
-  /** whisper.cpp server (with `--convert` and a multilingual model) that transcribes audio. Without it, audio has no text. */
   WHISPER_URL: z.string().url().optional(),
+  DESK_TRANSCRIPTION_URL: z
+    .string()
+    .url()
+    .refine(isHttpUrl, "DESK_TRANSCRIPTION_URL must use http or https")
+    .optional(),
+  DESK_TRANSCRIPTION_API_KEY: z.string().optional(),
+  DESK_TRANSCRIPTION_MODEL: z.string().trim().min(1).max(120).default("whisper-1"),
   COMPOSIO_API_KEY: z.string().optional(),
   COMPOSIO_API_URL: z.string().url().default("https://backend.composio.dev"),
   COMPOSIO_GMAIL_AUTH_CONFIG: z.string().optional(),
@@ -180,6 +185,7 @@ export interface Config {
     reranker: { kind: "local"; url: string; model: string | null; protocol: LocalRerankProtocol } | null;
   };
   drive: { gotenbergUrl: string | null; whisperUrl: string | null };
+  desk: { transcription: { url: string; apiKey: string | null; model: string } | null };
   cloud: { provider: "e2b"; apiKey: string; template: string } | null;
   runnerSigning: { seed: string; publicKey: string } | null;
   integrations: {
@@ -212,6 +218,22 @@ const DEV_SECRET = "dev-secret-only-for-local-use-change-me";
 /** The webhook secret of the in-memory mailbox provider (tests and journeys sign with it). */
 export const MEMORY_INBOX_SECRET = `whsec_${Buffer.from("memory-inbox-secret-for-tests!").toString("base64")}`;
 const DEV_ORIGIN = "http://localhost:5173";
+
+function isHttpUrl(raw: string): boolean {
+  try {
+    const { protocol } = new URL(raw);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function normalizeHttpUrl(raw: string): string {
+  const u = new URL(raw);
+  const trimmedPath = u.pathname.replace(/\/+$/, "");
+  u.pathname = trimmedPath || "/";
+  return trimmedPath === "" && !u.search && !u.hash ? u.toString().replace(/\/$/, "") : u.toString();
+}
 
 function parseOrigins(raw: string | undefined): string[] {
   const items = (raw ?? "")
@@ -361,6 +383,15 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     drive: {
       gotenbergUrl: e.GOTENBERG_URL?.replace(/\/$/, "") ?? null,
       whisperUrl: e.WHISPER_URL?.replace(/\/$/, "") ?? null,
+    },
+    desk: {
+      transcription: e.DESK_TRANSCRIPTION_URL
+        ? {
+            url: normalizeHttpUrl(e.DESK_TRANSCRIPTION_URL),
+            apiKey: e.DESK_TRANSCRIPTION_API_KEY?.trim() || null,
+            model: e.DESK_TRANSCRIPTION_MODEL,
+          }
+        : null,
     },
     cloud: e.E2B_API_KEY ? { provider: "e2b", apiKey: e.E2B_API_KEY, template: e.E2B_TEMPLATE } : null,
     runnerSigning: e.RUNNER_SIGNING_KEY

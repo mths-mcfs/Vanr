@@ -34,6 +34,7 @@ const PROV = [
   "email_imap",
   "plugin_adapter",
 ] as const;
+const AUDIENCE = ["allowlist", "open"] as const;
 const STAT = ["open", "pending", "resolved"] as const;
 const OVER = ["inherit", "on", "off"] as const;
 const DIR = ["inbound", "outbound", "internal_note"] as const;
@@ -75,10 +76,14 @@ export const externalBridges = pgTable(
     destinationEpoch: integer("destination_epoch").notNull().default(1),
     version: integer("version").notNull().default(1),
     autoReplyEnabled: boolean("auto_reply_enabled").notNull().default(false),
+    audienceMode: text("audience_mode", { enum: AUDIENCE })
+      .$type<T.DeskAudienceMode>()
+      .notNull()
+      .default("allowlist"),
     allowlistJson: jsonb("allowlist_json").$type<string[]>().notNull().default([]),
+    blocklistJson: jsonb("blocklist_json").$type<string[]>().notNull().default([]),
     mailCursorJson: jsonb("mail_cursor_json").$type<Record<string, unknown> | null>(),
     enabled: boolean("enabled").notNull().default(true),
-    /** Sector the bridge answers for. Without one the bridge is unbound: auto-reply stays paused. */
     sectorId: text("sector_id"),
     intakeProcessId: text("intake_process_id"),
     outboundPersona: jsonb("outbound_persona_json").$type<T.DeskOutboundPersona | null>(),
@@ -89,7 +94,6 @@ export const externalBridges = pgTable(
   },
   (t) => [
     unique("external_bridges_workspace_id_id_uq").on(t.workspaceId, t.id),
-    // FKs null only own cols in SQL; intake process must belong to bridge's sector (or workspace).
     foreignKey({
       name: "external_bridges_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
@@ -113,6 +117,7 @@ export const externalBridges = pgTable(
       "external_bridges_provider_chk",
       sql`${t.provider} in ('uazapi', 'zapi', 'whatsapp_cloud', 'instagram_meta', 'messenger_meta', 'email_imap', 'plugin_adapter')`,
     ),
+    check("external_bridges_audience_mode_chk", sql`${t.audienceMode} in ('allowlist', 'open')`),
     check(
       "external_bridges_platform_provider_chk",
       sql`(${t.platform} = 'whatsapp' and ${t.provider} in ('uazapi', 'zapi', 'whatsapp_cloud')) or (${t.platform} = 'instagram' and ${t.provider} = 'instagram_meta') or (${t.platform} = 'facebook' and ${t.provider} = 'messenger_meta') or (${t.platform} = 'email' and ${t.provider} = 'email_imap') or (${t.platform} = 'plugin' and ${t.provider} = 'plugin_adapter')`,
@@ -184,6 +189,7 @@ export const externalConversations = pgTable(
       t.externalKey,
     ),
     index("external_conversations_workspace_status_idx").on(t.workspaceId, t.status, t.lastMessageAt),
+    index("external_conversations_bridge_epoch_created_idx").on(t.bridgeId, t.destinationEpoch, t.createdAt),
   ],
 );
 
