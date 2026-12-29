@@ -935,6 +935,171 @@ describe("the external FAQ", () => {
       }),
     ).rejects.toMatchObject({ code: "wiki.official.changed" });
   });
+
+  test("enforces custom-model context windows at publication time and rejects over-budget overrides when additional sectors overflow without expect", async () => {
+    const { workspaceId, ana } = await team();
+    const customCredId = newId("crd");
+    await db()
+      .insert(schema.credentials)
+      .values({
+        id: customCredId,
+        workspaceId,
+        provider: "custom",
+        label: "Local small model",
+        secret: "sealed",
+        keyPreview: "sk-...1234",
+        extra: {
+          baseUrl: "https://local.example/v1",
+          customModels: [{ id: "small-local", contextWindow: 8_192, utility: true }],
+        },
+      });
+    const sales = await sector(workspaceId, "Sales", [{ who: ana, role: "lead" }]);
+    const support = await sector(workspaceId, "Support", [{ who: ana, role: "lead" }]);
+    await db()
+      .insert(schema.sectorGrants)
+      .values({
+        id: newId("sgr"),
+        workspaceId,
+        sectorId: sales,
+        resourceKind: "credential",
+        resourceId: customCredId,
+        mode: "use",
+      });
+    await db()
+      .update(schema.sectors)
+      .set({ executionProfile: { credentialId: customCredId } })
+      .where(eq(schema.sectors.id, sales));
+    await db()
+      .insert(schema.externalBridges)
+      .values({
+        id: newId("ebr"),
+        workspaceId,
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "Custom Small",
+        sealedSecrets: "{}",
+        webhookSecretHash: "h_custom",
+        audienceMode: "allowlist",
+        allowlistJson: [],
+        blocklistJson: [],
+        autoReplyEnabled: true,
+        enabled: true,
+        sectorId: sales,
+        deskConfig: {},
+        destinationEpoch: 1,
+        version: 1,
+      });
+
+    const customFaq = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Custom Window FAQ",
+      body: "a".repeat(8_000),
+      docKind: "faq_external",
+      sectorId: sales,
+    });
+    const customCheck = await call(
+      ana,
+      "POST",
+      `${W(workspaceId)}/pages/${customFaq.body.slug}/promotion/check`,
+      {},
+    );
+    expect(customCheck.status).toBe(200);
+    expect(customCheck.body.faqBudget).toMatchObject({
+      limit: 2_048,
+      overBudget: true,
+      overflowSectorIds: [sales],
+    });
+    expect(customCheck.body.faqBudget.tokens).toBeGreaterThan(2_048);
+
+    const salesBridgeId = newId("ebr");
+    const supportBridgeId = newId("ebr");
+    await db()
+      .update(schema.externalBridges)
+      .set({ enabled: false })
+      .where(eq(schema.externalBridges.sectorId, sales));
+    await db()
+      .insert(schema.externalBridges)
+      .values([
+        {
+          id: salesBridgeId,
+          workspaceId,
+          platform: "whatsapp",
+          provider: "uazapi",
+          label: "Sales 500",
+          sealedSecrets: "{}",
+          webhookSecretHash: "h_s500",
+          audienceMode: "allowlist",
+          allowlistJson: [],
+          blocklistJson: [],
+          autoReplyEnabled: true,
+          enabled: true,
+          sectorId: sales,
+          deskConfig: { prefixTokenLimit: 500 },
+          destinationEpoch: 1,
+          version: 1,
+        },
+        {
+          id: supportBridgeId,
+          workspaceId,
+          platform: "whatsapp",
+          provider: "uazapi",
+          label: "Support 2000",
+          sealedSecrets: "{}",
+          webhookSecretHash: "h_sup2000",
+          audienceMode: "allowlist",
+          allowlistJson: [],
+          blocklistJson: [],
+          autoReplyEnabled: true,
+          enabled: true,
+          sectorId: support,
+          deskConfig: { prefixTokenLimit: 2_000 },
+          destinationEpoch: 1,
+          version: 1,
+        },
+      ]);
+
+    const globalFaq = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Global FAQ",
+      body: "b".repeat(2_000),
+      docKind: "faq_external",
+    });
+    const globalRow = await rowOf(workspaceId, globalFaq.body.slug);
+    const me = { workspaceId, userId: ana.user.id, role: "owner" as const, handle: "ana" };
+    let txCount = 0;
+    const tightDeps = {
+      ...server.deps,
+      db: new Proxy(server.deps.db, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
+              txCount++;
+              if (txCount === 2) {
+                await db()
+                  .update(schema.externalBridges)
+                  .set({ deskConfig: { prefixTokenLimit: 500 } })
+                  .where(eq(schema.externalBridges.id, supportBridgeId));
+              }
+              return (
+                target.transaction as (
+                  f: (tx: unknown) => Promise<unknown>,
+                  ...a: unknown[]
+                ) => Promise<unknown>
+              )(fn, ...rest);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    };
+    await expect(
+      promotePage(tightDeps, {
+        row: globalRow,
+        me,
+        parentVersion: globalRow.version,
+        resolution: "override",
+        reason: "Approve Sales overflow only",
+      }),
+    ).rejects.toMatchObject({ code: "wiki.official.changed" });
+  });
 });
 
 describe("knowledge watchers", () => {

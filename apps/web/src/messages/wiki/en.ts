@@ -1,5 +1,5 @@
+import { promotionEn } from "../../areas/wiki/page/promotionMessages.ts";
 import type { Catalog } from "../../i18n/format.ts";
-import promotionEn from "./promotion-en.ts";
 
 export default {
   "area.purpose": "Pages the whole workspace writes and agents read.",

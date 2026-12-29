@@ -1,6 +1,6 @@
+import { promotionPt } from "../../areas/wiki/page/promotionMessages.ts";
 import type { TranslationOf } from "../../i18n/format.ts";
 import type en from "./en.ts";
-import promotionPt from "./promotion-pt-BR.ts";
 
 export default {
   "area.purpose": "Páginas que o espaço de trabalho inteiro escreve e os agentes leem.",

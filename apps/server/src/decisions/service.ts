@@ -426,7 +426,7 @@ export async function resolveDecision(
         .from(workspaces)
         .where(eq(workspaces.id, me.workspaceId))
         .for("no key update");
-    if (input.wiki && choice === "approve") await lockWorkspaceWikiPromotions(tx, me.workspaceId);
+    if (input.wiki) await lockWorkspaceWikiPromotions(tx, me.workspaceId);
     const [locked] = await tx
       .select()
       .from(decisionItems)

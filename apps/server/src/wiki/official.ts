@@ -374,7 +374,8 @@ export async function promotePage(
     )
       throw promotionChanged();
     const liveFaqBudget = await checkExternalFaqBudgetForPage(tx, locked);
-    if (liveFaqBudget?.overBudget && !report.faqBudget?.overBudget) throw promotionChanged();
+    if (liveFaqBudget?.overBudget && !sameFaqBudget(liveFaqBudget, report.faqBudget))
+      throw promotionChanged();
     if (expect && !sameFaqBudget(liveFaqBudget, report.faqBudget)) throw promotionChanged();
     warnExternalFaqBudget(locked, liveFaqBudget);
     const { row: updated } = await writeVersion(

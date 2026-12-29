@@ -6,15 +6,16 @@ import {
   prefixTokenLimitForModel,
 } from "@vanr/desk-runtime";
 import { type Db, schema } from "@vanr/engine/db";
-import { contextWindowOf, DEFAULT_MODEL } from "@vanr/engine/models/catalog";
-import { and, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { contextWindowOf, DEFAULT_MODEL, utilityModel } from "@vanr/engine/models/catalog";
+import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { HttpError } from "../http";
 import { faqEntries, personaText } from "../integrations/desk-turn-helpers";
 import { log } from "../logger";
 import type { WikiRow } from "../wiki/wiki";
 
-const { externalBridges, knowledgePages, pageRevisions, sectors, workspaces } = schema;
+const { credentials, externalBridges, knowledgePages, pageRevisions, sectorGrants, sectors, workspaces } =
+  schema;
 
 export const FAQ_BUDGET_WARN_RATIO = 0.85;
 
@@ -37,6 +38,7 @@ export interface ExternalFaqBudgetBridge {
   outboundPersona: T.DeskOutboundPersona | null;
   deskConfig: Pick<T.DeskConfig, "prefixTokenLimit">;
   model: string;
+  contextWindow?: number;
 }
 
 export interface ExternalFaqBudgetStatus {
@@ -138,7 +140,7 @@ export function evaluateExternalFaqBudget(input: {
         ? [
             ...boundBridges.map((bridge) => {
               const bridgeLimit = prefixTokenLimitForModel(
-                contextWindowOf(bridge.model),
+                bridge.contextWindow ?? contextWindowOf(bridge.model),
                 bridge.deskConfig.prefixTokenLimit,
               );
               return {
@@ -226,7 +228,10 @@ export async function checkExternalFaqBudgetForPage(
           eq(effDocKind, "faq_external"),
         ),
       ),
-    db.select({ name: workspaces.name }).from(workspaces).where(eq(workspaces.id, page.workspaceId)),
+    db
+      .select({ name: workspaces.name, primaryCredentialId: workspaces.primaryCredentialId })
+      .from(workspaces)
+      .where(eq(workspaces.id, page.workspaceId)),
     db
       .select({
         id: sectors.id,
@@ -258,22 +263,76 @@ export async function checkExternalFaqBudgetForPage(
         ),
       ),
   ]);
+  const primaryCredentialId = wsRows[0]?.primaryCredentialId ?? null;
+  const credIds = [
+    ...new Set(
+      [primaryCredentialId, ...sectorRows.map((s) => s.executionProfile.credentialId ?? null)].filter(
+        (id): id is string => id !== null,
+      ),
+    ),
+  ];
+  const [credRows, grantRows] = credIds.length
+    ? await Promise.all([
+        db
+          .select({
+            id: credentials.id,
+            provider: credentials.provider,
+            extra: credentials.extra,
+            revokedAt: credentials.revokedAt,
+          })
+          .from(credentials)
+          .where(and(eq(credentials.workspaceId, page.workspaceId), inArray(credentials.id, credIds))),
+        db
+          .select({ sectorId: sectorGrants.sectorId, resourceId: sectorGrants.resourceId })
+          .from(sectorGrants)
+          .where(
+            and(
+              eq(sectorGrants.workspaceId, page.workspaceId),
+              eq(sectorGrants.resourceKind, "credential"),
+              inArray(sectorGrants.resourceId, credIds),
+              isNull(sectorGrants.revokedAt),
+            ),
+          ),
+      ])
+    : [[], []];
+  const credsById = new Map(credRows.filter((c) => c.revokedAt === null).map((c) => [c.id, c]));
+  const grantedCreds = new Set(grantRows.map((g) => `${g.sectorId}:${g.resourceId}`));
   const sectorsById = new Map(sectorRows.map((s) => [s.id, s]));
   const bridges: ExternalFaqBudgetBridge[] = [];
   for (const b of bridgeRows) {
     if (!b.sectorId) continue;
     const sector = sectorsById.get(b.sectorId);
     if (!sector) continue;
-    const model =
-      b.deskConfig.model ??
-      sector.executionProfile.fastModel ??
-      sector.executionProfile.model ??
-      DEFAULT_MODEL;
+    const pinnedCredId = sector.executionProfile.credentialId ?? null;
+    const effectiveCredId =
+      pinnedCredId !== null
+        ? grantedCreds.has(`${sector.id}:${pinnedCredId}`)
+          ? pinnedCredId
+          : null
+        : primaryCredentialId;
+    const cred = effectiveCredId ? credsById.get(effectiveCredId) : undefined;
+    const requestedModel =
+      b.deskConfig.model ?? sector.executionProfile.fastModel ?? sector.executionProfile.model ?? null;
+    let model: string;
+    let contextWindow: number;
+    if (cred?.provider === "custom") {
+      const customModels = cred.extra.customModels ?? [];
+      model =
+        requestedModel ?? customModels.find((m) => m.utility)?.id ?? customModels[0]?.id ?? DEFAULT_MODEL;
+      contextWindow = customModels.find((m) => m.id === model)?.contextWindow ?? contextWindowOf(model);
+    } else if (cred) {
+      model = requestedModel ?? utilityModel(cred.provider, DEFAULT_MODEL);
+      contextWindow = contextWindowOf(model);
+    } else {
+      model = requestedModel ?? DEFAULT_MODEL;
+      contextWindow = contextWindowOf(model);
+    }
     bridges.push({
       sectorId: b.sectorId,
       outboundPersona: b.outboundPersona ?? null,
       deskConfig: b.deskConfig,
       model,
+      contextWindow,
     });
   }
   return evaluateExternalFaqBudget({
