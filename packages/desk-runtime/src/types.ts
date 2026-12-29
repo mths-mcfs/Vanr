@@ -1,10 +1,29 @@
-// Customer text enters only inside the tagged transcript, never the system prompt.
 import type { Usage } from "@vanr/core/usage";
+import type { ImageMediaType } from "@vanr/engine/models/types";
+
+export const MAX_DESK_TURN_IMAGES = 4;
+export const MAX_DESK_ATTACHMENT_TEXT_CHARS = 12_000;
+
+export interface DeskInboundImage {
+  mediaType: ImageMediaType;
+  data: string;
+  name?: string;
+}
+
+export interface DeskInboundAttachment {
+  kind: string;
+  name?: string;
+  status?: "pending" | "ready" | "failed" | "unsupported";
+  extractedText?: string;
+  error?: string;
+}
 
 export interface DeskInbound {
   id: string;
   text: string;
   at: Date;
+  images?: readonly DeskInboundImage[];
+  attachments?: readonly DeskInboundAttachment[];
 }
 
 export interface DeskHistoryEntry {
@@ -20,10 +39,6 @@ export type HandoffReason = (typeof HANDOFF_REASONS)[number];
 
 export type RuntimeHandoffReason = "budget" | "max_steps" | "refusal" | "empty_reply";
 
-/**
- * Turn outcome. Nothing here is persisted or sent yet: the caller must fence the batch
- * (`DebounceQueue.fence`) on its generation before saving replies, handoffs, or process events.
- */
 export type DeskTurnOutcome =
   | { kind: "replied"; text: string }
   | { kind: "handoff"; reason: HandoffReason | RuntimeHandoffReason; summary: string; text: string | null }
@@ -38,7 +53,6 @@ export type DeskTurnOutcome =
 
 export interface DeskTurnResult {
   outcome: DeskTurnOutcome;
-  /** Lead fields requested by the model in this turn, held until the caller's fence passes. */
   leadFields: Record<string, string>;
   stage: FunnelStage;
   steps: number;
