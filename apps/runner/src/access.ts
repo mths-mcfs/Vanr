@@ -16,7 +16,7 @@ import {
   type RunnerErrorCode,
   type RunnerTool,
   type SectorScope,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 
 export class RunnerError extends Error {
   constructor(

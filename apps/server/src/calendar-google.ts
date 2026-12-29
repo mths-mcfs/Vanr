@@ -1,9 +1,9 @@
 // Bidirectional Google Calendar sync (OAuth + syncToken pull, HMAC-derived copy IDs, watch push + 15m sweep).
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { CalendarEvent, GoogleCalendarStatus } from "@vanr/contract";
+import { isTimezone, zonedTime } from "@vanr/core/recurrence";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { isTimezone, zonedTime } from "@vanr/engine/recurrence";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import {
   and,

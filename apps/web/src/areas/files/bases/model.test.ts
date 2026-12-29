@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { BaseFilter, BasePropDef, BaseRow, BaseTable } from "@vanr/contract";
-import { checkFilter, type Filter } from "@vanr/engine/bases/view";
-import type { PropDef } from "@vanr/engine/props";
+import { checkFilter, type Filter } from "@vanr/core/bases/view";
+import type { PropDef } from "@vanr/core/props";
 import { formatEditable, localInstant, parseNumber } from "./cells.tsx";
 import {
   actorsOf,

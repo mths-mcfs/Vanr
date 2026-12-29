@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { Message } from "@vanr/contract";
-import { parseMentions } from "@vanr/engine/text";
-import { parseWikiLinks, resolveTarget } from "@vanr/engine/wiki/links";
+import { parseMentions } from "@vanr/core/text";
+import { parseWikiLinks, resolveTarget } from "@vanr/core/wiki/links";
 import { newServer, renderApp, TEST_NOW } from "../../../test/app.tsx";
 import {
   type ContextChip,

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { validateProcessSpec } from "@vanr/engine/process-spec";
+import { validateProcessSpec } from "@vanr/core/process-spec";
 import { clausesOf, detectLanguage, draftProcess } from "./builder";
 
 describe("the deterministic reader", () => {

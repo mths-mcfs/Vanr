@@ -1,5 +1,4 @@
 import type { WikiPanel } from "@vanr/contract";
-import { type Db, schema } from "@vanr/engine/db";
 import {
   blockIds,
   cleanHeading,
@@ -10,7 +9,8 @@ import {
   slugify,
   stripMd,
   type TargetIndex,
-} from "@vanr/engine/wiki/links";
+} from "@vanr/core/wiki/links";
+import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { HttpError } from "./http";
 import type { WikiRow } from "./wiki";

@@ -30,6 +30,7 @@
         "@anthropic-ai/sandbox-runtime": "0.0.81",
         "@jitl/quickjs-singlefile-mjs-release-sync": "0.32.0",
         "@vanr/contract": "workspace:*",
+        "@vanr/core": "workspace:*",
         "@vanr/engine": "workspace:*",
         "@vanr/product": "workspace:*",
         "quickjs-emscripten-core": "0.32.0",
@@ -50,6 +51,7 @@
         "@pdf-lib/fontkit": "1.1.1",
         "@tmcp/adapter-zod": "0.1.9",
         "@vanr/contract": "workspace:*",
+        "@vanr/core": "workspace:*",
         "@vanr/desk-runtime": "workspace:*",
         "@vanr/engine": "workspace:*",
         "@vanr/product": "workspace:*",
@@ -124,7 +126,7 @@
         "@tanstack/react-virtual": "3.14.32",
         "@vanr/client": "workspace:*",
         "@vanr/contract": "workspace:*",
-        "@vanr/engine": "workspace:*",
+        "@vanr/core": "workspace:*",
         "@vanr/product": "workspace:*",
         "@vanr/ui": "workspace:*",
         "@xterm/xterm": "6.0.0",
@@ -182,10 +184,22 @@
       "name": "@vanr/contract",
       "version": "0.1.0",
     },
+    "packages/core": {
+      "name": "@vanr/core",
+      "version": "0.1.0",
+      "dependencies": {
+        "@milkdown/kit": "7.22.3",
+        "@vanr/contract": "workspace:*",
+        "diff": "9.0.0",
+        "yaml": "2.9.1",
+        "zod": "4.6.7",
+      },
+    },
     "packages/desk-runtime": {
       "name": "@vanr/desk-runtime",
       "version": "0.1.0",
       "dependencies": {
+        "@vanr/core": "workspace:*",
         "@vanr/engine": "workspace:*",
         "zod": "4.6.7",
       },
@@ -197,15 +211,13 @@
         "@anthropic-ai/sdk": "0.135.0",
         "@earendil-works/pi-ai": "1.7.0",
         "@electric-sql/pglite": "0.5.10",
-        "@milkdown/kit": "7.22.3",
         "@pydantic/genai-prices": "0.2.5",
         "@vanr/contract": "workspace:*",
-        "diff": "9.0.0",
+        "@vanr/core": "workspace:*",
         "drizzle-orm": "0.45.4",
         "gpt-tokenizer": "4.1.2",
         "graphology": "0.26.0",
         "postgres": "3.4.9",
-        "yaml": "2.9.1",
         "zod": "4.6.7",
       },
       "devDependencies": {
@@ -1077,6 +1089,8 @@
     "@vanr/client": ["@vanr/client@workspace:packages/client"],
 
     "@vanr/contract": ["@vanr/contract@workspace:packages/contract"],
+
+    "@vanr/core": ["@vanr/core@workspace:packages/core"],
 
     "@vanr/desk-runtime": ["@vanr/desk-runtime@workspace:packages/desk-runtime"],
 

@@ -2,9 +2,9 @@
 import { createHash } from "node:crypto";
 import { isIPv4, isIPv6 } from "node:net";
 import type * as T from "@vanr/contract";
+import { injectionNotice, injectionSignals } from "@vanr/core/injection";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { injectionNotice, injectionSignals } from "@vanr/engine/injection";
 import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { badRequest, HttpError, notFound } from "../http";

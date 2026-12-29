@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { EMBED_DIMS } from "@vanr/core/embeddings";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
-import { EMBED_DIMS } from "@vanr/engine/embeddings";
 import { and, eq, sql } from "drizzle-orm";
 import { pageBySlug } from "../src/wiki";
 import { checkWikiPromotion } from "../src/wiki-checks";

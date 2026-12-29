@@ -1,6 +1,6 @@
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { ChannelVisibility } from "@vanr/contract";
-import { channelName } from "@vanr/engine/text";
+import { channelName } from "@vanr/core/text";
 import {
   Avatar,
   Button,

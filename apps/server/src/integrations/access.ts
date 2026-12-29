@@ -1,6 +1,6 @@
 // Principal Agent always resolves with no connector scopes or own accounts, regardless of stored grants.
 import type { AccessInput, AccessLevel, AgentAccess, ScopeGrant } from "@vanr/contract";
-import type { ChannelRule } from "@vanr/engine/action-credential";
+import type { ChannelRule } from "@vanr/core/action-credential";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, isNull, ne } from "drizzle-orm";
 import { HttpError } from "../http";

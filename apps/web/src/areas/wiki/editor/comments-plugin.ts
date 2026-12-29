@@ -4,7 +4,7 @@ import { Plugin, PluginKey, type Transaction } from "@milkdown/kit/prose/state";
 import { Decoration, DecorationSet } from "@milkdown/kit/prose/view";
 import { $prose } from "@milkdown/kit/utils";
 import type { WikiAnchor, WikiComment } from "@vanr/contract";
-import { CONTEXT, locateAnchor, locateTextQuote } from "@vanr/engine/wiki/anchor";
+import { CONTEXT, locateAnchor, locateTextQuote } from "@vanr/core/wiki/anchor";
 import { blockBefore, type Markdown, mapPublishedMarkdown, startOf } from "./proposals.ts";
 
 export type CommentHighlights = {

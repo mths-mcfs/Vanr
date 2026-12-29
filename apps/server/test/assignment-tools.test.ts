@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { RiskTracker } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
-import { RiskTracker } from "@vanr/engine/effects";
 import { and, eq } from "drizzle-orm";
 import { runningJobsOf } from "../src/assignments/core";
 import { createAssignment, wake } from "../src/assignments/engine";

@@ -1,7 +1,7 @@
 import type { ActorRef, File, FileContent, FileDetail, TrashedFile } from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { isTextual, SNIFF_BYTES, sniffType } from "@vanr/core/file-type";
 import { type Db, schema } from "@vanr/engine/db";
-import { isTextual, SNIFF_BYTES, sniffType } from "@vanr/engine/file-type";
 import { newId, randomId } from "@vanr/engine/ids";
 import { and, asc, eq, inArray, isNotNull, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";

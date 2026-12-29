@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DirectoryMember, Message } from "@vanr/contract";
-import { parseMentions } from "@vanr/engine/text";
+import { parseMentions } from "@vanr/core/text";
 import { answering, mentionedAgents } from "./Composer.tsx";
 import { firstUnreadId, rowsOf } from "./MessageLog.tsx";
 

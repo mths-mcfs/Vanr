@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SecretBrowserBinding } from "@vanr/contract";
-import type { BrowserPolicy } from "@vanr/engine/browser-policy";
+import type { BrowserPolicy } from "@vanr/core/browser-policy";
 import type {
   AgentRef,
   BlockedLoad,
@@ -11,7 +11,7 @@ import type {
   BrowserInspectResult,
   OpArgs,
   RunnerFrame,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import type { Access } from "../access";
 import { CdpBrowser, sentHook } from "../cdp";
 import { findChrome } from "../chrome";

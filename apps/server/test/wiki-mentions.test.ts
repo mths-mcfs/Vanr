@@ -4,9 +4,9 @@ import type {
   WikiMentionsSearchResult,
   WikiResolvedMention,
 } from "@vanr/contract";
+import { formatWikiMention } from "@vanr/core/wiki/mentions";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { formatWikiMention } from "@vanr/engine/wiki/mentions";
 import { and, eq } from "drizzle-orm";
 import { createDatabase, createRow } from "../src/bases/write";
 import { createFile } from "../src/drive";

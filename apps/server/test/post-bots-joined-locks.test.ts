@@ -1,9 +1,9 @@
 // VANR_TEST_DROP_LOCKS=1 removes locks; CI expects LOCK_OUTCOME_MISMATCH.
 import { describe, expect, test } from "bun:test";
 import type { ProcessLaunchInput, SectorBudgetPort } from "@vanr/contract";
+import type { BudgetScope } from "@vanr/core/usage";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import type { BudgetScope } from "@vanr/engine/usage";
 import { CONTRACT_PRICES } from "@vanr/engine/usage-contract";
 import { and, eq, inArray, like, sql } from "drizzle-orm";
 import postgres from "postgres";

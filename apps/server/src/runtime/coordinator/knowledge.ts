@@ -1,9 +1,9 @@
 // Requester ACLs, pinned schema version, and commit-time auth checks.
 import { type ActorRef, type BaseViewType, can } from "@vanr/contract";
-import { VIEW_TYPES, type ViewConfig } from "@vanr/engine/bases/view";
+import { VIEW_TYPES, type ViewConfig } from "@vanr/core/bases/view";
+import { resolveProp } from "@vanr/core/formula/index";
+import { checkDefs, isStorable, type PropDef } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
-import { resolveProp } from "@vanr/engine/formula/index";
-import { checkDefs, isStorable, type PropDef } from "@vanr/engine/props";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { DatabaseRow, TableRow } from "../../bases/core";

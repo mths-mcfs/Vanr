@@ -4,7 +4,7 @@ import {
   type WikiMentionKind,
   type WikiMentionSearchKind,
 } from "@vanr/contract";
-import { resolveTarget } from "@vanr/engine/wiki/links";
+import { resolveTarget } from "@vanr/core/wiki/links";
 import { Icon } from "@vanr/ui";
 import {
   Bot,

@@ -1,6 +1,6 @@
 import type { ActiveRun, RunActivity, RunPlanStep } from "@vanr/contract";
-import { TERMINAL_MAX } from "@vanr/engine/terminal";
-import { PLAN_TOOL, planOf } from "@vanr/engine/work-state";
+import { TERMINAL_MAX } from "@vanr/core/terminal";
+import { PLAN_TOOL, planOf } from "@vanr/core/work-state";
 
 export type LiveStep =
   | { kind: "note"; key: string; text: string }

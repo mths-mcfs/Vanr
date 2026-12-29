@@ -31,14 +31,14 @@ import type {
   DebateVoteBody,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
 import {
   ANSWER_MAX,
   answerKey,
   DESTINATION_BODY_MAX,
   DESTINATION_TITLE_MAX,
-} from "@vanr/engine/debate-protocol";
-import { approvalMatches } from "@vanr/engine/effects";
+} from "@vanr/core/debate-protocol";
+import { approvalMatches } from "@vanr/core/effects";
+import { schema } from "@vanr/engine/db";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";

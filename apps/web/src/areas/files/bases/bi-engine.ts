@@ -1,5 +1,5 @@
 import type { ActorRef, BaseLinkedRow, BasePropDef, BaseRow } from "@vanr/contract";
-import { protectCell, toCsv } from "@vanr/engine/bases/csv";
+import { protectCell, toCsv } from "@vanr/core/bases/csv";
 
 export const BI_ROW_CAP = 2_000;
 export const BI_PAGE_SIZE = 500;

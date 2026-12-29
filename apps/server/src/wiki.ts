@@ -14,17 +14,17 @@ import type {
   WikiVersion,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
-import type { BlobStore } from "@vanr/engine/blobs";
-import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
-import { newId } from "@vanr/engine/ids";
-import { applyProps, type PropDef, type PropError, type Props } from "@vanr/engine/props";
-import { slugify } from "@vanr/engine/wiki/links";
-import { stripWikiMentions } from "@vanr/engine/wiki/mentions";
+import { applyProps, type PropDef, type PropError, type Props } from "@vanr/core/props";
+import { slugify } from "@vanr/core/wiki/links";
+import { stripWikiMentions } from "@vanr/core/wiki/mentions";
 import {
   deriveWikiProvenance,
   type LiveProvenanceStep,
   type RevisionSnapshot,
-} from "@vanr/engine/wiki/provenance";
+} from "@vanr/core/wiki/provenance";
+import type { BlobStore } from "@vanr/engine/blobs";
+import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";

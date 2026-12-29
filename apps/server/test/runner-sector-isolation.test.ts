@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { SECTOR_SCOPE_FEATURE, type ServerFrame } from "@vanr/core/runner-protocol";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { SECTOR_SCOPE_FEATURE, type ServerFrame } from "@vanr/engine/runner-protocol";
 import { and, eq } from "drizzle-orm";
 import { createWorkspace, joinWorkspace } from "../src/members";
 import { approvalPolicyFor } from "../src/runners/approval";

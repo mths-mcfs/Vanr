@@ -2,6 +2,9 @@
 import { createHash } from "node:crypto";
 import type * as T from "@vanr/contract";
 import type { ActorRef, FaqCompilerPort, SectorBudgetPort } from "@vanr/contract";
+import { effectiveFilter, filterKind } from "@vanr/core/bases/view";
+import type { PropDef } from "@vanr/core/props";
+import { estimateUsd, type PriceBook, utf8Bytes } from "@vanr/core/usage";
 import {
   batchIdempotencyKey,
   type CalendarQuery,
@@ -23,14 +26,11 @@ import {
   type ReserveStep,
   runDeskTurn,
 } from "@vanr/desk-runtime";
-import { effectiveFilter, filterKind } from "@vanr/engine/bases/view";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { DEFAULT_MODEL, findModel, utilityModelFor } from "@vanr/engine/models/catalog";
 import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelProvider, ModelRequest } from "@vanr/engine/models/types";
-import type { PropDef } from "@vanr/engine/props";
-import { estimateUsd, type PriceBook, utf8Bytes } from "@vanr/engine/usage";
 import { and, asc, desc, eq, gte, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { workspaceBudgetScope } from "../agents";

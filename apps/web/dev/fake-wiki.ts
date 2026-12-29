@@ -1,5 +1,5 @@
 import type * as T from "@vanr/contract";
-import { deriveWikiProvenance } from "@vanr/engine/wiki/provenance";
+import { deriveWikiProvenance } from "@vanr/core/wiki/provenance";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 type Version = {

@@ -8,7 +8,7 @@ import type {
   BaseRow,
   BaseTable,
 } from "@vanr/contract";
-import { ROLLUP_FNS } from "@vanr/engine/props";
+import { ROLLUP_FNS } from "@vanr/core/props";
 import { Button, Dialog, DialogContent, Field, Input } from "@vanr/ui";
 import { type ComponentPropsWithoutRef, lazy, Suspense, useId, useState } from "react";
 import { ScreenLoading, useErrorMessage } from "../../../app/screens.tsx";

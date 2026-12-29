@@ -1,6 +1,6 @@
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import type { AgentDetail, InstructionVersion } from "@vanr/contract";
-import { diffText } from "@vanr/engine/wiki/diff";
+import { diffText } from "@vanr/core/wiki/diff";
 import { Button, ConfirmDialog, EmptyState, Field, Input, Textarea } from "@vanr/ui";
 import { type ReactNode, useState } from "react";
 import { useLocale, useMessages } from "../../i18n/react.tsx";

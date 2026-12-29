@@ -1,6 +1,6 @@
 import type { EffectClass, PluginManifestTool, SectorGrantMode } from "@vanr/contract";
+import { injectionNotice } from "@vanr/core/injection";
 import { schema } from "@vanr/engine/db";
-import { injectionNotice } from "@vanr/engine/injection";
 import { and, eq, isNull } from "drizzle-orm";
 import type { AgentRow } from "../agents";
 import type { ChannelRow } from "../channels";

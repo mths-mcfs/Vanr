@@ -6,8 +6,8 @@ import type {
   CalendarRange,
   Message,
 } from "@vanr/contract";
+import { busyFromIcs } from "@vanr/core/ics";
 import { schema } from "@vanr/engine/db";
-import { busyFromIcs } from "@vanr/engine/ics";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, inArray } from "drizzle-orm";
 import { refreshDueOutsideCalendars, refreshOutsideCalendar } from "../src/calendar-ics";

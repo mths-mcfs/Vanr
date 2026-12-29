@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { DEFAULT_SETTINGS } from "@vanr/core/notify-rules";
 import { schema } from "@vanr/engine/db";
-import { DEFAULT_SETTINGS } from "@vanr/engine/notify-rules";
 import { eq, type SQL } from "drizzle-orm";
 import { SERVER_TEST_MS, startTestServer } from "../test/harness";
 import { resendMailer } from "./mailer";

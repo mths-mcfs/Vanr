@@ -1,12 +1,12 @@
 import type { MemoryConsolidation, MemoryConsolidationTier1 } from "@vanr/contract";
-import { type Db, schema } from "@vanr/engine/db";
-import { newId } from "@vanr/engine/ids";
 import {
   contentSha256,
   MEMORY_ITEM_MAX_BYTES,
   normalizeMemorySubject,
   normalizeMemoryText,
-} from "@vanr/engine/memory";
+} from "@vanr/core/memory";
+import { type Db, schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { and, asc, count, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { jsonFrom } from "./agent-lab";

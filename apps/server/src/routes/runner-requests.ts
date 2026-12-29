@@ -6,7 +6,7 @@ import {
   SITE_PATTERN,
   SITES_MAX,
   siteRule,
-} from "@vanr/engine/browser-policy";
+} from "@vanr/core/browser-policy";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, gt, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";

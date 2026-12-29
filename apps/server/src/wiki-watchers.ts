@@ -1,8 +1,8 @@
 // Base-backed wiki premise watchers; emit `knowledge.premise_challenged` once per break under creator's live access.
 import type { ActorRef, KnowledgeWatcher, KnowledgeWatcherStatus } from "@vanr/contract";
 import { can } from "@vanr/contract";
-import { CHART_AGGS } from "@vanr/engine/bases/summary";
-import { filterSchema } from "@vanr/engine/bases/view";
+import { CHART_AGGS } from "@vanr/core/bases/summary";
+import { filterSchema } from "@vanr/core/bases/view";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";

@@ -1,5 +1,5 @@
+import { type RequestRef, requestOf } from "@vanr/core/notify-rules";
 import { type Db, schema } from "@vanr/engine/db";
-import { type RequestRef, requestOf } from "@vanr/engine/notify-rules";
 import { inArray, sql } from "drizzle-orm";
 
 const {

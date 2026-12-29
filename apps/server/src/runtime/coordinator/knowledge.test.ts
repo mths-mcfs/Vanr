@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { gate } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
-import { gate } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { emptyUsage } from "@vanr/engine/models/types";
 import { and, eq, sql } from "drizzle-orm";

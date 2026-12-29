@@ -7,7 +7,7 @@ import {
   blockedEnv as blockedEnvName,
   type CliStates,
   reservedSecretName as reservedName,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { PRODUCT } from "@vanr/product";
 import { RunnerError } from "./access";
 import {

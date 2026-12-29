@@ -1,12 +1,11 @@
-// Effect gate (K0-K3) and risk flags (A untrusted, B secret, C external); never allows A+B+C without a person.
 import type { EffectClass, EffectPreview, GateReason, RiskReason } from "@vanr/contract";
+import { sha256Hex } from "./crypto";
 
 export const EFFECT_CLASSES = ["K0", "K1", "K2", "K3"] as const satisfies readonly EffectClass[];
 
 export type RiskFlag = RiskReason["flag"];
 const RISK_FLAGS = ["A", "B", "C"] as const satisfies readonly RiskFlag[];
 
-/** Risk state of a run. It only grows: a raised flag does not go down in the same run. */
 export interface RunRisk {
   readonly flags: ReadonlySet<RiskFlag>;
   readonly reasons: readonly RiskReason[];
@@ -26,7 +25,6 @@ export interface GateCall {
   raises?: readonly RiskReason[];
   input: unknown;
   preview: Preview;
-  /** `policy: "ask"` only tightens the table; never relaxes deny/ask. */
   policy?: "ask";
 }
 
@@ -49,7 +47,6 @@ function flagsAfter(run: RunRisk, call: GateCall): Set<RiskFlag> {
   return flags;
 }
 
-/** K0 auto; K1 undo (ask A+pub/ext); K2 no A+B; K3 human; deny A to unallowed external. */
 export function gate(run: RunRisk, call: GateCall): GateDecision {
   const flags = flagsAfter(run, call);
   const list = RISK_FLAGS.filter((f) => flags.has(f));
@@ -81,16 +78,12 @@ export function gate(run: RunRisk, call: GateCall): GateDecision {
   return { kind: "allow", effect: call.effect, flags: list };
 }
 
-// Always after the gate, never instead of it: only an "ask" can become "allow", and never in K3.
-
 export const STANDING_RULE_TTL_MS = 30 * 24 * 3600_000;
 
-/** Standing rules only cover K1/K2 policy asks without flag A. */
 export function rememberable(d: GateDecision): boolean {
   return d.kind === "ask" && d.reason === "policy" && d.effect !== "K3" && !d.flags.includes("A");
 }
 
-/** Reviewer covers only K1/K2 risk middle ground, never K3 or policy asks. */
 export function reviewable(d: GateDecision): boolean {
   return (
     d.kind === "ask" &&
@@ -99,7 +92,6 @@ export function reviewable(d: GateDecision): boolean {
   );
 }
 
-/** Reviewer breaker: 3 person requests in a row or 10 in the last 50 turn the reviewer off. */
 export const REVIEW_BREAKER = { consecutive: 3, window: 50, maxAsks: 10 } as const;
 
 export function breakerOpen(recent: readonly ("allow" | "ask")[]): boolean {
@@ -156,11 +148,8 @@ export function canonicalJson(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
 }
 
-/** SHA-256 (hex) of tool + canonical payload. */
 export function payloadHash(tool: string, input: unknown): string {
-  const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update(`${tool}\n${canonicalJson(input)}`);
-  return hasher.digest("hex");
+  return sha256Hex(`${tool}\n${canonicalJson(input)}`);
 }
 
 export function approvalMatches(approvedHash: string, tool: string, input: unknown): boolean {

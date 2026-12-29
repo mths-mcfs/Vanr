@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunnerAccess } from "@vanr/contract";
-import type { HarnessEvent } from "@vanr/engine/runner-protocol";
+import type { HarnessEvent } from "@vanr/core/runner-protocol";
 import { Access, RunnerError } from "./access";
 import { CliWatch } from "./cli";
 import { classifyHarnessError, Harnesses, type HarnessTurnArgs } from "./harness";

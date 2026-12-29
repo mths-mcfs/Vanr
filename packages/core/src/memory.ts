@@ -1,9 +1,5 @@
-// Agent virtual memory tree under `/memories` (pure; Postgres persistence lives in the server):
-// - `/memories/agent/...`: agent read/write
-// - `/memories/you/...`: run requester read/write (visible only to that person)
-// - `/memories/workspace/...`: read-only for agents (changes via proposal or admin)
-// Sector and process precedents are stored memories too, but never exposed as model folders.
 import type { MemoryScope } from "@vanr/contract";
+import { sha256Hex } from "./crypto";
 import type { RiskTracker, RunRisk } from "./effects";
 
 export type VirtualMemoryScope = Extract<MemoryScope, "agent" | "person" | "workspace">;
@@ -21,15 +17,10 @@ const SEGMENT_MAX = 100;
 const DEPTH_MAX = 8;
 const SEGMENT = /^[\p{L}\p{N}][\p{L}\p{N} ._()@-]*$/u;
 
-export type MemoryPath =
-  /** `/memories` root (`view` only). */
-  | { kind: "root" }
-  /** A store folder or entry inside it (empty `path` means the store root). */
-  | { kind: "store"; scope: VirtualMemoryScope; path: string };
+export type MemoryPath = { kind: "root" } | { kind: "store"; scope: VirtualMemoryScope; path: string };
 
 export class MemoryPathError extends Error {}
 
-/** Path traversal guard: allows only `/memories/<store>/<simple-segments>`. */
 export function parseMemoryPath(raw: string): MemoryPath {
   if (typeof raw !== "string" || raw.length === 0) throw new MemoryPathError("The path is empty");
   if (raw.length > MEMORY_PATH_MAX) throw new MemoryPathError("The path is too long");
@@ -56,7 +47,6 @@ export function parseMemoryPath(raw: string): MemoryPath {
 
 export const isVirtualMemoryScope = (scope: MemoryScope): scope is VirtualMemoryScope => scope in STORE_DIRS;
 
-/** Returns the model-visible path under `/memories`; throws for non-virtual scopes (`sector`, `process`). */
 export function virtualPath(scope: MemoryScope, path: string): string {
   if (!isVirtualMemoryScope(scope))
     throw new MemoryPathError(`The ${scope} store has no path in ${MEMORY_ROOT}`);
@@ -73,12 +63,9 @@ export function utf8Bytes(text: string): number {
 }
 
 export function contentSha256(text: string): string {
-  const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update(text);
-  return hasher.digest("hex");
+  return sha256Hex(text);
 }
 
-/** Flag-A writes route to the review queue so untrusted reads cannot poison trusted memory. */
 export function memoryWriteNeedsReview(risk: RunRisk): boolean {
   return risk.flags.has("A");
 }
@@ -202,7 +189,6 @@ const STOP_WORDS = new Set([
   "ou",
 ]);
 
-/** Unicode-boundary declarative `<key><sep><val>` extractor (EN/PT-BR); skips multi-valued verbs. */
 const PREDICATE_SEP_RE =
   /(?::|=|(?<![\p{L}\p{N}_])(?:is|was|opens at|closes at|prefers?|lives in|works at|costs?|defaults? to|set to|orders?|é|era|abre às|abre as|fecha às|fecha as|prefere|mora em|trabalha em|fica em|custa|definid[oa] como)(?![\p{L}\p{N}_])) /giu;
 
@@ -319,7 +305,6 @@ function hasReplacementMarker(raw: string, norm: string, ascii: boolean): boolea
   );
 }
 
-// Boundary prevents `E123` from matching Portuguese `e` ("and") + `123`.
 const ADDITIVE_RAW_TAIL_RE =
   /^(?:\s*[,&+]\s*|\s+(?:and|plus|also|as\s+well\s+as|e|tamb[eé]m|al[eé]m\s+de)(?:\s+|(?=[,&+])))(?=\S)/iu;
 const ADDITIVE_RAW_HEAD_RE =
@@ -417,7 +402,6 @@ export interface ContradictionMatch {
   detail: string;
 }
 
-/** Flags polarity or value conflicts in same store/channel; exact normalized duplicates return null. */
 export function detectMemoryContradiction(
   existing: ContradictionCandidate,
   candidate: ContradictionCandidate,

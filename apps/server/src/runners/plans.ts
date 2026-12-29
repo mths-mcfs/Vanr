@@ -9,9 +9,9 @@ import {
   type RunnerAccess,
   type RunnerCli,
 } from "@vanr/contract";
+import { ACP_HARNESS_FEATURE } from "@vanr/core/runner-protocol";
 import { type Db, schema } from "@vanr/engine/db";
 import { DEFAULT_MODEL, findModel, MODELS, utilityModel } from "@vanr/engine/models/catalog";
-import { ACP_HARNESS_FEATURE } from "@vanr/engine/runner-protocol";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { AgentRow } from "../agents";
 import type { AppDeps } from "../context";

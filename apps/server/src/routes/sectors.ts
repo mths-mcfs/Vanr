@@ -1,6 +1,6 @@
 import type { SectorExecutionProfile, SectorInput, SectorPatch, SectorPolicy } from "@vanr/contract";
 import { can } from "@vanr/contract";
-import { BROWSER_LEVELS, SITES_MAX, siteRule } from "@vanr/engine/browser-policy";
+import { BROWSER_LEVELS, SITES_MAX, siteRule } from "@vanr/core/browser-policy";
 import type { Db } from "@vanr/engine/db";
 import { findModel } from "@vanr/engine/models/catalog";
 import type { Hono } from "hono";

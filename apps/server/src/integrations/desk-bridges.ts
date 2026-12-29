@@ -2,9 +2,9 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type * as T from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { injectionNotice, injectionSignals } from "@vanr/core/injection";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { injectionNotice, injectionSignals } from "@vanr/engine/injection";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { and, asc, desc, eq, ilike, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";

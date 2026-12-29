@@ -1,6 +1,41 @@
-// Usage ledger and budget cap contract: reserve atomically across scopes before calling a model,
-// then settle (idempotently) at actual cost or release on failure.
-import { ModelError, type Usage, type UsageIteration } from "./models/types";
+export interface Usage {
+  inputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  cacheWrite1hTokens?: number;
+  speed?: string;
+  inferenceGeo?: string;
+  serviceTier?: string;
+  iterations?: UsageIteration[];
+  reportedCostUsd?: number;
+}
+
+export interface UsageIteration extends Omit<Usage, "iterations" | "reportedCostUsd"> {
+  type: string;
+  model?: string;
+}
+
+export type ModelErrorCode =
+  | "auth"
+  | "rate_limit"
+  | "overloaded"
+  | "bad_request"
+  | "network"
+  | "invalid_tool_input"
+  | "invalid_response"
+  | "fake_failure";
+
+export class ModelError extends Error {
+  constructor(
+    readonly code: ModelErrorCode,
+    message: string,
+    readonly usage?: Usage,
+  ) {
+    super(message);
+    this.name = "ModelError";
+  }
+}
 
 export type UsageSource =
   | "chat"
@@ -28,7 +63,6 @@ export interface ModelCall {
   runId: string | null;
   channelId?: string | null;
   assignmentId?: string | null;
-  /** Recorded on the line only; enforces a cap only if a `sector` scope is passed. */
   sectorId?: string | null;
   source: UsageSource;
   model: string;
@@ -40,7 +74,6 @@ export interface ModelCall {
 }
 
 export interface UsageLine extends Omit<ModelCall, "usage" | "priceBook"> {
-  /** Position in the call (0 without iterations): with the reservation, the key that makes settle idempotent. */
   seq: number;
   iteration: string;
   inputTokens: number;
@@ -55,10 +88,6 @@ export interface UsageLine extends Omit<ModelCall, "usage" | "priceBook"> {
   priceVersion: string | null;
 }
 
-/**
- * Cap scope. `month` counts spend in the UTC calendar month of `at`.
- * The `workspace` scope counts all workspace spend except platform-paid embeddings (`platformEmbedding`).
- */
 export interface BudgetScope {
   kind:
     | "agent"
@@ -74,7 +103,6 @@ export interface BudgetScope {
   period: "month" | "total";
 }
 
-/** A reservation open for longer than this no longer holds the cap (a process died between reserve and write). */
 export const RESERVATION_TTL_MS = 30 * 60_000;
 
 export interface Reservation {
@@ -92,7 +120,6 @@ export type ReserveResult =
   | { ok: false; scope: BudgetScope; spentUsd: number; reservedUsd: number; limitUsd: number };
 
 export interface UsageLedger {
-  /** Atomically reserves `estimateUsd` in every scope or rejects if any would exceed its cap; checks live sector cap/pause. */
   reserve(req: {
     workspaceId: string;
     scopes: readonly BudgetScope[];
@@ -100,13 +127,9 @@ export interface UsageLedger {
     at: Date;
     sectorId?: string | null;
   }): Promise<ReserveResult>;
-  /** Records actual cost and frees the reservation; idempotent (calling twice writes once). */
   settle(reservation: Reservation, call: ModelCall): Promise<{ costUsd: number }>;
-  /** Frees the reservation without recording cost when the call did not happen. */
   release(reservation: Reservation): Promise<void>;
-  /** Writes without a reservation and without checking limits (only for un-capped calls like environment plans). */
   record(call: ModelCall, scopes: readonly BudgetScope[]): Promise<{ costUsd: number }>;
-  /** Recorded spend in `scope` for the period of `at`, excluding open reservations. */
   spent(scope: BudgetScope, at: Date): Promise<number>;
 }
 
@@ -114,7 +137,6 @@ export interface Price {
   input: number;
   output: number;
   cacheRead: number;
-  /** Writing to the 5 min cache (1.25x the input) and to the 1 h one (2x). */
   cacheWrite5m: number;
   cacheWrite1h: number;
   longPrompt?: { above: number; price: TokenPrice };
@@ -175,14 +197,12 @@ function tokenCost(price: Price, t: Tokens, mult: number): number {
 
 function multiplier(price: Price, call: Pick<ModelCall, "usage" | "batch">): number {
   let m = call.batch ? 0.5 : 1;
-  // An unknown speed is charged as the dearest known mode (fast), so the budget errs upward, never down.
   const speed = call.usage.speed ?? "standard";
   if (speed !== "standard") m *= price.fast ?? 1;
   if (call.usage.inferenceGeo === "us") m *= price.usGeo ?? 1;
   return m;
 }
 
-/** One line per iteration; unpriced lines receive any leftover `ceilingUsd` once. */
 export function usageLines(book: PriceBook, call: ModelCall, ceilingUsd?: number): UsageLine[] {
   const { usage, priceBook, ...rest } = call;
   const effectiveBook = priceBook ?? book;
@@ -251,7 +271,6 @@ export function utf8Bytes(text: string): number {
   return n;
 }
 
-/** Worst-case cap using UTF-8 bytes as prompt-token upper bound and 5m cache writes. */
 export function estimateUsd(
   book: PriceBook,
   req: { model: string; promptBytes: number; maxTokens: number; at: Date; speed?: "fast" },
@@ -282,7 +301,6 @@ export function periodKey(scope: Pick<BudgetScope, "period">, at: Date): string 
 
 const scopeKey = (s: BudgetScope) => `${s.kind}:${s.id}`;
 
-/** Matches `embedding` or legacy user-less `search` rows paid by the platform. */
 export const platformEmbedding = (line: Pick<UsageLine, "source" | "userId">) =>
   line.source === "embedding" || (line.source === "search" && line.userId === null);
 
@@ -320,7 +338,6 @@ export function memoryLedger(book: PriceBook): UsageLedger & { lines: UsageLine[
 
   return {
     lines,
-    // No await between reading and reserving: on the event loop that is already atomic.
     async reserve({ workspaceId, scopes, estimateUsd, at, sectorId }) {
       for (const scope of scopes) {
         const spentUsd = spentIn(scope, at);

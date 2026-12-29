@@ -1,12 +1,12 @@
 // Ephemeral sector workers (`agent_task`) and `fan_out`: read-only tools, Flag A/B tainting.
-import { effectiveFilter, type Filter, type Sort } from "@vanr/engine/bases/view";
+import { effectiveFilter, type Filter, type Sort } from "@vanr/core/bases/view";
+import { RiskTracker } from "@vanr/core/effects";
+import { resolveProp } from "@vanr/core/formula/index";
+import { injectionNotice } from "@vanr/core/injection";
+import type { ProcessStep, SectorWorkerTool } from "@vanr/core/process-spec";
+import { isStorable, type PropDef } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
-import { RiskTracker } from "@vanr/engine/effects";
-import { resolveProp } from "@vanr/engine/formula/index";
-import { injectionNotice } from "@vanr/engine/injection";
 import type { ModelContent, ModelMessage, ToolSpec } from "@vanr/engine/models/types";
-import type { ProcessStep, SectorWorkerTool } from "@vanr/engine/process-spec";
-import { isStorable, type PropDef } from "@vanr/engine/props";
 import { and, asc, desc, eq, ilike, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { findPrecedents } from "../agent-memory";

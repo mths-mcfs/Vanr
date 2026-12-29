@@ -1,5 +1,5 @@
 import type { CalendarEvent, CalendarRange, CalendarRoutineRun, RecurrenceRule } from "@vanr/contract";
-import { occurrences } from "@vanr/engine/recurrence";
+import { occurrences } from "@vanr/core/recurrence";
 import { addDays, dayKey, startOfDay, startOfWeek } from "../time.ts";
 
 export const VIEWS = ["day", "week", "month", "agenda"] as const;

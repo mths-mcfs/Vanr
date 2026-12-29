@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { EMBED_DIMS, fakeEmbedder, localEmbedder, localReranker } from "@vanr/core/embeddings";
 import { schema } from "@vanr/engine/db";
-import { EMBED_DIMS, fakeEmbedder, localEmbedder, localReranker } from "@vanr/engine/embeddings";
 import { newId } from "@vanr/engine/ids";
 import { titleHeadingBoost } from "@vanr/engine/search-graph";
 import { eq, sql } from "drizzle-orm";

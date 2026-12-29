@@ -1,5 +1,5 @@
+import { validateProcessSpec } from "@vanr/core/process-spec";
 import type { Db } from "@vanr/engine/db";
-import { validateProcessSpec } from "@vanr/engine/process-spec";
 import type { WorkspaceMember } from "../context";
 import { conflict, forbidden, HttpError } from "../http";
 import { allowedServicesFor, effectTools, policiesFor, toolPoliciesFor } from "./motor";

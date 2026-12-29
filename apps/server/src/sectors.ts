@@ -17,11 +17,11 @@ import type {
   SectorPolicy,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
-import { rankCredentials, serviceKey } from "@vanr/engine/action-credential";
+import { rankCredentials, serviceKey } from "@vanr/core/action-credential";
+import { slugify } from "@vanr/core/text";
+import { type BudgetScope, periodKey } from "@vanr/core/usage";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { slugify } from "@vanr/engine/text";
-import { type BudgetScope, periodKey } from "@vanr/engine/usage";
 import { and, asc, eq, gt, gte, inArray, isNull, lt, ne, type SQL, sql } from "drizzle-orm";
 import type { WorkspaceMember } from "./context";
 import { pgCode } from "./db-errors";

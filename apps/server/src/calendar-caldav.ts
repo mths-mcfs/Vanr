@@ -1,7 +1,7 @@
 // Read-only CalDAV busy-time sync over fetchExternal with strict same-origin Basic Auth binding.
 
 import { isIP } from "node:net";
-import { busyFromIcs, ICS_EXPAND_STEPS } from "@vanr/engine/ics";
+import { busyFromIcs, ICS_EXPAND_STEPS } from "@vanr/core/ics";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { z } from "zod";
 import type { AppDeps } from "./context";

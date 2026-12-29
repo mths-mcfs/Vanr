@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { getEventListeners } from "node:events";
+import { ACP_HARNESS_FEATURE, HARNESS_PROMPT_MAX, opArgs } from "@vanr/core/runner-protocol";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { ModelEvent, ModelMessage, ModelRequest } from "@vanr/engine/models/types";
-import { ACP_HARNESS_FEATURE, HARNESS_PROMPT_MAX, opArgs } from "@vanr/engine/runner-protocol";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { swapPrincipal } from "../../test/principal";
 import { seedWorkspace } from "../../test/seed";

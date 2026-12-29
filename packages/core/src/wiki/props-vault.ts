@@ -1,4 +1,4 @@
-import { newId } from "../ids";
+import { newId } from "../crypto";
 import {
   applyProps,
   COMPUTED_TYPES,
@@ -60,7 +60,6 @@ function inferType(value: unknown): PropDef["type"] {
 const scalar = (v: unknown): string | null =>
   typeof v === "string" ? v.trim() : typeof v === "number" || typeof v === "boolean" ? String(v) : null;
 
-/** Type or limit violations go to `rejected` (and `overLimit`). */
 export function frontmatterToProps(
   defs: readonly PropDef[],
   data: FrontmatterData,

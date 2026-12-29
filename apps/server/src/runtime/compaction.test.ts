@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { RiskTracker } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
-import { RiskTracker } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { contextWindowOf, DEFAULT_CONTEXT_WINDOW, MODELS } from "@vanr/engine/models/catalog";
 import type { ModelMessage } from "@vanr/engine/models/types";

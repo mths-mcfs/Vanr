@@ -1,20 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { fakeEmbedder, voyageEmbedder } from "./embeddings";
-import { MODELS } from "./models/catalog";
-import { customPriceBook, PRICE_LIST, PRICE_TABLE, PRICES } from "./models/prices";
-import type { Usage } from "./models/types";
-import {
-  type BudgetScope,
-  costUsd,
-  datedPriceBook,
-  estimateUsd,
-  memoryLedger,
-  usageLines,
-  utf8Bytes,
-} from "./usage";
-import { CONTRACT_PRICES, ledgerContract } from "./usage-contract";
+import { fakeEmbedder, voyageEmbedder } from "@vanr/core/embeddings";
+import { MODELS } from "@vanr/core/model-catalog";
+import { costUsd, estimateUsd, memoryLedger, type Usage, usageLines, utf8Bytes } from "@vanr/core/usage";
+import { CONTRACT_PRICES, ledgerContract } from "../usage-contract";
+import { customPriceBook, PRICE_LIST, PRICE_TABLE, PRICES } from "./prices";
 
 ledgerContract("memory", () => memoryLedger(CONTRACT_PRICES));
 
@@ -24,30 +14,6 @@ const usage = (input: number, output = 1000) => ({
   outputTokens: output,
   cachedTokens: 0,
   cacheWriteTokens: 0,
-});
-
-test("monthly spend and reservations exclude later months when querying history", async () => {
-  const ledger = memoryLedger(CONTRACT_PRICES);
-  const scope: BudgetScope = { kind: "agent", id: "a", period: "month", limitUsd: 3 };
-  const november = new Date("2026-11-05T12:00:00Z");
-  await ledger.record(
-    {
-      workspaceId: "o",
-      agentId: "a",
-      userId: null,
-      runId: null,
-      source: "chat",
-      model: "m",
-      at: november,
-      usage: usage(2_000_000, 0),
-    },
-    [scope],
-  );
-  expect(await ledger.spent(scope, at)).toBe(0);
-  expect((await ledger.reserve({ workspaceId: "o", scopes: [scope], estimateUsd: 1, at: november })).ok).toBe(
-    true,
-  );
-  expect((await ledger.reserve({ workspaceId: "o", scopes: [scope], estimateUsd: 3, at })).ok).toBe(true);
 });
 
 describe("price per call", () => {
@@ -95,7 +61,7 @@ describe("price per call", () => {
   });
 
   test("the recorded list version is the installed one", async () => {
-    const dir = dirname(dirname(fileURLToPath(import.meta.resolve("@pydantic/genai-prices"))));
+    const dir = dirname(dirname(Bun.resolveSync("@pydantic/genai-prices", import.meta.dir)));
     const { version } = await Bun.file(join(dir, "package.json")).json();
     expect(PRICE_LIST).toBe(`genai-prices-${version}`);
   });
@@ -171,29 +137,6 @@ describe("price per call", () => {
     expect(lines[1]?.costUsd).toBeCloseTo(0.134, 6);
     expect(lines[1]?.priceVersion).toBe("claude-opus-5-5@2026-01-01");
   });
-});
-
-describe("table versioned by date", () => {
-  const book = datedPriceBook([
-    {
-      model: "m",
-      from: "2026-01-01",
-      price: { input: 1, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 },
-    },
-    {
-      model: "m",
-      from: "2026-11-01",
-      price: { input: 2, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 },
-    },
-  ]);
-  const u = usage(1_000_000, 0);
-
-  test("each call pays the price of its day", () => {
-    expect(costUsd(book, { model: "m", usage: u, at: new Date("2026-10-31T23:59:59Z") })).toBeCloseTo(1);
-    expect(costUsd(book, { model: "m", usage: u, at: new Date("2026-11-01T00:00:00Z") })).toBeCloseTo(2);
-    expect(book.at("m", new Date("2025-12-31T23:59:59Z"))).toBeNull();
-    expect(book.at("m", new Date("2026-11-02T00:00:00Z"))?.version).toBe("m@2026-11-01");
-  });
 
   test("every catalog model has a price, and own-table models come from PRICE_TABLE", () => {
     for (const m of MODELS) {
@@ -207,7 +150,7 @@ describe("table versioned by date", () => {
   });
 });
 
-describe("estimate before the call", () => {
+describe("estimate before the call with catalog prices", () => {
   test("covers the worst case: one token per byte, everything written to the cache, output up to the max, US region", () => {
     const est = estimateUsd(PRICES, {
       model: "claude-opus-5-5",
@@ -219,14 +162,6 @@ describe("estimate before the call", () => {
     expect(
       estimateUsd(PRICES, { model: "claude-opus-5-5", promptBytes: 0, maxTokens: 16_000, at, speed: "fast" }),
     ).toBeCloseTo(0.32 * 1.1 * 2, 6);
-  });
-
-  test("UTF-8 bytes: ASCII 1, accent 2, CJK 3, emoji 4", () => {
-    expect(utf8Bytes("abc")).toBe(3);
-    expect(utf8Bytes("ação")).toBe(6);
-    expect(utf8Bytes("日本")).toBe(6);
-    expect(utf8Bytes("👍")).toBe(4);
-    expect(utf8Bytes("👍👍")).toBe(new TextEncoder().encode("👍👍").length);
   });
 
   test("fuzz: the real cost never exceeds the reservation (mixed text, Haiku's long tier, region)", () => {

@@ -1,6 +1,5 @@
 // Sector runner calls recheck live grants; discard skips them only to drop staged files.
 
-import { sha256Hex } from "@vanr/engine/ids";
 import {
   type BusinessCiCheck,
   MAX_RUNNER_WRITE_FILES,
@@ -9,12 +8,13 @@ import {
   type RunnerWriteInput,
   runnerOfService,
   runnerWriteInputSchema,
-} from "@vanr/engine/process-spec";
+} from "@vanr/core/process-spec";
 import type {
   StagingManifestEntry,
   StagingPromoteResult,
   ValidateRunResult,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
+import { sha256Hex } from "@vanr/engine/ids";
 import { z } from "zod";
 import type { AppDeps } from "../context";
 import { RunnerCallError } from "../runners/hub";

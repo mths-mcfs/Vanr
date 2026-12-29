@@ -1,9 +1,9 @@
 // Matches HTTP ACLs; publish always asks; inspecting runs raises Flag A.
 import type { MessageMeta, ProcessSpecDocument } from "@vanr/contract";
+import { canonicalJson, type Preview } from "@vanr/core/effects";
+import { type ProcessSpec, processSpecSchema, validateProcessSpec } from "@vanr/core/process-spec";
+import { isStorable } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
-import { canonicalJson, type Preview } from "@vanr/engine/effects";
-import { type ProcessSpec, processSpecSchema, validateProcessSpec } from "@vanr/engine/process-spec";
-import { isStorable } from "@vanr/engine/props";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { WorkspaceMember } from "../../context";

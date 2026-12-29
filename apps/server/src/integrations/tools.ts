@@ -1,14 +1,9 @@
 // Builds an agent's allowed toolset: built-in scopes, MCP connections (K0 read / K2 write / K3 sensitive), mail, runner, assignment, and databases.
 
 import type { EffectClass } from "@vanr/contract";
-import {
-  type CredentialRef,
-  credentialsFor,
-  effectiveLevel,
-  serviceKey,
-} from "@vanr/engine/action-credential";
+import { type CredentialRef, credentialsFor, effectiveLevel, serviceKey } from "@vanr/core/action-credential";
+import { injectionNotice, SCAN_MAX } from "@vanr/core/injection";
 import { schema } from "@vanr/engine/db";
-import { injectionNotice, SCAN_MAX } from "@vanr/engine/injection";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import type { AgentRow } from "../agents";

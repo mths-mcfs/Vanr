@@ -10,9 +10,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SECTOR_PRINCIPAL_FEATURE } from "@vanr/core/runner-protocol";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { SECTOR_PRINCIPAL_FEATURE } from "@vanr/engine/runner-protocol";
 import { RunnerClient } from "@vanr/runner/client";
 import { readConfig, writeConfig } from "@vanr/runner/config";
 import { type DeviceStart, pair } from "@vanr/runner/pair";

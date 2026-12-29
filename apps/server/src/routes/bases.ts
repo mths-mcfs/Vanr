@@ -6,16 +6,16 @@ import type {
   BaseRowDetail,
   BaseSummariesResult,
 } from "@vanr/contract";
-import { CHART_AGGS } from "@vanr/engine/bases/summary";
+import { CHART_AGGS } from "@vanr/core/bases/summary";
 import {
   effectiveFilter,
   filterSchema,
   sortSchema,
   VIEW_TYPES,
   type ViewConfig,
-} from "@vanr/engine/bases/view";
+} from "@vanr/core/bases/view";
+import { isStorable, MAX_PROPS, propDefSchema } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
-import { isStorable, MAX_PROPS, propDefSchema } from "@vanr/engine/props";
 import { and, desc, eq } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { type ZodType, z } from "zod";

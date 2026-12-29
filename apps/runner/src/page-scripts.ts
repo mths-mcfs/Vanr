@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { ElementFacts } from "@vanr/engine/browser-policy";
+import type { ElementFacts } from "@vanr/core/browser-policy";
 
 export const WORLD = "vanr-agent";
 

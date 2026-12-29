@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { judgeCommand } from "@vanr/engine/command-policy";
+import { judgeCommand } from "@vanr/core/command-policy";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import { swapPrincipal } from "../../test/principal";

@@ -1,10 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import type { PlanItemStatus } from "@vanr/contract";
-import { runs } from "./db/schema/agents";
-import { assignments, type PlanItemStatusRow } from "./db/schema/assignments";
-import { debates } from "./db/schema/content";
-import { runnerJobs } from "./db/schema/runners";
-import { issueSessions, routineExecutions } from "./db/schema/work";
 import {
   activitiesFromSteps,
   assignmentWorkState,
@@ -24,33 +18,13 @@ import {
 } from "./work-state";
 
 describe("work states", () => {
-  test("every status stored in the database has a state (the type's list is the schema's)", () => {
-    for (const s of runs.status.enumValues) expect(WORK_STATES).toContain(runWorkState(s));
-    for (const s of assignments.status.enumValues)
-      expect(WORK_STATES).toContain(assignmentWorkState(s, { waitingOnPerson: false }));
-    const plan: readonly PlanItemStatusRow[] = ["todo", "doing", "blocked_on_you", "done", "dropped"];
-    const same: PlanItemStatusRow extends PlanItemStatus
-      ? PlanItemStatus extends PlanItemStatusRow
-        ? true
-        : false
-      : false = true;
-    expect(same).toBe(true);
-    for (const s of plan) expect(WORK_STATES).toContain(planItemWorkState(s));
-    for (const s of runnerJobs.status.enumValues) expect(WORK_STATES).toContain(jobWorkState(s));
-    for (const s of routineExecutions.status.enumValues)
-      expect(WORK_STATES).toContain(routineRunWorkState(s));
-    for (const s of debates.status.enumValues)
-      expect(WORK_STATES).toContain(debateWorkState(s, { waitingPerson: false }));
-    expect([...issueSessions.state.enumValues, "stale"].sort()).toEqual([...ISSUE_SESSION_STATES].sort());
-    for (const s of ISSUE_SESSION_STATES) expect(WORK_STATES).toContain(issueSessionWorkState(s));
-  });
-
   test("an issue session: waiting on you is amber, one stopped with no news is neutral", () => {
     expect(issueSessionWorkState("awaiting_input")).toBe("blocked_on_you");
     expect(issueSessionWorkState("pending")).toBe("running");
     expect(issueSessionWorkState("stale")).toBe("stopped");
     expect(issueSessionWorkState("error")).toBe("failed");
     expect(issueSessionWorkState("complete")).toBe("done");
+    for (const s of ISSUE_SESSION_STATES) expect(WORK_STATES).toContain(issueSessionWorkState(s));
   });
 
   test("color by role: blue agent, amber waiting on you, green done, red failed", () => {
@@ -68,6 +42,9 @@ describe("work states", () => {
     expect(assignmentWorkState("active", { waitingOnPerson: false, stale: true })).toBe("stopped");
     expect(routineRunWorkState("skipped")).toBe("stopped");
     expect(runWorkState("paused_for_approval")).toBe("blocked_on_you");
+    expect(debateWorkState("open", { waitingPerson: true })).toBe("blocked_on_you");
+    expect(jobWorkState("running")).toBe("running");
+    expect(planItemWorkState("blocked_on_you")).toBe("blocked_on_you");
   });
 });
 

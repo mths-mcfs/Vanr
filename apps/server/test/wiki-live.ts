@@ -1,5 +1,5 @@
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from "@hocuspocus/provider";
-import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
+import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/core/wiki/milkdown";
 import * as Y from "yjs";
 import type { RunningServer } from "../src/server";
 import { COLLAB_PATH } from "../src/wiki-collab";

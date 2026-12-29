@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { isStorable } from "@vanr/core/props";
+import { TERMINAL_MAX } from "@vanr/core/terminal";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import type { ModelProvider, ModelRequest } from "@vanr/engine/models/types";
-import { isStorable } from "@vanr/engine/props";
-import { TERMINAL_MAX } from "@vanr/engine/terminal";
 import { and, asc, eq, getTableName } from "drizzle-orm";
 import { createAssignment, wake } from "../src/assignments/engine";
 import { trailEntry } from "../src/control";

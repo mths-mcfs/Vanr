@@ -6,9 +6,9 @@ import type {
   SkillMarkdown,
   SkillPatch,
 } from "@vanr/contract";
+import { skillProblems, skillSlug, toSkillMd } from "@vanr/core/skill-md";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { skillProblems, skillSlug, toSkillMd } from "@vanr/engine/skill-md";
 import { and, asc, eq, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";

@@ -5,9 +5,9 @@ import {
   businessCICacheKey,
   parseSemanticVerdict,
   type SemanticVerdict,
-} from "@vanr/engine/business-ci";
+} from "@vanr/core/business-ci";
+import { canonicalJson, REVIEW_BREAKER } from "@vanr/core/effects";
 import { type Db, schema } from "@vanr/engine/db";
-import { canonicalJson, REVIEW_BREAKER } from "@vanr/engine/effects";
 import { and, desc, eq, gt, gte, lte, or } from "drizzle-orm";
 import { inMainFeed } from "../messages";
 import type { ReviewRequest } from "./tools";

@@ -1,6 +1,6 @@
 import type { PluginKvEntry, PluginScope } from "@vanr/contract";
+import { isStorable } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
-import { isStorable } from "@vanr/engine/props";
 import { and, asc, count, eq, isNull } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { HttpError } from "../http";

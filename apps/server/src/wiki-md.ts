@@ -6,8 +6,8 @@ import {
   configureWikiMarkdown,
   WIKI_EDITOR_SCHEMA_VERSION,
   wikiMarkdownPlugins,
-} from "@vanr/engine/wiki/milkdown";
-import { groupToggleItems } from "@vanr/engine/wiki/toggle";
+} from "@vanr/core/wiki/milkdown";
+import { groupToggleItems } from "@vanr/core/wiki/toggle";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";

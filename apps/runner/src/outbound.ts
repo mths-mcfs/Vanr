@@ -1,5 +1,5 @@
 import { types } from "node:util";
-import { type JobSnapshot, type RunnerFrame, runnerFrame } from "@vanr/engine/runner-protocol";
+import { type JobSnapshot, type RunnerFrame, runnerFrame } from "@vanr/core/runner-protocol";
 import type { z } from "zod";
 import { maskSecrets, StreamMasker } from "./secrets";
 

@@ -5,9 +5,9 @@ import type {
   CalendarProposal,
   RecurrenceRule,
 } from "@vanr/contract";
+import { localParts, occurrences, zonedTime } from "@vanr/core/recurrence";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { localParts, occurrences, zonedTime } from "@vanr/engine/recurrence";
 import { and, desc, eq, gt, gte, inArray, lt, or, sql } from "drizzle-orm";
 import { nudgeGoogle } from "./calendar-google";
 import type { AppDeps, WorkspaceMember } from "./context";

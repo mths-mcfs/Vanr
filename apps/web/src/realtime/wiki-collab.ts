@@ -1,5 +1,5 @@
 import { wikiCollabUrl as collabUrl } from "@vanr/client";
-import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine";
+import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/core";
 import type { SocketSource } from "./connection.ts";
 
 export function wikiCollabUrl(

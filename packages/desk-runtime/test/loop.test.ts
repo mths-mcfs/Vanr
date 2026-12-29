@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
+import { ModelError } from "@vanr/core/usage";
 import { fakeProvider } from "@vanr/engine/models/fake";
-import { ModelError } from "@vanr/engine/models/types";
 import { MAX_STEPS, runDeskTurn } from "../src/loop";
 import { catalogCalls, inbound, ledger, prefix, scripted, toolset, usage } from "./support";
 

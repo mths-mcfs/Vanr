@@ -1,8 +1,8 @@
 // 30-day "always allow" rules (K1/K2, no flag A); never applies to the Principal Agent.
 import { createHash } from "node:crypto";
 import { type ApprovalRule, can, PERMISSIONS } from "@vanr/contract";
+import { STANDING_RULE_TTL_MS } from "@vanr/core/effects";
 import { type Db, schema } from "@vanr/engine/db";
-import { STANDING_RULE_TTL_MS } from "@vanr/engine/effects";
 import { newId } from "@vanr/engine/ids";
 import { and, desc, eq, exists, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import type { WorkspaceMember } from "./context";

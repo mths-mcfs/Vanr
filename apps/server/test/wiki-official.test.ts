@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { embedderStorageKey, fakeEmbedder } from "@vanr/core/embeddings";
 import { schema } from "@vanr/engine/db";
-import { embedderStorageKey, fakeEmbedder } from "@vanr/engine/embeddings";
 import { newId } from "@vanr/engine/ids";
 import { emptyUsage } from "@vanr/engine/models/types";
 import { and, asc, desc, eq, sql } from "drizzle-orm";

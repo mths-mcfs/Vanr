@@ -1,7 +1,7 @@
 import { PLUGIN_MANIFEST_VERSION, PLUGIN_SCOPES, type PluginManifest } from "@vanr/contract";
 import { z } from "zod";
+import { sha256Hex } from "./crypto.ts";
 import { canonicalJson } from "./effects.ts";
-import { sha256Hex } from "./ids.ts";
 import { parsePluginCard } from "./plugin-card.ts";
 import { validateProcessSpec } from "./process-spec.ts";
 import { skillProblems } from "./skill-md.ts";

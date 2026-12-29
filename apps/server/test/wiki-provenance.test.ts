@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { WikiPageProvenance } from "@vanr/contract";
+import { provenanceBlockHash, splitMarkdownBlocks } from "@vanr/core/wiki/provenance";
 import type { BlobStore } from "@vanr/engine/blobs";
-import { provenanceBlockHash, splitMarkdownBlocks } from "@vanr/engine/wiki/provenance";
 import type { RunningServer } from "../src/server";
 import {
   pageBySlug,

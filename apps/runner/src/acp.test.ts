@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HarnessEvent } from "@vanr/engine/runner-protocol";
+import type { HarnessEvent } from "@vanr/core/runner-protocol";
 import { RunnerError } from "./access";
 import {
   ACP_CLIENT_NAME,

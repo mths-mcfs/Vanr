@@ -10,6 +10,7 @@ import type {
   RunnerSandbox,
   SecretBrowserBinding,
 } from "@vanr/contract";
+import type { NetworkPolicyFrame } from "@vanr/core/runner-protocol";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -23,7 +24,6 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
-import type { NetworkPolicyFrame } from "../../runner-protocol";
 import { agents } from "./agents";
 import { createdAt, ts, updatedAt } from "./columns";
 import type { BlockedLoad } from "./json";

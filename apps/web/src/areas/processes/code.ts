@@ -1,4 +1,4 @@
-import { type ProcessSpec, processSpecSchema } from "@vanr/engine/process-spec";
+import { type ProcessSpec, processSpecSchema } from "@vanr/core/process-spec";
 import { issuesOf, type ProcessSpecIssue } from "./spec.ts";
 
 export type JsonSyntaxError = { kind: "end" | "unexpected" | "trailing"; at: number; char: string };

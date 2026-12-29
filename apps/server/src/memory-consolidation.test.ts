@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { contentSha256, MEMORY_ITEM_MAX_BYTES } from "@vanr/core/memory";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { contentSha256, MEMORY_ITEM_MAX_BYTES } from "@vanr/engine/memory";
 import { and, asc, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
 import { swapPrincipal } from "../test/principal";

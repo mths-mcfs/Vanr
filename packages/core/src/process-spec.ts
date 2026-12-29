@@ -1,6 +1,3 @@
-// Canonical process DAG spec shared by the server motor and web editor.
-// Every editor view (document outline, flow graph, code stub) carries full step data so spec -> view -> spec
-// round-trips without losing step fields or canvas positions.
 import { z } from "zod";
 
 export const PROCESS_SPEC_VERSION = 1;
@@ -85,7 +82,6 @@ const matchFields = z.unknown().transform((value, ctx): Record<string, MatchFiel
   return z.NEVER;
 });
 
-/** Plain JSON deep-copy: rejects cycles/depth/size; shares DAG refs; keeps `__proto__` own. */
 function copyJson(
   value: unknown,
   depth: number,
@@ -178,7 +174,6 @@ const caps = z.strictObject({
 });
 
 const contextSlice = z.strictObject({
-  /** Earlier steps whose output this step reads; each must be upstream in the DAG. */
   steps: z.array(stepId).max(50).optional(),
   wikiPages: z.array(refId).max(50).optional(),
   bases: z.array(refId).max(20).optional(),
@@ -191,13 +186,11 @@ const modelProfile = z.strictObject({
   maxTokens: z.number().int().positive().max(200_000).optional(),
 });
 
-/** `validate.run`'s most seconds (runner-protocol's `VALIDATE_RUN_MAX_SECONDS`; this module imports only zod). */
 const CHECK_MAX_SECONDS = 600;
 export const MAX_BUSINESS_CI_CHECKS = 10;
 const CHECK_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
 export const MAX_CHECK_ENV = 32;
 
-/** Runner `validate.run` check on sector-granted folder; unrunnable -> `gap_evidence`. */
 export const businessCiCheckSchema = z.strictObject({
   name: z.string().trim().min(1).max(100),
   runnerId: refId,
@@ -229,8 +222,6 @@ export function runnerOfService(service: string): string | null {
   return RUNNER_SERVICE.exec(service)?.[1] ?? null;
 }
 
-/** Stages file edits, shows diff, and promotes only after human approval. */
-/** Canonical relative path matching runner `cleanRel` (no empty, `.`, or `..`). */
 const plainPath = z
   .string()
   .min(1)
@@ -381,7 +372,6 @@ export type ProcessStep = z.infer<typeof processStepSchema>;
 const processEdgeSchema = z.strictObject({
   from: stepId,
   to: stepId,
-  /** Branch label matching an outcome of `from` (e.g. a verdict or `timeout`). */
   when: z.string().min(1).max(64).optional(),
 });
 export type ProcessEdge = z.infer<typeof processEdgeSchema>;
@@ -393,13 +383,11 @@ export const processTriggerSchema = z.discriminatedUnion("kind", [
 ]);
 export type ProcessTrigger = z.infer<typeof processTriggerSchema>;
 
-/** Structural schema only; a parsed spec may still be an invalid draft until `validateProcessSpec` passes. */
 export const processSpecSchema = z.strictObject({
   version: z.literal(PROCESS_SPEC_VERSION),
   name: z.string().trim().min(1).max(200),
   description: z.string().max(4000).optional(),
   triggers: z.array(processTriggerSchema).min(1).max(20),
-  /** Entry step id; absent only in an empty draft. */
   entry: stepId.optional(),
   steps: z.array(processStepSchema).max(MAX_STEPS),
   edges: z.array(processEdgeSchema).max(MAX_EDGES),
@@ -436,7 +424,6 @@ const issue = (code: ProcessSpecIssueCode, message: string, stepIds: string[] = 
   stepIds,
 });
 
-/** Validates DAG, reachability, upstream reads, and caps; sorts edges canonically. */
 export function validateProcessSpec(input: unknown): ProcessSpecResult {
   const parsed = processSpecSchema.safeParse(input);
   if (!parsed.success) return { ok: false, issues: schemaIssues(parsed.error) };
@@ -609,7 +596,6 @@ function check(draft: ProcessSpec): { spec: ProcessSpec; issues: ProcessSpecIssu
 
 export interface FlowNode {
   id: string;
-  /** Canvas position mapped to/from `step.ui`; absent until placed. */
   position?: { x: number; y: number };
   entry: boolean;
   step: ProcessStep;
@@ -647,10 +633,6 @@ export function specToFlowGraph(spec: ProcessSpec): FlowGraph {
   };
 }
 
-/**
- * Applies a flow edit while preserving non-canvas step fields. Keeps `base.entry` while that step exists,
- * otherwise falls back to the unique step with no incoming edges; runnable only when `issues` is empty.
- */
 export function applyFlowEditToSpec(
   base: ProcessSpec,
   graph: FlowGraph,
@@ -673,7 +655,6 @@ export function applyFlowEditToSpec(
 
 export interface DocSection {
   step: ProcessStep;
-  /** Longest-path depth from `entry` (steps at the same level may run in parallel). */
   level: number;
   after: string[];
   next: { to: string; when?: string }[];
@@ -711,7 +692,6 @@ export function specToDocOutline(spec: ProcessSpec): DocOutline {
   };
 }
 
-/** Applies document edits (name, description, steps, `next` edges); `level` and `after` are derived. */
 export function applyDocEditToSpec(
   base: ProcessSpec,
   doc: DocOutline,
@@ -734,15 +714,13 @@ export function applyDocEditToSpec(
   );
 }
 
-const CODE_HEAD = 'import type { ProcessSpec } from "@vanr/engine/process-spec";\n\nexport default ';
+const CODE_HEAD = 'import type { ProcessSpec } from "@vanr/core/process-spec";\n\nexport default ';
 const CODE_TAIL = " satisfies ProcessSpec;\n";
 
-/** The spec as a typed module. The body is plain JSON, so reading it back never runs code. */
 export function specToCodeStub(spec: ProcessSpec): string {
   return `${CODE_HEAD}${JSON.stringify(spec, null, 2)}${CODE_TAIL}`;
 }
 
-/** Accepts only exact stub-framed JSON; parsed, never executed. */
 export function applyCodeEditToSpec(
   base: ProcessSpec,
   code: string,

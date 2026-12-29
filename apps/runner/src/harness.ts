@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { AgentRef, HarnessEvent, HarnessTurnResult, opArgs } from "@vanr/engine/runner-protocol";
+import type { AgentRef, HarnessEvent, HarnessTurnResult, opArgs } from "@vanr/core/runner-protocol";
 import { z } from "zod";
 import { type Access, inside, RunnerError } from "./access";
 import { runAcpTurn } from "./acp";
