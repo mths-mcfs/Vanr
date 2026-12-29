@@ -1,0 +1,590 @@
+@layer vanr.app {
+  .work-cal__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--vr-space-3) var(--vr-space-5);
+    margin-block-end: var(--vr-space-6);
+  }
+
+  .work-cal__nav,
+  .work-cal__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .work-cal__caret {
+    margin-inline-start: 2px;
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-cal__range {
+    margin: 0 0 0 var(--vr-space-2);
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .work-cal-entry:focus-visible,
+  .work-cal-date:focus-visible,
+  .work-cal-hour__time:focus-visible,
+  .work-cal-cell__more:focus-visible {
+    outline: 2px solid var(--vr-focus);
+    outline-offset: 1px;
+  }
+
+  .work-cal__empty {
+    margin: 0 0 var(--vr-space-4);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-cal__bar + .vr-group-label {
+    margin-top: 0;
+  }
+
+  .work-cal-proposals {
+    margin-block-end: var(--vr-space-10);
+  }
+
+  .work-cal-proposal > * {
+    position: relative;
+  }
+
+  .work-cal-proposal > * + *::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 1.125rem;
+    right: 0;
+    height: 1px;
+    background-color: var(--vr-line);
+  }
+
+  .work-cal-proposal__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .work-cal-proposal .vr-row__value {
+    flex: 0 1 auto;
+    white-space: normal;
+    text-align: end;
+  }
+
+  .work-cal-week {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    border-block-end: 1px solid var(--vr-line);
+  }
+
+  .work-cal-col {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    min-width: 0;
+    min-height: 26rem;
+    padding-block-end: var(--vr-space-4);
+  }
+
+  .work-cal-col + .work-cal-col {
+    border-inline-start: 1px solid var(--vr-line);
+  }
+
+  .work-cal-col[data-drop],
+  .work-cal-hour[data-drop] {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .work-cal-col__head {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    min-height: 2.75rem;
+    padding: var(--vr-space-1) var(--vr-space-1) var(--vr-space-1) var(--vr-space-3);
+    border-block-end: 1px solid var(--vr-line);
+  }
+
+  .work-cal-col__weekday,
+  .work-cal-month__weekday {
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .work-cal-date {
+    display: inline-grid;
+    place-items: center;
+    min-width: 1.75rem;
+    height: 1.75rem;
+    margin: 0;
+    padding: 0 var(--vr-space-1);
+    border: 0;
+    border-radius: var(--vr-radius-pill);
+    background-color: transparent;
+    color: var(--vr-fg-subtle);
+    font: inherit;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-variant-numeric: tabular-nums;
+  }
+
+  button.work-cal-date {
+    cursor: pointer;
+  }
+
+  button.work-cal-date:hover {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  .work-cal-add {
+    margin-inline-start: auto;
+    color: var(--vr-fg-subtle);
+    opacity: 0;
+  }
+
+  .work-cal-col:hover .work-cal-add,
+  .work-cal-col:focus-within .work-cal-add {
+    opacity: 1;
+  }
+
+  .work-cal-entries {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-1);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-cal-col > .work-cal-entries {
+    padding-inline: var(--vr-space-2);
+  }
+
+  .work-cal-entry {
+    display: flex;
+    align-items: baseline;
+    gap: var(--vr-space-2);
+    width: 100%;
+    min-height: 2rem;
+    margin: 0;
+    padding: 0.375rem var(--vr-space-2);
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-raised);
+    box-shadow: var(--vr-shadow-control);
+    color: var(--vr-fg);
+    font: inherit;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    text-align: start;
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  .work-cal-entry[data-kind="busy"] {
+    background-color: transparent;
+    box-shadow: none;
+    color: var(--vr-fg-muted);
+    cursor: default;
+  }
+
+  .work-cal-entry[draggable="true"] {
+    cursor: grab;
+  }
+
+  .work-cal-entry__time {
+    flex: none;
+    color: var(--vr-fg-subtle);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .work-cal-entry__title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .work-cal-entry[data-skipped] .work-cal-entry__title,
+  .work-cal-row--skipped .vr-row__title,
+  .work-cal-struck {
+    color: var(--vr-fg-muted);
+    text-decoration: line-through;
+  }
+
+  .work-cal-entry__repeat {
+    flex: none;
+    align-self: center;
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-cal-mark {
+    flex: none;
+    align-self: flex-start;
+    width: 0.5rem;
+    height: 0.5rem;
+    margin-block-start: 0.375rem;
+    border-radius: 3px;
+  }
+
+  .work-cal-mark--agent {
+    display: inline-flex;
+    width: auto;
+    height: auto;
+    margin-block-start: 2px;
+  }
+
+  .vr-row__leading > .work-cal-mark {
+    margin-block-start: 0;
+  }
+
+  .work-cal-mark--agent .vr-sigil {
+    --_size: 1rem;
+  }
+
+  .work-cal-mark[data-tone="teal"] {
+    background-color: var(--vr-agent-teal-tile);
+  }
+
+  .work-cal-mark[data-tone="cobalt"] {
+    background-color: var(--vr-agent-cobalt-tile);
+  }
+
+  .work-cal-mark[data-tone="amber"] {
+    background-color: var(--vr-agent-amber-tile);
+  }
+
+  .work-cal-mark[data-tone="rose"] {
+    background-color: var(--vr-agent-rose-tile);
+  }
+
+  .work-cal-mark[data-tone="violet"] {
+    background-color: var(--vr-agent-violet-tile);
+  }
+
+  .work-cal-mark[data-tone="moss"] {
+    background-color: var(--vr-agent-moss-tile);
+  }
+
+  .work-cal-mark[data-tone="clay"] {
+    background-color: var(--vr-agent-clay-tile);
+  }
+
+  .work-cal-mark[data-tone="ink"] {
+    background-color: var(--vr-agent-ink-tile);
+  }
+
+  .work-cal-month {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    border-block-end: 1px solid var(--vr-line);
+  }
+
+  .work-cal-month__weekday {
+    padding: 0 var(--vr-space-3) var(--vr-space-2);
+  }
+
+  .work-cal-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--vr-space-1);
+    min-width: 0;
+    min-height: 7.5rem;
+    padding: var(--vr-space-1) var(--vr-space-1) var(--vr-space-2);
+    border-block-start: 1px solid var(--vr-line);
+  }
+
+  .work-cal-cell:not(:nth-child(7n + 1)) {
+    border-inline-start: 1px solid var(--vr-line);
+  }
+
+  .work-cal-cell > .work-cal-date {
+    align-self: flex-start;
+  }
+
+  .work-cal-cell[data-outside] > .work-cal-date {
+    color: var(--vr-fg-disabled);
+  }
+
+  .work-cal-col[data-today] .work-cal-date,
+  .work-cal-cell[data-today] > .work-cal-date {
+    background-color: var(--vr-bg-raised);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+    box-shadow: var(--vr-shadow-control);
+  }
+
+  .work-cal-cell .work-cal-entry {
+    min-height: 1.75rem;
+    padding-block: 0.25rem;
+  }
+
+  .work-cal-cell .work-cal-entry .work-cal-entry__title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .work-cal-cell__more {
+    align-self: flex-start;
+    margin: 0;
+    padding: 0 var(--vr-space-2);
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    background-color: transparent;
+    color: var(--vr-fg-muted);
+    font: inherit;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    cursor: pointer;
+  }
+
+  .work-cal-cell__more:hover {
+    color: var(--vr-fg);
+  }
+
+  .work-cal-cell__dot {
+    display: none;
+  }
+
+  .work-cal-dayview__head {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--vr-space-2);
+    padding-block: var(--vr-space-2);
+  }
+
+  .work-cal-dayview__head > .work-cal-entries {
+    flex: 1 1 auto;
+  }
+
+  .work-cal-hour {
+    display: grid;
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+    align-items: start;
+    gap: var(--vr-space-3);
+    min-height: 2.75rem;
+    padding-block: var(--vr-space-1);
+    border-block-start: 1px solid var(--vr-line);
+  }
+
+  .work-cal-hour:last-child {
+    border-block-end: 1px solid var(--vr-line);
+  }
+
+  .work-cal-hour__time {
+    align-self: stretch;
+    margin: 0;
+    padding: var(--vr-space-1) var(--vr-space-2);
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: transparent;
+    color: var(--vr-fg-subtle);
+    font: inherit;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-variant-numeric: tabular-nums;
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .work-cal-hour__time:hover {
+    background-color: var(--vr-bg-hover);
+    color: var(--vr-fg);
+  }
+
+  .work-cal-agenda,
+  .work-cal-onevent {
+    max-width: 47.5rem;
+  }
+
+  .work-cal-dialog {
+    gap: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 14px;
+    background-color: var(--vr-bg-raised);
+    background-image: none;
+    box-shadow: var(--vr-shadow-float);
+  }
+
+  .work-cal-dialog .vr-dialog__body {
+    gap: 0;
+  }
+
+  .work-cal-dialog .vr-group {
+    border-radius: 0;
+    background-color: transparent;
+    box-shadow: none;
+    overflow: visible;
+  }
+
+  .work-cal-dialog .vr-group-label {
+    margin: 0;
+    padding: var(--vr-space-5) 1.125rem var(--vr-space-1);
+    border-block-start: 1px solid var(--vr-line);
+  }
+
+  .work-cal-agenda > section:first-child > .vr-group-label {
+    margin-top: 0;
+  }
+
+  .work-cal-agenda > section[data-today] > .vr-group-label {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .work-cal-free {
+    padding: var(--vr-space-3) 1.125rem;
+    overflow-wrap: anywhere;
+  }
+
+  .work-cal-free[data-tone="muted"] {
+    color: var(--vr-fg-muted);
+  }
+
+  .work-cal-free[data-tone="decision"] {
+    color: var(--vr-decision);
+  }
+
+  .work-cal-free:has(> .work-cal-free__key) {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--vr-space-4);
+  }
+
+  .work-cal-free__key + span {
+    color: var(--vr-fg-muted);
+    text-align: end;
+  }
+
+  .work-cal-scope,
+  .work-cal-connect__kind {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2) var(--vr-space-5);
+  }
+
+  .work-cal-form__pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: var(--vr-space-3);
+  }
+
+  .work-cal-back {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    margin-block-end: var(--vr-space-5);
+    color: var(--vr-fg-muted);
+    text-decoration: none;
+  }
+
+  .work-cal-back:hover {
+    color: var(--vr-fg);
+  }
+
+  .work-cal-connect__about {
+    margin: var(--vr-space-3) 4px 0;
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-cal-connect__about + .vr-group {
+    margin-block-start: var(--vr-space-10);
+  }
+
+  .work-cal-connect__made {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--vr-space-2);
+  }
+
+  .work-cal-connect__made .vr-field {
+    flex: 1 1 16rem;
+  }
+
+  .work-cal-connect__tools {
+    display: inline-flex;
+    gap: 2px;
+  }
+
+  .work-choice {
+    display: inline-flex;
+    gap: 2px;
+    min-inline-size: 0;
+    margin: 0;
+    padding: 3px;
+    border: 0;
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .work-choice__option {
+    min-height: var(--vr-control-sm);
+    padding: 0 var(--vr-space-3);
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    background-color: transparent;
+    color: var(--vr-fg-muted);
+    font: inherit;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    cursor: pointer;
+  }
+
+  .work-choice__option:hover {
+    color: var(--vr-fg);
+  }
+
+  .work-choice__option[aria-pressed="true"] {
+    background-color: var(--vr-bg-raised);
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+    box-shadow: var(--vr-shadow-control);
+  }
+
+  .work-choice__option:focus-visible {
+    outline: 2px solid var(--vr-focus);
+    outline-offset: 1px;
+  }
+
+  .work-note {
+    margin: 0 0 var(--vr-space-4);
+    padding: var(--vr-space-3) var(--vr-space-4);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-facts {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: var(--vr-space-2) var(--vr-space-4);
+    margin: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .work-facts dt {
+    color: var(--vr-fg-muted);
+  }
+
+  .work-facts dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+}

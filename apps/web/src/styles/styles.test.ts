@@ -4,10 +4,18 @@ import { dirname, join } from "node:path";
 import { accentPalettes, contrast, readStyles } from "../../../../packages/ui/test/tokens.ts";
 import { SLICES } from "../areas/files/bases/ChartView.tsx";
 
-const css = readdirSync(import.meta.dir)
-  .filter((file) => file.endsWith(".css"))
-  .map((file) => readFileSync(join(import.meta.dir, file), "utf8").replace(/\/\*[\s\S]*?\*\//g, ""))
-  .join("\n");
+function readCssDir(dir: string): string {
+  return readdirSync(dir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .flatMap((entry) => {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) return [readCssDir(full)];
+      return entry.name.endsWith(".css") ? [readFileSync(full, "utf8").replace(/\/\*[\s\S]*?\*\//g, "")] : [];
+    })
+    .join("\n");
+}
+
+const css = [readCssDir(import.meta.dir), readCssDir(join(import.meta.dir, "../areas"))].join("\n");
 const declarations = [...css.matchAll(/([a-z-]+)\s*:\s*([^;{}]+);/g)].map((match) => ({
   property: match[1] ?? "",
   value: (match[2] ?? "").trim(),
@@ -192,7 +200,7 @@ describe("the calendar of a base", () => {
 
 describe("chat's own styles", () => {
   test("message actions are never hidden with display: none", () => {
-    const chat = readFileSync(join(import.meta.dir, "chat.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const chat = readCssDir(join(import.meta.dir, "../areas/chat/styles"));
     const rules = [...chat.matchAll(/([^{}]*\.chat-message__actions[^{}]*)\{([^}]*)\}/g)];
     expect(rules.length).toBeGreaterThan(0);
     expect(rules.filter(([, , body]) => /display\s*:\s*none/.test(body ?? ""))).toEqual([]);
@@ -208,7 +216,7 @@ describe("responsive promotion and bases drawer styles", () => {
   };
 
   test("wiki promotion scopes scroll containment and keeps its footer fixed outside scroll", () => {
-    const wiki = readFileSync(join(import.meta.dir, "wiki.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const wiki = readCssDir(join(import.meta.dir, "../areas/wiki/styles"));
     expect(ruleBody(wiki, '.wiki-about[data-view="promotion"]')).toContain("overflow-y: hidden");
     expect(ruleBody(wiki, '.wiki-about[data-view="promotion"] > .wiki-about__body')).toContain(
       "min-height: 0",
@@ -242,7 +250,7 @@ describe("responsive promotion and bases drawer styles", () => {
   });
 
   test("session cap row scopes narrow-viewport label wrapping without affecting other rows", () => {
-    const work = readFileSync(join(import.meta.dir, "work.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const work = readCssDir(join(import.meta.dir, "../areas/work/styles"));
     expect(ruleBody(work, ".work-issue__cap")).toContain("flex-wrap: wrap");
     expect(ruleBody(work, ".work-issue__cap .vr-row__title")).toContain("white-space: normal");
     expect(ruleBody(work, ".work-issue__cap .vr-row__title")).toContain("overflow: visible");

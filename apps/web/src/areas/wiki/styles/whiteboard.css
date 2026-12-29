@@ -1,0 +1,98 @@
+@layer vanr.app {
+  .wiki-whiteboard {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    gap: var(--vr-space-2);
+    width: 100%;
+    min-height: 0;
+  }
+
+  .wiki-whiteboard__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-4);
+  }
+
+  .wiki-whiteboard__bar > .vr-button {
+    margin-inline-start: auto;
+  }
+
+  .wiki-whiteboard__state {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .wiki-whiteboard__empty {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .wiki-whiteboard__dialog {
+    --_width: min(68rem, calc(100vw - 2rem));
+  }
+
+  .wiki-whiteboard__canvas {
+    position: relative;
+    flex: 0 0 auto;
+    width: 100%;
+    height: 62vh;
+    min-height: 24rem;
+    border-radius: 14px;
+    background: var(--vr-bg-canvas);
+    box-shadow: var(--vr-shadow-card);
+    overflow: hidden;
+  }
+
+  .wiki-whiteboard__canvas > .excalidraw {
+    width: 100%;
+    height: 100%;
+  }
+
+  .wiki-whiteboard .excalidraw {
+    --color-primary: var(--vr-accent);
+    --color-primary-darker: var(--vr-accent-hover);
+    --color-primary-darkest: var(--vr-accent-hover);
+    --color-primary-light: var(--vr-accent-wash);
+    --color-surface-low: var(--vr-bg-raised);
+    --color-surface-mid: var(--vr-bg-sunken);
+    --color-surface-high: var(--vr-bg-hover);
+    --color-surface-lowest: var(--vr-bg-canvas);
+    --color-on-surface: var(--vr-fg);
+    --color-on-primary-container: var(--vr-fg);
+    --color-surface-primary-container: var(--vr-accent-wash);
+    --color-border-outline: var(--vr-line-control);
+    --color-border-outline-variant: var(--vr-line);
+    --default-bg-color: var(--vr-bg-canvas);
+    --island-bg-color: var(--vr-bg-raised);
+    --popup-bg-color: var(--vr-bg-overlay);
+    --popup-text-color: var(--vr-fg);
+  }
+
+  .wiki-whiteboard__body,
+  .wiki-whiteboard__list,
+  .wiki-whiteboard__invalid {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+  }
+
+  .wiki-whiteboard__create {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: var(--vr-space-3);
+  }
+
+  .wiki-whiteboard__raw summary {
+    cursor: pointer;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+}

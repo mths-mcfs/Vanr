@@ -1,4 +1,12 @@
-import "../../styles/chat.css";
+import "./styles/layout.css";
+import "./styles/messages.css";
+import "./styles/code.css";
+import "./styles/rich.css";
+import "./styles/composer.css";
+import "./styles/thread.css";
+import "./styles/attachments.css";
+import "./styles/tool-cards.css";
+import "./styles/principal.css";
 import type { AreaModule } from "../../app/areas.ts";
 import { ChannelScreen, DmPersonScreen } from "./Conversation.tsx";
 import { PrincipalScreen, PrincipalThreadList, PrincipalThreadScreen } from "./Principal.tsx";

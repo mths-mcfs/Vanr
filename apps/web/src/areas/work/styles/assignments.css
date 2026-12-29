@@ -1,0 +1,217 @@
+@layer vanr.app {
+  .work-asg__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--vr-space-3);
+  }
+
+  .work-asg__search {
+    flex: 1 1 16rem;
+  }
+
+  .work-asg__note {
+    margin: var(--vr-space-8) 4px 0;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-asg__aside {
+    margin: var(--vr-space-3) 4px 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-asg__after .work-asg__aside {
+    margin: 0;
+  }
+
+  .work-asg__back {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    max-width: 100%;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+    cursor: pointer;
+  }
+
+  .work-asg__back:hover {
+    color: var(--vr-fg);
+  }
+
+  .work-asg__back:focus-visible {
+    outline: 2px solid var(--vr-focus);
+    outline-offset: 2px;
+    border-radius: var(--vr-radius-1);
+  }
+
+  .work-asg__text {
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    overflow-wrap: anywhere;
+  }
+
+  .work-asg__text > :not(.vr-group-label) {
+    margin: 0 4px var(--vr-space-3);
+  }
+
+  .work-code.work-asg__code {
+    display: inline;
+    padding: 0;
+    background-color: transparent;
+  }
+
+  .work-asg__lead-action {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: var(--vr-space-3);
+  }
+
+  .work-asg__after {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: var(--vr-space-3);
+  }
+
+  .work-asg__fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+    gap: var(--vr-space-4);
+    padding: var(--vr-space-4) 1.125rem;
+  }
+
+  .work-asg__file-name {
+    display: flex;
+    align-items: center;
+    min-height: 3.125rem;
+    padding: var(--vr-space-2) 1.125rem;
+    cursor: pointer;
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .work-asg__file pre {
+    margin: 0 1.125rem var(--vr-space-4);
+    white-space: pre-wrap;
+  }
+
+  .work-asg__buttons {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+  }
+
+  .work-asg-card + .work-asg-card {
+    margin-top: var(--vr-space-4);
+  }
+
+  .work-asg-card__line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin-inline: 4px;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .work-asg-card__mark,
+  .work-asg-card__muted {
+    color: var(--vr-fg-subtle);
+  }
+
+  .work-asg-card__text,
+  .work-asg-card__field {
+    padding: var(--vr-space-4) 1.125rem;
+    overflow-wrap: anywhere;
+  }
+
+  .work-asg-card__text p {
+    margin: 0;
+  }
+
+  .work-asg-card__text > * + * {
+    margin-top: var(--vr-space-2);
+  }
+
+  .work-asg-card__buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-2);
+  }
+
+  @media (max-width: 720px) {
+    .work-cal-week {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .work-cal-col {
+      min-height: 0;
+    }
+
+    .work-cal-col + .work-cal-col {
+      border-inline-start: 0;
+    }
+
+    .work-cal-add {
+      opacity: 1;
+    }
+
+    .work-cal-cell {
+      min-height: 4rem;
+    }
+
+    .work-cal-cell .work-cal-entries,
+    .work-cal-cell__more {
+      display: none;
+    }
+
+    .work-cal-cell__dot {
+      display: block;
+      align-self: center;
+      width: var(--vr-space-2);
+      height: var(--vr-space-2);
+      border-radius: 50%;
+      background-color: var(--vr-fg-subtle);
+    }
+
+    .work-cal-form__pair {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .work-cal-proposal > .vr-row:first-child {
+      flex-wrap: wrap;
+      row-gap: var(--vr-space-1);
+    }
+
+    .work-cal-proposal > .vr-row:first-child > .vr-row__trailing {
+      order: 1;
+    }
+
+    .work-cal-proposal > .vr-row:first-child > .vr-row__detail,
+    .work-cal-proposal > .vr-row:first-child > .vr-row__value {
+      order: 2;
+      flex: 1 1 100%;
+      justify-content: flex-start;
+      white-space: normal;
+      text-align: start;
+    }
+
+    .work-board {
+      grid-auto-flow: row;
+      grid-auto-columns: auto;
+      overflow-x: visible;
+    }
+  }
+}

@@ -1,0 +1,194 @@
+@layer vanr.app {
+  .chat-side {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+  }
+
+  .chat-side__fold {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    width: 100%;
+    padding: var(--vr-space-1) var(--vr-space-2);
+    border: 0;
+    border-radius: var(--vr-radius-1);
+    background: none;
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .chat-side__fold:hover {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .chat-side__fold > span:first-of-type {
+    flex: 1;
+  }
+
+  .chat-side__fold[aria-expanded="false"] .chat-side__chevron {
+    transform: rotate(-90deg);
+  }
+
+  .chat-side__list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .chat-side__link {
+    display: flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .chat-side__name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chat-side__link[data-unread] {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .chat-side__link[data-unread] .side__count {
+    color: var(--vr-fg);
+  }
+
+  .chat-side__person {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .chat-side__person[data-online]::after {
+    content: "";
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: var(--vr-space-2);
+    height: var(--vr-space-2);
+    border: var(--vr-border) solid var(--vr-bg-sunken);
+    border-radius: 50%;
+    background-color: var(--vr-success-fg);
+  }
+
+  .chat {
+    --_measure: 43.5rem;
+    --_gutter: var(--vr-space-6);
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .chat__column,
+  .chat__body > :not(.chat__scroll),
+  .chat-agent {
+    width: min(100% - 2 * var(--_gutter), var(--_measure));
+    margin-inline: auto;
+  }
+
+  .chat__head {
+    display: flex;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    min-height: var(--vr-space-12);
+    padding: var(--vr-space-2) var(--vr-space-4) var(--vr-space-2) var(--vr-space-6);
+    color: var(--vr-fg-subtle);
+  }
+
+  .chat__topic {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    overflow: hidden;
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chat__sector {
+    display: inline-flex;
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .chat__sector-note {
+    flex-basis: 100%;
+    order: 1;
+    margin: 0;
+    color: var(--vr-warning-fg);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .chat-agent {
+    flex-shrink: 0;
+    padding-block: var(--vr-space-6) var(--vr-space-2);
+  }
+
+  .chat-agent__facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vr-space-1) var(--vr-space-2);
+    margin: 0;
+    padding: var(--vr-space-3) 1.125rem;
+    list-style: none;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .chat-agent__facts li + li::before {
+    content: "·";
+    margin-inline-end: var(--vr-space-2);
+    color: var(--vr-fg-subtle);
+  }
+
+  .chat-agent__facts:empty {
+    display: none;
+  }
+
+  .chat__body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .chat__scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-block: var(--vr-space-4) var(--vr-space-2);
+    scrollbar-gutter: stable both-edges;
+  }
+
+  .chat__column > .vr-empty {
+    margin-block: var(--vr-space-10);
+  }
+
+  .chat__older {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--vr-space-2);
+    padding-block-end: var(--vr-space-4);
+  }
+
+  .chat__log {
+    display: flex;
+    flex-direction: column;
+  }
+}

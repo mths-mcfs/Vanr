@@ -1,4 +1,5 @@
-import "../../styles/chat.css";
+import "../chat/styles/rich.css";
+import "../chat/styles/tool-cards.css";
 import { useApiQuery, useRealtime } from "@vanr/client/react";
 import { GroupLabel } from "@vanr/ui";
 import { useEffect, useMemo, useRef } from "react";
