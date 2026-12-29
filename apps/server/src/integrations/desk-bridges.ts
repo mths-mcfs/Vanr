@@ -24,6 +24,7 @@ import {
   type FencedDeliveryResult,
   fencedDeliveryLaunch,
   InboundDuplicateRollbackError,
+  isAuthorizedClosingReply,
   lookupDuplicateInbound,
   persistInboundConversationMessage,
   recoverStaleSendingDeliveries,
@@ -31,6 +32,7 @@ import {
   selectDuePendingDeliveryIds,
   settleOutboundDelivery,
 } from "../desk/delivery";
+import { notifyDeskDeliveryFailed } from "../desk/notify";
 import { badRequest, conflict, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import {
@@ -100,7 +102,6 @@ import { checkServerUrl, netPolicy, preparePinnedRequest, type Resolver } from "
 import { outsideText } from "./outside-text";
 
 const {
-  domainEvents,
   externalBridges: bridges,
   externalConversations: convs,
   externalMessages: msgs,
@@ -456,7 +457,7 @@ export function toDeskMessage(row: MsgRow): T.DeskMessage {
   } = row;
   return {
     ...rest,
-    attachments,
+    attachments: attachments.map(({ storedBlobToken: _t, ...a }) => a),
     untrustedMeta,
     createdAt: createdAt.toISOString(),
     updatedAt: updatedAt.toISOString(),
@@ -1386,23 +1387,6 @@ async function sendProviderMessage(
   return { ok: true, status: lastStatus, launched: true };
 }
 
-async function closingReply(db: Db, msg: MsgRow, c: ConvRow): Promise<boolean> {
-  if (c.autoReplyOverride !== "off" || !msg.runId?.startsWith("desk-batch:")) return false;
-  if (c.updatedAt.getTime() !== msg.createdAt.getTime()) return false;
-  const [ev] = await db
-    .select({ id: domainEvents.id })
-    .from(domainEvents)
-    .where(
-      and(
-        eq(domainEvents.workspaceId, msg.workspaceId),
-        inArray(domainEvents.type, ["desk.handoff_requested", "desk.knowledge_gap"]),
-        inArray(domainEvents.dedupeKey, [`${msg.runId}:handoff`, `${msg.runId}:gap`]),
-      ),
-    )
-    .limit(1);
-  return Boolean(ev);
-}
-
 async function evalLiveGate(
   db: Db,
   msg: MsgRow,
@@ -1468,7 +1452,7 @@ async function evalLiveGate(
       return { ok: false as const, reason: "sector_paused", deleted: false };
     const c = await loadConv();
     if (!c) return { ok: false as const, reason: "conversation_deleted", deleted: true };
-    if (!autoReplyOn(b, c) && !(await closingReply(db, msg, c)))
+    if (!autoReplyOn(b, c) && !(await isAuthorizedClosingReply(db, msg, b, c)))
       return { ok: false as const, reason: "auto_reply_disabled", deleted: false };
     const gate = evaluateAudienceGate(b, p.target, p.isGroup === true);
     if (!gate.ok) return { ok: false as const, reason: gate.reason, deleted: false };
@@ -1524,6 +1508,22 @@ function scheduleOutbound(
           conversationId: claimed.conversationId,
           bridgeId: claimed.bridgeId,
         });
+        if (outcome.status === "failed" || outcome.status === "ambiguous") {
+          await notifyDeskDeliveryFailed(deps, {
+            workspaceId: claimed.workspaceId,
+            conversationId: claimed.conversationId,
+            bridgeId: claimed.bridgeId,
+            messageId: claimed.id,
+            status: outcome.status,
+            error,
+          }).catch((err) =>
+            log.warn("desk.notify_failed", {
+              kind: "desk_delivery_failed",
+              messageId: claimed.id,
+              err,
+            }),
+          );
+        }
       };
       try {
         const p = claimed.deliveryPayloadJson;
@@ -1717,12 +1717,21 @@ export async function recoverPendingDeskDeliveries(
     forceExpired: opts?.forceExpired,
     localClaims: claims,
   });
-  for (const r of transitioned)
+  for (const r of transitioned) {
     await emitDeskConversationEvent(deps, r.wsId, {
       type: "desk.conversation_updated",
       conversationId: r.cid,
       bridgeId: r.bid,
     });
+    await notifyDeskDeliveryFailed(deps, {
+      workspaceId: r.wsId,
+      conversationId: r.cid,
+      bridgeId: r.bid,
+      messageId: r.id,
+      status: "ambiguous",
+      error: "ambiguous_send_after_crash",
+    }).catch((err) => log.warn("desk.notify_failed", { kind: "desk_delivery_failed", messageId: r.id, err }));
+  }
   const due = await selectDuePendingDeliveryIds(deps.db, {
     leaseMs: lim.outboundClaimLeaseMs,
     limit,

@@ -160,6 +160,8 @@ export interface DeskConfigInput {
   timezone?: string;
   businessHours?: DeskBusinessHours | null;
   processReplyTemplate?: string | null;
+  handoffFallbackText?: string | null;
+  gapFallbackText?: string | null;
   prefixTokenLimit?: number;
 }
 
@@ -173,6 +175,8 @@ export interface DeskConfig {
   timezone?: string;
   businessHours?: DeskBusinessHours | null;
   processReplyTemplate?: string | null;
+  handoffFallbackText?: string | null;
+  gapFallbackText?: string | null;
   prefixTokenLimit?: number;
 }
 

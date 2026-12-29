@@ -4,6 +4,7 @@ import { injectionNotice, injectionSignals } from "@vanr/core/injection";
 import { storableText } from "@vanr/core/props";
 import { MAX_DESK_ATTACHMENT_TEXT_CHARS } from "@vanr/desk-runtime";
 import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
 import type { AppDeps } from "../context";
@@ -23,6 +24,7 @@ import {
 export {
   buildDeskTurnBatch,
   type DeskModelImage,
+  deskAttachmentBlobKey,
   deskMediaBlobKey,
   formatDeskExtractedText,
   formatDeskHistoryText,
@@ -498,6 +500,8 @@ function mergeUntrustedMeta(
   };
 }
 
+type StoredDeskAttachment = T.DeskAttachment & { storedBlobToken?: string };
+
 async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): Promise<T.DeskAttachment[]> {
   const [initial] = await deps.db
     .select()
@@ -521,7 +525,7 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
   }
 
   const policy = netPolicy(deps.config.integrations);
-  const next = current.map((item) => ({ ...item }));
+  const next: StoredDeskAttachment[] = current.map((item) => ({ ...item }));
   const pendingBlobs = new Map<number, Uint8Array>();
 
   for (let i = 0; i < current.length; i++) {
@@ -573,72 +577,90 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
 
   if (signal.aborted) return current;
 
-  const saved = await deps.db.transaction(async (tx) => {
-    const [bridge] = await tx
-      .select({ id: bridges.id, provider: bridges.provider, destinationEpoch: bridges.destinationEpoch })
-      .from(bridges)
-      .where(and(eq(bridges.workspaceId, input.workspaceId), eq(bridges.id, initial.bridgeId)))
-      .for("share");
-    if (!bridge || bridge.destinationEpoch !== input.expectedEpoch) return { status: "stale" as const };
+  const stagedBlobs = new Map<number, string>();
+  let wonIndices = new Set<number>();
+  let saved:
+    | { status: "stale" }
+    | { status: "noop"; attachments: StoredDeskAttachment[] }
+    | {
+        status: "updated";
+        conversationId: string;
+        bridgeId: string;
+        attachments: StoredDeskAttachment[];
+        wonIndices: number[];
+      };
 
-    const [locked] = await tx
-      .select()
-      .from(msgs)
-      .where(and(eq(msgs.workspaceId, input.workspaceId), eq(msgs.id, input.messageId)))
-      .for("update");
-    if (!locked || locked.destinationEpoch !== input.expectedEpoch) return { status: "stale" as const };
-
-    let updatedAny = false;
-    const wonIndices: number[] = [];
-    const merged = locked.attachmentsJson.map((existing, i) => {
-      const candidate = next[i];
-      if (isPending(existing) && candidate && !isPending(candidate)) {
-        updatedAny = true;
-        wonIndices.push(i);
-        return candidate;
-      }
-      return existing;
-    });
-    if (!updatedAny) return { status: "noop" as const, attachments: locked.attachmentsJson };
-
-    const extractedTexts = merged
-      .map((item) => item.extractedText)
-      .filter((text): text is string => Boolean(text));
-    const noticeSource = bridge.provider === "email_imap" ? "email" : "external channel";
-    const fallbackSource = `external:${bridge.provider}:${bridge.id}:${locked.senderId ?? "unknown"}`;
-    const nextMeta = mergeUntrustedMeta(
-      locked.untrustedMetaJson,
-      fallbackSource,
-      noticeSource,
-      extractedTexts,
-    );
-
-    await tx
-      .update(msgs)
-      .set({ attachmentsJson: merged, untrustedMetaJson: nextMeta, updatedAt: deps.now() })
-      .where(eq(msgs.id, locked.id));
-
-    const writtenKeys: string[] = [];
-    try {
-      for (const i of wonIndices) {
-        const imageBytes = pendingBlobs.get(i);
-        if (!imageBytes) continue;
-        const key = deskMediaBlobKey(input.workspaceId, input.messageId, i);
-        await deps.blobs.put(key, imageBytes, "image/jpeg");
-        writtenKeys.push(key);
-      }
-    } catch (err) {
-      for (const key of writtenKeys) await deps.blobs.delete(key).catch(() => {});
-      throw err;
+  try {
+    for (const [i, imageBytes] of pendingBlobs) {
+      if (signal.aborted) return current;
+      const token = newId("dmb");
+      const key = deskMediaBlobKey(input.workspaceId, input.messageId, i, token);
+      await deps.blobs.put(key, imageBytes, "image/jpeg");
+      stagedBlobs.set(i, key);
+      const item = next[i];
+      if (item) next[i] = { ...item, storedBlobToken: token };
     }
+    if (signal.aborted) return current;
 
-    return {
-      status: "updated" as const,
-      conversationId: locked.conversationId,
-      bridgeId: locked.bridgeId,
-      attachments: merged,
-    };
-  });
+    saved = await deps.db.transaction(async (tx) => {
+      const [bridge] = await tx
+        .select({ id: bridges.id, provider: bridges.provider, destinationEpoch: bridges.destinationEpoch })
+        .from(bridges)
+        .where(and(eq(bridges.workspaceId, input.workspaceId), eq(bridges.id, initial.bridgeId)))
+        .for("share");
+      if (!bridge || bridge.destinationEpoch !== input.expectedEpoch) return { status: "stale" as const };
+
+      const [locked] = await tx
+        .select()
+        .from(msgs)
+        .where(and(eq(msgs.workspaceId, input.workspaceId), eq(msgs.id, input.messageId)))
+        .for("update");
+      if (!locked || locked.destinationEpoch !== input.expectedEpoch) return { status: "stale" as const };
+
+      let updatedAny = false;
+      const won: number[] = [];
+      const merged: StoredDeskAttachment[] = locked.attachmentsJson.map((existing, i) => {
+        const candidate = next[i];
+        if (isPending(existing) && candidate && !isPending(candidate)) {
+          updatedAny = true;
+          won.push(i);
+          return candidate;
+        }
+        return existing;
+      });
+      if (!updatedAny) return { status: "noop" as const, attachments: locked.attachmentsJson };
+
+      const extractedTexts = merged
+        .map((item) => item.extractedText)
+        .filter((text): text is string => Boolean(text));
+      const noticeSource = bridge.provider === "email_imap" ? "email" : "external channel";
+      const fallbackSource = `external:${bridge.provider}:${bridge.id}:${locked.senderId ?? "unknown"}`;
+      const nextMeta = mergeUntrustedMeta(
+        locked.untrustedMetaJson,
+        fallbackSource,
+        noticeSource,
+        extractedTexts,
+      );
+
+      await tx
+        .update(msgs)
+        .set({ attachmentsJson: merged, untrustedMetaJson: nextMeta, updatedAt: deps.now() })
+        .where(eq(msgs.id, locked.id));
+
+      return {
+        status: "updated" as const,
+        conversationId: locked.conversationId,
+        bridgeId: locked.bridgeId,
+        attachments: merged,
+        wonIndices: won,
+      };
+    });
+    if (saved.status === "updated") wonIndices = new Set(saved.wonIndices);
+  } finally {
+    for (const [index, key] of stagedBlobs) {
+      if (!wonIndices.has(index)) await deps.blobs.delete(key).catch(() => {});
+    }
+  }
 
   if (saved.status === "stale") return current;
   if (saved.status === "noop") return saved.attachments;

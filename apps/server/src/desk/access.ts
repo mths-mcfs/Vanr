@@ -94,6 +94,33 @@ export async function canAccessDeskConversation(
   return Boolean(membership);
 }
 
+export async function canAccessDeskConversationById(
+  db: Db,
+  workspaceId: string,
+  userId: string,
+  conversationId: string,
+): Promise<boolean> {
+  const [row] = await db
+    .select({
+      conv: {
+        workspaceId: convs.workspaceId,
+        bridgeId: convs.bridgeId,
+        assignedUserId: convs.assignedUserId,
+      },
+      bridge: {
+        workspaceId: bridges.workspaceId,
+        id: bridges.id,
+        sectorId: bridges.sectorId,
+      },
+    })
+    .from(convs)
+    .innerJoin(bridges, and(eq(bridges.workspaceId, convs.workspaceId), eq(bridges.id, convs.bridgeId)))
+    .where(and(eq(convs.workspaceId, workspaceId), eq(convs.id, conversationId)))
+    .limit(1);
+  if (!row) return false;
+  return canAccessDeskConversation(db, { workspaceId, userId }, row.conv, row.bridge);
+}
+
 export async function assertDeskConversationAccess(
   db: Db,
   me: Pick<DeskViewer, "workspaceId" | "userId">,

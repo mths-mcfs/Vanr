@@ -1,4 +1,3 @@
-// Per-user notification inbox grouped by `groupKey`; emits shown/hidden followed by counts_updated.
 import type {
   AppNotification,
   NotificationCounts,
@@ -26,12 +25,13 @@ import {
   sql,
 } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import { canAccessDeskConversationById, visibleDeskConversationsSql } from "../desk/access";
 import { seesIssue, visibleIssuesSql } from "../work-access";
 import { drainDeliveries, scheduleDeliveries } from "./delivery";
 import { requestEnded, requestStates, waitingKeyOf } from "./requests";
 import { parseSettings, settingsFor } from "./settings";
 
-const { notifications, issues } = schema;
+const { notifications, issues, externalConversations } = schema;
 type Row = typeof notifications.$inferSelect;
 type Actor = { type: "person" | "agent"; id: string };
 
@@ -72,22 +72,32 @@ const visible = (now: Date): SQL =>
 
 export function accessibleSourceSql(workspaceId: string, userId: string): SQL {
   const issueId = sql`case when jsonb_typeof(${notifications.source} -> 'issueId') = 'string' then ${notifications.source} ->> 'issueId' else null end`;
+  const conversationId = sql`case when jsonb_typeof(${notifications.source} -> 'conversationId') = 'string' then ${notifications.source} ->> 'conversationId' else null end`;
   return sql`(${issueId} is null or exists (
     select 1 from ${issues}
     where ${issues.id} = ${issueId}
       and ${visibleIssuesSql({ workspaceId, userId })}
+  )) and (${conversationId} is null or exists (
+    select 1 from ${externalConversations}
+    where ${externalConversations.id} = ${conversationId}
+      and ${visibleDeskConversationsSql({ workspaceId, userId })}
   ))`;
 }
 
 export async function seesNotificationIssue(db: Db, row: Row): Promise<boolean> {
   const issueId = typeof row.source.issueId === "string" ? row.source.issueId : null;
-  if (!issueId) return true;
-  const [issue] = await db
-    .select({ workspaceId: issues.workspaceId, projectId: issues.projectId, channelId: issues.channelId })
-    .from(issues)
-    .where(and(eq(issues.id, issueId), eq(issues.workspaceId, row.workspaceId)));
-  if (!issue) return false;
-  return seesIssue(db, issue, { workspaceId: row.workspaceId, userId: row.userId });
+  if (issueId) {
+    const [issue] = await db
+      .select({ workspaceId: issues.workspaceId, projectId: issues.projectId, channelId: issues.channelId })
+      .from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.workspaceId, row.workspaceId)));
+    if (!issue || !(await seesIssue(db, issue, { workspaceId: row.workspaceId, userId: row.userId }))) {
+      return false;
+    }
+  }
+  const conversationId = typeof row.source.conversationId === "string" ? row.source.conversationId : null;
+  if (conversationId) return canAccessDeskConversationById(db, row.workspaceId, row.userId, conversationId);
+  return true;
 }
 
 export function filterSql(filter: NotificationFilter): SQL | undefined {
@@ -189,7 +199,7 @@ function mergeLatest(
   return { ...next, emojis: [...new Set([...before, ...next.emojis])] };
 }
 
-interface NotifyInput {
+export interface NotifyInput {
   workspaceId: string;
   userId: string;
   kind: NotificationKind;
@@ -201,6 +211,8 @@ interface NotifyInput {
   source: AppNotification["source"];
   latest: AppNotification["latest"];
   once?: boolean;
+  dedupeToken?: string;
+  remindAt?: Date | null;
 }
 
 function classifyFor(input: NotifyInput, waiting: boolean, settings: NotificationSettings) {
@@ -216,6 +228,15 @@ function classifyFor(input: NotifyInput, waiting: boolean, settings: Notificatio
     settings.rules,
   );
 }
+
+const nextReminder = (old: Date | null, next: Date | null | undefined, at: Date, reopened: boolean) =>
+  next === undefined
+    ? reopened
+      ? null
+      : old
+    : next && !reopened && old && old > at && old < next
+      ? old
+      : next;
 
 const cancelsSnooze = (kind: NotificationKind) => kind !== "reaction";
 
@@ -233,22 +254,27 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
     eq(notifications.userId, input.userId),
     eq(notifications.groupKey, input.groupKey),
   );
-  // Lock group row (`FOR UPDATE`) across read-merge-write so concurrent notices accumulate cleanly.
-  const once = input.once && input.source.messageId ? input.source.messageId : null;
+  const chatMessageId = input.once && input.source.messageId ? input.source.messageId : null;
+  const dedupeToken = input.dedupeToken?.trim() || null;
+  const dedupeId = dedupeToken ?? chatMessageId;
   const row = await db.transaction(async (tx) => {
-    if (once) {
-      // Lock message row so concurrent delete either skips notice or strips its text.
+    if (chatMessageId) {
       const [live] = await tx
         .select({ deletedAt: schema.messages.deletedAt })
         .from(schema.messages)
-        .where(eq(schema.messages.id, once))
+        .where(eq(schema.messages.id, chatMessageId))
         .for("share");
       if (!live || live.deletedAt) return null;
     }
     for (let attempt = 0; attempt < 2; attempt++) {
       const [old] = await tx.select().from(notifications).where(key).for("update");
-      if (old && once && (old.source.messageId === once || countedOf(old.source).includes(once)))
-        return old.doneAt ? null : old;
+      if (
+        old &&
+        dedupeId &&
+        ((chatMessageId && old.source.messageId === chatMessageId) ||
+          countedOf(old.source).includes(dedupeId))
+      )
+        return dedupeToken || old.doneAt ? null : old;
       if (old) {
         const reopened = !!old.doneAt;
         const actors = input.actor
@@ -279,14 +305,15 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
             source: {
               ...old.source,
               ...input.source,
-              ...(once ? { counted: [...countedOf(old.source), once].slice(-MAX_COUNTED) } : {}),
+              ...(dedupeId ? { counted: [...countedOf(old.source), dedupeId].slice(-MAX_COUNTED) } : {}),
             },
             latest: mergeLatest(reopened ? {} : old.latest, input.latest),
             readAt: null,
             doneAt: null,
             mutedUntil: reopened || cancelsSnooze(input.kind) ? null : snoozed,
+            remindAt: nextReminder(old.remindAt, input.remindAt, at, reopened),
             updatedAt: at,
-            ...(reopened ? { createdAt: at, remindAt: null } : {}),
+            ...(reopened ? { createdAt: at } : {}),
           })
           .where(eq(notifications.id, old.id))
           .returning();
@@ -308,8 +335,9 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
           reason: c.reason,
           ruleId: c.ruleId,
           priority: input.priority ?? null,
+          remindAt: input.remindAt ?? null,
           actors: input.actor ? [input.actor] : [],
-          source: once ? { ...input.source, counted: [once] } : input.source,
+          source: dedupeId ? { ...input.source, counted: [dedupeId] } : input.source,
           latest: input.latest,
           createdAt: at,
           updatedAt: at,
@@ -548,7 +576,6 @@ async function applyReclassifyPatches(
   const missedIds: string[] = [];
   for (let i = 0; i < patches.length; i += RECLASSIFY_CHUNK) {
     const slice = patches.slice(i, i + RECLASSIFY_CHUNK);
-    // Commit per chunk holding FOR SHARE on notification_settings to avoid cross-chunk deadlocks.
     const rows = await deps.db.transaction(async (tx) => {
       const [ns] = await tx
         .select({
@@ -605,7 +632,6 @@ async function applyReclassifyPatches(
       break;
     }
     if (rows.length > 0) {
-      // Publish per chunk so events stay ordered relative to concurrent read-all/rule changes.
       await publishNotifications(deps, rows);
       count += rows.length;
     }

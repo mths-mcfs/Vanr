@@ -15,13 +15,15 @@ import {
   cleanupAbandonedDelivery,
   fencedDeliveryLaunch,
   InboundDuplicateRollbackError,
+  isAuthorizedClosingReply,
   persistInboundConversationMessage,
   recoverStaleSendingDeliveries,
   requeueRetryableDelivery,
   settleOutboundDelivery,
 } from "./delivery";
 
-const { externalBridges, externalConversations, externalMessages, members, sectorMembers } = schema;
+const { domainEvents, externalBridges, externalConversations, externalMessages, members, sectorMembers } =
+  schema;
 
 let server: RunningServer;
 let model: ScriptedDesk;
@@ -764,6 +766,148 @@ describe("Desk outbound ownership, Emenda E3, inbound dedupe and manual retry", 
       expect([revokedRow?.deliveryStatus, revokedRow?.deliveryError]).toEqual([
         "revoked",
         "authorizer_revoked",
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "closing handoff reply survives a new inbound customer message before outbound send, but revokes on pause or epoch change",
+    async () => {
+      const ctx = await setupDesk();
+      const [bridgeNow] = await server.deps.db
+        .select()
+        .from(externalBridges)
+        .where(eq(externalBridges.id, ctx.bridgeId));
+      if (!bridgeNow) throw new Error("expected bridge");
+
+      const firstIn = await postHook(ctx.hookUrl, ctx.uaz("wamid.closing-in-1", "Oi"));
+      expect(firstIn.status).toBe(202);
+      const { conversationId: cid } = (await firstIn.json()) as { conversationId: string };
+      await settle(server);
+
+      const batchKey = `desk-batch:${cid}:b1`;
+      const handoffAt = new Date("2026-12-29T12:00:00Z");
+      await server.deps.db.insert(domainEvents).values({
+        id: newId("dev"),
+        workspaceId: ctx.workspaceId,
+        sectorId: bridgeNow.sectorId,
+        type: "desk.handoff_requested",
+        subjectKind: "desk_conversation",
+        subjectId: cid,
+        source: `desk:${ctx.bridgeId}`,
+        dedupeKey: `${batchKey}:handoff`,
+        untrusted: true,
+        payload: { bridgeId: ctx.bridgeId, conversationId: cid, batchKey },
+      });
+
+      const closingMsgId = newId("ems");
+      await server.deps.db.insert(externalMessages).values({
+        id: closingMsgId,
+        workspaceId: ctx.workspaceId,
+        conversationId: cid,
+        bridgeId: ctx.bridgeId,
+        destinationEpoch: bridgeNow.destinationEpoch,
+        direction: "outbound",
+        senderType: "agent",
+        body: "Encaminhei para um atendente.",
+        deliveryStatus: "pending",
+        deliveryPayloadJson: {
+          expectedVersion: bridgeNow.version,
+          target: "5511999990001",
+          isAutoReply: true,
+          isClosingReply: true,
+          closingBatchKey: batchKey,
+        },
+        runId: batchKey,
+        createdAt: handoffAt,
+        updatedAt: handoffAt,
+      });
+      await server.deps.db
+        .update(externalConversations)
+        .set({ status: "pending", autoReplyOverride: "off", updatedAt: handoffAt })
+        .where(eq(externalConversations.id, cid));
+
+      const secondIn = await postHook(ctx.hookUrl, ctx.uaz("wamid.closing-in-2", "Tem alguem ai?"));
+      expect(secondIn.status).toBe(200);
+      const [convAfterInbound] = await server.deps.db
+        .select()
+        .from(externalConversations)
+        .where(eq(externalConversations.id, cid));
+      const closingRowBefore = await msgRow(closingMsgId);
+      if (!convAfterInbound || !closingRowBefore) throw new Error("expected conv and closing message");
+      expect(convAfterInbound.updatedAt.getTime()).toBeGreaterThan(closingRowBefore.createdAt.getTime());
+      expect(
+        await isAuthorizedClosingReply(server.deps.db, closingRowBefore, bridgeNow, convAfterInbound),
+      ).toBe(true);
+
+      externalCalls.length = 0;
+      expect(await recoverPendingDeskDeliveries(server.deps, { forceExpired: true })).toBe(1);
+      await settle(server);
+      const sentClosing = await msgRow(closingMsgId);
+      expect(externalCalls).toHaveLength(1);
+      expect([sentClosing?.deliveryStatus, sentClosing?.deliveryError]).toEqual(["sent", null]);
+
+      const unflaggedId = newId("ems");
+      await server.deps.db.insert(externalMessages).values({
+        id: unflaggedId,
+        workspaceId: ctx.workspaceId,
+        conversationId: cid,
+        bridgeId: ctx.bridgeId,
+        destinationEpoch: bridgeNow.destinationEpoch,
+        direction: "outbound",
+        senderType: "agent",
+        body: "Not a closing reply",
+        deliveryStatus: "pending",
+        deliveryPayloadJson: {
+          expectedVersion: bridgeNow.version,
+          target: "5511999990001",
+          isAutoReply: true,
+        },
+        runId: batchKey,
+        createdAt: handoffAt,
+        updatedAt: handoffAt,
+      });
+      const unflaggedRow = await msgRow(unflaggedId);
+      if (!unflaggedRow) throw new Error("expected unflagged row");
+      expect(await isAuthorizedClosingReply(server.deps.db, unflaggedRow, bridgeNow, convAfterInbound)).toBe(
+        false,
+      );
+
+      const pausedClosingId = newId("ems");
+      await server.deps.db.insert(externalMessages).values({
+        id: pausedClosingId,
+        workspaceId: ctx.workspaceId,
+        conversationId: cid,
+        bridgeId: ctx.bridgeId,
+        destinationEpoch: bridgeNow.destinationEpoch,
+        direction: "outbound",
+        senderType: "agent",
+        body: "Paused bridge closing reply",
+        deliveryStatus: "pending",
+        deliveryPayloadJson: {
+          expectedVersion: bridgeNow.version,
+          target: "5511999990001",
+          isAutoReply: true,
+          isClosingReply: true,
+          closingBatchKey: batchKey,
+        },
+        runId: batchKey,
+        createdAt: handoffAt,
+        updatedAt: handoffAt,
+      });
+      await server.deps.db
+        .update(externalBridges)
+        .set({ enabled: false })
+        .where(eq(externalBridges.id, ctx.bridgeId));
+      externalCalls.length = 0;
+      await recoverPendingDeskDeliveries(server.deps, { forceExpired: true });
+      await settle(server);
+      const revokedPaused = await msgRow(pausedClosingId);
+      expect(externalCalls).toHaveLength(0);
+      expect([revokedPaused?.deliveryStatus, revokedPaused?.deliveryError]).toEqual([
+        "revoked",
+        "bridge_paused",
       ]);
     },
     SERVER_TEST_MS,

@@ -27,6 +27,9 @@ export const NOTIFICATION_KINDS = [
   "reaction",
   "calendar_proposal",
   "calendar_change",
+  "desk_handoff",
+  "desk_gap",
+  "desk_delivery_failed",
 ] as const satisfies readonly NotificationKind[];
 
 const id = z.string().min(1).max(64);

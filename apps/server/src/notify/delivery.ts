@@ -7,6 +7,7 @@ import { PRODUCT } from "@vanr/product";
 import { and, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import { canReadChannel } from "../channels";
 import type { AppDeps } from "../context";
+import { canAccessDeskConversationById } from "../desk/access";
 import { log } from "../logger";
 import { seesIssue } from "../work-access";
 import { requestEnded, requestStates, waitingKeyOf } from "./requests";
@@ -36,6 +37,8 @@ const MAX_SUB_FAILURES = 5;
 
 const channelIdOf = (row: Row) => (typeof row.source.channelId === "string" ? row.source.channelId : null);
 const issueIdOf = (row: Row) => (typeof row.source.issueId === "string" ? row.source.issueId : null);
+const conversationIdOf = (row: Row) =>
+  typeof row.source.conversationId === "string" ? row.source.conversationId : null;
 
 export async function scheduleDeliveries(
   deps: AppDeps,
@@ -230,6 +233,13 @@ async function deliver(deps: AppDeps, d: Delivery): Promise<Outcome> {
       .where(and(eq(issues.id, issueId), eq(issues.workspaceId, row.workspaceId)));
     if (!issue || !(await seesIssue(db, issue, { workspaceId: row.workspaceId, userId: row.userId })))
       return { status: "skipped", note: "issue_access" };
+  }
+  const conversationId = conversationIdOf(row);
+  if (
+    conversationId &&
+    !(await canAccessDeskConversationById(db, row.workspaceId, row.userId, conversationId))
+  ) {
+    return { status: "skipped", note: "desk_access" };
   }
   const settings = await settingsFor(db, row.workspaceId, row.userId);
   const view = {

@@ -26,13 +26,31 @@ export interface DeskModelImage {
   data: string;
 }
 
-export function deskMediaBlobKey(workspaceId: string, messageId: string, index: number): string {
+export function deskMediaBlobKey(
+  workspaceId: string,
+  messageId: string,
+  index: number,
+  token?: string,
+): string {
   if (!SAFE_KEY_ID.test(workspaceId)) throw new Error("Invalid workspaceId for desk media blob key");
   if (!SAFE_KEY_ID.test(messageId)) throw new Error("Invalid messageId for desk media blob key");
   if (!Number.isInteger(index) || index < 0 || index > 9) {
     throw new Error("Invalid attachment index for desk media blob key");
   }
+  if (token !== undefined) {
+    if (!SAFE_KEY_ID.test(token)) throw new Error("Invalid blob token for desk media blob key");
+    return `desk-media/${workspaceId}/${messageId}/${index}/${token}`;
+  }
   return `desk-media/${workspaceId}/${messageId}/${index}`;
+}
+
+export function deskAttachmentBlobKey(
+  workspaceId: string,
+  messageId: string,
+  index: number,
+  attachment: Pick<T.DeskAttachment, "kind"> & { storedBlobToken?: string },
+): string {
+  return deskMediaBlobKey(workspaceId, messageId, index, attachment.storedBlobToken);
 }
 
 export function hasPendingDeskMedia(attachments: readonly T.DeskAttachment[]): boolean {
@@ -72,7 +90,10 @@ export function formatDeskHistoryText(body: string, attachments: readonly T.Desk
 async function loadDeskMessageImagesWithCap(
   deps: Pick<AppDeps, "blobs">,
   workspaceId: string,
-  messages: readonly { id: string; attachments: readonly T.DeskAttachment[] }[],
+  messages: readonly {
+    id: string;
+    attachments: readonly (T.DeskAttachment & { storedBlobToken?: string })[];
+  }[],
   maxImages: number,
 ): Promise<{
   byMessage: Map<string, DeskModelImage[]>;
@@ -89,7 +110,7 @@ async function loadDeskMessageImagesWithCap(
       if (!MODEL_IMAGE_TYPES.has(attachment.storedMimeType)) continue;
       let key: string;
       try {
-        key = deskMediaBlobKey(workspaceId, msg.id, index);
+        key = deskAttachmentBlobKey(workspaceId, msg.id, index, attachment);
       } catch {
         continue;
       }
@@ -187,7 +208,7 @@ export async function readDeskAttachmentBlob(
   const att = msg?.attachmentsJson[index];
   if (!msg || !att || att.mediaStatus !== "ready" || !att.storedMimeType?.startsWith("image/"))
     throw notFound("Attachment not found");
-  const blob = await deps.blobs.get(deskMediaBlobKey(workspaceId, msg.id, index));
+  const blob = await deps.blobs.get(deskAttachmentBlobKey(workspaceId, msg.id, index, att));
   if (!blob) throw notFound("Attachment not found");
   return blob;
 }

@@ -685,8 +685,10 @@ export async function saveDeskOutcome(
         result,
         processIds: input.processIds,
       });
+      const o = result.outcome;
+      const pausesAutoReply = (o.kind === "handoff" && o.reason !== "budget") || o.kind === "gap";
       const now = deps.now();
-      const reply = deskOutcomeReply(result.outcome, b.deskConfig);
+      const reply = deskOutcomeReply(o, b.deskConfig);
       let messageId: string | null = null;
       if (reply) {
         const persona = b.outboundPersona ?? null;
@@ -709,6 +711,7 @@ export async function saveDeskOutcome(
               target: out.target,
               isGroup: out.isGroup,
               isAutoReply: true,
+              ...(pausesAutoReply ? { isClosingReply: true, closingBatchKey: key } : {}),
               ...(last.senderId ? { senderId: last.senderId } : {}),
             },
             runId: key,
@@ -723,15 +726,12 @@ export async function saveDeskOutcome(
             .set({ lastMessageAt: now, lastMessagePreview: msg.body.slice(0, 160), updatedAt: now })
             .where(eq(convs.id, c.id));
       }
-      const o = result.outcome;
       if (o.kind === "handoff" || o.kind === "gap" || o.kind === "configuration_error") {
-        const keepAutoReply =
-          o.kind === "configuration_error" || (o.kind === "handoff" && o.reason === "budget");
         await tx
           .update(convs)
           .set({
             status: "pending",
-            ...(keepAutoReply ? {} : { autoReplyOverride: "off" as const }),
+            ...(pausesAutoReply ? { autoReplyOverride: "off" as const } : {}),
             updatedAt: now,
           })
           .where(eq(convs.id, c.id));
