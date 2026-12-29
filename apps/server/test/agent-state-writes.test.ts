@@ -98,19 +98,23 @@ type How =
   | { books: string };
 
 const WRITES: Record<string, How> = {
-  "agent-memory.ts changeMemory: update(memories)": { locked: "lockActiveAgent for an agent's store" },
-  "agent-memory.ts createMemory: insert(memories)": { locked: "lockActiveAgent for an agent's store" },
-  "agent-memory.ts insertVersion: insert(memoryVersions)": {
+  "memory/agent-memory.ts changeMemory: update(memories)": { locked: "lockActiveAgent for an agent's store" },
+  "memory/agent-memory.ts createMemory: insert(memories)": { locked: "lockActiveAgent for an agent's store" },
+  "memory/agent-memory.ts insertVersion: insert(memoryVersions)": {
     locked: "only from createMemory and changeMemory",
   },
-  "agent-memory.ts initialInstructions: insert(instructionVersions)": {
+  "memory/agent-memory.ts initialInstructions: insert(instructionVersions)": {
     creates: "the first version of a new agent",
   },
-  "agent-memory.ts writeInstructions: insert(instructionVersions)": {
+  "memory/agent-memory.ts writeInstructions: insert(instructionVersions)": {
     locked: "agent row FOR UPDATE, archived refused",
   },
-  "agent-memory.ts writeInstructions: update(agents)": { locked: "agent row FOR UPDATE, archived refused" },
-  "agent-memory.ts memoryPrompt: update(memories)": { books: "use counters of the memories a run read" },
+  "memory/agent-memory.ts writeInstructions: update(agents)": {
+    locked: "agent row FOR UPDATE, archived refused",
+  },
+  "memory/agent-memory.ts memoryPrompt: update(memories)": {
+    books: "use counters of the memories a run read",
+  },
   "control.ts archiveAgent: update(agents)": { locked: "the archive itself, agent row FOR UPDATE" },
   "members.ts ensurePrincipal: insert(agents)": {
     creates: "a workspace's Principal Agent, under lockPrincipal",
@@ -119,7 +123,7 @@ const WRITES: Record<string, How> = {
   "members.ts ensurePrincipal: update(agents)": {
     locked: "under lockPrincipal; only clears the flag of archived agents",
   },
-  "memory-consolidation.ts applyConsolidation: update(memories)": { locked: "lockActiveAgent first" },
+  "memory/consolidation.ts applyConsolidation: update(memories)": { locked: "lockActiveAgent first" },
   "integrations/access.ts replaceGrants: delete(agentGrants)": {
     guarded: "PUT /agents/:agentId/scopes and creation",
   },
@@ -223,19 +227,19 @@ const WRITES: Record<string, How> = {
   "standing-rules.ts matchRule: update(approvalRules)": { books: "a rule's use counter" },
   "standing-rules.ts rememberRule: insert(approvalRules)": { locked: "inside the approval's agent lock" },
   "standing-rules.ts revokeRule: update(approvalRules)": { ends: "revokes" },
-  "wiki-git/lease.ts acquireSyncLock: update(connections)": {
+  "wiki/git/lease.ts acquireSyncLock: update(connections)": {
     books: "workspace wiki Git sync lease (workspace-scoped, no agent)",
   },
-  "wiki-git/storage.ts deleteWikiGitConfig: delete(connections)": {
+  "wiki/git/storage.ts deleteWikiGitConfig: delete(connections)": {
     ends: "removes workspace wiki Git sync config (workspace-scoped, no agent)",
   },
-  "wiki-git/lease.ts finalizeSyncRow: update(connections)": {
+  "wiki/git/lease.ts finalizeSyncRow: update(connections)": {
     books: "lease-fenced workspace wiki Git sync summary and manifest (workspace-scoped, no agent)",
   },
-  "wiki-git/lease.ts releaseSyncLock: update(connections)": {
+  "wiki/git/lease.ts releaseSyncLock: update(connections)": {
     books: "clears workspace wiki Git sync lease (workspace-scoped, no agent)",
   },
-  "wiki-git/storage.ts writeStoredRow: insert(connections)": {
+  "wiki/git/storage.ts writeStoredRow: insert(connections)": {
     books: "workspace wiki Git sync config and manifest (workspace-scoped, no agent)",
   },
 };

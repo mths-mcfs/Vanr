@@ -4,8 +4,8 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import type { ChannelRow } from "../src/channels";
 import { createWorkspace, joinWorkspace } from "../src/members";
-import { toNotification } from "../src/notifications";
-import { notifyForMessage, notifyReaction } from "../src/notify-sources";
+import { toNotification } from "../src/notify/notifications";
+import { notifyForMessage, notifyReaction } from "../src/notify/sources";
 import type { RunningServer } from "../src/server";
 import { startTestServer } from "./harness";
 

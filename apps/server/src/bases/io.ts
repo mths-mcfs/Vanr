@@ -28,7 +28,7 @@ import { Inflate, zipSync } from "fflate";
 import { channelInWorkspace } from "../channels";
 import type { AppDeps } from "../context";
 import { isUniqueViolation } from "../db-errors";
-import { canSeeFile, contentOf, versionOf } from "../drive";
+import { canSeeFile, contentOf, versionOf } from "../drive/drive";
 import { forbidden, HttpError, notFound } from "../http";
 import {
   type CellRow,

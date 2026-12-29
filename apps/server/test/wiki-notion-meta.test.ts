@@ -4,7 +4,7 @@ import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import { pgCode } from "../src/db-errors";
 import type { RunningServer } from "../src/server";
-import { listPageSummaries, pageLock, wikiSlug } from "../src/wiki";
+import { listPageSummaries, pageLock, wikiSlug } from "../src/wiki/wiki";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { connect, until } from "./wiki-live";

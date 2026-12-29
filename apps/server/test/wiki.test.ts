@@ -8,11 +8,14 @@ import { and, eq, sql } from "drizzle-orm";
 import { strToU8, unzipSync, zipSync } from "fflate";
 import * as Y from "yjs";
 import { channelInWorkspace } from "../src/channels";
-import { createFile, purgeTrash } from "../src/drive";
+import { createFile, purgeTrash } from "../src/drive/drive";
 import { HttpError } from "../src/http";
 import { postMessage } from "../src/messages";
 import { reindex } from "../src/search-index";
 import type { RunningServer } from "../src/server";
+import { MAX_LINKS } from "../src/wiki/links";
+import { wikiMarkdown } from "../src/wiki/md";
+import { attachmentsOf, exportVault, VAULT_LIMITS } from "../src/wiki/vault";
 import {
   EXCERPT_PREFIX_LEN,
   excerptFromPrefix,
@@ -28,10 +31,7 @@ import {
   requireDeleter,
   savePage,
   wikiRead,
-} from "../src/wiki";
-import { MAX_LINKS } from "../src/wiki-links";
-import { wikiMarkdown } from "../src/wiki-md";
-import { attachmentsOf, exportVault, VAULT_LIMITS } from "../src/wiki-vault";
+} from "../src/wiki/wiki";
 import { Browser, holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
 import { memberOf, type Person, seedWorkspace } from "./seed";

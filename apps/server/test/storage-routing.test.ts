@@ -311,7 +311,7 @@ describe("a bucket that fails", () => {
   });
 
   test("extraction: the bucket down is not the file's fault; the claim goes back to the queue and ends ready", async () => {
-    const { extractPending } = await import("../src/drive-extract");
+    const { extractPending } = await import("../src/drive/extract");
     const { workspaceId, ana } = await team();
     await saveStorage(server.deps, workspaceId, { kind: "s3", s3: input("extract") });
     const big = await upload(ana, workspaceId, "x".repeat(2 * 1024 * 1024 + 1));

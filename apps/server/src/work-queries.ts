@@ -9,7 +9,7 @@ import type {
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentInWorkspace } from "./agents";
-import { localDate, timezoneOf } from "./calendar";
+import { localDate, timezoneOf } from "./calendar/calendar";
 import { type ChannelRow, channelInWorkspace, openDmTx } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { badRequest, conflict, HttpError, notFound } from "./http";

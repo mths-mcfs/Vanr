@@ -5,7 +5,7 @@ import { newId } from "@vanr/engine/ids";
 import { ModelError } from "@vanr/engine/models/types";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { resumePost, resumeUnsettledAgentPosts } from "../src/messages";
-import { notifyForMessage } from "../src/notify-sources";
+import { notifyForMessage } from "../src/notify/sources";
 import { TRIAGE_SYSTEM } from "../src/runtime/triage";
 import type { RunningServer } from "../src/server";
 import {

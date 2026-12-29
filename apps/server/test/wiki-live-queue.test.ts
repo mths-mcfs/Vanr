@@ -4,9 +4,9 @@ import { and, eq } from "drizzle-orm";
 import * as Y from "yjs";
 import { log } from "../src/logger";
 import type { RunningServer } from "../src/server";
-import { pageBySlug } from "../src/wiki";
-import { CLOSE_MS, LIVE_LIMITS, RETRY_MS } from "../src/wiki-collab";
-import { wikiMarkdown } from "../src/wiki-md";
+import { CLOSE_MS, LIVE_LIMITS, RETRY_MS } from "../src/wiki/collab";
+import { wikiMarkdown } from "../src/wiki/md";
+import { pageBySlug } from "../src/wiki/wiki";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { apiError, wikiApi } from "./wiki-api";
@@ -72,7 +72,7 @@ function captureTimers(delays: readonly number[]) {
   const real = globalThis.setTimeout;
   const caught: { ms: number; run: () => void }[] = [];
   globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-    if (ms !== undefined && delays.includes(ms) && new Error().stack?.includes("wiki-collab")) {
+    if (ms !== undefined && delays.includes(ms) && new Error().stack?.includes("/wiki/collab")) {
       caught.push({ ms, run: () => fn(...args) });
       return real(() => {}, 0);
     }

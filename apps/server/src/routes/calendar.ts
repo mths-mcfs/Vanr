@@ -13,6 +13,7 @@ import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, ne, or, type SQL, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { dueSlots, routineSlots, sessionSlots } from "../calendar/agenda";
 import {
   busyOf,
   canSeeEvent,
@@ -40,8 +41,7 @@ import {
   toEvent,
   toProposal,
   wallTimes,
-} from "../calendar";
-import { dueSlots, routineSlots, sessionSlots } from "../calendar-agenda";
+} from "../calendar/calendar";
 import {
   GOOGLE_CALLBACK_PATH,
   GOOGLE_HOOK_PATH,
@@ -52,7 +52,7 @@ import {
   googleStatus,
   ruleHereIfShared,
   syncGoogle,
-} from "../calendar-google";
+} from "../calendar/google";
 import {
   addOutsideCalendar,
   createFeed,
@@ -64,7 +64,7 @@ import {
   outsideCalendarsOf,
   refreshOutsideCalendar,
   revokeFeed,
-} from "../calendar-ics";
+} from "../calendar/ics";
 import { canReadChannel } from "../channels";
 import type { AppDeps, AppEnv, WorkspaceMember } from "../context";
 import { forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";

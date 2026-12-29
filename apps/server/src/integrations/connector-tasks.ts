@@ -4,12 +4,12 @@ import { type ConnectorTaskCard, type ConnectorTaskInput, can } from "@vanr/cont
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, inArray, isNull, lt, lte, ne, notExists, or, sql } from "drizzle-orm";
-import { lockActiveAgent } from "../agent-memory";
 import { canReadChannel } from "../channels";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { type Asked, answererNow, mayAnswer, publishQuestion } from "../control";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
+import { lockActiveAgent } from "../memory/agent-memory";
 import { byClientId, postMessage } from "../messages";
 import { DRAFT_REFUSAL, type ToolContext } from "../runtime/tools";
 import type { ConnectionRow } from "./access";

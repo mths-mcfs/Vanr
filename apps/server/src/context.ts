@@ -26,15 +26,15 @@ import type { GoogleCalendarApi } from "./integrations/google-calendar";
 import type { GuardedConnector } from "./integrations/sql-identity";
 import type { Mailer } from "./mailer";
 import type { MessageRow } from "./messages";
+import type { PushSender } from "./notify/push";
 import type { ProcessMotor } from "./processes/motor";
-import type { PushSender } from "./push";
 import type { Hub } from "./realtime/hub";
 import type { ComputerProvider } from "./runners/cloud-provider";
 import type { RunnerHub } from "./runners/hub";
 import type { RunEnd, RunFence, RunLimits } from "./runtime/runtime";
 import type { ApprovalOutcome, RevisedApproval } from "./runtime/tools";
-import type { WhiteboardLive } from "./whiteboard-collab";
-import type { WikiLive } from "./wiki-collab";
+import type { WikiLive } from "./wiki/collab";
+import type { WhiteboardLive } from "./wiki/whiteboard-collab";
 
 export interface AppDeps {
   config: Config;

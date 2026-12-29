@@ -7,9 +7,9 @@ import type { AppDeps, WorkspaceMember } from "./context";
 import { conflict, HttpError, notFound } from "./http";
 import { lockProjectsShare, ProjectLockRetryError, publishIssue } from "./issues";
 import { log } from "./logger";
-import { snapshot } from "./wiki";
-import { readablePagesSql } from "./wiki-access";
-import { visibleDatabasesSql } from "./wiki-mentions";
+import { readablePagesSql } from "./wiki/access";
+import { visibleDatabasesSql } from "./wiki/mentions";
+import { snapshot } from "./wiki/wiki";
 import { assertTaskAccess, requireTaskAccess } from "./work-access";
 
 const { issues, issueLinks, knowledgePages, dbDatabases, dbTables, dbRows, dbViews } = schema;

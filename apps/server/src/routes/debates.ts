@@ -78,10 +78,10 @@ import { debateEstimate, speakerAgents, speakerSectors } from "../estimates";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { createIssue, issueSeenBy, visibleIssuesSql } from "../issues";
 import { type MessageRow, messageInWorkspace } from "../messages";
-import { closeNotifications } from "../notifications";
+import { closeNotifications } from "../notify/notifications";
 import { readsSector } from "../routines";
 import { requirePlanOwners } from "../runners/plans";
-import { createPage } from "../wiki";
+import { createPage } from "../wiki/wiki";
 import { canDelegateToAgent, projectAudienceUserIds, requireProjectAccess } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 

@@ -27,9 +27,9 @@ import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { type Names, namesOf, type RowRow, rowChunks, type TableRow } from "./bases/core";
 import type { Config } from "./config";
 import type { AppDeps } from "./context";
-import { contentOf } from "./drive";
+import { contentOf } from "./drive/drive";
 import { log } from "./logger";
-import { accessScope, readablePagesSql, type WikiViewer } from "./wiki-access";
+import { accessScope, readablePagesSql, type WikiViewer } from "./wiki/access";
 import { visibleProjectsSql } from "./work-access";
 
 const {

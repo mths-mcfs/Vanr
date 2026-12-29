@@ -24,6 +24,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup
       - run: bunx biome ci .
+      - run: bun scripts/ci/check-file-sizes.ts
 
   typecheck:
     runs-on: ubuntu-latest

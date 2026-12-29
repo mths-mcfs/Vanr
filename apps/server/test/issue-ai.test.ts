@@ -4,7 +4,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, inArray } from "drizzle-orm";
 import { channelInWorkspace } from "../src/channels";
-import { createFile } from "../src/drive";
+import { createFile } from "../src/drive/drive";
 import { cleanTriage } from "../src/issue-ai";
 import { postMessage } from "../src/messages";
 import type { RunningServer } from "../src/server";

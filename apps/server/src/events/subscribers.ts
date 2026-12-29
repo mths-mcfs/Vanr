@@ -11,7 +11,7 @@ import { pluginEventSubscriber } from "../plugins/events";
 import { type ProcessMotor, processEventWaits } from "../processes/motor";
 import { decisionChanged, premiseChallenged, processRunChanged } from "../realtime/signals";
 import { handleDomainEventForRoutines } from "../routines";
-import { checkWatchersForDatabase } from "../wiki-watchers";
+import { checkWatchersForDatabase } from "../wiki/watchers";
 import { decisionWakeRelay, type Subscriber } from "./bus";
 
 const { dbDatabases, dbTables, decisionItems, knowledgePages, knowledgeWatchers } = schema;

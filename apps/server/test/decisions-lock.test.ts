@@ -5,7 +5,6 @@ import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, like } from "drizzle-orm";
 import postgres from "postgres";
-import { lockActiveAgent } from "../src/agent-memory";
 import type { AppDeps, WorkspaceMember } from "../src/context";
 import { recordDecision } from "../src/control";
 import { fromApproval, fromProcessAsk } from "../src/decisions/projectors";
@@ -19,6 +18,7 @@ import {
 } from "../src/decisions/service";
 import { conflict, HttpError } from "../src/http";
 import { removeMember } from "../src/members";
+import { lockActiveAgent } from "../src/memory/agent-memory";
 import type { RunningServer } from "../src/server";
 import { signedIn, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome } from "./lock-double";

@@ -220,7 +220,7 @@ describe("while it boots", () => {
           loadVapid: async (config) => {
             reached();
             await held;
-            const { loadVapid } = await import("../src/push");
+            const { loadVapid } = await import("../src/notify/push");
             return loadVapid(config);
           },
         },

@@ -3,7 +3,6 @@ import { isTextual } from "@vanr/core/file-type";
 import { isStorable } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
 import { and, desc, eq, ilike, isNull, or } from "drizzle-orm";
-import { visibleTo } from "./agent-memory";
 import { agentInWorkspace } from "./agents";
 import {
   cellText,
@@ -16,13 +15,14 @@ import {
   toSummaries,
 } from "./bases/core";
 import { queryRows } from "./bases/query";
-import { busyOf, eventFor, eventsInRange, expand, toEvent } from "./calendar";
+import { busyOf, eventFor, eventsInRange, expand, toEvent } from "./calendar/calendar";
 import type { AppDeps, WorkspaceMember } from "./context";
-import { contentOf, fileBytes, fileFor, textOf, versionOf, visibleFilesSql } from "./drive";
+import { contentOf, fileBytes, fileFor, textOf, versionOf, visibleFilesSql } from "./drive/drive";
 import { HttpError } from "./http";
-import { viewMemories, viewMemory } from "./memory-view";
+import { visibleTo } from "./memory/agent-memory";
+import { viewMemories, viewMemory } from "./memory/view";
 import { memoryFor } from "./routes/memories";
-import { viewerOf } from "./wiki";
+import { viewerOf } from "./wiki/wiki";
 
 const { dbDatabases, dbTables, dbViews, files, memories } = schema;
 

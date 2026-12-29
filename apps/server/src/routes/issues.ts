@@ -63,7 +63,7 @@ import {
 } from "../issues";
 import { log } from "../logger";
 import { requireCanTalk } from "../runners/plans";
-import { snapshot } from "../wiki";
+import { snapshot } from "../wiki/wiki";
 import {
   projectAllowsAgentDelegation,
   requireProjectAccess,

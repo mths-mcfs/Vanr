@@ -16,8 +16,8 @@ import {
   reclassify,
   seesNotificationIssue,
   toNotification,
-} from "../notifications";
-import { saveSettings, settingsFor, settingsSchema } from "../notify-settings";
+} from "../notify/notifications";
+import { saveSettings, settingsFor, settingsSchema } from "../notify/settings";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { notifications, channels, agents } = schema;

@@ -7,7 +7,7 @@ import { channelInWorkspace, openDm } from "../channels";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
 import { postMessage } from "../messages";
-import { notify } from "../notifications";
+import { notify } from "../notify/notifications";
 import { type Outcome, RETRYABLE, retryDelayMs } from "./common";
 import type { ExecutionRow, RoutineRow } from "./schemas";
 import { storedTargetOf } from "./schemas";

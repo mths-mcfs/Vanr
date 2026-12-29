@@ -5,7 +5,7 @@ import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { fromCrossSectorDebate, fromKnowledgeGap } from "../decisions/projectors";
-import { officialRev, officialRevisionJoinOn } from "../wiki";
+import { officialRev, officialRevisionJoinOn } from "../wiki/wiki";
 import { effectContextFor, officialPolicyIn, policiesById } from "./motor-policies";
 import {
   type CiVerdict,

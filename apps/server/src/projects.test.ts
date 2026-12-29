@@ -5,7 +5,7 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { holdNextIndexWrite, SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
-import { createFile } from "./drive";
+import { createFile } from "./drive/drive";
 import { columnsOf } from "./issues";
 import { reindex } from "./search-index";
 import type { RunningServer } from "./server";

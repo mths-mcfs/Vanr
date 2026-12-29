@@ -5,7 +5,7 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import { type AppEnv, requireUser } from "../context";
 import { HttpError, readJson, readQuery } from "../http";
-import { pushEndpointProblem, pushKeysProblem } from "../push";
+import { pushEndpointProblem, pushKeysProblem } from "../notify/push";
 
 const { pushSubscriptions } = schema;
 const MAX_SUBSCRIPTIONS = 20;

@@ -5,7 +5,7 @@ import { newId } from "@vanr/engine/ids";
 import { and, eq, inArray } from "drizzle-orm";
 import { channelInWorkspace } from "../src/channels";
 import { CONTENT_UNDOERS } from "../src/content-undo";
-import { createFile } from "../src/drive";
+import { createFile } from "../src/drive/drive";
 import { HttpError } from "../src/http";
 import { columnsOf, createIssue } from "../src/issues";
 import { postMessage } from "../src/messages";

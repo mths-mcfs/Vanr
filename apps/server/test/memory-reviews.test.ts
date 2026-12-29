@@ -4,7 +4,7 @@ import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import type { WorkspaceMember } from "../src/context";
 import { createWorkspace, joinWorkspace } from "../src/members";
-import { canDecideReview, type NewMemoryReview, queueMemoryReview, reviewsFor } from "../src/memory-reviews";
+import { canDecideReview, type NewMemoryReview, queueMemoryReview, reviewsFor } from "../src/memory/reviews";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { swapPrincipal } from "./principal";

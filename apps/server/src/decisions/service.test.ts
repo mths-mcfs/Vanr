@@ -12,7 +12,7 @@ import { isUniqueViolation } from "../db-errors";
 import { errorBody, HttpError } from "../http";
 import { registerDecisions } from "../routes/decisions";
 import type { RunningServer } from "../server";
-import { wikiTxWriter } from "../wiki-official";
+import { wikiTxWriter } from "../wiki/official";
 import { coverageFor } from "./coverage";
 import {
   fromApproval,
