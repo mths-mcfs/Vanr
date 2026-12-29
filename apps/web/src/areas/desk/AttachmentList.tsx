@@ -6,6 +6,7 @@ import { useMessages } from "../../i18n/react.tsx";
 
 const AUDIO_KINDS = new Set(["audio", "voice", "ptt"]);
 const IMAGE_KINDS = new Set(["image", "photo", "picture", "sticker"]);
+const INLINE_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 
 function safeAttachmentUrl(
   workspaceId: string,
@@ -52,18 +53,23 @@ export function AttachmentList({
     <ul className="desk-att-list">
       {attachments.map((a, index) => {
         const key = `${index}:${a.id ?? ""}:${a.url ?? ""}:${a.name ?? ""}:${a.kind}:${a.size ?? 0}`;
-        const isAudio = AUDIO_KINDS.has(a.kind.toLowerCase());
-        const isStoredImage = Boolean(a.mediaStatus === "ready" && a.storedMimeType?.startsWith("image/"));
-        const label =
-          a.name ??
-          t(
-            `stream.attachment.kind.${isAudio ? "audio" : IMAGE_KINDS.has(a.kind.toLowerCase()) ? "image" : a.kind === "document" || a.kind === "file" ? "document" : "other"}`,
-          );
+        const kind = a.kind.toLowerCase();
+        const isAudio = AUDIO_KINDS.has(kind);
+        const mime = a.storedMimeType?.split(";")[0]?.trim().toLowerCase() ?? "";
+        const isStoredImage = a.mediaStatus === "ready" && INLINE_IMAGE_MIMES.has(mime);
+        const kindKey = isAudio
+          ? "audio"
+          : IMAGE_KINDS.has(kind)
+            ? "image"
+            : kind === "document" || kind === "file"
+              ? "document"
+              : "other";
+        const label = a.name?.trim() || t(`stream.attachment.kind.${kindKey}`);
         const src = isStoredImage ? safeAttachmentUrl(workspaceId, conversationId, messageId, index) : null;
         return (
           <li key={key} className="desk-att">
             {src !== null ? (
-              <a className="desk-att__img-link" href={src} target="_blank" rel="noreferrer">
+              <a className="desk-att__img-link" href={src} target="_blank" rel="noopener noreferrer">
                 <img className="desk-att__img" src={src} alt={label} loading="lazy" />
               </a>
             ) : (

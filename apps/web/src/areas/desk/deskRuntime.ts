@@ -32,10 +32,13 @@ export const isDerivedColumn = (d: Pick<T.BasePropDef, "type">) =>
   d.type === "relation" || d.type === "formula" || d.type === "rollup";
 export const isSearchableColumn = (d: Pick<T.BasePropDef, "type">) => d.type === "text" || d.type === "url";
 
+export const inRange = (value: number | null, min: number, max: number) =>
+  value === null || (Number.isInteger(value) && value >= min && value <= max);
+
 export interface DeskOpenPolicyForm {
   maxMessagesPerContactPerMin: number | null;
   maxNewContactsPerDay: number | null;
-  pauseOnHumanReply: boolean;
+  pauseOnHumanReply: boolean | null;
 }
 
 export interface DeskRuntimeForm {
@@ -74,7 +77,7 @@ export function formOf(b: T.DeskBridge): DeskRuntimeForm {
     openPolicy: {
       maxMessagesPerContactPerMin: cfg.openPolicy?.maxMessagesPerContactPerMin ?? null,
       maxNewContactsPerDay: cfg.openPolicy?.maxNewContactsPerDay ?? null,
-      pauseOnHumanReply: cfg.openPolicy?.pauseOnHumanReply ?? b.audienceMode === "open",
+      pauseOnHumanReply: cfg.openPolicy?.pauseOnHumanReply ?? null,
     },
   };
 }
@@ -87,14 +90,21 @@ export function personaOf(f: DeskRuntimeForm): T.DeskOutboundPersona | null {
 
 export function openPolicyOf(
   f: DeskRuntimeForm,
-  audienceMode: T.DeskAudienceMode,
+  audienceMode: T.DeskAudienceMode = "allowlist",
 ): T.DeskOpenPolicy | undefined {
   const p = f.openPolicy;
-  const defaultPause = audienceMode === "open";
   const out: T.DeskOpenPolicy = {};
-  if (p.maxMessagesPerContactPerMin !== null) out.maxMessagesPerContactPerMin = p.maxMessagesPerContactPerMin;
-  if (p.maxNewContactsPerDay !== null) out.maxNewContactsPerDay = p.maxNewContactsPerDay;
-  if (p.pauseOnHumanReply !== defaultPause) out.pauseOnHumanReply = p.pauseOnHumanReply;
+  if (
+    p.maxMessagesPerContactPerMin !== null &&
+    (audienceMode === "open" || inRange(p.maxMessagesPerContactPerMin, 1, MAX_OPEN_MSGS_PER_MIN))
+  )
+    out.maxMessagesPerContactPerMin = p.maxMessagesPerContactPerMin;
+  if (
+    p.maxNewContactsPerDay !== null &&
+    (audienceMode === "open" || inRange(p.maxNewContactsPerDay, 1, MAX_OPEN_NEW_CONTACTS_PER_DAY))
+  )
+    out.maxNewContactsPerDay = p.maxNewContactsPerDay;
+  if (p.pauseOnHumanReply !== null) out.pauseOnHumanReply = p.pauseOnHumanReply;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -121,7 +131,7 @@ export type FormProblem =
   | "deskRuntime.openPolicy.perMinOutOfRange"
   | "deskRuntime.openPolicy.dailyCapOutOfRange";
 
-export function problemsOf(f: DeskRuntimeForm): FormProblem[] {
+export function problemsOf(f: DeskRuntimeForm, audienceMode: T.DeskAudienceMode = "open"): FormProblem[] {
   const out: FormProblem[] = [];
   const p = f.persona;
   if (!p.name.trim() && (p.signature.trim() || p.tone.trim())) out.push("deskRuntime.persona.nameRequired");
@@ -131,23 +141,12 @@ export function problemsOf(f: DeskRuntimeForm): FormProblem[] {
   if (f.bases.some((g) => g.viewIds.length > MAX_VIEWS)) out.push("deskRuntime.grants.tooManyViews");
   if (f.bases.some((g) => g.columns.length > MAX_COLUMNS)) out.push("deskRuntime.grants.tooManyColumns");
   if (f.calendarIds.length > MAX_CALENDARS) out.push("deskRuntime.grants.tooManyCalendars");
-  if (
-    f.debounceMs !== null &&
-    (!Number.isInteger(f.debounceMs) || f.debounceMs < 0 || f.debounceMs > MAX_DEBOUNCE_MS)
-  )
-    out.push("deskRuntime.debounce.outOfRange");
-  if (
-    f.openPolicy.maxMessagesPerContactPerMin !== null &&
-    (!Number.isInteger(f.openPolicy.maxMessagesPerContactPerMin) ||
-      f.openPolicy.maxMessagesPerContactPerMin < 1 ||
-      f.openPolicy.maxMessagesPerContactPerMin > MAX_OPEN_MSGS_PER_MIN)
-  )
+  if (!inRange(f.debounceMs, 0, MAX_DEBOUNCE_MS)) out.push("deskRuntime.debounce.outOfRange");
+  if (audienceMode === "open" && !inRange(f.openPolicy.maxMessagesPerContactPerMin, 1, MAX_OPEN_MSGS_PER_MIN))
     out.push("deskRuntime.openPolicy.perMinOutOfRange");
   if (
-    f.openPolicy.maxNewContactsPerDay !== null &&
-    (!Number.isInteger(f.openPolicy.maxNewContactsPerDay) ||
-      f.openPolicy.maxNewContactsPerDay < 1 ||
-      f.openPolicy.maxNewContactsPerDay > MAX_OPEN_NEW_CONTACTS_PER_DAY)
+    audienceMode === "open" &&
+    !inRange(f.openPolicy.maxNewContactsPerDay, 1, MAX_OPEN_NEW_CONTACTS_PER_DAY)
   )
     out.push("deskRuntime.openPolicy.dailyCapOutOfRange");
   return out;
@@ -231,8 +230,22 @@ export function rebaseFormWithConflicts(
   const now = formOf(live);
   const pick = <K extends keyof DeskRuntimeForm>(k: K): DeskRuntimeForm[K] =>
     same(f[k], was[k]) ? now[k] : f[k];
-  // The intake process goes with its sector: a sector this admin chose keeps the process they chose with it, and
-  // a process they chose stays only while the sector it belongs to is still the bridge's.
+  const pickPolicy = <K extends keyof DeskOpenPolicyForm>(k: K): DeskOpenPolicyForm[K] =>
+    same(f.openPolicy[k], was.openPolicy[k]) ? now.openPolicy[k] : f.openPolicy[k];
+  const rawPerMin = pickPolicy("maxMessagesPerContactPerMin");
+  const rawDaily = pickPolicy("maxNewContactsPerDay");
+  const allowlist = live.audienceMode !== "open";
+  const openPolicy: DeskOpenPolicyForm = {
+    maxMessagesPerContactPerMin:
+      allowlist && !inRange(rawPerMin, 1, MAX_OPEN_MSGS_PER_MIN)
+        ? now.openPolicy.maxMessagesPerContactPerMin
+        : rawPerMin,
+    maxNewContactsPerDay:
+      allowlist && !inRange(rawDaily, 1, MAX_OPEN_NEW_CONTACTS_PER_DAY)
+        ? now.openPolicy.maxNewContactsPerDay
+        : rawDaily,
+    pauseOnHumanReply: pickPolicy("pauseOnHumanReply"),
+  };
   const mineSector = !same(f.sectorId, was.sectorId);
   const mineIntake = !same(f.intakeProcessId, was.intakeProcessId) && now.sectorId === was.sectorId;
   const bases = rebaseBases(was.bases, f.bases, now.bases);
@@ -246,7 +259,7 @@ export function rebaseFormWithConflicts(
       debounceMs: pick("debounceMs"),
       tools: rebaseSet(was.tools, f.tools, now.tools),
       model: pick("model"),
-      openPolicy: pick("openPolicy"),
+      openPolicy,
     },
     baseConflicts: bases.conflicts,
   };

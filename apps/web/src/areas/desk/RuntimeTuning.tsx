@@ -11,6 +11,7 @@ import {
   DEFAULT_OPEN_MSGS_PER_MIN,
   DEFAULT_OPEN_NEW_CONTACTS_PER_DAY,
   type DeskOpenPolicyForm,
+  inRange,
   MAX_DEBOUNCE_MS,
   MAX_OPEN_MSGS_PER_MIN,
   MAX_OPEN_NEW_CONTACTS_PER_DAY,
@@ -20,12 +21,16 @@ const DEFAULT = "default";
 const SECTOR_MODEL = "__sector__";
 
 const isPreset = (ms: number) => (DEBOUNCE_PRESETS as readonly number[]).includes(ms);
+const parseOptionalNumber = (input: HTMLInputElement) =>
+  input.validity.badInput ? Number.NaN : input.value.trim() === "" ? null : Number(input.value);
 
 export function RuntimeTuning({
   model,
   debounceMs,
   audienceMode,
   openPolicy,
+  advanced,
+  onAdvancedChange,
   onModelChange,
   onDebounceChange,
   onOpenPolicyChange,
@@ -34,18 +39,14 @@ export function RuntimeTuning({
   debounceMs: number | null;
   audienceMode: T.DeskAudienceMode;
   openPolicy: DeskOpenPolicyForm;
+  advanced: boolean;
+  onAdvancedChange: (open: boolean) => void;
   onModelChange: (model: string | null) => void;
   onDebounceChange: (ms: number | null) => void;
   onOpenPolicyChange: (policy: DeskOpenPolicyForm) => void;
 }) {
   const t = useMessages("desk");
   const [picking, setPicking] = useState<"model" | "debounce" | null>(null);
-  const [advanced, setAdvanced] = useState(
-    () =>
-      (debounceMs !== null && !isPreset(debounceMs)) ||
-      openPolicy.maxMessagesPerContactPerMin !== null ||
-      openPolicy.maxNewContactsPerDay !== null,
-  );
   const [raw, setRaw] = useState(() => String(debounceMs ?? DEFAULT_DEBOUNCE_MS));
   const [rawPerMin, setRawPerMin] = useState(() =>
     openPolicy.maxMessagesPerContactPerMin === null ? "" : String(openPolicy.maxMessagesPerContactPerMin),
@@ -57,18 +58,9 @@ export function RuntimeTuning({
   const runnable = models.filter((each) => each.available);
   const seconds = (ms: number) => t("deskRuntime.debounce.seconds", { n: ms / 1000 });
   const presetLabel = (ms: number) => (ms === 0 ? t("deskRuntime.debounce.none") : seconds(ms));
-  const outOfRange =
-    debounceMs !== null && (!Number.isInteger(debounceMs) || debounceMs < 0 || debounceMs > MAX_DEBOUNCE_MS);
-  const perMinInvalid =
-    openPolicy.maxMessagesPerContactPerMin !== null &&
-    (!Number.isInteger(openPolicy.maxMessagesPerContactPerMin) ||
-      openPolicy.maxMessagesPerContactPerMin < 1 ||
-      openPolicy.maxMessagesPerContactPerMin > MAX_OPEN_MSGS_PER_MIN);
-  const dailyInvalid =
-    openPolicy.maxNewContactsPerDay !== null &&
-    (!Number.isInteger(openPolicy.maxNewContactsPerDay) ||
-      openPolicy.maxNewContactsPerDay < 1 ||
-      openPolicy.maxNewContactsPerDay > MAX_OPEN_NEW_CONTACTS_PER_DAY);
+  const outOfRange = !inRange(debounceMs, 0, MAX_DEBOUNCE_MS);
+  const perMinInvalid = !inRange(openPolicy.maxMessagesPerContactPerMin, 1, MAX_OPEN_MSGS_PER_MIN);
+  const dailyInvalid = !inRange(openPolicy.maxNewContactsPerDay, 1, MAX_OPEN_NEW_CONTACTS_PER_DAY);
   const modelLabel =
     model === null
       ? t("deskRuntime.model.sector")
@@ -145,14 +137,14 @@ export function RuntimeTuning({
       <UI.SwitchRow
         title={t("deskRuntime.openPolicy.pauseOnHuman")}
         detail={t("deskRuntime.openPolicy.pauseOnHumanHint")}
-        checked={openPolicy.pauseOnHumanReply}
+        checked={openPolicy.pauseOnHumanReply ?? audienceMode === "open"}
         onCheckedChange={(checked) => onOpenPolicyChange({ ...openPolicy, pauseOnHumanReply: checked })}
       />
       <UI.Row
         kind="property"
         title={t("deskRuntime.advanced")}
         trailing={<UI.Icon icon={advanced ? ChevronUp : ChevronDown} />}
-        onClick={() => setAdvanced((open) => !open)}
+        onClick={() => onAdvancedChange(!advanced)}
       />
       {advanced && (
         <>
@@ -195,11 +187,10 @@ export function RuntimeTuning({
                     placeholder={String(DEFAULT_OPEN_MSGS_PER_MIN)}
                     value={rawPerMin}
                     onChange={(e) => {
-                      const next = e.target.value;
-                      setRawPerMin(next);
+                      setRawPerMin(e.target.value);
                       onOpenPolicyChange({
                         ...openPolicy,
-                        maxMessagesPerContactPerMin: next.trim() === "" ? null : Number(next),
+                        maxMessagesPerContactPerMin: parseOptionalNumber(e.target),
                       });
                     }}
                   />
@@ -222,11 +213,10 @@ export function RuntimeTuning({
                     placeholder={String(DEFAULT_OPEN_NEW_CONTACTS_PER_DAY)}
                     value={rawDaily}
                     onChange={(e) => {
-                      const next = e.target.value;
-                      setRawDaily(next);
+                      setRawDaily(e.target.value);
                       onOpenPolicyChange({
                         ...openPolicy,
-                        maxNewContactsPerDay: next.trim() === "" ? null : Number(next),
+                        maxNewContactsPerDay: parseOptionalNumber(e.target),
                       });
                     }}
                   />

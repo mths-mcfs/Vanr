@@ -320,16 +320,6 @@
     color: var(--vr-danger-fg);
   }
 
-  .desk-msg__files {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-1) var(--vr-space-3);
-    margin: 0;
-    padding: 0 4px;
-    list-style: none;
-    color: var(--vr-fg-muted);
-  }
-
   .desk-convo__foot {
     display: grid;
     gap: var(--vr-space-3);
@@ -900,7 +890,5 @@
     color: var(--vr-fg);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    max-height: 14rem;
-    overflow-y: auto;
   }
 }

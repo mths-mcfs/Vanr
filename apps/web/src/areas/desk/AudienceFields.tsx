@@ -75,26 +75,13 @@ export function AudienceFields({
         label={t("bridges.dialog.audienceMode")}
         hint={t(isOpen ? "bridges.dialog.audienceOpenHint" : "bridges.dialog.audienceAllowlistHint")}
       >
-        <div className="desk-seg" role="tablist" aria-label={t("bridges.dialog.audienceMode")}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={!isOpen}
-            className="desk-seg__item"
-            onClick={() => onAudienceModeChange("allowlist")}
-          >
-            {t("bridges.audience.allowlist")}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={isOpen}
-            className="desk-seg__item"
-            onClick={() => onAudienceModeChange("open")}
-          >
-            {t("bridges.audience.open")}
-          </button>
-        </div>
+        <UI.RadioGroup
+          value={audienceMode}
+          onValueChange={(v) => onAudienceModeChange(v as T.DeskAudienceMode)}
+        >
+          <UI.Radio value="allowlist" label={t("bridges.audience.allowlist")} />
+          <UI.Radio value="open" label={t("bridges.audience.open")} />
+        </UI.RadioGroup>
       </UI.Field>
       {isOpen && (
         <p className="bridges-field bridges-note" data-tone="warn">
