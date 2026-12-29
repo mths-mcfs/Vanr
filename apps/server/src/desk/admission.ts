@@ -1,17 +1,33 @@
 import type * as T from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq } from "drizzle-orm";
+import { newId } from "@vanr/engine/ids";
+import { and, asc, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import { HttpError } from "../http";
 import {
   checkOpenDailyContactCapInTx,
   checkOpenSenderRateLimit,
   evaluateAudienceGate,
+  resolveOpenPolicy,
+  takeOpenSenderRateLimitWithCount,
 } from "../integrations/desk-audience";
+import { requireActiveDeskPlugin } from "../plugins/desk-adapter";
 import { sectorStopped } from "../sectors";
-import { persistInboundConversationMessage } from "./delivery";
+import { lockBridgeSectorShare } from "./access";
+import {
+  InboundDuplicateRollbackError,
+  lookupDuplicateInbound,
+  persistInboundConversationMessage,
+} from "./delivery";
 import { type DeskTurnRow, upsertEligibleDeskTurnInTx } from "./turns";
 
-const { externalBridges: bridges, externalConversations: convs, externalMessages: msgs, sectors } = schema;
+const {
+  deskTurns,
+  externalBridges: bridges,
+  externalConversations: convs,
+  externalMessages: msgs,
+  sectors,
+} = schema;
 type BridgeRow = typeof bridges.$inferSelect;
 type ConvRow = typeof convs.$inferSelect;
 type MsgRow = typeof msgs.$inferSelect;
@@ -24,8 +40,20 @@ export interface DeskInboundAdmissionDecision {
   reason: string | null;
 }
 
+export interface PendingRateLimitAdmission {
+  kind: "needs_rate_limit";
+  bridge: BridgeRow;
+  conv: ConvRow;
+  msg: MsgRow;
+  target: string;
+  isGroup: boolean;
+  expectedAutomationGeneration: number;
+  claimToken: string;
+}
+
 export type PersistedInboundAdmission =
   | { kind: "duplicate"; cid: string; mid?: string }
+  | PendingRateLimitAdmission
   | {
       kind: "created";
       bridge: BridgeRow;
@@ -37,7 +65,12 @@ export type PersistedInboundAdmission =
       turn: DeskTurnRow | null;
       turnAction: "created" | "coalesced" | "queued_behind_running" | "resumed_config" | null;
       shouldAbortInFlight: boolean;
+      nudgeExistingTurn: boolean;
     };
+
+export type OpenRateLimitVerdict =
+  | { ok: true; count?: number }
+  | { ok: false; reason: "sender_rate_limited"; count?: number };
 
 const autoReplyEnabledOn = (b: Pick<BridgeRow, "autoReplyEnabled">, c: Pick<ConvRow, "autoReplyOverride">) =>
   c.autoReplyOverride === "on" || (c.autoReplyOverride === "inherit" && b.autoReplyEnabled);
@@ -46,6 +79,42 @@ const bridgeAutoReplies = (b: Pick<BridgeRow, "sectorId" | "enabled">) => b.enab
 
 const resolveQuietMs = (b: Pick<BridgeRow, "deskConfig">) =>
   Math.min(Math.max(Math.trunc(b.deskConfig.debounceMs ?? 1_500), 0), 60_000);
+
+const PENDING_RECOVERY_AGE_MS = 10_000;
+const PENDING_RECOVERY_LIMIT = 50;
+
+class BridgeSectorRaced extends Error {}
+
+export async function withLockedBridgeShare<R>(
+  db: Db,
+  workspaceId: string,
+  bridgeId: string,
+  fn: (tx: Db, bridge: BridgeRow | null, lockedSectorId: string | null) => Promise<R>,
+  onRace: () => R,
+): Promise<R> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as Db;
+        const lockedSectorId = await lockBridgeSectorShare(tx, workspaceId, bridgeId);
+        const [locked] = await tx
+          .select()
+          .from(bridges)
+          .where(and(eq(bridges.workspaceId, workspaceId), eq(bridges.id, bridgeId)))
+          .for("share");
+        if (locked && locked.sectorId !== lockedSectorId) throw new BridgeSectorRaced();
+        return fn(tx, locked ?? null, lockedSectorId);
+      });
+    } catch (err) {
+      if (err instanceof BridgeSectorRaced) {
+        if (attempt === 0) continue;
+        return onRace();
+      }
+      throw err;
+    }
+  }
+  return onRace();
+}
 
 export async function evaluateInboundAdmissionInTx(
   tx: Db,
@@ -59,7 +128,7 @@ export async function evaluateInboundAdmissionInTx(
     now: Date;
     requireSenderAuth?: boolean;
     senderAuthenticated?: boolean;
-    precheckedRateLimit?: { ok: true } | { ok: false; reason: "sender_rate_limited" };
+    precheckedRateLimit?: OpenRateLimitVerdict;
     expectedAutomationGeneration?: number | null;
   },
 ): Promise<DeskInboundAdmissionDecision> {
@@ -88,18 +157,20 @@ export async function evaluateInboundAdmissionInTx(
 
   const wantsAutoReply = bridgeAutoReplies(bridge) && autoReplyEnabledOn(bridge, conv);
   if (bridge.audienceMode === "open" && (wantsAutoReply || hasMedia)) {
-    const cap = await checkOpenDailyContactCapInTx(tx, bridge, conv, input.now);
-    if (!cap.ok) {
-      return { admissionStatus: "rate_limited", mediaAllowed: false, reason: cap.reason };
-    }
     const rate =
       input.precheckedRateLimit ??
       (await checkOpenSenderRateLimit(deps, bridge, target, {
         preserveCase: bridge.provider === "plugin_adapter",
         take: true,
       }));
-    if (!rate.ok) {
-      return { admissionStatus: "rate_limited", mediaAllowed: false, reason: rate.reason };
+    const liveMax = resolveOpenPolicy(bridge.deskConfig).maxMessagesPerContactPerMin;
+    const count = "count" in rate && typeof rate.count === "number" ? rate.count : undefined;
+    if (!rate.ok || (count !== undefined && count > liveMax)) {
+      return { admissionStatus: "rate_limited", mediaAllowed: false, reason: "sender_rate_limited" };
+    }
+    const cap = await checkOpenDailyContactCapInTx(tx, bridge, conv, input.now);
+    if (!cap.ok) {
+      return { admissionStatus: "rate_limited", mediaAllowed: false, reason: cap.reason };
     }
   }
 
@@ -116,6 +187,136 @@ export async function evaluateInboundAdmissionInTx(
   }
 
   return { admissionStatus: "eligible", mediaAllowed: true, reason: null };
+}
+
+async function hasPendingTurnForConvInTx(tx: Db, conversationId: string): Promise<boolean> {
+  const [row] = await tx
+    .select({ id: deskTurns.id })
+    .from(deskTurns)
+    .where(
+      and(
+        eq(deskTurns.conversationId, conversationId),
+        inArray(deskTurns.status, ["pending", "waiting_provider"]),
+      ),
+    )
+    .limit(1);
+  return Boolean(row);
+}
+
+export async function markPendingAdmissionTerminalInTx(
+  tx: Db,
+  messageId: string,
+  admissionStatus: Exclude<DeskInboundAdmissionStatus, "pending" | "eligible">,
+  claimToken?: string,
+): Promise<{ updated: boolean; nudgeExistingTurn: boolean }> {
+  const [updated] = await tx
+    .update(msgs)
+    .set({
+      admissionStatus,
+      deliveryClaimToken: null,
+      deliveryClaimedAt: null,
+      deliveryPayloadJson: null,
+    })
+    .where(
+      and(
+        eq(msgs.id, messageId),
+        eq(msgs.admissionStatus, "pending"),
+        claimToken ? eq(msgs.deliveryClaimToken, claimToken) : undefined,
+      ),
+    )
+    .returning({ id: msgs.id, conversationId: msgs.conversationId });
+  if (!updated) return { updated: false, nudgeExistingTurn: false };
+  return {
+    updated: true,
+    nudgeExistingTurn: await hasPendingTurnForConvInTx(tx, updated.conversationId),
+  };
+}
+
+export async function finalizePendingAdmissionInTx(
+  tx: Db,
+  deps: Pick<AppDeps, "now" | "rateLimitStore">,
+  input: {
+    bridge: BridgeRow;
+    conv: ConvRow;
+    msg: MsgRow;
+    target: string;
+    isGroup: boolean;
+    requireSenderAuth?: boolean;
+    senderAuthenticated?: boolean;
+    expectedAutomationGeneration: number;
+    claimToken?: string;
+    rateVerdict?: OpenRateLimitVerdict;
+    now: Date;
+  },
+): Promise<Extract<PersistedInboundAdmission, { kind: "created" }> | null> {
+  const pendingCond = and(
+    eq(msgs.id, input.msg.id),
+    eq(msgs.admissionStatus, "pending"),
+    input.claimToken ? eq(msgs.deliveryClaimToken, input.claimToken) : undefined,
+  );
+  const [pending] = await tx.select({ id: msgs.id }).from(msgs).where(pendingCond).for("update");
+  if (!pending) return null;
+
+  const decision = await evaluateInboundAdmissionInTx(tx, deps, {
+    bridge: input.bridge,
+    conv: input.conv,
+    target: input.target,
+    isGroup: input.isGroup,
+    hasMedia: input.msg.attachmentsJson.length > 0,
+    now: input.now,
+    requireSenderAuth: input.requireSenderAuth,
+    senderAuthenticated: input.senderAuthenticated,
+    precheckedRateLimit: input.rateVerdict,
+    expectedAutomationGeneration: input.expectedAutomationGeneration,
+  });
+  const [updatedMsg] = await tx
+    .update(msgs)
+    .set({
+      admissionStatus: decision.admissionStatus,
+      deliveryClaimToken: null,
+      deliveryClaimedAt: null,
+      deliveryPayloadJson: null,
+    })
+    .where(pendingCond)
+    .returning();
+  if (!updatedMsg) return null;
+
+  let turn: DeskTurnRow | null = null;
+  let turnAction: "created" | "coalesced" | "queued_behind_running" | "resumed_config" | null = null;
+  let shouldAbortInFlight = false;
+  let nudgeExistingTurn = false;
+  if (decision.admissionStatus === "eligible" && input.bridge.sectorId && updatedMsg.inboundSeq !== null) {
+    const queued = await upsertEligibleDeskTurnInTx(tx, {
+      workspaceId: input.bridge.workspaceId,
+      sectorId: input.bridge.sectorId,
+      bridgeId: input.bridge.id,
+      conversationId: input.conv.id,
+      destinationEpoch: input.bridge.destinationEpoch,
+      bindingRevision: input.bridge.version,
+      automationGeneration: input.conv.automationGeneration,
+      inboundSeq: updatedMsg.inboundSeq,
+      quietMs: resolveQuietMs(input.bridge),
+    });
+    turn = queued.turn;
+    turnAction = queued.action;
+    shouldAbortInFlight = queued.shouldAbortInFlight;
+  } else {
+    nudgeExistingTurn = await hasPendingTurnForConvInTx(tx, input.conv.id);
+  }
+
+  return {
+    kind: "created",
+    bridge: input.bridge,
+    conv: input.conv,
+    msg: updatedMsg,
+    admissionStatus: decision.admissionStatus,
+    mediaAllowed: decision.mediaAllowed,
+    reason: decision.reason,
+    turn,
+    turnAction,
+    shouldAbortInFlight,
+    nudgeExistingTurn,
+  };
 }
 
 export async function persistAndAdmitInboundMessage(
@@ -137,8 +338,12 @@ export async function persistAndAdmitInboundMessage(
     isGroup: boolean;
     requireSenderAuth?: boolean;
     senderAuthenticated?: boolean;
-    precheckedRateLimit?: { ok: true } | { ok: false; reason: "sender_rate_limited" };
+    precheckedRateLimit?: OpenRateLimitVerdict;
+    deferOpenRateLimit?: boolean;
     expectedAutomationGeneration?: number | null;
+    expectedWebhookSecretHash?: string | null;
+    expectedManifestHash?: string | null;
+    expectedMailConnectionId?: string | null;
     now: Date;
   },
 ): Promise<PersistedInboundAdmission> {
@@ -159,57 +364,375 @@ export async function persistAndAdmitInboundMessage(
   });
   if (persisted.kind === "duplicate") return persisted;
 
-  const decision = await evaluateInboundAdmissionInTx(tx, deps, {
-    bridge: input.bridge,
-    conv: persisted.conv,
-    target: input.target,
-    isGroup: input.isGroup,
-    hasMedia: persisted.msg.attachmentsJson.length > 0,
-    now: input.now,
-    requireSenderAuth: input.requireSenderAuth,
-    senderAuthenticated: input.senderAuthenticated,
-    precheckedRateLimit: input.precheckedRateLimit,
-    expectedAutomationGeneration: input.expectedAutomationGeneration,
-  });
-
-  const [updatedMsg] = await tx
-    .update(msgs)
-    .set({ admissionStatus: decision.admissionStatus })
-    .where(eq(msgs.id, persisted.msg.id))
-    .returning();
-  const msg = updatedMsg ?? { ...persisted.msg, admissionStatus: decision.admissionStatus };
-
-  let turn: DeskTurnRow | null = null;
-  let turnAction: "created" | "coalesced" | "queued_behind_running" | "resumed_config" | null = null;
-  let shouldAbortInFlight = false;
-
-  if (decision.admissionStatus === "eligible" && input.bridge.sectorId && msg.inboundSeq !== null) {
-    const queued = await upsertEligibleDeskTurnInTx(tx, {
-      workspaceId: input.bridge.workspaceId,
-      sectorId: input.bridge.sectorId,
-      bridgeId: input.bridge.id,
-      conversationId: persisted.conv.id,
-      destinationEpoch: input.bridge.destinationEpoch,
-      bindingRevision: input.bridge.version,
-      automationGeneration: persisted.conv.automationGeneration,
-      inboundSeq: msg.inboundSeq,
-      quietMs: resolveQuietMs(input.bridge),
-    });
-    turn = queued.turn;
-    turnAction = queued.action;
-    shouldAbortInFlight = queued.shouldAbortInFlight;
+  const hasMedia = persisted.msg.attachmentsJson.length > 0;
+  const wantsAutoReply = bridgeAutoReplies(input.bridge) && autoReplyEnabledOn(input.bridge, persisted.conv);
+  const authOk = !input.requireSenderAuth || Boolean(input.senderAuthenticated);
+  const gateOk = evaluateAudienceGate(input.bridge, input.target, input.isGroup).ok;
+  const genOk =
+    input.expectedAutomationGeneration === undefined ||
+    input.expectedAutomationGeneration === null ||
+    persisted.conv.automationGeneration === input.expectedAutomationGeneration;
+  if (
+    input.deferOpenRateLimit &&
+    authOk &&
+    gateOk &&
+    genOk &&
+    input.bridge.audienceMode === "open" &&
+    (wantsAutoReply || hasMedia)
+  ) {
+    const claimToken = newId("dac");
+    await tx
+      .update(msgs)
+      .set({
+        deliveryClaimToken: claimToken,
+        deliveryClaimedAt: input.now,
+        deliveryPayloadJson: {
+          expectedVersion: input.bridge.version,
+          target: input.target,
+          isGroup: input.isGroup,
+          pendingAdmission: {
+            expectedAutomationGeneration: persisted.conv.automationGeneration,
+            webhookSecretHash: input.expectedWebhookSecretHash ?? null,
+            expectedManifestHash: input.expectedManifestHash ?? null,
+            mailConnectionId: input.expectedMailConnectionId ?? null,
+            requireSenderAuth: Boolean(input.requireSenderAuth),
+            senderAuthenticated: Boolean(input.senderAuthenticated),
+          },
+        },
+      })
+      .where(eq(msgs.id, persisted.msg.id));
+    return {
+      kind: "needs_rate_limit",
+      bridge: input.bridge,
+      conv: persisted.conv,
+      msg: persisted.msg,
+      target: input.target,
+      isGroup: input.isGroup,
+      expectedAutomationGeneration: persisted.conv.automationGeneration,
+      claimToken,
+    };
   }
 
-  return {
-    kind: "created",
+  const finalized = await finalizePendingAdmissionInTx(tx, deps, {
     bridge: input.bridge,
     conv: persisted.conv,
-    msg,
-    admissionStatus: decision.admissionStatus,
-    mediaAllowed: decision.mediaAllowed,
-    reason: decision.reason,
-    turn,
-    turnAction,
-    shouldAbortInFlight,
+    msg: persisted.msg,
+    target: input.target,
+    isGroup: input.isGroup,
+    requireSenderAuth: input.requireSenderAuth,
+    senderAuthenticated: input.senderAuthenticated,
+    expectedAutomationGeneration: input.expectedAutomationGeneration ?? persisted.conv.automationGeneration,
+    rateVerdict: input.precheckedRateLimit,
+    now: input.now,
+  });
+  if (!finalized) throw new Error("Failed to finalize inbound admission");
+  return finalized;
+}
+
+function targetFromConversation(c: Pick<ConvRow, "platform" | "externalKey" | "contactHandle">) {
+  if (c.platform === "plugin") return { target: c.externalKey, isGroup: false };
+  if (c.platform === "email") return { target: c.contactHandle.trim().toLowerCase(), isGroup: false };
+  if (c.externalKey.startsWith("group:")) return { target: c.externalKey.slice(6), isGroup: true };
+  if (c.externalKey.startsWith("chat:")) return { target: c.externalKey.slice(5), isGroup: false };
+  if (c.externalKey.startsWith("ig:") || c.externalKey.startsWith("fb:")) {
+    return { target: c.externalKey.slice(3), isGroup: false };
+  }
+  return { target: c.contactHandle, isGroup: false };
+}
+
+export async function recoverPendingAdmissions(deps: Pick<AppDeps, "db" | "now" | "rateLimitStore">) {
+  const now = deps.now();
+  const cutoff = new Date(now.getTime() - PENDING_RECOVERY_AGE_MS);
+  const claimed = await deps.db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const rows = await tx
+      .select({
+        id: msgs.id,
+        workspaceId: msgs.workspaceId,
+        bridgeId: msgs.bridgeId,
+        conversationId: msgs.conversationId,
+        destinationEpoch: msgs.destinationEpoch,
+        externalMessageId: msgs.externalMessageId,
+        deliveryPayloadJson: msgs.deliveryPayloadJson,
+      })
+      .from(msgs)
+      .where(
+        and(
+          eq(msgs.direction, "inbound"),
+          eq(msgs.admissionStatus, "pending"),
+          lte(msgs.createdAt, cutoff),
+          or(isNull(msgs.deliveryClaimedAt), lte(msgs.deliveryClaimedAt, cutoff)),
+        ),
+      )
+      .orderBy(asc(msgs.createdAt), asc(msgs.id))
+      .limit(PENDING_RECOVERY_LIMIT)
+      .for("update", { skipLocked: true });
+    const out: Array<(typeof rows)[number] & { claimToken: string }> = [];
+    for (const row of rows) {
+      const claimToken = newId("dac");
+      await tx
+        .update(msgs)
+        .set({ deliveryClaimToken: claimToken, deliveryClaimedAt: now })
+        .where(eq(msgs.id, row.id));
+      out.push({ ...row, claimToken });
+    }
+    return out;
+  });
+
+  let recovered = 0;
+  for (const row of claimed) {
+    const payload = row.deliveryPayloadJson;
+    const ctx = payload?.pendingAdmission;
+    const [pre] = await deps.db
+      .select({ bridge: bridges, conv: convs })
+      .from(convs)
+      .innerJoin(bridges, and(eq(bridges.workspaceId, convs.workspaceId), eq(bridges.id, convs.bridgeId)))
+      .where(and(eq(convs.workspaceId, row.workspaceId), eq(convs.id, row.conversationId)))
+      .limit(1);
+    if (!pre?.bridge.enabled || pre.bridge.destinationEpoch !== row.destinationEpoch) {
+      await deps.db.transaction((tx) =>
+        markPendingAdmissionTerminalInTx(tx as unknown as Db, row.id, "manual", row.claimToken),
+      );
+      recovered++;
+      continue;
+    }
+    if (ctx?.webhookSecretHash && pre.bridge.webhookSecretHash !== ctx.webhookSecretHash) {
+      await deps.db.transaction((tx) =>
+        markPendingAdmissionTerminalInTx(tx as unknown as Db, row.id, "unauthenticated", row.claimToken),
+      );
+      recovered++;
+      continue;
+    }
+    if (ctx?.mailConnectionId && pre.bridge.mailConnectionId !== ctx.mailConnectionId) {
+      await deps.db.transaction((tx) =>
+        markPendingAdmissionTerminalInTx(tx as unknown as Db, row.id, "manual", row.claimToken),
+      );
+      recovered++;
+      continue;
+    }
+    const target = payload?.target ?? targetFromConversation(pre.conv).target;
+    const rateVerdict =
+      pre.bridge.audienceMode === "open"
+        ? await takeOpenSenderRateLimitWithCount(deps, pre.bridge, target, {
+            preserveCase: pre.bridge.provider === "plugin_adapter",
+            idempotencyKey: row.id,
+          })
+        : ({ ok: true as const } as const);
+    const done = await withLockedBridgeShare(
+      deps.db,
+      row.workspaceId,
+      row.bridgeId,
+      async (tx, locked) => {
+        if (!locked?.enabled || locked.destinationEpoch !== row.destinationEpoch) {
+          await markPendingAdmissionTerminalInTx(tx, row.id, "manual", row.claimToken);
+          return true;
+        }
+        if (ctx?.webhookSecretHash && locked.webhookSecretHash !== ctx.webhookSecretHash) {
+          await markPendingAdmissionTerminalInTx(tx, row.id, "unauthenticated", row.claimToken);
+          return true;
+        }
+        if (ctx?.mailConnectionId && locked.mailConnectionId !== ctx.mailConnectionId) {
+          await markPendingAdmissionTerminalInTx(tx, row.id, "manual", row.claimToken);
+          return true;
+        }
+        if (locked.provider === "plugin_adapter") {
+          try {
+            await requireActiveDeskPlugin(tx, locked.workspaceId, locked.pluginInstallationId, {
+              lock: "share",
+              expectedManifestHash: ctx?.expectedManifestHash ?? undefined,
+            });
+          } catch (err) {
+            const status =
+              err instanceof HttpError && err.code === "plugin.manifest_changed"
+                ? "unauthenticated"
+                : "manual";
+            await markPendingAdmissionTerminalInTx(tx, row.id, status, row.claimToken);
+            return true;
+          }
+        }
+        const [liveConv] = await tx
+          .select()
+          .from(convs)
+          .where(and(eq(convs.workspaceId, row.workspaceId), eq(convs.id, row.conversationId)))
+          .for("no key update");
+        const [liveMsg] = await tx
+          .select()
+          .from(msgs)
+          .where(
+            and(
+              eq(msgs.id, row.id),
+              eq(msgs.admissionStatus, "pending"),
+              eq(msgs.deliveryClaimToken, row.claimToken),
+            ),
+          );
+        if (!liveConv || !liveMsg) return false;
+        const isEmail = locked.provider === "email_imap";
+        const fallback = targetFromConversation(liveConv);
+        const finalized = await finalizePendingAdmissionInTx(tx, deps, {
+          bridge: locked,
+          conv: liveConv,
+          msg: liveMsg,
+          target: payload?.target ?? fallback.target,
+          isGroup: payload?.isGroup ?? liveMsg.untrustedMetaJson?.isGroup ?? fallback.isGroup,
+          requireSenderAuth: ctx?.requireSenderAuth ?? isEmail,
+          senderAuthenticated: ctx
+            ? Boolean(ctx.senderAuthenticated)
+            : !isEmail || !liveConv.externalKey.startsWith("email-unauth:"),
+          expectedAutomationGeneration: ctx?.expectedAutomationGeneration ?? liveConv.automationGeneration,
+          claimToken: row.claimToken,
+          rateVerdict,
+          now: deps.now(),
+        });
+        return finalized !== null;
+      },
+      () => false,
+    );
+    if (done) recovered++;
+  }
+  return recovered;
+}
+
+export type WebhookInboundAdmissionResult =
+  | { kind: "paused" }
+  | { kind: "revoked" }
+  | { kind: "plugin_unavailable" }
+  | { kind: "duplicate"; cid?: string; mid?: string }
+  | Extract<PersistedInboundAdmission, { kind: "created" }>;
+
+export async function admitWebhookInboundEvent(
+  deps: Pick<AppDeps, "db" | "now" | "rateLimitStore">,
+  input: {
+    bridge: Pick<BridgeRow, "id" | "workspaceId" | "destinationEpoch" | "webhookSecretHash">;
+    externalMessageId: string;
+    externalKey: string;
+    contactHandle: string;
+    contactName: string | null;
+    body: string;
+    preview: string;
+    attachments: T.DeskAttachment[];
+    meta: T.DeskUntrustedMeta;
+    targetOf: (c: { platform: BridgeRow["platform"]; externalKey: string; contactHandle: string }) => {
+      target: string;
+      isGroup: boolean;
+    };
+    isGroup?: boolean;
+    expectedManifestHash?: string;
+  },
+): Promise<WebhookInboundAdmissionResult> {
+  const { bridge } = input;
+  const checkPlugin = async (tx: Db, locked: BridgeRow) => {
+    if (locked.provider !== "plugin_adapter") return true;
+    try {
+      await requireActiveDeskPlugin(tx, locked.workspaceId, locked.pluginInstallationId, {
+        lock: "share",
+        expectedManifestHash: input.expectedManifestHash,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   };
+  let phase1:
+    | { kind: "paused" }
+    | { kind: "revoked" }
+    | { kind: "plugin_unavailable" }
+    | PersistedInboundAdmission;
+  try {
+    phase1 = await withLockedBridgeShare(
+      deps.db,
+      bridge.workspaceId,
+      bridge.id,
+      async (tx, locked) => {
+        if (!locked?.enabled) return { kind: "paused" as const };
+        if (
+          locked.destinationEpoch !== bridge.destinationEpoch ||
+          locked.webhookSecretHash !== bridge.webhookSecretHash
+        )
+          return { kind: "revoked" as const };
+        if (!(await checkPlugin(tx, locked))) return { kind: "plugin_unavailable" as const };
+        const target = input.targetOf({
+          platform: locked.platform,
+          externalKey: input.externalKey,
+          contactHandle: input.contactHandle,
+        });
+        return persistAndAdmitInboundMessage(tx, deps, {
+          bridge: locked,
+          externalMessageId: input.externalMessageId,
+          externalKey: input.externalKey,
+          contactHandle: input.contactHandle,
+          contactName: input.contactName,
+          body: input.body,
+          preview: input.preview,
+          attachments: input.attachments,
+          meta: input.meta,
+          target: target.target,
+          isGroup: input.isGroup ?? target.isGroup,
+          deferOpenRateLimit: true,
+          expectedWebhookSecretHash: locked.webhookSecretHash,
+          expectedManifestHash: input.expectedManifestHash ?? null,
+          now: deps.now(),
+        });
+      },
+      () => ({ kind: "revoked" as const }),
+    );
+  } catch (err) {
+    if (err instanceof InboundDuplicateRollbackError) {
+      const dup = await lookupDuplicateInbound(
+        deps.db,
+        bridge.id,
+        bridge.destinationEpoch,
+        input.externalMessageId,
+      );
+      return { kind: "duplicate" as const, cid: dup.cid, mid: dup.mid };
+    }
+    throw err;
+  }
+  if (phase1.kind !== "needs_rate_limit") return phase1;
+  const rateVerdict = await takeOpenSenderRateLimitWithCount(deps, phase1.bridge, phase1.target, {
+    preserveCase: phase1.bridge.provider === "plugin_adapter",
+    idempotencyKey: phase1.msg.id,
+  });
+  return withLockedBridgeShare(
+    deps.db,
+    bridge.workspaceId,
+    bridge.id,
+    async (tx, locked) => {
+      if (!locked?.enabled) {
+        await markPendingAdmissionTerminalInTx(tx, phase1.msg.id, "manual", phase1.claimToken);
+        return { kind: "paused" as const };
+      }
+      if (
+        locked.destinationEpoch !== phase1.bridge.destinationEpoch ||
+        locked.webhookSecretHash !== phase1.bridge.webhookSecretHash
+      ) {
+        const status =
+          locked.webhookSecretHash !== phase1.bridge.webhookSecretHash ? "unauthenticated" : "manual";
+        await markPendingAdmissionTerminalInTx(tx, phase1.msg.id, status, phase1.claimToken);
+        return { kind: "revoked" as const };
+      }
+      if (!(await checkPlugin(tx, locked))) {
+        await markPendingAdmissionTerminalInTx(tx, phase1.msg.id, "manual", phase1.claimToken);
+        return { kind: "plugin_unavailable" as const };
+      }
+      const [liveConv] = await tx
+        .select()
+        .from(convs)
+        .where(and(eq(convs.workspaceId, locked.workspaceId), eq(convs.id, phase1.conv.id)))
+        .for("no key update");
+      if (!liveConv) return { kind: "revoked" as const };
+      const finalized = await finalizePendingAdmissionInTx(tx, deps, {
+        bridge: locked,
+        conv: liveConv,
+        msg: phase1.msg,
+        target: phase1.target,
+        isGroup: phase1.isGroup,
+        expectedAutomationGeneration: phase1.expectedAutomationGeneration,
+        claimToken: phase1.claimToken,
+        rateVerdict,
+        now: deps.now(),
+      });
+      return finalized ?? { kind: "duplicate" as const, cid: phase1.conv.id, mid: phase1.msg.id };
+    },
+    () => ({ kind: "revoked" as const }),
+  );
 }

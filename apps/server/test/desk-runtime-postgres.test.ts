@@ -579,9 +579,6 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           .set({ leaseUntil: sql`clock_timestamp() - interval '60 seconds'` })
           .where(eq(schema.deskTurns.id, turnId));
 
-        const claimB = await claimNextDeskTurn(server.deps.db, { turnId, skipPrecheck: true });
-        if (!claimB?.claimToken) throw new Error("expected claimB");
-
         const snap = {
           workspaceId: world.workspaceId,
           bridgeId: bridge.id,
@@ -592,11 +589,11 @@ describe.skipIf(!TEST_POSTGRES_URL)(
         };
         const outTarget = { sectorName: "Sales", target: phone, isGroup: false };
 
-        const stale = await saveDeskOutcome(server.deps, {
+        const unreclaimed = await saveDeskOutcome(server.deps, {
           snap,
           out: outTarget,
           batch: [persisted.msg],
-          result: { outcome: { kind: "replied", text: "Stale Postgres reply" }, leadFields: {} },
+          result: { outcome: { kind: "replied", text: "Unreclaimed Postgres reply" }, leadFields: {} },
           processIds: new Map(),
           turn: {
             turnId,
@@ -606,36 +603,146 @@ describe.skipIf(!TEST_POSTGRES_URL)(
             quietMs: 0,
           },
         });
-        const fresh = await saveDeskOutcome(server.deps, {
-          snap,
-          out: outTarget,
-          batch: [persisted.msg],
-          result: { outcome: { kind: "replied", text: "Fresh Postgres reply" }, leadFields: {} },
-          processIds: new Map(),
-          turn: {
-            turnId,
-            claimToken: claimB.claimToken,
-            claimedSeq: claimB.claimedSeq ?? 1,
-            automationGeneration: claimB.automationGeneration,
-            quietMs: 0,
-          },
-        });
+
+        const claimB = await claimNextDeskTurn(server.deps.db, { turnId, skipPrecheck: true });
+        const stale = claimB?.claimToken
+          ? await saveDeskOutcome(server.deps, {
+              snap,
+              out: outTarget,
+              batch: [persisted.msg],
+              result: { outcome: { kind: "replied", text: "Stale Postgres reply" }, leadFields: {} },
+              processIds: new Map(),
+              turn: {
+                turnId,
+                claimToken: claimA.claimToken,
+                claimedSeq: claimA.claimedSeq ?? 1,
+                automationGeneration: claimA.automationGeneration,
+                quietMs: 0,
+              },
+            })
+          : null;
+        const fresh = claimB?.claimToken
+          ? await saveDeskOutcome(server.deps, {
+              snap,
+              out: outTarget,
+              batch: [persisted.msg],
+              result: { outcome: { kind: "replied", text: "Fresh Postgres reply" }, leadFields: {} },
+              processIds: new Map(),
+              turn: {
+                turnId,
+                claimToken: claimB.claimToken,
+                claimedSeq: claimB.claimedSeq ?? 1,
+                automationGeneration: claimB.automationGeneration,
+                quietMs: 0,
+              },
+            })
+          : null;
         const outMsgs = await world.outbound(persisted.conv.id);
         outcome(
           "desk-turn-lease-fence",
           {
-            staleKind: stale.kind,
-            staleReason: stale.kind === "fenced" ? stale.reason : null,
-            freshKind: fresh.kind,
+            unreclaimedKind: unreclaimed.kind,
+            unreclaimedReason: unreclaimed.kind === "fenced" ? unreclaimed.reason : null,
+            reclaimed: Boolean(claimB?.claimToken),
+            staleKind: stale?.kind ?? null,
+            staleReason: stale?.kind === "fenced" ? stale.reason : null,
+            freshKind: fresh?.kind ?? null,
             outboundBodies: outMsgs.map((m) => m.body),
           },
           {
+            unreclaimedKind: "fenced",
+            unreclaimedReason: "ownership_lost",
+            reclaimed: true,
             staleKind: "fenced",
             staleReason: "ownership_lost",
             freshKind: "saved",
             outboundBodies: ["Fresh Postgres reply"],
           },
         );
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "forced: desk turn row lock held across lease expiry fences saveDeskOutcome via clock_timestamp on Postgres",
+      async () => {
+        const world = await deskWorld(server, model, { debounceMs: 0 });
+        const bridge = await world.bridgeRow();
+        if (!bridge) throw new Error("bridge missing");
+        const phone = "5511900000001";
+        const persisted = await server.deps.db.transaction((tx) =>
+          persistAndAdmitInboundMessage(tx as unknown as Db, server.deps, {
+            bridge,
+            externalMessageId: `pg-turn-lockexp-${world.tag}`,
+            externalKey: `chat:${phone}`,
+            contactHandle: phone,
+            contactName: "LockExp",
+            body: "Check post-lock clock",
+            preview: "Check post-lock clock",
+            attachments: [],
+            meta: { source: `external:uazapi:${bridge.id}:${phone}` },
+            target: phone,
+            isGroup: false,
+            now: server.deps.now(),
+          }),
+        );
+        if (persisted.kind !== "created" || !persisted.turn) throw new Error("expected turn");
+        const turnId = persisted.turn.id;
+        const claim = await claimNextDeskTurn(server.deps.db, {
+          turnId,
+          skipPrecheck: true,
+          leaseMs: 150,
+        });
+        if (!claim?.claimToken) throw new Error("expected claim");
+
+        let lockedTurn!: () => void;
+        let releaseTurn!: () => void;
+        const turnHeld = new Promise<void>((r) => {
+          lockedTurn = r;
+        });
+        const turnGo = new Promise<void>((r) => {
+          releaseTurn = r;
+        });
+        const holder = server.deps.db.transaction(async (tx) => {
+          await tx
+            .select({ id: schema.deskTurns.id })
+            .from(schema.deskTurns)
+            .where(eq(schema.deskTurns.id, turnId))
+            .for("update");
+          lockedTurn();
+          await turnGo;
+        });
+        await turnHeld;
+
+        const saveRun = saveDeskOutcome(server.deps, {
+          snap: {
+            workspaceId: world.workspaceId,
+            bridgeId: bridge.id,
+            version: bridge.version,
+            epoch: bridge.destinationEpoch,
+            sectorId: world.sectorId,
+            conversationId: persisted.conv.id,
+          },
+          out: { sectorName: "Sales", target: phone, isGroup: false },
+          batch: [persisted.msg],
+          result: { outcome: { kind: "replied", text: "Late after lock" }, leadFields: {} },
+          processIds: new Map(),
+          turn: {
+            turnId,
+            claimToken: claim.claimToken,
+            claimedSeq: claim.claimedSeq ?? 1,
+            automationGeneration: claim.automationGeneration,
+            quietMs: 0,
+          },
+        });
+
+        await Bun.sleep(250);
+        releaseTurn();
+        await holder;
+
+        const res = await saveRun;
+        expect(res).toEqual({ kind: "fenced", reason: "ownership_lost" });
+        expect(await world.outbound(persisted.conv.id)).toHaveLength(0);
       },
       SERVER_TEST_MS,
     );

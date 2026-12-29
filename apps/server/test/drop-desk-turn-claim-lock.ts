@@ -1,8 +1,7 @@
 import { plugin } from "bun";
 
 const SKIP_LOCKED = /\.for\("update", \{ skipLocked: true \}\)/g;
-const TURN_CLAIM_FENCE =
-  /lockedTurn\.turn\.claimToken !== input\.turn\.claimToken \|\|\s*!lockedTurn\.leaseLive/g;
+const TURN_CLAIM_FENCE = /lockedTurn\.claimToken !== input\.turn\.claimToken \|\|\s*!turnClock\?\.leaseLive/g;
 
 plugin({
   name: "drop desk turn claim lock and lease fence",

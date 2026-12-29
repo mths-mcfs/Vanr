@@ -5,12 +5,17 @@ import { injectionNotice, injectionSignals } from "@vanr/core/injection";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
-import { persistAndAdmitInboundMessage } from "../desk/admission";
+import {
+  finalizePendingAdmissionInTx,
+  markPendingAdmissionTerminalInTx,
+  persistAndAdmitInboundMessage,
+  withLockedBridgeShare,
+} from "../desk/admission";
 import { type FencedDeliveryResult, InboundDuplicateRollbackError } from "../desk/delivery";
 import type { DeskTurnRow } from "../desk/turns";
 import { badRequest, HttpError, notFound } from "../http";
 import { log } from "../logger";
-import { checkOpenSenderRateLimit, evaluateAudienceGate } from "./desk-audience";
+import { takeOpenSenderRateLimitWithCount } from "./desk-audience";
 import { fetchImapMessagesChunked, parseFetchedEmail, resolveMailAttachments } from "./desk-email-fetch";
 import { type MailAccountRow, sentOutOf, transmitMail, withImap } from "./mail";
 import {
@@ -67,7 +72,12 @@ export interface EmailPollHooks {
     senderId: string,
     senderAuth: boolean,
     inlineBlobs?: readonly (Uint8Array | null)[],
-    admission?: { mediaAllowed: boolean; turn: DeskTurnRow | null; shouldAbortInFlight: boolean },
+    admission?: {
+      mediaAllowed: boolean;
+      turn: DeskTurnRow | null;
+      shouldAbortInFlight: boolean;
+      nudgeExistingTurn?: boolean;
+    },
   ) => void | Promise<void>;
 }
 
@@ -1359,114 +1369,166 @@ async function ingestEmail(
   };
 
   const out = await hooks.enqueue(`desk-in:${bridge.id}:e${bridge.destinationEpoch}`, async () => {
-    const preSenderAuth = isSenderAuthenticated(
-      rawHeaders,
-      from,
-      resolveMailAuthTrust(bridge, account, imapHost),
-    );
-    let precheckedRateLimit: { ok: true } | { ok: false; reason: "sender_rate_limited" } | undefined;
-    if (preSenderAuth && bridge.audienceMode === "open" && evaluateAudienceGate(bridge, from, false).ok) {
-      const [preDup] = await deps.db
-        .select({ id: msgs.id })
-        .from(msgs)
-        .where(
-          and(
-            eq(msgs.bridgeId, bridge.id),
-            eq(msgs.destinationEpoch, bridge.destinationEpoch),
-            eq(msgs.externalMessageId, uidExtId),
-          ),
-        )
-        .limit(1);
-      if (!preDup) {
-        precheckedRateLimit = await checkOpenSenderRateLimit(deps, bridge, from, {
-          preserveCase: false,
-          take: true,
-        });
-      }
-    }
-    try {
-      return await deps.db.transaction(async (tx) => {
-        const [b] = await tx.select().from(bridges).where(eq(bridges.id, bridge.id)).for("share");
-        if (
-          !b?.enabled ||
-          b.mailConnectionId !== account.id ||
-          b.destinationEpoch !== bridge.destinationEpoch
-        )
-          return { kind: "stopped" as const };
-        const scope = and(eq(msgs.bridgeId, b.id), eq(msgs.destinationEpoch, b.destinationEpoch));
-        const [dup] = await tx
-          .select({ id: msgs.id })
-          .from(msgs)
-          .where(and(scope, eq(msgs.externalMessageId, uidExtId)));
-        if (dup) return { kind: "duplicate" as const };
-
-        const senderAuthenticated = isSenderAuthenticated(
-          rawHeaders,
-          from,
-          resolveMailAuthTrust(b, account, imapHost),
-        );
-
-        let matchedCid: string | null = null;
-        if (senderAuthenticated && matchRefs.length) {
-          const refMatch = or(
-            inArray(msgs.externalMessageId, matchRefs),
-            inArray(sql`${msgs.untrustedMetaJson}->>'emailMessageId'`, matchRefs),
-          );
-          const [hit] = await tx
-            .select({ cid: msgs.conversationId })
-            .from(msgs)
-            .innerJoin(convs, eq(convs.id, msgs.conversationId))
-            .where(and(scope, eq(msgs.workspaceId, b.workspaceId), eq(convs.contactHandle, from), refMatch))
-            .orderBy(desc(msgs.createdAt), desc(msgs.id))
-            .limit(1);
-          matchedCid = hit?.cid ?? null;
+    let phase1:
+      | { kind: "stopped" | "duplicate" }
+      | {
+          kind: "created";
+          bridge: BridgeRow;
+          conv: ConvRow;
+          msg: MsgRow;
+          senderAuthenticated: boolean;
+          mediaAllowed: boolean;
+          turn: DeskTurnRow | null;
+          shouldAbortInFlight: boolean;
+          nudgeExistingTurn?: boolean;
         }
-
-        const externalKey = senderAuthenticated
-          ? fallbackKey(from, normSubject(subj), rootRef)
-          : `email-unauth:${account.id}:${uidValidity ?? "-"}:${uid}`;
-        const persisted = await persistAndAdmitInboundMessage(tx as unknown as Db, deps, {
-          bridge: b,
-          externalMessageId: uidExtId,
-          existingConversationId: matchedCid,
-          externalKey,
-          contactHandle: from,
-          contactName: name,
-          subject: subj || null,
-          body,
-          preview: body.slice(0, 160),
-          attachments: atts,
-          meta,
-          target: from,
-          isGroup: false,
-          requireSenderAuth: true,
-          senderAuthenticated,
-          precheckedRateLimit,
-          now: deps.now(),
-        });
-        return persisted.kind === "created"
-          ? {
-              kind: "created" as const,
-              bridge: b,
-              conv: persisted.conv,
-              msg: persisted.msg,
-              senderAuthenticated,
-              mediaAllowed: persisted.mediaAllowed,
-              turn: persisted.turn,
-              shouldAbortInFlight: persisted.shouldAbortInFlight,
-            }
-          : { kind: "duplicate" as const };
-      });
+      | {
+          kind: "needs_rate_limit";
+          bridge: BridgeRow;
+          conv: ConvRow;
+          msg: MsgRow;
+          target: string;
+          isGroup: boolean;
+          senderAuthenticated: boolean;
+          expectedAutomationGeneration: number;
+          claimToken: string;
+        };
+    const toCreated = (
+      b: BridgeRow,
+      f: Extract<Awaited<ReturnType<typeof persistAndAdmitInboundMessage>>, { kind: "created" }>,
+      senderAuthenticated: boolean,
+    ) => ({
+      kind: "created" as const,
+      bridge: b,
+      conv: f.conv,
+      msg: f.msg,
+      senderAuthenticated,
+      mediaAllowed: f.mediaAllowed,
+      turn: f.turn,
+      shouldAbortInFlight: f.shouldAbortInFlight,
+      nudgeExistingTurn: f.nudgeExistingTurn,
+    });
+    try {
+      phase1 = await withLockedBridgeShare(
+        deps.db,
+        bridge.workspaceId,
+        bridge.id,
+        async (tx, b) => {
+          if (
+            !b?.enabled ||
+            b.mailConnectionId !== account.id ||
+            b.destinationEpoch !== bridge.destinationEpoch
+          )
+            return { kind: "stopped" as const };
+          const scope = and(eq(msgs.bridgeId, b.id), eq(msgs.destinationEpoch, b.destinationEpoch));
+          const [dup] = await tx
+            .select({ id: msgs.id })
+            .from(msgs)
+            .where(and(scope, eq(msgs.externalMessageId, uidExtId)));
+          if (dup) return { kind: "duplicate" as const };
+          const senderAuthenticated = isSenderAuthenticated(
+            rawHeaders,
+            from,
+            resolveMailAuthTrust(b, account, imapHost),
+          );
+          let matchedCid: string | null = null;
+          if (senderAuthenticated && matchRefs.length) {
+            const refMatch = or(
+              inArray(msgs.externalMessageId, matchRefs),
+              inArray(sql`${msgs.untrustedMetaJson}->>'emailMessageId'`, matchRefs),
+            );
+            const [hit] = await tx
+              .select({ cid: msgs.conversationId })
+              .from(msgs)
+              .innerJoin(convs, eq(convs.id, msgs.conversationId))
+              .where(and(scope, eq(msgs.workspaceId, b.workspaceId), eq(convs.contactHandle, from), refMatch))
+              .orderBy(desc(msgs.createdAt), desc(msgs.id))
+              .limit(1);
+            matchedCid = hit?.cid ?? null;
+          }
+          const externalKey = senderAuthenticated
+            ? fallbackKey(from, normSubject(subj), rootRef)
+            : `email-unauth:${account.id}:${uidValidity ?? "-"}:${uid}`;
+          const persisted = await persistAndAdmitInboundMessage(tx, deps, {
+            bridge: b,
+            externalMessageId: uidExtId,
+            existingConversationId: matchedCid,
+            externalKey,
+            contactHandle: from,
+            contactName: name,
+            subject: subj || null,
+            body,
+            preview: body.slice(0, 160),
+            attachments: atts,
+            meta,
+            target: from,
+            isGroup: false,
+            requireSenderAuth: true,
+            senderAuthenticated,
+            deferOpenRateLimit: true,
+            expectedMailConnectionId: account.id,
+            now: deps.now(),
+          });
+          if (persisted.kind === "duplicate") return { kind: "duplicate" as const };
+          if (persisted.kind === "needs_rate_limit") return { ...persisted, senderAuthenticated };
+          return toCreated(b, persisted, senderAuthenticated);
+        },
+        () => ({ kind: "stopped" as const }),
+      );
     } catch (err) {
       if (err instanceof InboundDuplicateRollbackError) return { kind: "duplicate" as const };
       throw err;
     }
+    if (phase1.kind !== "needs_rate_limit") return phase1;
+    const rateVerdict = await takeOpenSenderRateLimitWithCount(deps, phase1.bridge, from, {
+      preserveCase: false,
+      idempotencyKey: phase1.msg.id,
+    });
+    return withLockedBridgeShare(
+      deps.db,
+      bridge.workspaceId,
+      bridge.id,
+      async (tx, b) => {
+        if (
+          !b?.enabled ||
+          b.mailConnectionId !== account.id ||
+          b.destinationEpoch !== phase1.bridge.destinationEpoch
+        ) {
+          await markPendingAdmissionTerminalInTx(tx, phase1.msg.id, "manual", phase1.claimToken);
+          return { kind: "stopped" as const };
+        }
+        const [liveConv] = await tx
+          .select()
+          .from(convs)
+          .where(and(eq(convs.workspaceId, b.workspaceId), eq(convs.id, phase1.conv.id)))
+          .for("no key update");
+        if (!liveConv) return { kind: "stopped" as const };
+        const finalized = await finalizePendingAdmissionInTx(tx, deps, {
+          bridge: b,
+          conv: liveConv,
+          msg: phase1.msg,
+          target: phase1.target,
+          isGroup: false,
+          requireSenderAuth: true,
+          senderAuthenticated: phase1.senderAuthenticated,
+          expectedAutomationGeneration: phase1.expectedAutomationGeneration,
+          claimToken: phase1.claimToken,
+          rateVerdict,
+          now: deps.now(),
+        });
+        return finalized
+          ? toCreated(b, finalized, phase1.senderAuthenticated)
+          : { kind: "duplicate" as const };
+      },
+      () => ({ kind: "stopped" as const }),
+    );
   });
   if (out.kind !== "created") return out.kind;
   await hooks.onCreated(out.bridge, out.conv, out.msg, from, out.senderAuthenticated, inlineBlobs, {
     mediaAllowed: out.mediaAllowed,
     turn: out.turn,
     shouldAbortInFlight: out.shouldAbortInFlight,
+    nudgeExistingTurn: out.nudgeExistingTurn,
   });
   return "created";
 }

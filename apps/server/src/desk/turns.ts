@@ -1,7 +1,7 @@
 import { batchIdempotencyKey } from "@vanr/desk-runtime";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, eq, gt, inArray, isNull, lte, ne, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 
 const {
   deskTurnAttempts,
@@ -18,7 +18,16 @@ export type DeskTurnStatus = DeskTurnRow["status"];
 export type DeskTurnAttemptStatus = DeskTurnAttemptRow["status"];
 export type DeskTurnAttemptToolCall = DeskTurnAttemptRow["toolCallsJson"][number];
 
-type BridgeRow = typeof bridges.$inferSelect;
+export {
+  cancelConversationTurnsInTx,
+  type DeskTurnHooksFactory,
+  type DeskWorkerLifecycle,
+  getDefaultDeskTurnHooks,
+  getDeskWorkerLifecycle,
+  reconcileDeskTurnsOnBridgeUpdateInTx,
+  registerDefaultDeskTurnHooks,
+  registerDeskWorkerLifecycle,
+} from "./turn-lifecycle";
 
 export const ACTIVE_DESK_TURN_STATUSES = [
   "pending",
@@ -29,10 +38,19 @@ export const ACTIVE_DESK_TURN_STATUSES = [
 
 export const CLAIMABLE_DESK_TURN_STATUSES = ["pending", "waiting_provider"] as const;
 
-export const TRANSIENT_DESK_ERROR_CODES = new Set(["overloaded", "network", "rate_limit"]);
+export const TRANSIENT_DESK_ERROR_CODES = new Set(["overloaded", "network", "rate_limit", "timeout"]);
+export const PROVIDER_WAIT_ERROR_CODES = new Set(["auth", "model_unavailable"]);
+
+export type DeskEscalationResult =
+  | { kind: "escalated" }
+  | { kind: "bridge_changed" }
+  | { kind: "canceled" }
+  | { kind: "superseded" }
+  | { kind: "ownership_lost" };
 
 export interface DeskTurnLimits {
   leaseMs: number;
+  turnTimeoutMs: number;
   autoReplyDeadlineMs: number;
   minMaxWaitMs: number;
   maxWaitMultiplier: number;
@@ -46,6 +64,7 @@ export interface DeskTurnLimits {
 
 const DEFAULT_LIMITS: DeskTurnLimits = {
   leaseMs: 60_000,
+  turnTimeoutMs: 120_000,
   autoReplyDeadlineMs: 30 * 60_000,
   minMaxWaitMs: 1_000,
   maxWaitMultiplier: 4,
@@ -180,6 +199,7 @@ export async function upsertEligibleDeskTurnInTx(
         sectorId: input.sectorId,
         bindingRevision: input.bindingRevision,
         automationGeneration: input.automationGeneration,
+        firstInboundSeq: sql`least(${deskTurns.firstInboundSeq}, ${input.inboundSeq})`,
         lastInboundSeq: sql`greatest(${deskTurns.lastInboundSeq}, ${input.inboundSeq})`,
         wantedSeq: sql`greatest(${deskTurns.wantedSeq}, ${input.inboundSeq})`,
         claimedSeq: null,
@@ -189,7 +209,7 @@ export async function upsertEligibleDeskTurnInTx(
         lastErrorCode: null,
         availableAt: afterClock(quietMs),
         maxWaitAt: afterClock(maxWaitMs),
-        autoReplyDeadlineAt: afterClock(deadlineMs),
+        autoReplyDeadlineAt: sql`least(${deskTurns.autoReplyDeadlineAt}, ${afterClock(deadlineMs)})`,
         updatedAt: sql`clock_timestamp()`,
       })
       .where(eq(deskTurns.id, existing.id))
@@ -198,16 +218,25 @@ export async function upsertEligibleDeskTurnInTx(
     return { turn: updated, action: "resumed_config", shouldAbortInFlight: false };
   }
 
+  const isProviderWait = existing.status === "waiting_provider";
   const [updated] = await tx
     .update(deskTurns)
     .set({
       sectorId: input.sectorId,
       bindingRevision: input.bindingRevision,
       automationGeneration: input.automationGeneration,
+      firstInboundSeq: sql`least(${deskTurns.firstInboundSeq}, ${input.inboundSeq})`,
       lastInboundSeq: sql`greatest(${deskTurns.lastInboundSeq}, ${input.inboundSeq})`,
       wantedSeq: sql`greatest(${deskTurns.wantedSeq}, ${input.inboundSeq})`,
-      status: "pending",
-      availableAt: sql`least(${afterClock(quietMs)}, ${deskTurns.maxWaitAt})`,
+      ...(isProviderWait
+        ? {}
+        : {
+            status: "pending" as const,
+            availableAt:
+              existing.lastErrorCode !== null
+                ? sql`greatest(${deskTurns.availableAt}, least(${afterClock(quietMs)}, ${deskTurns.maxWaitAt}))`
+                : sql`least(${afterClock(quietMs)}, ${deskTurns.maxWaitAt})`,
+          }),
       updatedAt: sql`clock_timestamp()`,
     })
     .where(eq(deskTurns.id, existing.id))
@@ -217,12 +246,25 @@ export async function upsertEligibleDeskTurnInTx(
 }
 
 function claimableCondition(opts?: { turnId?: string; conversationId?: string }): SQL {
+  const noEarlierPending = sql`not exists (
+    select 1 from ${msgs} m
+    where m.conversation_id = ${deskTurns.conversationId}
+      and m.direction = 'inbound'
+      and m.admission_status = 'pending'
+      and m.inbound_seq is not null
+      and m.inbound_seq < ${deskTurns.wantedSeq}
+  )`;
   const dueReady = and(
     inArray(deskTurns.status, [...CLAIMABLE_DESK_TURN_STATUSES]),
     lte(deskTurns.availableAt, sql`clock_timestamp()`),
+    noEarlierPending,
   );
   const expiredRunning = and(eq(deskTurns.status, "running"), deskTurnLeaseExpiredSql());
-  const parts: (SQL | undefined)[] = [or(dueReady, expiredRunning)];
+  const expiredConfig = and(
+    eq(deskTurns.status, "waiting_config"),
+    lte(deskTurns.autoReplyDeadlineAt, sql`clock_timestamp()`),
+  );
+  const parts: (SQL | undefined)[] = [or(dueReady, expiredRunning, expiredConfig)];
   if (opts?.turnId) parts.push(eq(deskTurns.id, opts.turnId));
   if (opts?.conversationId) parts.push(eq(deskTurns.conversationId, opts.conversationId));
   return and(...parts) as SQL;
@@ -359,10 +401,31 @@ export async function countDeskTurnErrorAttempts(
     );
   let count = 0;
   for (const r of rows) {
+    if (r.errorCode !== null && PROVIDER_WAIT_ERROR_CODES.has(r.errorCode)) continue;
     const isTransient = r.errorCode !== null && TRANSIENT_DESK_ERROR_CODES.has(r.errorCode);
     if (kind === "transient" ? isTransient : !isTransient) count++;
   }
   return count;
+}
+
+async function lockLiveRunningTurnInTx(
+  tx: Db,
+  turnId: string,
+  claimToken: string,
+): Promise<{ turn: DeskTurnRow; beforeMaxWait: boolean } | null> {
+  const [locked] = await tx.select().from(deskTurns).where(eq(deskTurns.id, turnId)).for("update");
+  if (!locked) return null;
+  const [turnClock] = await tx
+    .select({
+      leaseLive: sql<boolean>`(${deskTurns.leaseUntil} is not null and ${deskTurns.leaseUntil} > clock_timestamp())`,
+      beforeMaxWait: sql<boolean>`clock_timestamp() < ${deskTurns.maxWaitAt}`,
+    })
+    .from(deskTurns)
+    .where(eq(deskTurns.id, locked.id));
+  if (locked.status !== "running" || locked.claimToken !== claimToken || !turnClock?.leaseLive) {
+    return null;
+  }
+  return { turn: locked, beforeMaxWait: Boolean(turnClock.beforeMaxWait) };
 }
 
 export async function requeueDeskTurn(
@@ -376,58 +439,76 @@ export async function requeueDeskTurn(
     bindingRevision?: number;
     sectorId?: string | null;
     capAtMaxWait?: boolean;
+    attempt?: Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">;
   },
 ): Promise<boolean> {
   const nextAvailable = input.capAtMaxWait
     ? sql`least(${afterClock(input.delayMs)}, ${deskTurns.maxWaitAt})`
     : afterClock(input.delayMs);
-  const [row] = await db
-    .update(deskTurns)
-    .set({
-      status: input.status,
-      claimToken: null,
-      leaseUntil: null,
-      claimedSeq: null,
-      lastInboundSeq: sql`${deskTurns.wantedSeq}`,
-      availableAt: nextAvailable,
-      ...(input.lastErrorCode !== undefined ? { lastErrorCode: input.lastErrorCode } : {}),
-      ...(input.bindingRevision !== undefined ? { bindingRevision: input.bindingRevision } : {}),
-      ...(input.sectorId !== undefined ? { sectorId: input.sectorId } : {}),
-      updatedAt: sql`clock_timestamp()`,
-    })
-    .where(
-      and(
-        eq(deskTurns.id, input.turnId),
-        eq(deskTurns.status, "running"),
-        eq(deskTurns.claimToken, input.claimToken),
-      ),
-    )
-    .returning({ id: deskTurns.id });
-  return Boolean(row);
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const live = await lockLiveRunningTurnInTx(tx, input.turnId, input.claimToken);
+    if (!live) return false;
+    await tx
+      .update(deskTurns)
+      .set({
+        status: input.status,
+        claimToken: null,
+        leaseUntil: null,
+        claimedSeq: null,
+        lastInboundSeq: sql`${deskTurns.wantedSeq}`,
+        availableAt: nextAvailable,
+        ...(input.lastErrorCode !== undefined ? { lastErrorCode: input.lastErrorCode } : {}),
+        ...(input.bindingRevision !== undefined ? { bindingRevision: input.bindingRevision } : {}),
+        ...(input.sectorId !== undefined ? { sectorId: input.sectorId } : {}),
+        updatedAt: sql`clock_timestamp()`,
+      })
+      .where(eq(deskTurns.id, live.turn.id));
+    if (input.attempt) {
+      await recordDeskTurnAttempt(tx, {
+        workspaceId: live.turn.workspaceId,
+        turnId: live.turn.id,
+        attemptNo: live.turn.attempts,
+        ...input.attempt,
+      });
+    }
+    return true;
+  });
 }
 
 export async function cancelClaimedDeskTurn(
   db: Db,
-  input: { turnId: string; claimToken: string; reason: string },
+  input: {
+    turnId: string;
+    claimToken: string;
+    reason: string;
+    attempt?: Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">;
+  },
 ): Promise<boolean> {
-  const [row] = await db
-    .update(deskTurns)
-    .set({
-      status: "canceled",
-      lastErrorCode: input.reason.slice(0, 120),
-      claimToken: null,
-      leaseUntil: null,
-      updatedAt: sql`clock_timestamp()`,
-    })
-    .where(
-      and(
-        eq(deskTurns.id, input.turnId),
-        eq(deskTurns.status, "running"),
-        eq(deskTurns.claimToken, input.claimToken),
-      ),
-    )
-    .returning({ id: deskTurns.id });
-  return Boolean(row);
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const live = await lockLiveRunningTurnInTx(tx, input.turnId, input.claimToken);
+    if (!live) return false;
+    await tx
+      .update(deskTurns)
+      .set({
+        status: "canceled",
+        lastErrorCode: input.reason.slice(0, 120),
+        claimToken: null,
+        leaseUntil: null,
+        updatedAt: sql`clock_timestamp()`,
+      })
+      .where(eq(deskTurns.id, live.turn.id));
+    if (input.attempt) {
+      await recordDeskTurnAttempt(tx, {
+        workspaceId: live.turn.workspaceId,
+        turnId: live.turn.id,
+        attemptNo: live.turn.attempts,
+        ...input.attempt,
+      });
+    }
+    return true;
+  });
 }
 
 export async function escalateClaimedDeskTurn(
@@ -439,47 +520,127 @@ export async function escalateClaimedDeskTurn(
     summary: string;
     errorCode: string;
     messageIds: readonly string[];
+    expectedBridgeVersion?: number;
+    expectedAutomationGeneration?: number;
     attempt?: Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">;
   },
-): Promise<boolean> {
+): Promise<DeskEscalationResult> {
   const { turn } = input;
-  const batchKey =
-    input.messageIds.length > 0
-      ? batchIdempotencyKey(turn.conversationId, input.messageIds)
-      : `desk-turn:${turn.id}`;
   return db.transaction(async (tx) => {
     const txDb = tx as unknown as Db;
-    if (turn.sectorId) {
-      await tx
-        .select({ id: sectors.id })
-        .from(sectors)
-        .where(and(eq(sectors.workspaceId, turn.workspaceId), eq(sectors.id, turn.sectorId)))
-        .for("share");
-    }
+    const [sector] = turn.sectorId
+      ? await tx
+          .select({ id: sectors.id, status: sectors.status, archivedAt: sectors.archivedAt })
+          .from(sectors)
+          .where(and(eq(sectors.workspaceId, turn.workspaceId), eq(sectors.id, turn.sectorId)))
+          .for("share")
+      : [];
     const [b] = await tx
-      .select({ id: bridges.id, sectorId: bridges.sectorId, destinationEpoch: bridges.destinationEpoch })
+      .select({
+        id: bridges.id,
+        sectorId: bridges.sectorId,
+        destinationEpoch: bridges.destinationEpoch,
+        enabled: bridges.enabled,
+        version: bridges.version,
+        autoReplyEnabled: bridges.autoReplyEnabled,
+      })
       .from(bridges)
       .where(and(eq(bridges.workspaceId, turn.workspaceId), eq(bridges.id, turn.bridgeId)))
       .for("share");
     const [c] = await tx
-      .select({ id: convs.id })
+      .select({
+        id: convs.id,
+        bridgeId: convs.bridgeId,
+        destinationEpoch: convs.destinationEpoch,
+        automationGeneration: convs.automationGeneration,
+        autoReplyOverride: convs.autoReplyOverride,
+      })
       .from(convs)
       .where(and(eq(convs.workspaceId, turn.workspaceId), eq(convs.id, turn.conversationId)))
       .for("no key update");
-    const [locked] = await tx
-      .select()
-      .from(deskTurns)
+    const lockedRow = await lockLiveRunningTurnInTx(txDb, turn.id, input.claimToken);
+    if (!lockedRow) return { kind: "ownership_lost" as const };
+    const locked = lockedRow.turn;
+    const expectedGen = input.expectedAutomationGeneration ?? locked.automationGeneration;
+    const sectorActive = sector !== undefined && sector.status !== "paused" && sector.archivedAt === null;
+    const autoOn =
+      c !== undefined &&
+      b !== undefined &&
+      (c.autoReplyOverride === "on" || (c.autoReplyOverride === "inherit" && b.autoReplyEnabled));
+    const compatible =
+      b?.enabled &&
+      b.destinationEpoch === locked.destinationEpoch &&
+      b.sectorId === locked.sectorId &&
+      c !== undefined &&
+      c.bridgeId === b.id &&
+      c.destinationEpoch === locked.destinationEpoch &&
+      c.automationGeneration === expectedGen &&
+      autoOn &&
+      sectorActive;
+    if (!compatible) {
+      const cancelReason = !b
+        ? "bridge_deleted"
+        : !b.enabled
+          ? "bridge_paused"
+          : b.sectorId !== locked.sectorId || b.destinationEpoch !== locked.destinationEpoch
+            ? "bridge_config_changed"
+            : !c || c.bridgeId !== b.id || c.destinationEpoch !== locked.destinationEpoch
+              ? "conversation_deleted"
+              : c.automationGeneration !== expectedGen
+                ? "turn_canceled"
+                : !autoOn
+                  ? "auto_reply_disabled"
+                  : "sector_paused";
+      await tx
+        .update(deskTurns)
+        .set({
+          status: "canceled",
+          lastErrorCode: cancelReason,
+          claimToken: null,
+          leaseUntil: null,
+          updatedAt: sql`clock_timestamp()`,
+        })
+        .where(eq(deskTurns.id, locked.id));
+      if (input.attempt) {
+        await recordDeskTurnAttempt(txDb, {
+          workspaceId: turn.workspaceId,
+          turnId: locked.id,
+          attemptNo: locked.attempts,
+          ...input.attempt,
+          status: "canceled",
+          errorCode: cancelReason,
+        });
+      }
+      return { kind: "canceled" as const };
+    }
+    if (input.expectedBridgeVersion !== undefined && b.version !== input.expectedBridgeVersion) {
+      return { kind: "bridge_changed" as const };
+    }
+    const claimedSeq = locked.claimedSeq ?? locked.lastInboundSeq;
+    if (
+      input.errorCode !== "auto_reply_deadline_exceeded" &&
+      locked.wantedSeq > claimedSeq &&
+      lockedRow.beforeMaxWait
+    ) {
+      return { kind: "superseded" as const };
+    }
+    const allEligible = await tx
+      .select({ id: msgs.id })
+      .from(msgs)
       .where(
         and(
-          eq(deskTurns.id, turn.id),
-          eq(deskTurns.status, "running"),
-          eq(deskTurns.claimToken, input.claimToken),
-          deskTurnLeaseLiveSql(),
+          eq(msgs.workspaceId, turn.workspaceId),
+          eq(msgs.conversationId, turn.conversationId),
+          eq(msgs.direction, "inbound"),
+          eq(msgs.admissionStatus, "eligible"),
+          gte(msgs.inboundSeq, locked.firstInboundSeq),
+          lte(msgs.inboundSeq, locked.wantedSeq),
         ),
       )
-      .for("update");
-    if (!locked) return false;
-
+      .orderBy(asc(msgs.inboundSeq), asc(msgs.id));
+    const messageIds = allEligible.length > 0 ? allEligible.map((m) => m.id) : [...input.messageIds];
+    const batchKey =
+      messageIds.length > 0 ? batchIdempotencyKey(turn.conversationId, messageIds) : `desk-turn:${locked.id}`;
     await tx
       .update(deskTurns)
       .set({
@@ -492,19 +653,14 @@ export async function escalateClaimedDeskTurn(
         updatedAt: sql`clock_timestamp()`,
       })
       .where(eq(deskTurns.id, locked.id));
-
-    if (c) {
-      await tx
-        .update(convs)
-        .set({ status: "pending", updatedAt: sql`clock_timestamp()` })
-        .where(eq(convs.id, c.id));
-    }
-
-    const effectiveSectorId = b?.sectorId ?? locked.sectorId;
-    if (b && c && effectiveSectorId) {
+    await tx
+      .update(convs)
+      .set({ status: "pending", bindingRevision: b.version, updatedAt: sql`clock_timestamp()` })
+      .where(eq(convs.id, c.id));
+    if (b.sectorId) {
       await insertDomainEvent(txDb, {
         workspaceId: turn.workspaceId,
-        sectorId: effectiveSectorId,
+        sectorId: b.sectorId,
         type: "desk.handoff_requested",
         subjectKind: "desk_conversation",
         subjectId: c.id,
@@ -515,7 +671,7 @@ export async function escalateClaimedDeskTurn(
         payload: {
           bridgeId: b.id,
           conversationId: c.id,
-          messageIds: [...input.messageIds],
+          messageIds,
           batchKey,
           turnId: locked.id,
           reason: input.reason,
@@ -525,16 +681,16 @@ export async function escalateClaimedDeskTurn(
         },
       });
     }
-
     if (input.attempt) {
       await recordDeskTurnAttempt(txDb, {
         workspaceId: turn.workspaceId,
         turnId: locked.id,
         attemptNo: locked.attempts,
         ...input.attempt,
+        messageIds,
       });
     }
-    return true;
+    return { kind: "escalated" as const };
   });
 }
 
@@ -591,155 +747,6 @@ export async function spawnFollowUpTurnInTx(
     })
     .returning();
   return created ?? null;
-}
-
-export async function cancelConversationTurnsInTx(
-  tx: Db,
-  workspaceId: string,
-  conversationId: string,
-  reason: string,
-): Promise<number> {
-  await tx
-    .update(convs)
-    .set({
-      automationGeneration: sql`${convs.automationGeneration} + 1`,
-    })
-    .where(and(eq(convs.workspaceId, workspaceId), eq(convs.id, conversationId)));
-
-  const canceled = await tx
-    .update(deskTurns)
-    .set({
-      status: "canceled",
-      lastErrorCode: reason.slice(0, 120),
-      claimToken: null,
-      leaseUntil: null,
-      updatedAt: sql`clock_timestamp()`,
-    })
-    .where(
-      and(
-        eq(deskTurns.workspaceId, workspaceId),
-        eq(deskTurns.conversationId, conversationId),
-        inArray(deskTurns.status, [...ACTIVE_DESK_TURN_STATUSES]),
-      ),
-    )
-    .returning({ id: deskTurns.id });
-  return canceled.length;
-}
-
-export async function reconcileDeskTurnsOnBridgeUpdateInTx(
-  tx: Db,
-  prev: Pick<
-    BridgeRow,
-    "id" | "workspaceId" | "sectorId" | "destinationEpoch" | "enabled" | "autoReplyEnabled"
-  >,
-  next: Pick<
-    BridgeRow,
-    "id" | "workspaceId" | "sectorId" | "destinationEpoch" | "enabled" | "autoReplyEnabled" | "version"
-  >,
-  reason: string,
-): Promise<{ replanned: number; canceled: number }> {
-  const incompatible =
-    !next.enabled ||
-    next.sectorId === null ||
-    next.sectorId !== prev.sectorId ||
-    next.destinationEpoch !== prev.destinationEpoch;
-
-  if (incompatible) {
-    const canceled = await tx
-      .update(deskTurns)
-      .set({
-        status: "canceled",
-        lastErrorCode: reason.slice(0, 120),
-        claimToken: null,
-        leaseUntil: null,
-        updatedAt: sql`clock_timestamp()`,
-      })
-      .where(
-        and(
-          eq(deskTurns.workspaceId, next.workspaceId),
-          eq(deskTurns.bridgeId, next.id),
-          inArray(deskTurns.status, [...ACTIVE_DESK_TURN_STATUSES]),
-        ),
-      )
-      .returning({ id: deskTurns.id });
-    return { replanned: 0, canceled: canceled.length };
-  }
-
-  let canceledCount = 0;
-  if (!next.autoReplyEnabled) {
-    const offConvs = tx
-      .select({ id: convs.id })
-      .from(convs)
-      .where(
-        and(
-          eq(convs.workspaceId, next.workspaceId),
-          eq(convs.bridgeId, next.id),
-          ne(convs.autoReplyOverride, "on"),
-        ),
-      );
-    const canceled = await tx
-      .update(deskTurns)
-      .set({
-        status: "canceled",
-        lastErrorCode: "auto_reply_disabled",
-        claimToken: null,
-        leaseUntil: null,
-        updatedAt: sql`clock_timestamp()`,
-      })
-      .where(
-        and(
-          eq(deskTurns.workspaceId, next.workspaceId),
-          eq(deskTurns.bridgeId, next.id),
-          inArray(deskTurns.conversationId, offConvs),
-          inArray(deskTurns.status, [...ACTIVE_DESK_TURN_STATUSES]),
-        ),
-      )
-      .returning({ id: deskTurns.id });
-    canceledCount = canceled.length;
-  }
-
-  const replanned = await tx
-    .update(deskTurns)
-    .set({
-      bindingRevision: next.version,
-      status: "pending",
-      lastErrorCode: null,
-      availableAt: sql`case when ${deskTurns.status} = 'waiting_config' then clock_timestamp() else least(${deskTurns.availableAt}, ${deskTurns.maxWaitAt}) end`,
-      updatedAt: sql`clock_timestamp()`,
-    })
-    .where(
-      and(
-        eq(deskTurns.workspaceId, next.workspaceId),
-        eq(deskTurns.bridgeId, next.id),
-        inArray(deskTurns.status, ["pending", "waiting_provider", "waiting_config"]),
-      ),
-    )
-    .returning({ id: deskTurns.id });
-  return { replanned: replanned.length, canceled: canceledCount };
-}
-
-export interface DeskWorkerLifecycle {
-  cancelBridge(deps: { config: object }, bridgeId: string, reason: string): void;
-  cancelConversation(
-    deps: { config: object },
-    bridgeId: string,
-    epoch: number,
-    conversationId: string,
-    reason: string,
-  ): void;
-  idle(deps: { config: object }): Promise<void>;
-  stop(deps: { config: object }): Promise<void>;
-  reset(deps: { config: object }): void;
-}
-
-let workerLifecycle: DeskWorkerLifecycle | null = null;
-
-export function registerDeskWorkerLifecycle(lc: DeskWorkerLifecycle): void {
-  workerLifecycle = lc;
-}
-
-export function getDeskWorkerLifecycle(): DeskWorkerLifecycle | null {
-  return workerLifecycle;
 }
 
 export async function nextPendingDeskTurnDelayMs(db: Db, conversationId?: string): Promise<number | null> {

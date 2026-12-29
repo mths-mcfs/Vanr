@@ -4,6 +4,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, gte, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps } from "../context";
+import { log } from "../logger";
 import {
   checkSharedOrLocal,
   createMemoryRateLimitStore,
@@ -130,6 +131,59 @@ export async function checkOpenSenderRateLimit(
   return verdict.ok
     ? { ok: true }
     : { ok: false, reason: "sender_rate_limited", retryAfterSeconds: verdict.retryAfterSeconds };
+}
+
+export async function takeOpenSenderRateLimitWithCount(
+  deps: Pick<AppDeps, "now" | "rateLimitStore">,
+  bridge: Pick<BridgeRow, "id" | "audienceMode" | "deskConfig">,
+  target: string,
+  opts?: { preserveCase?: boolean; idempotencyKey?: string },
+): Promise<
+  | { ok: true; count?: number }
+  | { ok: false; reason: "sender_rate_limited"; retryAfterSeconds: number; count?: number }
+> {
+  if (bridge.audienceMode !== "open") return { ok: true, count: 0 };
+  const normTarget = normAudienceSender(target, opts?.preserveCase);
+  if (!normTarget) return { ok: false, reason: "sender_rate_limited", retryAfterSeconds: 60 };
+  const config = {
+    max: resolveOpenPolicy(bridge.deskConfig).maxMessagesPerContactPerMin,
+    windowMs: SENDER_WINDOW_MS,
+    maxBuckets: SENDER_MAX_BUCKETS,
+  };
+  const key = `${bridge.id}:${normTarget}`;
+  const nowMs = deps.now().getTime();
+  if (!deps.rateLimitStore) {
+    const verdict = memorySenderStore.takeWithCount
+      ? memorySenderStore.takeWithCount(key, nowMs, config, opts?.idempotencyKey)
+      : memorySenderStore.take(key, nowMs, config);
+    const count = "count" in verdict && typeof verdict.count === "number" ? verdict.count : undefined;
+    return verdict.ok
+      ? { ok: true, ...(count !== undefined ? { count } : {}) }
+      : {
+          ok: false,
+          reason: "sender_rate_limited",
+          retryAfterSeconds: verdict.retryAfterSeconds,
+          ...(count !== undefined ? { count } : {}),
+        };
+  }
+  try {
+    const namespacedKey = `${SENDER_NAMESPACE}:${key}`;
+    const verdict = deps.rateLimitStore.takeWithCount
+      ? await deps.rateLimitStore.takeWithCount(namespacedKey, nowMs, config, opts?.idempotencyKey)
+      : await deps.rateLimitStore.take(namespacedKey, nowMs, config);
+    const count = "count" in verdict && typeof verdict.count === "number" ? verdict.count : undefined;
+    return verdict.ok
+      ? { ok: true, ...(count !== undefined ? { count } : {}) }
+      : {
+          ok: false,
+          reason: "sender_rate_limited",
+          retryAfterSeconds: verdict.retryAfterSeconds,
+          ...(count !== undefined ? { count } : {}),
+        };
+  } catch (err) {
+    log.warn("rate_limit.store_error", { op: "take", namespace: SENDER_NAMESPACE, err });
+    return { ok: false, reason: "sender_rate_limited", retryAfterSeconds: 60 };
+  }
 }
 
 export async function checkOpenDailyContactCapInTx(

@@ -15,7 +15,7 @@ import {
   requireDeskConversationAccess,
   visibleDeskConversationsSql,
 } from "../desk/access";
-import { persistAndAdmitInboundMessage } from "../desk/admission";
+import { admitWebhookInboundEvent } from "../desk/admission";
 import { attachDeskBridgeFilterDrift } from "../desk/catalog-projection";
 import {
   authorizeManualRetry,
@@ -24,17 +24,19 @@ import {
   type DeliveryOwnership,
   type FencedDeliveryResult,
   fencedDeliveryLaunch,
-  InboundDuplicateRollbackError,
   isAuthorizedClosingReply,
-  lookupDuplicateInbound,
   recoverStaleSendingDeliveries,
   requeueRetryableDelivery,
   selectDuePendingDeliveryIds,
   settleOutboundDelivery,
 } from "../desk/delivery";
 import { notifyDeskDeliveryFailed } from "../desk/notify";
-import { nudgeDeskBridgeTurns, nudgeDeskTurnWorker, registerDefaultDeskTurnHooks } from "../desk/turn-worker";
-import { cancelConversationTurnsInTx, reconcileDeskTurnsOnBridgeUpdateInTx } from "../desk/turns";
+import { nudgeDeskBridgeTurns, nudgeDeskTurnWorker } from "../desk/turn-worker";
+import {
+  cancelConversationTurnsInTx,
+  reconcileDeskTurnsOnBridgeUpdateInTx,
+  registerDefaultDeskTurnHooks,
+} from "../desk/turns";
 import { badRequest, conflict, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import {
@@ -47,7 +49,6 @@ import { openPluginSecretValues } from "../plugins/secrets";
 import { sectorStopped } from "../sectors";
 import {
   checkOpenDailyContactCap,
-  checkOpenSenderRateLimit,
   evaluateAudienceGate,
   MAX_ALLOWLIST_ENTRIES,
   MAX_BLOCKLIST_ENTRIES,
@@ -430,7 +431,16 @@ export function toDeskBridge(deps: AppDeps, row: BridgeRow, sec?: Secrets): T.De
 }
 
 export function toDeskConversation(row: ConvRow): T.DeskConversation {
-  const { workspaceId: _w, lastMessageAt, createdAt, updatedAt, ...rest } = row;
+  const {
+    workspaceId: _w,
+    inboundSeq: _is,
+    bindingRevision: _br,
+    automationGeneration: _ag,
+    lastMessageAt,
+    createdAt,
+    updatedAt,
+    ...rest
+  } = row;
   return {
     ...rest,
     lastMessageAt: lastMessageAt?.toISOString() ?? null,
@@ -442,6 +452,8 @@ export function toDeskConversation(row: ConvRow): T.DeskConversation {
 export function toDeskMessage(row: MsgRow): T.DeskMessage {
   const {
     workspaceId: _w,
+    inboundSeq: _is,
+    admissionStatus: _as,
     attachmentsJson: attachments,
     untrustedMetaJson: untrustedMeta,
     deliveryAttempt: _da,
@@ -1939,112 +1951,23 @@ export async function receiveDeskWebhook(
         ...(notice ? { notice } : {}),
         ...(ev.isGroup ? { isGroup: true } : {}),
       };
-      const out = await enqueue(
-        `desk-in:${bridge.id}:e${bridge.destinationEpoch}:${externalKey}`,
-        async () => {
-          const preDup = await lookupDuplicateInbound(
-            deps.db,
-            bridge.id,
-            bridge.destinationEpoch,
-            ev.externalMessageId,
-          );
-          if (preDup.cid && preDup.mid)
-            return { kind: "duplicate" as const, cid: preDup.cid, mid: preDup.mid };
-          const preTarget = targetOf({
-            platform: bridge.platform,
-            externalKey,
-            contactHandle: norm,
-          });
-          const preIsGroup = ev.isGroup ?? preTarget.isGroup;
-          const [preConv] = await deps.db
-            .select({
-              automationGeneration: convs.automationGeneration,
-              autoReplyOverride: convs.autoReplyOverride,
-            })
-            .from(convs)
-            .where(
-              and(
-                eq(convs.bridgeId, bridge.id),
-                eq(convs.destinationEpoch, bridge.destinationEpoch),
-                eq(convs.externalKey, externalKey),
-              ),
-            )
-            .limit(1);
-          const preWantsReply =
-            bridge.enabled &&
-            bridge.sectorId !== null &&
-            autoReplyOn(bridge, { autoReplyOverride: preConv?.autoReplyOverride ?? "inherit" });
-          const preHasMedia = (ev.attachments?.length ?? 0) > 0;
-          let precheckedRateLimit: { ok: true } | { ok: false; reason: "sender_rate_limited" } | undefined;
-          if (
-            bridge.audienceMode === "open" &&
-            (preWantsReply || preHasMedia) &&
-            evaluateAudienceGate(bridge, preTarget.target, preIsGroup).ok
-          ) {
-            precheckedRateLimit = await checkOpenSenderRateLimit(deps, bridge, preTarget.target, {
-              preserveCase: bridge.provider === "plugin_adapter",
-              take: true,
-            });
-          }
-          try {
-            return await deps.db.transaction(async (tx) => {
-              const [locked] = await tx.select().from(bridges).where(eq(bridges.id, bridge.id)).for("share");
-              if (!locked?.enabled) return { kind: "paused" as const };
-              if (locked.destinationEpoch !== bridge.destinationEpoch) return { kind: "revoked" as const };
-              if (locked.provider === "plugin_adapter") {
-                try {
-                  await requireActiveDeskPlugin(
-                    tx as unknown as Db,
-                    locked.workspaceId,
-                    locked.pluginInstallationId,
-                    {
-                      lock: "share",
-                      expectedManifestHash:
-                        "manifestHash" in parsed && typeof parsed.manifestHash === "string"
-                          ? parsed.manifestHash
-                          : undefined,
-                    },
-                  );
-                } catch {
-                  return { kind: "plugin_unavailable" as const };
-                }
-              }
-              const target = targetOf({
-                platform: locked.platform,
-                externalKey,
-                contactHandle: norm,
-              });
-              const isGroup = ev.isGroup ?? target.isGroup;
-              return persistAndAdmitInboundMessage(tx as unknown as Db, deps, {
-                bridge: locked,
-                externalMessageId: ev.externalMessageId,
-                externalKey,
-                contactHandle: norm,
-                contactName: ev.senderName,
-                body: ev.text,
-                preview: (ev.text || attachmentSummary(ev.attachments)).slice(0, 160),
-                attachments: ev.attachments ?? [],
-                meta,
-                target: target.target,
-                isGroup,
-                precheckedRateLimit,
-                expectedAutomationGeneration: preConv?.automationGeneration ?? null,
-                now: deps.now(),
-              });
-            });
-          } catch (err) {
-            if (err instanceof InboundDuplicateRollbackError) {
-              const dup = await lookupDuplicateInbound(
-                deps.db,
-                bridge.id,
-                bridge.destinationEpoch,
-                ev.externalMessageId,
-              );
-              return { kind: "duplicate" as const, cid: dup.cid, mid: dup.mid };
-            }
-            throw err;
-          }
-        },
+      const expectedManifestHash =
+        "manifestHash" in parsed && typeof parsed.manifestHash === "string" ? parsed.manifestHash : undefined;
+      const out = await enqueue(`desk-in:${bridge.id}:e${bridge.destinationEpoch}:${externalKey}`, () =>
+        admitWebhookInboundEvent(deps, {
+          bridge,
+          externalMessageId: ev.externalMessageId,
+          externalKey,
+          contactHandle: norm,
+          contactName: ev.senderName,
+          body: ev.text,
+          preview: (ev.text || attachmentSummary(ev.attachments)).slice(0, 160),
+          attachments: ev.attachments ?? [],
+          meta,
+          targetOf,
+          isGroup: ev.isGroup,
+          expectedManifestHash,
+        }),
       );
       if (out.kind === "paused") return rej(409 as const, "desk.bridge_paused", "This bridge is paused");
       if (out.kind === "plugin_unavailable")
@@ -2092,6 +2015,12 @@ export async function receiveDeskWebhook(
           hooks: turnHooks(deps, opts),
         });
         autoReplyQueued = true;
+      } else if (out.nudgeExistingTurn) {
+        nudgeDeskTurnWorker(deps, {
+          conversationId: out.conv.id,
+          delayMs: 0,
+          hooks: turnHooks(deps, opts),
+        });
       }
     }
     return processed === 0 && dups > 0
@@ -2275,6 +2204,12 @@ export function pollDeskEmailBridges(
             conversationId: conv.id,
             delayMs: deskDebounceMs(bridge),
             abortInFlight: admission.shouldAbortInFlight,
+            hooks: turnHooks(deps, opts),
+          });
+        } else if (admission?.nudgeExistingTurn) {
+          nudgeDeskTurnWorker(deps, {
+            conversationId: conv.id,
+            delayMs: 0,
             hooks: turnHooks(deps, opts),
           });
         }

@@ -16,12 +16,13 @@ export type DeskFenceReason =
   | "auto_reply_disabled"
   | "turn_canceled"
   | "superseded"
+  | "deadline_exceeded"
   | "ownership_lost";
 
 export type DeskSaved =
   | { kind: "saved"; messageId: string | null; eventIds: string[]; followUpTurnId?: string }
   | { kind: "fenced"; reason: DeskFenceReason }
-  | { kind: "duplicate" };
+  | { kind: "duplicate"; followUpTurnId?: string };
 
 export interface DeskOutboundTarget {
   sectorName: string;

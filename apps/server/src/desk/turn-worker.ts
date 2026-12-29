@@ -7,11 +7,12 @@ import {
 } from "@vanr/desk-runtime";
 import { schema } from "@vanr/engine/db";
 import type { Usage } from "@vanr/engine/models/types";
-import { and, asc, desc, eq, gte, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNotNull, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import {
   autoReplyOn,
   compileDeskPrefix,
+  type DeskModel,
   type DeskTurnHooks,
   deskAutoReplies,
   deskDebounceMs,
@@ -33,6 +34,7 @@ import type { DeskOutboundTarget } from "../integrations/desk-turn-helpers";
 import { log } from "../logger";
 import { sectorStopped } from "../sectors";
 import { emitDeskConversationEvent } from "./access";
+import { recoverPendingAdmissions } from "./admission";
 import {
   buildDeskTurnContext,
   extractUntrustedPromptMeta,
@@ -40,27 +42,28 @@ import {
   resolveDeskPrefixLimit,
 } from "./context";
 import {
-  canRetryTurnBeforeDeadline,
+  closeDuplicateDeskTurn,
+  escalateExpiredDeskTurn,
   handleDeskTurnExecutionError,
   MAX_TRACKED_DELAY_MS,
   replanOrCancelBridgeTurn,
   requeueIfSupersededBeforeMaxWait,
   settleFencedDeskTurn,
+  settleUnavailableModel,
   usageCostUsd,
 } from "./turn-errors";
+import { raceWithTimeout } from "./turn-lifecycle";
 import {
   cancelClaimedDeskTurn,
   claimNextDeskTurn,
   type DeskTurnAttemptToolCall,
   type DeskTurnRow,
-  escalateClaimedDeskTurn,
+  getDefaultDeskTurnHooks,
   getDeskTurnLimits,
   nextPendingDeskTurnDelayMs,
-  recordDeskTurnAttempt,
   registerDeskWorkerLifecycle,
   renewDeskTurnLease,
   requeueDeskTurn,
-  spawnFollowUpTurnInTx,
 } from "./turns";
 
 const {
@@ -74,17 +77,9 @@ const {
 
 type MsgRow = typeof msgs.$inferSelect;
 
-const TURN_TIMEOUT_MS = 120_000;
 const HISTORY_LIMIT = 30;
 const DEFAULT_BATCH_LIMIT = 20;
-
-export type DeskTurnHooksFactory = (deps: AppDeps) => DeskTurnHooks;
-
-let defaultHooksFactory: DeskTurnHooksFactory | null = null;
-
-export function registerDefaultDeskTurnHooks(factory: DeskTurnHooksFactory): void {
-  defaultHooksFactory = factory;
-}
+const DRAIN_CONCURRENCY = 4;
 
 const isInbound = (m: Pick<MsgRow, "direction">) => m.direction === "inbound";
 
@@ -114,7 +109,8 @@ class DeskTurnWorker {
     if (override) return override;
     const pinned = this.hooksByConv.get(conversationId);
     if (pinned) return pinned;
-    return defaultHooksFactory ? defaultHooksFactory(this.deps) : null;
+    const factory = getDefaultDeskTurnHooks();
+    return factory ? factory(this.deps) : null;
   }
 
   nudge(
@@ -172,6 +168,12 @@ class DeskTurnWorker {
     }
   }
 
+  private pruneHooks(conversationId: string): void {
+    if (this.wakes.has(conversationId)) return;
+    for (const entry of this.inFlight) if (entry.conversationId === conversationId) return;
+    this.hooksByConv.delete(conversationId);
+  }
+
   abortConversation(conversationId: string, reason: string): void {
     const existing = this.wakes.get(conversationId);
     if (existing) {
@@ -184,6 +186,7 @@ class DeskTurnWorker {
         entry.controller.abort(reason);
       }
     }
+    this.pruneHooks(conversationId);
   }
 
   async drain(opts?: {
@@ -195,32 +198,41 @@ class DeskTurnWorker {
   }): Promise<number> {
     if (this.closed) return 0;
     const max = Math.max(1, opts?.limit ?? DEFAULT_BATCH_LIMIT);
+    const concurrency = opts?.conversationId || opts?.turnId ? 1 : Math.min(max, DRAIN_CONCURRENCY);
     let processed = 0;
-    for (let i = 0; i < max; i++) {
-      if (this.closed) break;
-      const turn = await claimNextDeskTurn(this.deps.db, {
-        leaseMs: opts?.leaseMs,
-        turnId: opts?.turnId,
-        conversationId: opts?.conversationId,
-      });
-      if (!turn) break;
-      processed++;
-      const hooks = this.hooksFor(turn.conversationId, opts?.hooks);
-      if (!hooks) {
-        await requeueDeskTurn(this.deps.db, {
-          turnId: turn.id,
-          claimToken: turn.claimToken ?? "",
-          status: "pending",
-          delayMs: 1_000,
+    let claimed = 0;
+    let stop = false;
+    const runSlot = async () => {
+      while (!this.closed && !stop && claimed < max) {
+        claimed++;
+        const turn = await claimNextDeskTurn(this.deps.db, {
+          leaseMs: opts?.leaseMs,
+          turnId: opts?.turnId,
+          conversationId: opts?.conversationId,
         });
-        break;
+        if (!turn) break;
+        processed++;
+        const hooks = this.hooksFor(turn.conversationId, opts?.hooks);
+        if (!hooks) {
+          await requeueDeskTurn(this.deps.db, {
+            turnId: turn.id,
+            claimToken: turn.claimToken ?? "",
+            status: "pending",
+            delayMs: 1_000,
+          });
+          stop = true;
+          break;
+        }
+        await this.runClaimed(turn, hooks, opts?.leaseMs);
       }
-      await this.runClaimed(turn, hooks, opts?.leaseMs);
-    }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => runSlot()));
     if (!this.closed && opts?.conversationId) {
       const nextDelay = await nextPendingDeskTurnDelayMs(this.deps.db, opts.conversationId);
       if (nextDelay !== null && nextDelay <= MAX_TRACKED_DELAY_MS) {
         this.nudge(opts.conversationId, nextDelay, { hooks: opts.hooks });
+      } else {
+        this.pruneHooks(opts.conversationId);
       }
     }
     return processed;
@@ -248,6 +260,7 @@ class DeskTurnWorker {
     });
     entry.done = exec.finally(() => {
       this.inFlight.delete(entry);
+      this.pruneHooks(entry.conversationId);
     });
     await entry.done;
   }
@@ -350,6 +363,7 @@ export async function processDueDeskTurns(
     hooks?: DeskTurnHooks;
   },
 ): Promise<number> {
+  if (!opts?.conversationId && !opts?.turnId) await recoverPendingAdmissions(deps);
   return workerOf(deps).drain(opts);
 }
 
@@ -373,13 +387,19 @@ export async function executeClaimedDeskTurn(
   const startedAt = Date.now();
   const elapsedMs = () => Math.max(0, Date.now() - startedAt);
   const heartbeatEvery = Math.max(500, Math.floor(leaseMs / 3));
+  const localSignal = opts?.signal ?? new AbortController().signal;
+  const timeoutSignal = AbortSignal.timeout(Math.max(10, Math.trunc(limits.turnTimeoutMs)));
+  const turnSignal = AbortSignal.any([localSignal, timeoutSignal]);
+  const stopHeartbeat = () => clearInterval(heartbeat);
   const heartbeat = setInterval(() => {
+    if (localSignal.aborted || timeoutSignal.aborted) {
+      stopHeartbeat();
+      return;
+    }
     void renewDeskTurnLease(deps.db, turn.id, claimToken, leaseMs).catch(() => {});
   }, heartbeatEvery);
   heartbeat.unref?.();
-
-  const localSignal = opts?.signal ?? new AbortController().signal;
-  const turnSignal = AbortSignal.any([localSignal, AbortSignal.timeout(TURN_TIMEOUT_MS)]);
+  timeoutSignal.addEventListener("abort", stopHeartbeat, { once: true });
 
   const loadBatchMessages = () =>
     deps.db
@@ -399,35 +419,17 @@ export async function executeClaimedDeskTurn(
 
   try {
     const [deadlineCheck] = await deps.db
-      .select({
-        expired: sql<boolean>`clock_timestamp() > ${deskTurns.autoReplyDeadlineAt}`,
-      })
+      .select({ expired: sql<boolean>`clock_timestamp() > ${deskTurns.autoReplyDeadlineAt}` })
       .from(deskTurns)
       .where(eq(deskTurns.id, turn.id));
     if (deadlineCheck?.expired) {
-      const batchRows = await loadBatchMessages();
-      const messageIds = batchRows.map((m) => m.id);
-      const escalated = await escalateClaimedDeskTurn(deps.db, {
+      await escalateExpiredDeskTurn(
+        deps,
         turn,
         claimToken,
-        reason: "auto_reply_deadline",
-        summary: "Auto-reply deadline elapsed before this turn could be answered.",
-        errorCode: "auto_reply_deadline_exceeded",
-        messageIds,
-        attempt: {
-          status: "fatal_error",
-          errorCode: "auto_reply_deadline_exceeded",
-          latencyMs: elapsedMs(),
-          messageIds,
-        },
-      });
-      if (escalated) {
-        await emitDeskConversationEvent(deps, turn.workspaceId, {
-          type: "desk.conversation_updated",
-          conversationId: turn.conversationId,
-          bridgeId: turn.bridgeId,
-        });
-      }
+        (await loadBatchMessages()).map((m) => m.id),
+        elapsedMs(),
+      );
       return;
     }
 
@@ -441,18 +443,12 @@ export async function executeClaimedDeskTurn(
       .where(and(eq(convs.workspaceId, turn.workspaceId), eq(convs.id, turn.conversationId)));
 
     const cancelWithAttempt = async (reason: string, messageIds: string[] = []) => {
-      const canceled = await cancelClaimedDeskTurn(deps.db, { turnId: turn.id, claimToken, reason });
-      if (canceled) {
-        await recordDeskTurnAttempt(deps.db, {
-          workspaceId: turn.workspaceId,
-          turnId: turn.id,
-          attemptNo: turn.attempts,
-          status: "canceled",
-          errorCode: reason,
-          latencyMs: elapsedMs(),
-          messageIds,
-        });
-      }
+      await cancelClaimedDeskTurn(deps.db, {
+        turnId: turn.id,
+        claimToken,
+        reason,
+        attempt: { status: "canceled", errorCode: reason, latencyMs: elapsedMs(), messageIds },
+      });
     };
 
     if (
@@ -493,45 +489,6 @@ export async function executeClaimedDeskTurn(
     const out: DeskOutboundTarget = { ...admitted, sectorName: sector.name };
     const quietMs = deskDebounceMs(bridge);
     const credentialId = sector.executionProfile.credentialId ?? null;
-
-    const inbound = await prepareTurnInboundMedia(
-      loadBatchMessages,
-      hooks.ingestMedia
-        ? (messageId, s) => hooks.ingestMedia?.(bridge, conv, messageId, s) ?? Promise.resolve()
-        : undefined,
-      turnSignal,
-    );
-    const last = inbound.at(-1);
-    if (!last) {
-      await cancelWithAttempt("empty_batch");
-      return;
-    }
-    const inboundIds = inbound.map((m) => m.id);
-    const earlier = (
-      await deps.db
-        .select()
-        .from(msgs)
-        .where(
-          and(
-            eq(msgs.conversationId, conv.id),
-            ne(msgs.direction, "internal_note"),
-            notInArray(msgs.id, inboundIds),
-            or(
-              and(isNotNull(msgs.inboundSeq), lt(msgs.inboundSeq, turn.firstInboundSeq)),
-              and(isNull(msgs.inboundSeq), lt(msgs.createdAt, last.createdAt)),
-            ),
-          ),
-        )
-        .orderBy(desc(msgs.createdAt), desc(msgs.id))
-        .limit(HISTORY_LIMIT)
-    ).reverse();
-    const history: DeskHistoryEntry[] = earlier.map((m) => ({
-      from: isInbound(m) ? "customer" : "support",
-      text: formatDeskHistoryText(m.body, m.attachmentsJson),
-      ...(isInbound(m) ? extractUntrustedPromptMeta(m.untrustedMetaJson) : {}),
-    }));
-    const stage: FunnelStage = earlier.some((m) => !isInbound(m)) ? "discovery" : "greeting";
-
     const snap: Snapshot = {
       workspaceId: bridge.workspaceId,
       bridgeId: bridge.id,
@@ -541,100 +498,169 @@ export async function executeClaimedDeskTurn(
       conversationId: conv.id,
     };
 
-    const model = await deskRuntimePortsOf(deps).model.resolve({
-      workspaceId: snap.workspaceId,
-      sectorId: snap.sectorId,
-      model: deskModelOf(bridge, sector),
-    });
-    if ("error" in model) {
-      log.warn("desk.model_unavailable", { bridgeId: bridge.id, turnId: turn.id, error: model.error });
-      if (await canRetryTurnBeforeDeadline(deps, turn.id, limits.providerRetryDelayMs)) {
-        await recordDeskTurnAttempt(deps.db, {
-          workspaceId: turn.workspaceId,
-          turnId: turn.id,
-          attemptNo: turn.attempts,
-          credentialId,
-          status: "retryable_error",
-          errorCode: "model_unavailable",
-          latencyMs: elapsedMs(),
-          messageIds: inboundIds,
-        });
-        await requeueDeskTurn(deps.db, {
-          turnId: turn.id,
-          claimToken,
-          status: "waiting_provider",
-          delayMs: limits.providerRetryDelayMs,
-          lastErrorCode: "model_unavailable",
-        });
-      } else {
-        await escalateClaimedDeskTurn(deps.db, {
-          turn,
-          claimToken,
-          reason: "provider_unavailable",
-          summary: `Model provider unavailable: ${model.error}`,
-          errorCode: "model_unavailable",
-          messageIds: inboundIds,
-          attempt: {
-            credentialId,
-            status: "fatal_error",
-            errorCode: "model_unavailable",
-            latencyMs: elapsedMs(),
-            messageIds: inboundIds,
-          },
-        });
-      }
-      return;
-    }
-
-    const [ws] = await deps.db
-      .select({ timezone: workspaces.timezone })
-      .from(workspaces)
-      .where(eq(workspaces.id, snap.workspaceId));
-    const prefixResult = await compileDeskPrefix(deps, {
-      workspaceId: snap.workspaceId,
-      sector,
-      persona: bridge.outboundPersona ?? null,
-      limit: resolveDeskPrefixLimit(model, bridge.deskConfig),
-    }).then(
-      (prefix) => ({ ok: true as const, prefix }),
-      (err: unknown) => {
-        if (err instanceof PrefixTooLargeError) return { ok: false as const, error: err };
-        throw err;
-      },
-    );
-    const { toolset, processIds } = await deskToolsetFor(deps, bridge, snap);
-
+    let inbound: MsgRow[] = [];
+    let inboundIds: string[] = [];
+    let resolvedModel: DeskModel | null = null;
+    let processIds: ReadonlyMap<string, string> = new Map();
     let result: Pick<DeskTurnResult, "outcome" | "leadFields" | "stopReason" | "toolCalls"> & {
       usage?: Usage;
     };
     try {
-      result = prefixResult.ok
-        ? await runDeskTurn({
-            provider: model.provider,
-            model: model.model,
-            prefix: prefixResult.prefix,
-            tools: toolset,
-            history,
-            batch: await buildDeskTurnBatch(deps, conv.workspaceId, inbound),
-            stage,
-            known: await deskKnownLeadFields(deps.db, snap),
-            turnContext: buildDeskTurnContext(deps.now(), bridge.deskConfig, ws?.timezone),
-            reserve: deskReserveStep(deps, snap, model),
-            signal: turnSignal,
-            supportsVision: modelSupportsVision(model.model, model.provider.kind),
-          })
-        : {
-            outcome: prefixTooLargeOutcome(prefixResult.error, {
-              bridgeId: bridge.id,
-              sectorId: sector.id,
-              conversationId: conv.id,
-              model: model.model,
-            }),
-            leadFields: {},
+      const prep = await raceWithTimeout(
+        (async () => {
+          const batch = await prepareTurnInboundMedia(
+            loadBatchMessages,
+            hooks.ingestMedia
+              ? (messageId, s) => hooks.ingestMedia?.(bridge, conv, messageId, s) ?? Promise.resolve()
+              : undefined,
+            turnSignal,
+          );
+          const last = batch.at(-1);
+          if (!last) return { kind: "empty" as const };
+          inbound = batch;
+          const ids = batch.map((m) => m.id);
+          inboundIds = ids;
+          const earlier = (
+            await deps.db
+              .select()
+              .from(msgs)
+              .where(
+                and(
+                  eq(msgs.conversationId, conv.id),
+                  notInArray(msgs.id, ids),
+                  or(
+                    and(
+                      eq(msgs.direction, "inbound"),
+                      or(isNull(msgs.admissionStatus), eq(msgs.admissionStatus, "eligible")),
+                      or(
+                        and(isNotNull(msgs.inboundSeq), lt(msgs.inboundSeq, turn.firstInboundSeq)),
+                        and(isNull(msgs.inboundSeq), lt(msgs.createdAt, last.createdAt)),
+                      ),
+                    ),
+                    eq(msgs.direction, "outbound"),
+                  ),
+                ),
+              )
+              .orderBy(desc(msgs.createdAt), desc(msgs.id))
+              .limit(HISTORY_LIMIT)
+          ).reverse();
+          const history: DeskHistoryEntry[] = earlier.map((m) => ({
+            from: isInbound(m) ? "customer" : "support",
+            text: formatDeskHistoryText(m.body, m.attachmentsJson),
+            ...(isInbound(m) ? extractUntrustedPromptMeta(m.untrustedMetaJson) : {}),
+          }));
+          const stage: FunnelStage = earlier.some((m) => !isInbound(m)) ? "discovery" : "greeting";
+          const model = await deskRuntimePortsOf(deps).model.resolve({
+            workspaceId: snap.workspaceId,
+            sectorId: snap.sectorId,
+            model: deskModelOf(bridge, sector),
+          });
+          if ("error" in model) return { kind: "model_unavailable" as const, error: model.error };
+          resolvedModel = model;
+          const [ws] = await deps.db
+            .select({ timezone: workspaces.timezone })
+            .from(workspaces)
+            .where(eq(workspaces.id, snap.workspaceId));
+          const prefixResult = await compileDeskPrefix(deps, {
+            workspaceId: snap.workspaceId,
+            sector,
+            persona: bridge.outboundPersona ?? null,
+            limit: resolveDeskPrefixLimit(model, bridge.deskConfig),
+          }).then(
+            (prefix) => ({ ok: true as const, prefix }),
+            (err: unknown) => {
+              if (err instanceof PrefixTooLargeError) return { ok: false as const, error: err };
+              throw err;
+            },
+          );
+          const tools = await deskToolsetFor(deps, bridge, snap);
+          processIds = tools.processIds;
+          const runRes = prefixResult.ok
+            ? await runDeskTurn({
+                provider: model.provider,
+                model: model.model,
+                prefix: prefixResult.prefix,
+                tools: tools.toolset,
+                history,
+                batch: await buildDeskTurnBatch(deps, conv.workspaceId, batch),
+                stage,
+                known: await deskKnownLeadFields(deps.db, snap),
+                turnContext: buildDeskTurnContext(deps.now(), bridge.deskConfig, ws?.timezone),
+                reserve: deskReserveStep(deps, snap, model),
+                signal: turnSignal,
+                supportsVision: modelSupportsVision(model.model, model.provider.kind),
+              })
+            : {
+                outcome: prefixTooLargeOutcome(prefixResult.error, {
+                  bridgeId: bridge.id,
+                  sectorId: sector.id,
+                  conversationId: conv.id,
+                  model: model.model,
+                }),
+                leadFields: {},
+              };
+          return {
+            kind: "ok" as const,
+            result: runRes,
+            model,
+            inbound: batch,
+            inboundIds: ids,
+            processIds: tools.processIds,
           };
+        })(),
+        timeoutSignal,
+      );
+      if (prep.kind === "empty") {
+        await cancelWithAttempt("empty_batch");
+        return;
+      }
+      if (prep.kind === "model_unavailable") {
+        await settleUnavailableModel(deps, {
+          turn,
+          claimToken,
+          claimedSeq,
+          quietMs,
+          hooks,
+          credentialId,
+          inboundIds,
+          latencyMs: elapsedMs(),
+          error: prep.error,
+          expectedBridgeVersion: bridge.version,
+          expectedAutomationGeneration: turn.automationGeneration,
+          scheduleWake: opts?.scheduleWake,
+        });
+        return;
+      }
+      inbound = prep.inbound;
+      inboundIds = prep.inboundIds;
+      resolvedModel = prep.model;
+      processIds = prep.processIds;
+      result = prep.result;
     } catch (err) {
       await handleDeskTurnExecutionError(deps, {
         err,
+        turn,
+        claimToken,
+        claimedSeq,
+        quietMs,
+        hooks,
+        model: resolvedModel,
+        credentialId,
+        inboundIds,
+        latencyMs: elapsedMs(),
+        localSignal,
+        timeoutSignal,
+        expectedBridgeVersion: bridge.version,
+        expectedAutomationGeneration: turn.automationGeneration,
+        isShuttingDown: opts?.isShuttingDown,
+        scheduleWake: opts?.scheduleWake,
+      });
+      return;
+    }
+    const model = resolvedModel;
+    if (timeoutSignal.aborted && !localSignal.aborted) {
+      await handleDeskTurnExecutionError(deps, {
+        err: new Error("Desk turn timed out"),
         turn,
         claimToken,
         claimedSeq,
@@ -644,7 +670,11 @@ export async function executeClaimedDeskTurn(
         credentialId,
         inboundIds,
         latencyMs: elapsedMs(),
-        turnSignal,
+        localSignal,
+        timeoutSignal,
+        expectedBridgeVersion: bridge.version,
+        expectedAutomationGeneration: turn.automationGeneration,
+        fallbackTelemetry: { usage: result.usage, toolCalls: result.toolCalls },
         isShuttingDown: opts?.isShuttingDown,
         scheduleWake: opts?.scheduleWake,
       });
@@ -691,6 +721,7 @@ export async function executeClaimedDeskTurn(
         latencyMs: elapsedMs(),
         messageIds: inboundIds,
         modelName: model.model,
+        metrics: attemptPayload,
         scheduleWake: opts?.scheduleWake,
       });
       return;
@@ -728,44 +759,22 @@ export async function executeClaimedDeskTurn(
         bridgeId: bridge.id,
       });
       if (saved.messageId) await hooks.dispatch(saved.messageId);
-      if (saved.followUpTurnId) {
-        opts?.scheduleWake?.(conv.id, quietMs, true);
-      }
+      if (saved.followUpTurnId) opts?.scheduleWake?.(conv.id, quietMs, true);
       return;
     }
 
     if (saved.kind === "duplicate") {
-      let followUpId: string | null = null;
-      await deps.db.transaction(async (tx) => {
-        const [closed] = await tx
-          .update(deskTurns)
-          .set({
-            status: "done",
-            outcomeKind: result.outcome.kind,
-            claimToken: null,
-            leaseUntil: null,
-            updatedAt: sql`clock_timestamp()`,
-          })
-          .where(
-            and(
-              eq(deskTurns.id, turn.id),
-              eq(deskTurns.status, "running"),
-              eq(deskTurns.claimToken, claimToken),
-            ),
-          )
-          .returning();
-        if (closed && closed.wantedSeq > claimedSeq) {
-          const followUp = await spawnFollowUpTurnInTx(tx as unknown as typeof deps.db, closed, quietMs);
-          followUpId = followUp?.id ?? null;
-        }
+      await closeDuplicateDeskTurn(deps, {
+        turn,
+        claimToken,
+        claimedSeq,
+        quietMs,
+        outcomeKind: result.outcome.kind,
+        configErrorCode: result.outcome.kind === "configuration_error" ? result.outcome.code : null,
+        attemptPayload,
+        followUpTurnId: saved.followUpTurnId,
+        scheduleWake: opts?.scheduleWake,
       });
-      await recordDeskTurnAttempt(deps.db, {
-        workspaceId: turn.workspaceId,
-        turnId: turn.id,
-        attemptNo: turn.attempts,
-        ...attemptPayload,
-      });
-      if (followUpId) opts?.scheduleWake?.(conv.id, quietMs, true);
       return;
     }
 
@@ -783,6 +792,7 @@ export async function executeClaimedDeskTurn(
       scheduleWake: opts?.scheduleWake,
     });
   } finally {
-    clearInterval(heartbeat);
+    timeoutSignal.removeEventListener("abort", stopHeartbeat);
+    stopHeartbeat();
   }
 }

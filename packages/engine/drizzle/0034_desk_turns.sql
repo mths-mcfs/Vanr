@@ -49,7 +49,8 @@ CREATE TABLE "desk_turns" (
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "desk_turns_workspace_id_id_uq" UNIQUE("workspace_id","id"),
 	CONSTRAINT "desk_turns_status_chk" CHECK ("desk_turns"."status" in ('pending', 'running', 'waiting_provider', 'waiting_config', 'done', 'escalated', 'canceled')),
-	CONSTRAINT "desk_turns_seq_chk" CHECK ("desk_turns"."first_inbound_seq" >= 1 and "desk_turns"."last_inbound_seq" >= "desk_turns"."first_inbound_seq" and "desk_turns"."wanted_seq" >= "desk_turns"."first_inbound_seq" and ("desk_turns"."claimed_seq" is null or "desk_turns"."claimed_seq" >= "desk_turns"."first_inbound_seq")),
+	CONSTRAINT "desk_turns_seq_chk" CHECK ("desk_turns"."first_inbound_seq" >= 1 and "desk_turns"."last_inbound_seq" >= "desk_turns"."first_inbound_seq" and "desk_turns"."last_inbound_seq" <= "desk_turns"."wanted_seq" and "desk_turns"."wanted_seq" >= "desk_turns"."first_inbound_seq" and ("desk_turns"."claimed_seq" is null or ("desk_turns"."claimed_seq" >= "desk_turns"."first_inbound_seq" and "desk_turns"."claimed_seq" <= "desk_turns"."wanted_seq"))),
+	CONSTRAINT "desk_turns_running_lease_chk" CHECK ("desk_turns"."status" <> 'running' or ("desk_turns"."claim_token" is not null and "desk_turns"."lease_until" is not null and "desk_turns"."claimed_seq" is not null)),
 	CONSTRAINT "desk_turns_revisions_chk" CHECK ("desk_turns"."binding_revision" >= 1 and "desk_turns"."automation_generation" >= 1 and "desk_turns"."attempts" >= 0)
 );
 --> statement-breakpoint
@@ -73,4 +74,5 @@ ALTER TABLE "external_conversations" ADD CONSTRAINT "external_conversations_inbo
 ALTER TABLE "external_conversations" ADD CONSTRAINT "external_conversations_binding_revision_chk" CHECK ("external_conversations"."binding_revision" >= 1);--> statement-breakpoint
 ALTER TABLE "external_conversations" ADD CONSTRAINT "external_conversations_automation_generation_chk" CHECK ("external_conversations"."automation_generation" >= 1);--> statement-breakpoint
 ALTER TABLE "external_messages" ADD CONSTRAINT "external_messages_inbound_seq_chk" CHECK ("external_messages"."inbound_seq" is null or "external_messages"."inbound_seq" >= 1);--> statement-breakpoint
-ALTER TABLE "external_messages" ADD CONSTRAINT "external_messages_admission_status_chk" CHECK ("external_messages"."admission_status" is null or "external_messages"."admission_status" in ('pending', 'eligible', 'manual', 'unauthenticated', 'blocked', 'rate_limited', 'ignored'));
+ALTER TABLE "external_messages" ADD CONSTRAINT "external_messages_admission_status_chk" CHECK ("external_messages"."admission_status" is null or "external_messages"."admission_status" in ('pending', 'eligible', 'manual', 'unauthenticated', 'blocked', 'rate_limited', 'ignored'));--> statement-breakpoint
+ALTER TABLE "external_messages" ADD CONSTRAINT "external_messages_eligible_seq_chk" CHECK ("external_messages"."admission_status" is null or "external_messages"."admission_status" <> 'eligible' or "external_messages"."inbound_seq" is not null);

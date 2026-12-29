@@ -14,6 +14,9 @@ export interface RateLimitWindow {
 }
 
 export type RateLimitVerdict = { ok: true } | { ok: false; retryAfterSeconds: number };
+export type RateLimitCountVerdict =
+  | { ok: true; count: number }
+  | { ok: false; retryAfterSeconds: number; count?: number };
 
 export interface SlidingWindowLimiter {
   check(key: string, now: number): RateLimitVerdict;
@@ -28,11 +31,23 @@ export interface AsyncSlidingWindowLimiter {
 export interface RateLimitStore {
   check(key: string, now: number, window: RateLimitWindow): RateLimitVerdict;
   take(key: string, now: number, window: RateLimitWindow): RateLimitVerdict;
+  takeWithCount?(
+    key: string,
+    now: number,
+    window: RateLimitWindow,
+    idempotencyKey?: string,
+  ): RateLimitCountVerdict;
 }
 
 export interface AsyncRateLimitStore {
   check(key: string, now: number, window: RateLimitWindow): Promise<RateLimitVerdict>;
   take(key: string, now: number, window: RateLimitWindow): Promise<RateLimitVerdict>;
+  takeWithCount?(
+    key: string,
+    now: number,
+    window: RateLimitWindow,
+    idempotencyKey?: string,
+  ): Promise<RateLimitCountVerdict>;
 }
 
 export interface SqlQueryExecutor {
@@ -116,6 +131,42 @@ function parseHits(raw: unknown, now: number, windowMs: number): number[] {
 
 export function createMemoryRateLimitStore(maxBuckets?: number): RateLimitStore {
   const hits = new Map<string, number[]>();
+  const idempotency = new Map<string, { verdict: RateLimitCountVerdict; expiresAt: number }>();
+
+  const pruneIdempotency = (now: number, cap: number) => {
+    for (const [k, entry] of idempotency) {
+      if (entry.expiresAt <= now) idempotency.delete(k);
+    }
+    const maxEntries = Math.max(1, cap * 2);
+    while (idempotency.size > maxEntries) {
+      const oldest = idempotency.keys().next().value;
+      if (oldest === undefined) break;
+      idempotency.delete(oldest);
+    }
+  };
+
+  const takeInternal = (key: string, now: number, window: RateLimitWindow): RateLimitCountVerdict => {
+    const cap = maxBuckets ?? window.maxBuckets;
+    const recent = pruneWindow(hits, key, now, window.windowMs);
+    if (!hits.has(key) && hits.size >= cap) {
+      for (const [k, ts] of hits) if (!ts.some((t) => now - t < window.windowMs)) hits.delete(k);
+      if (hits.size >= cap) {
+        return { ok: false, retryAfterSeconds: soonestBucketFreeSeconds(hits, now, window.windowMs) };
+      }
+    }
+    hits.delete(key);
+    if (recent.length >= window.max) {
+      hits.set(key, recent);
+      return {
+        ok: false,
+        retryAfterSeconds: retryAfter(recent, now, window.windowMs),
+        count: recent.length,
+      };
+    }
+    insertSorted(recent, now);
+    hits.set(key, recent);
+    return { ok: true, count: recent.length };
+  };
 
   return {
     check(key, now, window) {
@@ -127,22 +178,21 @@ export function createMemoryRateLimitStore(maxBuckets?: number): RateLimitStore 
       return { ok: true };
     },
     take(key, now, window) {
+      const res = takeInternal(key, now, window);
+      return res.ok ? { ok: true } : { ok: false, retryAfterSeconds: res.retryAfterSeconds };
+    },
+    takeWithCount(key, now, window, idempotencyKey) {
+      if (!idempotencyKey) return takeInternal(key, now, window);
       const cap = maxBuckets ?? window.maxBuckets;
-      const recent = pruneWindow(hits, key, now, window.windowMs);
-      if (!hits.has(key) && hits.size >= cap) {
-        for (const [k, ts] of hits) if (!ts.some((t) => now - t < window.windowMs)) hits.delete(k);
-        if (hits.size >= cap) {
-          return { ok: false, retryAfterSeconds: soonestBucketFreeSeconds(hits, now, window.windowMs) };
-        }
+      const existing = idempotency.get(idempotencyKey);
+      if (existing) {
+        if (existing.expiresAt > now) return existing.verdict;
+        idempotency.delete(idempotencyKey);
       }
-      hits.delete(key);
-      if (recent.length >= window.max) {
-        hits.set(key, recent);
-        return { ok: false, retryAfterSeconds: retryAfter(recent, now, window.windowMs) };
-      }
-      insertSorted(recent, now);
-      hits.set(key, recent);
-      return { ok: true };
+      const verdict = takeInternal(key, now, window);
+      idempotency.set(idempotencyKey, { verdict, expiresAt: now + window.windowMs });
+      if (idempotency.size > cap * 2) pruneIdempotency(now, cap);
+      return verdict;
     },
   };
 }
@@ -221,6 +271,7 @@ export function createBoundRateLimiter(config: RateLimitConfig, namespace: strin
 interface TakeRow {
   allowed?: unknown;
   soonest_expires_at?: unknown;
+  upserted_hits?: unknown;
   current_hits?: unknown;
 }
 
@@ -242,7 +293,7 @@ export function createPostgresRateLimitStore(
   const checkSql = `SELECT hits FROM ${quotedTable} WHERE bucket_key = $1`;
   const takeSql = [
     `WITH pruned AS (DELETE FROM ${quotedTable} WHERE expires_at <= $2::bigint AND bucket_key <> $1),`,
-    `existing AS (SELECT count(*)::int AS active_buckets, bool_or(bucket_key = $1) AS has_key, min(expires_at) AS soonest_expires_at FROM ${quotedTable} WHERE expires_at > $2::bigint),`,
+    `existing AS (SELECT count(*)::int AS active_buckets, bool_or(bucket_key = $1) AS has_key, min(expires_at) AS soonest_expires_at FROM ${quotedTable} WHERE expires_at > $2::bigint AND bucket_key NOT LIKE '__idem:%'),`,
     `upserted AS (`,
     `INSERT INTO ${quotedTable} (bucket_key, hits, expires_at)`,
     `SELECT $1, ARRAY[$2::bigint], ($2::bigint + $3::bigint) FROM existing`,
@@ -255,6 +306,7 @@ export function createPostgresRateLimitStore(
     `)`,
     `SELECT EXISTS(SELECT 1 FROM upserted) AS allowed,`,
     `existing.soonest_expires_at,`,
+    `(SELECT hits FROM upserted) AS upserted_hits,`,
     `(SELECT hits FROM ${quotedTable} WHERE bucket_key = $1) AS current_hits`,
     `FROM existing`,
   ].join(" ");
@@ -306,6 +358,73 @@ export function createPostgresRateLimitStore(
         return { ok: false, retryAfterSeconds: Math.max(1, Math.ceil((soonest - now) / 1000)) };
       }
       return { ok: false, retryAfterSeconds: defaultRetryAfter(window.windowMs) };
+    },
+    async takeWithCount(key, now, window, idempotencyKey) {
+      if (window.max <= 0 || window.maxBuckets <= 0) {
+        return { ok: false, retryAfterSeconds: defaultRetryAfter(window.windowMs) };
+      }
+      const idemKey = idempotencyKey ? `__idem:${idempotencyKey}` : null;
+      return sql.begin(async (tx) => {
+        await tx.unsafe(lockSql, [lockKey]);
+        if (idemKey) {
+          const cachedRows = await tx.unsafe<CheckRow[]>(
+            `SELECT hits FROM ${quotedTable} WHERE bucket_key = $1 AND expires_at > $2::bigint`,
+            [idemKey, now],
+          );
+          const cached = cachedRows[0]?.hits;
+          if (Array.isArray(cached) && cached.length === 3) {
+            const okFlag = Number(cached[0]);
+            const count = Number(cached[1]);
+            const retryAfterSeconds = Number(cached[2]);
+            if (Number.isFinite(okFlag) && Number.isFinite(count) && Number.isFinite(retryAfterSeconds)) {
+              return okFlag === 1 ? { ok: true, count } : { ok: false, retryAfterSeconds, count };
+            }
+          }
+        }
+        const rows = await tx.unsafe<TakeRow[]>(takeSql, [
+          key,
+          now,
+          window.windowMs,
+          window.max,
+          window.maxBuckets,
+        ]);
+        const row = rows[0];
+        if (!row) {
+          return { ok: false, retryAfterSeconds: defaultRetryAfter(window.windowMs) };
+        }
+        let verdict: RateLimitCountVerdict;
+        if (row.allowed === true) {
+          verdict = { ok: true, count: parseHits(row.upserted_hits, now, window.windowMs).length };
+        } else {
+          const recent = parseHits(row.current_hits, now, window.windowMs);
+          if (recent.length >= window.max) {
+            verdict = {
+              ok: false,
+              retryAfterSeconds: retryAfter(recent, now, window.windowMs),
+              count: recent.length,
+            };
+          } else {
+            const soonest = Number(row.soonest_expires_at);
+            verdict =
+              Number.isFinite(soonest) && soonest > now
+                ? { ok: false, retryAfterSeconds: Math.max(1, Math.ceil((soonest - now) / 1000)) }
+                : { ok: false, retryAfterSeconds: defaultRetryAfter(window.windowMs) };
+          }
+        }
+        if (idemKey) {
+          await tx.unsafe(
+            `INSERT INTO ${quotedTable} (bucket_key, hits, expires_at) VALUES ($1, ARRAY[$2::bigint, $3::bigint, $4::bigint], $5::bigint) ON CONFLICT (bucket_key) DO UPDATE SET hits = EXCLUDED.hits, expires_at = EXCLUDED.expires_at`,
+            [
+              idemKey,
+              verdict.ok ? 1 : 0,
+              verdict.count ?? 0,
+              verdict.ok ? 0 : verdict.retryAfterSeconds,
+              now + window.windowMs,
+            ],
+          );
+        }
+        return verdict;
+      });
     },
   };
 }

@@ -1736,6 +1736,13 @@ const deskTurnsDelta: MigrationDelta = {
     },
     {
       table: "desk_turns",
+      name: "desk_turns_running_lease_chk",
+      type: "c",
+      definition:
+        "CHECK (((status <> 'running'::text) OR ((claim_token IS NOT NULL) AND (lease_until IS NOT NULL) AND (claimed_seq IS NOT NULL))))",
+    },
+    {
+      table: "desk_turns",
       name: "desk_turns_sector_tenant_fk",
       type: "f",
       definition:
@@ -1746,7 +1753,7 @@ const deskTurnsDelta: MigrationDelta = {
       name: "desk_turns_seq_chk",
       type: "c",
       definition:
-        "CHECK (((first_inbound_seq >= 1) AND (last_inbound_seq >= first_inbound_seq) AND (wanted_seq >= first_inbound_seq) AND ((claimed_seq IS NULL) OR (claimed_seq >= first_inbound_seq))))",
+        "CHECK (((first_inbound_seq >= 1) AND (last_inbound_seq >= first_inbound_seq) AND (last_inbound_seq <= wanted_seq) AND (wanted_seq >= first_inbound_seq) AND ((claimed_seq IS NULL) OR ((claimed_seq >= first_inbound_seq) AND (claimed_seq <= wanted_seq)))))",
     },
     {
       table: "desk_turns",
@@ -1833,6 +1840,13 @@ const deskTurnsDelta: MigrationDelta = {
       type: "c",
       definition:
         "CHECK (((admission_status IS NULL) OR (admission_status = ANY (ARRAY['pending'::text, 'eligible'::text, 'manual'::text, 'unauthenticated'::text, 'blocked'::text, 'rate_limited'::text, 'ignored'::text]))))",
+    },
+    {
+      table: "external_messages",
+      name: "external_messages_eligible_seq_chk",
+      type: "c",
+      definition:
+        "CHECK (((admission_status IS NULL) OR (admission_status <> 'eligible'::text) OR (inbound_seq IS NOT NULL)))",
     },
     {
       table: "external_messages",
@@ -3905,8 +3919,8 @@ describe("the migrations", () => {
       `);
       for (const [bad, code] of [
         [
-          `insert into desk_turns (id, workspace_id, sector_id, bridge_id, conversation_id, destination_epoch, first_inbound_seq, last_inbound_seq, wanted_seq, status, available_at, max_wait_at, auto_reply_deadline_at)
-           values ('dtn_dup', 'w1', 'sec_1', 'eb_1', 'ec_1', 1, 2, 2, 2, 'running', now(), now(), now())`,
+          `insert into desk_turns (id, workspace_id, sector_id, bridge_id, conversation_id, destination_epoch, first_inbound_seq, last_inbound_seq, wanted_seq, claimed_seq, claim_token, lease_until, status, available_at, max_wait_at, auto_reply_deadline_at)
+           values ('dtn_dup', 'w1', 'sec_1', 'eb_1', 'ec_1', 1, 2, 2, 2, 2, 'dtc_1', now(), 'running', now(), now(), now())`,
           "23505",
         ],
         [
@@ -3916,6 +3930,14 @@ describe("the migrations", () => {
         ],
         ["update external_messages set admission_status = 'bogus' where id = 'em_legacy'", "23514"],
         ["update external_messages set inbound_seq = 0 where id = 'em_legacy'", "23514"],
+        ["update external_messages set admission_status = 'eligible' where id = 'em_legacy'", "23514"],
+        [
+          `insert into desk_turns (id, workspace_id, sector_id, bridge_id, conversation_id, destination_epoch, first_inbound_seq, last_inbound_seq, wanted_seq, status, available_at, max_wait_at, auto_reply_deadline_at)
+           values ('dtn_bad_run', 'w1', 'sec_1', 'eb_1', 'ec_1', 1, 2, 2, 2, 'running', now(), now(), now())`,
+          "23514",
+        ],
+        [`update desk_turns set last_inbound_seq = 3, wanted_seq = 2 where id = 'dtn_1'`, "23514"],
+        [`update desk_turns set claimed_seq = 2, wanted_seq = 1 where id = 'dtn_1'`, "23514"],
       ] as const) {
         await expect(pg.exec(bad)).rejects.toMatchObject({ code });
       }

@@ -19,7 +19,7 @@ import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { DEFAULT_MODEL, utilityModelFor } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
-import { and, asc, eq, gt, gte, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { workspaceBudgetScope } from "../agents";
 import { BUSY_LIMIT, busyOf, expand } from "../calendar/calendar";
@@ -658,28 +658,34 @@ export async function saveDeskOutcome(
       let lockedTurnRow: typeof deskTurns.$inferSelect | null = null;
       if (input.turn) {
         const [lockedTurn] = await tx
-          .select({
-            turn: deskTurns,
-            leaseLive: sql<boolean>`(${deskTurns.leaseUntil} is not null and ${deskTurns.leaseUntil} > clock_timestamp())`,
-            beforeMaxWait: sql<boolean>`clock_timestamp() < ${deskTurns.maxWaitAt}`,
-          })
+          .select()
           .from(deskTurns)
           .where(eq(deskTurns.id, input.turn.turnId))
           .for("update");
+        const [turnClock] = lockedTurn
+          ? await tx
+              .select({
+                leaseLive: sql<boolean>`(${deskTurns.leaseUntil} is not null and ${deskTurns.leaseUntil} > clock_timestamp())`,
+                beforeMaxWait: sql<boolean>`clock_timestamp() < ${deskTurns.maxWaitAt}`,
+                deadlineExpired: sql<boolean>`clock_timestamp() > ${deskTurns.autoReplyDeadlineAt}`,
+              })
+              .from(deskTurns)
+              .where(eq(deskTurns.id, lockedTurn.id))
+          : [];
         if (c.automationGeneration !== input.turn.automationGeneration) {
           return fenced("turn_canceled");
         }
-        if (lockedTurn?.turn.status === "canceled") {
+        if (lockedTurn?.status === "canceled") {
           return fenced("turn_canceled");
         }
         if (
-          lockedTurn?.turn.status !== "running" ||
-          lockedTurn.turn.claimToken !== input.turn.claimToken ||
-          !lockedTurn.leaseLive
+          lockedTurn?.status !== "running" ||
+          lockedTurn.claimToken !== input.turn.claimToken ||
+          !turnClock?.leaseLive
         ) {
           return fenced("ownership_lost");
         }
-        lockedTurnRow = lockedTurn.turn;
+        lockedTurnRow = lockedTurn;
         const [already] = await tx
           .select({ id: msgs.id })
           .from(msgs)
@@ -697,11 +703,26 @@ export async function saveDeskOutcome(
               updatedAt: sql`clock_timestamp()`,
             })
             .where(eq(deskTurns.id, lockedTurnRow.id));
-          return { kind: "duplicate" };
+          if (input.turn.attempt) {
+            await recordDeskTurnAttempt(txDb, {
+              workspaceId: snap.workspaceId,
+              turnId: lockedTurnRow.id,
+              attemptNo: lockedTurnRow.attempts,
+              ...input.turn.attempt,
+            });
+          }
+          const followUp =
+            lockedTurnRow.wantedSeq > input.turn.claimedSeq
+              ? await spawnFollowUpTurnInTx(txDb, lockedTurnRow, input.turn.quietMs)
+              : null;
+          return { kind: "duplicate", ...(followUp ? { followUpTurnId: followUp.id } : {}) };
         }
         if (input.signal?.aborted) return fenced("turn_canceled");
         if (!autoReplyOn(b, c)) return fenced("auto_reply_disabled");
-        if (lockedTurn.turn.wantedSeq > input.turn.claimedSeq && lockedTurn.beforeMaxWait) {
+        if (turnClock.deadlineExpired && result.outcome.kind !== "configuration_error") {
+          return fenced("deadline_exceeded");
+        }
+        if (lockedTurn.wantedSeq > input.turn.claimedSeq && turnClock.beforeMaxWait) {
           return fenced("superseded");
         }
       } else {
@@ -740,14 +761,41 @@ export async function saveDeskOutcome(
       if (result.outcome.kind === "triggered_process" && !input.processIds.has(result.outcome.process))
         return fenced("bridge_config_changed");
 
+      const o = result.outcome;
+      const keepAutoReply =
+        o.kind === "configuration_error" || (o.kind === "handoff" && o.reason === "budget");
+      let eventBatchIds = batchIds;
+      if (
+        input.turn &&
+        lockedTurnRow &&
+        lockedTurnRow.wantedSeq > input.turn.claimedSeq &&
+        (o.kind === "handoff" || o.kind === "gap") &&
+        !keepAutoReply
+      ) {
+        const allEligible = await tx
+          .select({ id: msgs.id })
+          .from(msgs)
+          .where(
+            and(
+              eq(msgs.workspaceId, snap.workspaceId),
+              eq(msgs.conversationId, c.id),
+              eq(msgs.direction, "inbound"),
+              eq(msgs.admissionStatus, "eligible"),
+              gte(msgs.inboundSeq, lockedTurnRow.firstInboundSeq),
+              lte(msgs.inboundSeq, lockedTurnRow.wantedSeq),
+            ),
+          )
+          .orderBy(asc(msgs.inboundSeq), asc(msgs.id));
+        if (allEligible.length > 0) eventBatchIds = allEligible.map((m) => m.id);
+      }
+
       const eventIds = await insertOutcomeEvents(tx, {
         snap,
         key,
-        batchIds,
+        batchIds: eventBatchIds,
         result,
         processIds: input.processIds,
       });
-      const o = result.outcome;
       const pausesAutoReply = (o.kind === "handoff" && o.reason !== "budget") || o.kind === "gap";
       const now = deps.now();
       const reply = deskOutcomeReply(o, b.deskConfig);
@@ -785,7 +833,12 @@ export async function saveDeskOutcome(
         if (msg)
           await tx
             .update(convs)
-            .set({ lastMessageAt: now, lastMessagePreview: msg.body.slice(0, 160), updatedAt: now })
+            .set({
+              bindingRevision: b.version,
+              lastMessageAt: now,
+              lastMessagePreview: msg.body.slice(0, 160),
+              updatedAt: now,
+            })
             .where(eq(convs.id, c.id));
       }
       if (o.kind === "handoff" || o.kind === "gap" || o.kind === "configuration_error") {
@@ -793,10 +846,13 @@ export async function saveDeskOutcome(
           .update(convs)
           .set({
             status: "pending",
+            bindingRevision: b.version,
             ...(pausesAutoReply ? { autoReplyOverride: "off" as const } : {}),
             updatedAt: now,
           })
           .where(eq(convs.id, c.id));
+      } else if (!messageId && c.bindingRevision !== b.version) {
+        await tx.update(convs).set({ bindingRevision: b.version }).where(eq(convs.id, c.id));
       }
 
       let followUpTurnId: string | undefined;
@@ -827,7 +883,10 @@ export async function saveDeskOutcome(
             ...input.turn.attempt,
           });
         }
-        if (finalStatus === "done" && lockedTurnRow.wantedSeq > input.turn.claimedSeq) {
+        if (
+          (finalStatus === "done" || (finalStatus === "escalated" && keepAutoReply)) &&
+          lockedTurnRow.wantedSeq > input.turn.claimedSeq
+        ) {
           const followUp = await spawnFollowUpTurnInTx(txDb, lockedTurnRow, input.turn.quietMs);
           if (followUp) followUpTurnId = followUp.id;
         }
@@ -926,7 +985,10 @@ async function insertOutcomeEvents(
   const ids: string[] = [];
   for (const ev of events) {
     const id = await insertDomainEvent(tx, ev);
-    if (id === null) throw new DuplicateBatch();
+    if (id === null) {
+      if (ev.type === "desk.configuration_error") continue;
+      throw new DuplicateBatch();
+    }
     ids.push(id);
   }
   return ids;

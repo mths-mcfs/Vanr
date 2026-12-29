@@ -100,6 +100,15 @@ export interface DeskStoredAttachment extends T.DeskAttachment {
   storedBlobToken?: string;
 }
 
+export interface DeskPendingAdmissionContext {
+  expectedAutomationGeneration: number;
+  webhookSecretHash?: string | null;
+  expectedManifestHash?: string | null;
+  mailConnectionId?: string | null;
+  requireSenderAuth?: boolean;
+  senderAuthenticated?: boolean;
+}
+
 export interface DeskDeliveryPayload {
   expectedVersion: number;
   target: string;
@@ -109,6 +118,7 @@ export interface DeskDeliveryPayload {
   closingBatchKey?: string;
   senderId?: string;
   authorizedByUserId?: string;
+  pendingAdmission?: DeskPendingAdmissionContext;
 }
 
 export const externalBridges = pgTable(
@@ -306,6 +316,10 @@ export const externalMessages = pgTable(
       "external_messages_admission_status_chk",
       sql`${t.admissionStatus} is null or ${t.admissionStatus} in ('pending', 'eligible', 'manual', 'unauthenticated', 'blocked', 'rate_limited', 'ignored')`,
     ),
+    check(
+      "external_messages_eligible_seq_chk",
+      sql`${t.admissionStatus} is null or ${t.admissionStatus} <> 'eligible' or ${t.inboundSeq} is not null`,
+    ),
     foreignKey({
       name: "external_messages_conversation_tenant_fk",
       columns: [t.workspaceId, t.conversationId, t.bridgeId, t.destinationEpoch],
@@ -388,7 +402,11 @@ export const deskTurns = pgTable(
     ),
     check(
       "desk_turns_seq_chk",
-      sql`${t.firstInboundSeq} >= 1 and ${t.lastInboundSeq} >= ${t.firstInboundSeq} and ${t.wantedSeq} >= ${t.firstInboundSeq} and (${t.claimedSeq} is null or ${t.claimedSeq} >= ${t.firstInboundSeq})`,
+      sql`${t.firstInboundSeq} >= 1 and ${t.lastInboundSeq} >= ${t.firstInboundSeq} and ${t.lastInboundSeq} <= ${t.wantedSeq} and ${t.wantedSeq} >= ${t.firstInboundSeq} and (${t.claimedSeq} is null or (${t.claimedSeq} >= ${t.firstInboundSeq} and ${t.claimedSeq} <= ${t.wantedSeq}))`,
+    ),
+    check(
+      "desk_turns_running_lease_chk",
+      sql`${t.status} <> 'running' or (${t.claimToken} is not null and ${t.leaseUntil} is not null and ${t.claimedSeq} is not null)`,
     ),
     check(
       "desk_turns_revisions_chk",
