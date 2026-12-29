@@ -356,6 +356,7 @@ export async function cleanupAbandonedDelivery(
   sending: boolean,
   leaseMs: number,
 ): Promise<void> {
+  const expectedStatus = sending ? "sending" : "pending";
   const patch = sending
     ? {
         deliveryStatus: "ambiguous" as const,
@@ -370,13 +371,22 @@ export async function cleanupAbandonedDelivery(
         updatedAt: sql`clock_timestamp()`,
       };
   await db
-    .update(msgs)
-    .set(patch)
-    .where(
-      sending
-        ? ownedMsgWhere(ownership, "sending")
-        : and(ownedMsgWhere(ownership, "pending"), deliveryLeaseLive(leaseMs)),
-    )
+    .transaction(async (tx) => {
+      const [locked] = await tx
+        .select({ id: msgs.id })
+        .from(msgs)
+        .where(ownedMsgWhere(ownership, expectedStatus))
+        .for("update");
+      if (!locked) return;
+      await tx
+        .update(msgs)
+        .set(patch)
+        .where(
+          sending
+            ? ownedMsgWhere(ownership, "sending")
+            : and(ownedMsgWhere(ownership, "pending"), deliveryLeaseLive(leaseMs)),
+        );
+    })
     .catch(() => {});
 }
 

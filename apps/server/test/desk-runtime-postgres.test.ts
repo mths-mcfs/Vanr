@@ -6,6 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import postgres from "postgres";
 import {
   claimPendingDelivery,
+  cleanupAbandonedDelivery,
   fencedDeliveryLaunch,
   InboundDuplicateRollbackError,
   persistInboundConversationMessage,
@@ -438,6 +439,46 @@ describe.skipIf(!TEST_POSTGRES_URL)(
         expect(convs).toHaveLength(1);
         expect(convs[0]?.unreadCount).toBe(1);
         expect(msgs).toHaveLength(1);
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "forced: abandoned pending cleanup evaluates live lease after acquiring message lock on Postgres",
+      async () => {
+        const world = await deskWorld(server, model);
+        const pending = await pendingReply(server, world, `CleanExp ${world.tag}`);
+        const claim = await claimPendingDelivery(server.deps.db, pending.messageId, { leaseMs: 150 });
+        if (!claim) throw new Error("expected claim");
+
+        let lockedMsg!: () => void;
+        let releaseMsg!: () => void;
+        const msgHeld = new Promise<void>((r) => {
+          lockedMsg = r;
+        });
+        const msgGo = new Promise<void>((r) => {
+          releaseMsg = r;
+        });
+        const holder = server.deps.db.transaction(async (tx) => {
+          await tx
+            .select({ id: schema.externalMessages.id })
+            .from(schema.externalMessages)
+            .where(eq(schema.externalMessages.id, pending.messageId))
+            .for("update");
+          lockedMsg();
+          await msgGo;
+        });
+        await msgHeld;
+
+        const cleanupRun = cleanupAbandonedDelivery(server.deps.db, claim.ownership, false, 150);
+        await Bun.sleep(250);
+        releaseMsg();
+        await holder;
+        await cleanupRun;
+
+        const row = await messageRow(server, pending.messageId);
+        expect(row?.deliveryClaimToken).toBe(claim.ownership.claimToken);
+        expect(row?.deliveryClaimedAt).not.toBeNull();
       },
       SERVER_TEST_MS,
     );
