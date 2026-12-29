@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import type * as T from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, gte, lt, lte, or, sql } from "drizzle-orm";
+import { and, eq, gte, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps } from "../context";
 import {
@@ -10,7 +11,7 @@ import {
   takeSharedOrLocal,
 } from "../rate-limit";
 
-const { externalBridges, externalConversations } = schema;
+const { effectKeys, externalBridges, externalConversations } = schema;
 type BridgeRow = typeof externalBridges.$inferSelect;
 type ConvRow = typeof externalConversations.$inferSelect;
 
@@ -24,6 +25,7 @@ export const MAX_OPEN_NEW_CONTACTS_PER_DAY = 10_000;
 const SENDER_WINDOW_MS = 60_000;
 const SENDER_MAX_BUCKETS = 4096;
 const SENDER_NAMESPACE = "desk:open:sender";
+const CAP_TOOL = "desk.open_contact_cap";
 const DAY_MS = 24 * 60 * 60_000;
 
 let memorySenderStore = createMemoryRateLimitStore(SENDER_MAX_BUCKETS);
@@ -46,7 +48,7 @@ export function normAudienceSender(raw: string, preserveCase = false): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
   if (preserveCase) return trimmed;
-  const bare = trimmed.replace(/@(?:s\.whatsapp\.net|c\.us)$/i, "");
+  const bare = trimmed.replace(/(?::\d+)?@(?:s\.whatsapp\.net|c\.us)$/i, "");
   if (bare.includes("@")) return bare.toLowerCase();
   const digits = bare.replace(/\D/g, "");
   return /^\+?[\d\s().-]+$/.test(bare) && digits.length >= 7 ? digits : bare.toLowerCase();
@@ -137,25 +139,92 @@ export async function checkOpenDailyContactCap(
   now: Date,
 ): Promise<{ ok: true } | { ok: false; reason: "daily_new_contacts_capped" }> {
   if (bridge.audienceMode !== "open") return { ok: true };
+  const scopeId = JSON.stringify([bridge.workspaceId, bridge.id, bridge.destinationEpoch]);
   const since = new Date(now.getTime() - DAY_MS);
-  if (conv.createdAt < since) return { ok: true };
-  const [row] = await db
-    .select({ rank: sql<number>`count(*)::int` })
-    .from(externalConversations)
-    .where(
-      and(
-        eq(externalConversations.workspaceId, bridge.workspaceId),
-        eq(externalConversations.bridgeId, bridge.id),
-        eq(externalConversations.destinationEpoch, bridge.destinationEpoch),
-        gte(externalConversations.createdAt, since),
-        or(
-          lt(externalConversations.createdAt, conv.createdAt),
-          and(eq(externalConversations.createdAt, conv.createdAt), lte(externalConversations.id, conv.id)),
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`desk-open-cap:${scopeId}`}, 0))`);
+    const [candidate] = await tx
+      .select({
+        id: externalConversations.id,
+        platform: externalConversations.platform,
+        contactHandle: externalConversations.contactHandle,
+        createdAt: externalConversations.createdAt,
+      })
+      .from(externalConversations)
+      .where(
+        and(
+          eq(externalConversations.id, conv.id),
+          eq(externalConversations.workspaceId, bridge.workspaceId),
+          eq(externalConversations.bridgeId, bridge.id),
+          eq(externalConversations.destinationEpoch, bridge.destinationEpoch),
         ),
-      ),
-    );
-  const max = resolveOpenPolicy(bridge.deskConfig).maxNewContactsPerDay;
-  return row !== undefined && row.rank <= max
-    ? { ok: true }
-    : { ok: false, reason: "daily_new_contacts_capped" };
+      )
+      .limit(1);
+    if (!candidate) return { ok: false, reason: "daily_new_contacts_capped" };
+    const preserveCase = candidate.platform === "plugin";
+    const contactKey = normAudienceSender(candidate.contactHandle, preserveCase);
+    if (!contactKey) return { ok: false, reason: "daily_new_contacts_capped" };
+    if (candidate.createdAt < since) return { ok: true };
+    const admissionKey = `desk:open_cap:${createHash("sha256")
+      .update(JSON.stringify([bridge.workspaceId, bridge.id, bridge.destinationEpoch, contactKey]))
+      .digest("hex")}`;
+    const [admitted] = await tx
+      .select({ key: effectKeys.key })
+      .from(effectKeys)
+      .where(
+        and(
+          eq(effectKeys.key, admissionKey),
+          eq(effectKeys.workspaceId, bridge.workspaceId),
+          eq(effectKeys.tool, CAP_TOOL),
+          eq(effectKeys.runId, scopeId),
+        ),
+      )
+      .limit(1);
+    if (admitted) return { ok: true };
+    const bareExpr = sql`regexp_replace(btrim(${externalConversations.contactHandle}, E' \\t\\r\\n'), '(:[0-9]+)?@(s\\.whatsapp\\.net|c\\.us)$', '', 'i')`;
+    const sameContact = preserveCase
+      ? sql`btrim(${externalConversations.contactHandle}, E' \\t\\r\\n') = ${contactKey}`
+      : /^\d{7,}$/.test(contactKey)
+        ? sql`${bareExpr} !~ '@' and ${bareExpr} ~ '^\\+?[0-9[:space:]().-]+$' and regexp_replace(${bareExpr}, '[^0-9]', '', 'g') = ${contactKey}`
+        : sql`lower(${bareExpr}) = ${contactKey}`;
+    const [established] = await tx
+      .select({ id: externalConversations.id })
+      .from(externalConversations)
+      .where(
+        and(
+          eq(externalConversations.workspaceId, bridge.workspaceId),
+          eq(externalConversations.bridgeId, bridge.id),
+          eq(externalConversations.destinationEpoch, bridge.destinationEpoch),
+          lt(externalConversations.createdAt, since),
+          sameContact,
+        ),
+      )
+      .limit(1);
+    if (established) return { ok: true };
+    const [row] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(effectKeys)
+      .where(
+        and(
+          eq(effectKeys.workspaceId, bridge.workspaceId),
+          eq(effectKeys.tool, CAP_TOOL),
+          eq(effectKeys.runId, scopeId),
+          gte(effectKeys.createdAt, since),
+        ),
+      );
+    const max = resolveOpenPolicy(bridge.deskConfig).maxNewContactsPerDay;
+    if (!row || row.count >= max) return { ok: false, reason: "daily_new_contacts_capped" };
+    await tx
+      .insert(effectKeys)
+      .values({
+        key: admissionKey,
+        workspaceId: bridge.workspaceId,
+        tool: CAP_TOOL,
+        runId: scopeId,
+        status: "done",
+        createdAt: now,
+      })
+      .onConflictDoNothing();
+    return { ok: true };
+  });
 }
