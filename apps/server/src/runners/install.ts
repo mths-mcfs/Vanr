@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PRODUCT } from "@vanr/product";
-import { BUNDLE_NAME, bundleRunner } from "@vanr/runner/bundle";
+import { PRODUCT, RUNNER_BUNDLE_NAME } from "@vanr/product";
 
 export interface RunnerBundle {
   bytes: Uint8Array;
@@ -11,16 +11,59 @@ export interface RunnerBundle {
 
 let cached: Promise<RunnerBundle> | null = null;
 
-const PREBUILT = fileURLToPath(new URL(`../../../runner/dist/${BUNDLE_NAME}`, import.meta.url));
+export interface LoadRunnerBundleOptions {
+  envPath?: string;
+  prebuiltPath?: string;
+  bundleScript?: string;
+}
 
-async function build(): Promise<RunnerBundle> {
-  const path = process.env.RUNNER_BUNDLE || (existsSync(PREBUILT) ? PREBUILT : null);
-  const bytes = path ? new Uint8Array(readFileSync(path)) : await bundleRunner();
+const RUNNER_DIR = fileURLToPath(new URL("../../../runner", import.meta.url));
+const PREBUILT = fileURLToPath(new URL(`../../../runner/dist/${RUNNER_BUNDLE_NAME}`, import.meta.url));
+const BUNDLE_SCRIPT = fileURLToPath(new URL("../../../runner/src/bundle.ts", import.meta.url));
+
+export async function loadRunnerBundle(opts: LoadRunnerBundleOptions = {}): Promise<RunnerBundle> {
+  const envPath = "envPath" in opts ? opts.envPath : process.env.RUNNER_BUNDLE;
+  const prebuiltPath = opts.prebuiltPath ?? PREBUILT;
+  const bundleScript = opts.bundleScript ?? BUNDLE_SCRIPT;
+  let bytes: Uint8Array;
+  if (envPath) {
+    if (!existsSync(envPath)) {
+      throw new Error(
+        `Runner bundle not found at ${envPath}. Set RUNNER_BUNDLE or provide the prebuilt bundle.`,
+      );
+    }
+    bytes = new Uint8Array(readFileSync(envPath));
+  } else if (existsSync(prebuiltPath)) {
+    bytes = new Uint8Array(readFileSync(prebuiltPath));
+  } else {
+    if (!existsSync(bundleScript)) {
+      throw new Error(
+        `Runner bundle is required: set RUNNER_BUNDLE or provide the prebuilt bundle at ${prebuiltPath}.`,
+      );
+    }
+    const proc = Bun.spawn([process.execPath, bundleScript, "--stdout"], {
+      cwd: opts.bundleScript ? dirname(bundleScript) : RUNNER_DIR,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [code, stdoutBuf, stderr] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).arrayBuffer(),
+      new Response(proc.stderr).text(),
+    ]);
+    if (code !== 0) {
+      throw new Error(`Runner bundle build failed (exit ${code}): ${stderr.trim()}`);
+    }
+    bytes = new Uint8Array(stdoutBuf);
+    if (bytes.byteLength === 0) {
+      throw new Error("Runner bundle build produced empty output.");
+    }
+  }
   return { bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
 }
 
 export function runnerBundle(): Promise<RunnerBundle> {
-  cached ??= build().catch((err) => {
+  cached ??= loadRunnerBundle().catch((err) => {
     cached = null;
     throw err;
   });

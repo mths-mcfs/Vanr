@@ -6,7 +6,8 @@ import { DOMAIN_RE } from "@vanr/core/runner-protocol";
 import { PRODUCT } from "@vanr/product";
 import { z } from "zod";
 
-export const RUNNER_VERSION = "0.4.0";
+export { RUNNER_VERSION } from "@vanr/product";
+
 const HOME_ENV = `${PRODUCT.slug.toUpperCase()}_RUNNER_HOME`;
 
 export interface AcpConfig {

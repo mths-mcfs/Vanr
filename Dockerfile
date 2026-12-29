@@ -42,7 +42,6 @@ RUN bun install --frozen-lockfile --production --filter @vanr/server \
 
 # Runtime sources. Tests and other apps stay out of the final image.
 COPY apps/server/src ./apps/server/src
-COPY apps/runner/src ./apps/runner/src
 COPY packages/contract/src ./packages/contract/src
 COPY packages/core/src ./packages/core/src
 COPY packages/desk-runtime/src ./packages/desk-runtime/src

@@ -19,7 +19,6 @@
     "@vanr/desk-runtime": "workspace:*",
     "@vanr/engine": "workspace:*",
     "@vanr/product": "workspace:*",
-    "@vanr/runner": "workspace:*",
     "@xberg-io/xberg": "1.5.5",
     "better-auth": "1.7.12",
     "defuddle": "0.19.13",
@@ -61,6 +60,7 @@
   },
   "devDependencies": {
     "@hocuspocus/provider": "4.7.1",
-    "@vanr/client": "workspace:*"
+    "@vanr/client": "workspace:*",
+    "@vanr/runner": "workspace:*"
   }
 }
