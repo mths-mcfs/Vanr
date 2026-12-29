@@ -210,6 +210,7 @@ export async function syncWikiGit(
       direction,
       recorder,
     });
+    await assertLeaseHeld(deps, me.workspaceId, lease);
     const local = await applyLocalChanges({
       deps,
       me,

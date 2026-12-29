@@ -94,11 +94,7 @@ export async function audience(db: Db, row: DebateRow): Promise<"workspace" | st
   return members.map((m) => m.id);
 }
 
-export async function publish(
-  deps: AppDeps,
-  row: DebateRow,
-  event: Parameters<AppDeps["hub"]["toWorkspace"]>[1],
-) {
+async function publish(deps: AppDeps, row: DebateRow, event: Parameters<AppDeps["hub"]["toWorkspace"]>[1]) {
   const to = await audience(deps.db, row);
   if (to === "workspace") deps.hub.toWorkspace(row.workspaceId, event);
   else for (const userId of to) deps.hub.toUser(row.workspaceId, userId, event);
@@ -117,7 +113,7 @@ export const capScope = (row: DebateRow): BudgetScope[] =>
     ? [{ kind: "debate", id: row.id, limitUsd: row.spendCapUsd, period: "total" }]
     : [];
 
-export async function debateSpent(deps: AppDeps, row: DebateRow): Promise<number> {
+async function debateSpent(deps: AppDeps, row: DebateRow): Promise<number> {
   return deps.ledger.spent(
     { kind: "debate", id: row.id, limitUsd: row.spendCapUsd ?? 0, period: "total" },
     deps.now(),

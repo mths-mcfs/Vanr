@@ -203,14 +203,13 @@ interface RunTurnParams {
   usage: Usage;
   cost: number;
   partial: string;
-  testModel: boolean;
   step: (kind: "text" | "tool_call" | "tool_result", data: Record<string, unknown>) => Promise<void>;
   persistUsage: () => Promise<void>;
   post: (body: string, meta?: MessageMeta) => Promise<Message | null>;
   postCard: (body: string, meta: MessageMeta, opts?: CardOptions) => Promise<Message>;
   onUsageUpdate: (usage: Usage, cost: number) => void;
   onPartialUpdate: (partial: string) => void;
-  onMetaUpdate: (usageModel: string, testModel: boolean) => void;
+  onMetaUpdate: (usageModel: string, testModel?: boolean) => void;
   onLastReply: (messageId: string) => void;
 }
 
@@ -515,6 +514,7 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
         remote = null;
         live.plan = null;
         usageModel = live.agent.model;
+        params.onMetaUpdate(usageModel);
         provider = await params.modelProvider();
         params.onMetaUpdate(usageModel, provider.kind === "fake");
         advisor = advisorFor(provider);
@@ -538,6 +538,7 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
       throw new ModelError("network", "Stream ended without a turn");
     }
     usage = addUsage(usage, spent);
+    params.onUsageUpdate(usage, cost);
     const source: UsageSource = live.replyMeta?.fromRoutine
       ? "routine"
       : live.assignment

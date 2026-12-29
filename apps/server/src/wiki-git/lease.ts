@@ -9,7 +9,7 @@ import { configLabelFor, rowIdFor, type StoredWikiGitSecret, WIKI_GIT_CONNECTOR 
 
 const { connections } = schema;
 
-export interface SyncDeadline {
+interface SyncDeadline {
   monoDeadline: number;
   wallDeadlineMs: number;
   abort: AbortController;

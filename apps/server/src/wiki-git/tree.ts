@@ -82,7 +82,7 @@ export interface ParsedRemoteNote {
   nextDefs: PropDef[];
 }
 
-export type ParseNoteOutcome = { ok: true; note: ParsedRemoteNote } | { ok: false; detail: string };
+type ParseNoteOutcome = { ok: true; note: ParsedRemoteNote } | { ok: false; detail: string };
 
 export function parseRemoteNoteSafe(
   relPath: string,

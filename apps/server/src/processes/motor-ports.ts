@@ -311,7 +311,7 @@ export function redactSecrets(text: string): string {
 export const errorText = (err: unknown) =>
   redactSecrets((err instanceof Error ? err.message : String(err)).slice(0, 4_000)).slice(0, 2_000);
 
-export function stripInternalOutput(output: Record<string, unknown>): Record<string, unknown> {
+function stripInternalOutput(output: Record<string, unknown>): Record<string, unknown> {
   if (!("_risk" in output) && !("_progress" in output)) return output;
   const { _risk: _r, _progress: _p, ...clean } = output;
   return clean;

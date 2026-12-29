@@ -434,7 +434,6 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
       usage,
       cost,
       partial,
-      testModel,
       step,
       persistUsage,
       post,
@@ -446,9 +445,9 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
       onPartialUpdate: (nextPartial: string) => {
         partial = nextPartial;
       },
-      onMetaUpdate: (nextModel: string, nextTestModel: boolean) => {
+      onMetaUpdate: (nextModel: string, nextTestModel?: boolean) => {
         usageModel = nextModel;
-        testModel = nextTestModel;
+        if (nextTestModel !== undefined) testModel = nextTestModel;
       },
       onLastReply: (messageId: string) => {
         lastReplyMessageId = messageId;

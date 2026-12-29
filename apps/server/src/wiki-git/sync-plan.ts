@@ -39,13 +39,13 @@ export interface SyncRecorder {
   recordConflict: (conflict: WikiGitConflict, pageId?: string) => void;
 }
 
-export interface PlannedCreate {
+interface PlannedCreate {
   path: string;
   note: ParsedRemoteNote;
   content: string;
 }
 
-export interface PlannedUpdate {
+interface PlannedUpdate {
   path: string;
   row: WikiRow;
   note: ParsedRemoteNote;
@@ -54,7 +54,7 @@ export interface PlannedUpdate {
   prevManifestEntry: ManifestEntry | undefined;
 }
 
-export interface PlannedTrash {
+interface PlannedTrash {
   path: string;
   row: WikiRow;
   prevManifestEntry: ManifestEntry | undefined;
