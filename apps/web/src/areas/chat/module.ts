@@ -1,4 +1,4 @@
-import "../../styles/chat.css";
+import "./styles/index.ts";
 import type { AreaModule } from "../../app/areas.ts";
 import { ChannelScreen, DmPersonScreen } from "./Conversation.tsx";
 import { PrincipalScreen, PrincipalThreadList, PrincipalThreadScreen } from "./Principal.tsx";

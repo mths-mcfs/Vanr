@@ -1,4 +1,12 @@
-import "../../styles/work.css";
+import "./styles/base.css";
+import "./styles/issues.css";
+import "./styles/calendar.css";
+import "./styles/routines.css";
+import "./styles/assignments.css";
+import "./styles/detail.css";
+import "./styles/graph.css";
+import "./styles/tags-checklists.css";
+import "./styles/attachments.css";
 import "../../styles/projects.css";
 import "../../styles/projects-board.css";
 import "../../styles/projects-calendar.css";

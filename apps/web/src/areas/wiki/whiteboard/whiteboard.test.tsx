@@ -812,8 +812,8 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     app.unmount();
   });
 
-  test("P1 #1: renders .wiki-whiteboard__canvas matched by explicit non-zero height CSS in wiki.css", async () => {
-    const css = readFileSync(join(import.meta.dir, "../../../styles/wiki.css"), "utf8");
+  test("P1 #1: renders .wiki-whiteboard__canvas matched by explicit non-zero height CSS in wiki/styles/whiteboard.css", async () => {
+    const css = readFileSync(join(import.meta.dir, "../styles/whiteboard.css"), "utf8");
     expect(css).toContain(".wiki-whiteboard__canvas");
     expect(css).not.toContain(".wiki-whiteboard__stage");
     expect(css).toMatch(/\.wiki-whiteboard__canvas\s*\{[^}]*height:\s*62vh;[^}]*min-height:\s*24rem;/s);

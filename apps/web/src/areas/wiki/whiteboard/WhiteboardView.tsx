@@ -1,5 +1,5 @@
 import "@excalidraw/excalidraw/index.css";
-import "../../../styles/wiki.css";
+import "../styles/whiteboard.css";
 import { Excalidraw } from "@excalidraw/excalidraw";
 import type { ExcalidrawImperativeAPI, ExcalidrawInitialDataState } from "@excalidraw/excalidraw/types";
 import { Button, Callout, Icon } from "@vanr/ui";

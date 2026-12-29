@@ -1,4 +1,4 @@
-import "../../styles/chat.css";
+import "./styles/index.ts";
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useRealtimeEvent, useVanrClient } from "@vanr/client/react";
 import { Button, EmptyState, Skeleton, Spinner } from "@vanr/ui";
