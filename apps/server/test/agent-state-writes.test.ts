@@ -223,19 +223,19 @@ const WRITES: Record<string, How> = {
   "standing-rules.ts matchRule: update(approvalRules)": { books: "a rule's use counter" },
   "standing-rules.ts rememberRule: insert(approvalRules)": { locked: "inside the approval's agent lock" },
   "standing-rules.ts revokeRule: update(approvalRules)": { ends: "revokes" },
-  "wiki-git.ts acquireSyncLock: update(connections)": {
+  "wiki-git/lease.ts acquireSyncLock: update(connections)": {
     books: "workspace wiki Git sync lease (workspace-scoped, no agent)",
   },
-  "wiki-git.ts deleteWikiGitConfig: delete(connections)": {
+  "wiki-git/storage.ts deleteWikiGitConfig: delete(connections)": {
     ends: "removes workspace wiki Git sync config (workspace-scoped, no agent)",
   },
-  "wiki-git.ts finalizeSyncRow: update(connections)": {
+  "wiki-git/lease.ts finalizeSyncRow: update(connections)": {
     books: "lease-fenced workspace wiki Git sync summary and manifest (workspace-scoped, no agent)",
   },
-  "wiki-git.ts releaseSyncLock: update(connections)": {
+  "wiki-git/lease.ts releaseSyncLock: update(connections)": {
     books: "clears workspace wiki Git sync lease (workspace-scoped, no agent)",
   },
-  "wiki-git.ts writeStoredRow: insert(connections)": {
+  "wiki-git/storage.ts writeStoredRow: insert(connections)": {
     books: "workspace wiki Git sync config and manifest (workspace-scoped, no agent)",
   },
 };
