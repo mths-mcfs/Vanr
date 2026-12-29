@@ -1,9 +1,9 @@
-// Browser event fan-out with bounded audience-filtered per-channel replay ring buffers; DB stays source of truth.
 import type { AGUIEvent } from "@ag-ui/core";
 import { newId } from "@vanr/engine/ids";
 import type { ServerWebSocket } from "bun";
 import { log } from "../logger";
 import { toAgUiEvents } from "./ag-ui";
+import type { BrokerEnvelope, RealtimeBroker } from "./broker";
 import { recordEmitted } from "./coverage";
 
 export interface RealtimeEvent {
@@ -57,6 +57,8 @@ export interface HubOptions {
   streamEpoch?: string;
   now?: () => number;
   replayBudget?: ReplayBudgetOptions;
+  broker?: RealtimeBroker;
+  nodeId?: string;
 }
 
 export const DEFAULT_CHANNEL_BUFFER_SIZE = 500;
@@ -93,7 +95,7 @@ interface ChannelStream {
   buffer: BufferedChannelEvent[];
 }
 
-interface Publisher {
+export interface Publisher {
   toChannel(channelId: string, event: RealtimeEvent, opts?: { exceptUserId?: string }): void;
   toUser(workspaceId: string, userId: string, event: RealtimeEvent, opts?: { channelId?: string }): void;
   toWorkspace(workspaceId: string, event: RealtimeEvent): void;
@@ -126,11 +128,17 @@ export class Hub implements Publisher {
   private readonly bufferSize: number;
   private readonly now: () => number;
   private readonly budget: ResolvedReplayBudget;
+  private readonly broker: RealtimeBroker | null;
+  private unsubBroker: (() => void) | null;
   readonly streamEpoch: string;
+  readonly nodeId: string;
 
   constructor(opts: HubOptions = {}) {
     this.bufferSize = Math.max(0, opts.bufferSize ?? DEFAULT_CHANNEL_BUFFER_SIZE);
     this.streamEpoch = opts.streamEpoch ?? newId("gen");
+    this.nodeId = opts.nodeId ?? newId("node");
+    this.broker = opts.broker ?? null;
+    this.unsubBroker = this.broker ? this.broker.subscribe((envelope) => this.applyRemote(envelope)) : null;
     this.now = makeMonotonicClock(opts.now);
     const rb = opts.replayBudget;
     const maxRequests = Math.max(0, rb?.maxRequests ?? DEFAULT_REPLAY_MAX_REQUESTS);
@@ -184,14 +192,12 @@ export class Hub implements Publisher {
     return stream ? stream.nextSeq - 1 : 0;
   }
 
-  /** Replays missed authorized events before joining live fan-out; checks `afterEpoch` to detect restarts. Caller must check `canReadChannel`. */
   subscribeWithReplay(
     ws: BrowserSocket,
     channelId: string,
     afterSeq?: number,
     afterEpoch?: string,
   ): SubscribeResult {
-    // Detach first if already subscribed so no live event interleaves with the synchronous replay pass.
     if (ws.data.channels.has(channelId)) {
       remove(this.byChannel, channelId, ws);
     }
@@ -296,7 +302,6 @@ export class Hub implements Publisher {
       }
     }
 
-    // Wire schema omits "replay_budget" (falls back to resync); SubscribeResult still returns it.
     const wireReason = reason === "replay_budget" ? undefined : reason;
     const ack: Record<string, unknown> = {
       type: "subscribed",
@@ -399,24 +404,66 @@ export class Hub implements Publisher {
     ws.close(code, reason);
   }
 
+  async close(): Promise<void> {
+    this.unsubBroker?.();
+    this.unsubBroker = null;
+    if (this.sessionSweepTimer !== null) {
+      clearTimeout(this.sessionSweepTimer);
+      this.sessionSweepTimer = null;
+      this.sessionSweepAt = null;
+    }
+  }
+
   toChannel(channelId: string, event: RealtimeEvent, opts: { exceptUserId?: string } = {}): void {
+    this.deliverChannel(channelId, event, opts.exceptUserId);
+    this.publishBroker({
+      originNodeId: this.nodeId,
+      kind: "channel",
+      channelId,
+      ...(opts.exceptUserId ? { exceptUserId: opts.exceptUserId } : {}),
+      event,
+    });
+  }
+
+  toUser(workspaceId: string, userId: string, event: RealtimeEvent, opts?: { channelId?: string }): void {
+    this.deliverUser(workspaceId, userId, event, opts?.channelId);
+    this.publishBroker({
+      originNodeId: this.nodeId,
+      kind: "user",
+      workspaceId,
+      userId,
+      ...(opts?.channelId ? { channelId: opts.channelId } : {}),
+      event,
+    });
+  }
+
+  toWorkspace(workspaceId: string, event: RealtimeEvent): void {
+    this.deliverWorkspace(workspaceId, event);
+    this.publishBroker({
+      originNodeId: this.nodeId,
+      kind: "workspace",
+      workspaceId,
+      event,
+    });
+  }
+
+  private deliverChannel(channelId: string, event: RealtimeEvent, exceptUserId?: string): void {
     this.emit(`channel:${channelId}`, event);
     const seq = this.recordChannelEvent(channelId, event, {
       kind: "channel",
-      ...(opts.exceptUserId ? { exceptUserId: opts.exceptUserId } : {}),
+      ...(exceptUserId ? { exceptUserId } : {}),
     });
     const frame = JSON.stringify({ type: "event", channelId, seq, event });
     for (const ws of this.byChannel.get(channelId) ?? []) {
-      if (opts.exceptUserId && ws.data.userId === opts.exceptUserId) continue;
+      if (exceptUserId && ws.data.userId === exceptUserId) continue;
       send(ws, frame);
       this.noteSent(ws, channelId, seq);
     }
   }
 
-  toUser(workspaceId: string, userId: string, event: RealtimeEvent, opts?: { channelId?: string }): void {
+  private deliverUser(workspaceId: string, userId: string, event: RealtimeEvent, channelId?: string): void {
     this.emit(`user:${workspaceId}:${userId}`, event);
-    if (opts?.channelId) {
-      const channelId = opts.channelId;
+    if (channelId) {
       const seq = this.recordChannelEvent(channelId, event, { kind: "user", workspaceId, userId });
       const frame = JSON.stringify({ type: "event", scope: "user", channelId, seq, event });
       for (const ws of this.byUser.get(`${workspaceId}:${userId}`) ?? []) {
@@ -429,10 +476,37 @@ export class Hub implements Publisher {
     for (const ws of this.byUser.get(`${workspaceId}:${userId}`) ?? []) send(ws, frame);
   }
 
-  toWorkspace(workspaceId: string, event: RealtimeEvent): void {
+  private deliverWorkspace(workspaceId: string, event: RealtimeEvent): void {
     this.emit(`workspace:${workspaceId}`, event);
     const frame = JSON.stringify({ type: "event", scope: "workspace", event });
     for (const ws of this.byWorkspace.get(workspaceId) ?? []) send(ws, frame);
+  }
+
+  private publishBroker(envelope: BrokerEnvelope): void {
+    if (!this.broker) return;
+    try {
+      const result = this.broker.publish(envelope);
+      if (result && typeof result.then === "function") {
+        void result.catch((err: unknown) => log.warn("hub.broker_publish_failed", { err }));
+      }
+    } catch (err) {
+      log.warn("hub.broker_publish_failed", { err });
+    }
+  }
+
+  private applyRemote(envelope: BrokerEnvelope): void {
+    if (envelope.originNodeId === this.nodeId) return;
+    if (envelope.kind === "channel" && envelope.channelId) {
+      this.deliverChannel(envelope.channelId, envelope.event, envelope.exceptUserId);
+      return;
+    }
+    if (envelope.kind === "user" && envelope.workspaceId && envelope.userId) {
+      this.deliverUser(envelope.workspaceId, envelope.userId, envelope.event, envelope.channelId);
+      return;
+    }
+    if (envelope.kind === "workspace" && envelope.workspaceId) {
+      this.deliverWorkspace(envelope.workspaceId, envelope.event);
+    }
   }
 
   private recordChannelEvent(channelId: string, event: RealtimeEvent, audience: BufferedAudience): number {
@@ -452,7 +526,6 @@ export class Hub implements Publisher {
   }
 
   private noteSent(ws: BrowserSocket, channelId: string, seq: number): void {
-    // Track live seqs sent before subscribe finishes to deduplicate replay overlap.
     if (ws.data.channels.has(channelId)) return;
     let byChannel = this.sentSeqs.get(ws);
     if (!byChannel) {
@@ -498,7 +571,6 @@ export class Hub implements Publisher {
     const existing = this.sessionBudgets.get(sessionId);
     const ledger = existing ?? { entries: [], events: 0, bytes: 0, lastAt: at };
     this.recordLedger(ledger, at, events, bytes);
-    // Keep `sessionBudgets` sorted by `lastAt` so expiry pruning scans only expired head entries.
     if (existing) this.sessionBudgets.delete(sessionId);
     this.sessionBudgets.set(sessionId, ledger);
     this.syncSessionSweep(at);
@@ -561,7 +633,6 @@ export class Hub implements Publisher {
   }
 }
 
-/** Uses `performance.now()` elapsed time so NTP backward steps never stall expiry. */
 function makeMonotonicClock(customNow?: () => number): () => number {
   if (!customNow) return () => performance.now();
   let lastRaw = customNow();
