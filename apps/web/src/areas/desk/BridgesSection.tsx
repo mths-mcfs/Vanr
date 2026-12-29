@@ -9,6 +9,12 @@ import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
+import {
+  AudienceFields,
+  BridgeNote as Note,
+  parseSenderLines,
+  BridgeTextField as TextField,
+} from "./AudienceFields.tsx";
 import { DeskRuntimeDialog, RUNTIME_PARTS, type RuntimePart } from "./DeskRuntimeDialog.tsx";
 import { DEFAULT_DEBOUNCE_MS, DESK_TOOLS, formOf } from "./deskRuntime.ts";
 import { PlatformIcon, PROVIDERS_BY_PLATFORM } from "./PlatformIcon.tsx";
@@ -55,49 +61,6 @@ function bridgeFieldErrorKey(
   return null;
 }
 
-function TextField({
-  label,
-  value,
-  onChange,
-  type,
-  placeholder,
-  hint,
-  error,
-  required,
-  disabled,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  type?: string;
-  placeholder?: string;
-  hint?: string;
-  error?: string;
-  required?: boolean;
-  disabled?: boolean;
-}) {
-  return (
-    <UI.Field label={label} hint={hint} error={error} required={required} disabled={disabled}>
-      <UI.Input
-        type={type}
-        autoComplete={type === "password" ? "off" : undefined}
-        value={value}
-        placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
-      />
-    </UI.Field>
-  );
-}
-
-function Note({ tone, children }: { tone?: "warn" | "bad"; children: ReactNode }) {
-  return (
-    <p className="bridges-note" data-tone={tone}>
-      {children}
-    </p>
-  );
-}
-
-/** A value to read whole and copy: a webhook address or a secret shown once. */
 function CopyRow({ label, value, onCopy }: { label: string; value: string; onCopy: () => void }) {
   const t = useMessages("desk");
   return (
@@ -365,7 +328,7 @@ export function BridgesSection() {
               <UI.Row
                 kind="property"
                 title={t("bridges.row.connection")}
-                value={t(`provider.${b.provider}`)}
+                value={`${t(`provider.${b.provider}`)} · ${t(`bridges.audience.${b.audienceMode}`)}`}
                 link={link(b, "connection")}
               />
               <UI.GroupActions className="bridges-actions">
@@ -636,7 +599,9 @@ function BridgeDialog({
     verifyToken: "",
     mailConnectionId: bridge?.mailConnectionId ?? "",
     pluginInstallationId: bridge?.pluginInstallationId ?? "",
+    audienceMode: (bridge?.audienceMode ?? "allowlist") as T.DeskAudienceMode,
     allowlist: (bridge?.allowlist ?? []).join("\n"),
+    blocklist: (bridge?.blocklist ?? []).join("\n"),
   });
   const set = (patch: Partial<typeof f>) => setF((cur) => ({ ...cur, ...patch }));
   const mailQuery = useApiQuery("listMailAccounts", { workspaceId }, { enabled: platform === "email" });
@@ -726,10 +691,9 @@ function BridgeDialog({
     if (!canSubmit || busy || platform === null) return;
     const shared: T.UpdateDeskBridgeInput = {
       label: f.label.trim(),
-      allowlist: f.allowlist
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean),
+      audienceMode: f.audienceMode,
+      allowlist: parseSenderLines(f.allowlist),
+      blocklist: parseSenderLines(f.blocklist),
       ...(f.provider === "email_imap" && (bridge === null || mailChanged)
         ? { mailConnectionId: f.mailConnectionId || null }
         : {}),
@@ -1074,13 +1038,14 @@ function BridgeDialog({
                   )}
                 </>
               )}
-              <UI.Field label={t("bridges.dialog.allowlist")} hint={t("bridges.dialog.allowlistHint")}>
-                <UI.Textarea
-                  rows={3}
-                  value={f.allowlist}
-                  onChange={(e) => set({ allowlist: e.target.value })}
-                />
-              </UI.Field>
+              <AudienceFields
+                audienceMode={f.audienceMode}
+                allowlist={f.allowlist}
+                blocklist={f.blocklist}
+                onAudienceModeChange={(audienceMode) => set({ audienceMode })}
+                onAllowlistChange={(allowlist) => set({ allowlist })}
+                onBlocklistChange={(blocklist) => set({ blocklist })}
+              />
             </UI.Group>
           </form>
         )}
