@@ -1,4 +1,4 @@
-import type { GlassOptics } from "../liquid-glass/index.ts";
+import type { GlassOptics } from "@vanr/liquid-glass";
 
 /** Zero light/mirror/shadow so overlays use CSS shadows and skip surroundings capture. */
 export const OVERLAY_GLASS_OPTICS: GlassOptics = {

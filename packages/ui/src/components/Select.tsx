@@ -1,9 +1,9 @@
+import { GlassLayer } from "@vanr/liquid-glass";
 import { Check, ChevronDown } from "lucide-react";
 import { Select as SelectPrimitive } from "radix-ui";
 import type { ComponentPropsWithRef, ReactNode } from "react";
 import { cx } from "../internal/cx.ts";
 import { OVERLAY_GLASS_OPTICS } from "../internal/overlay-glass.ts";
-import { GlassLayer } from "../liquid-glass/index.ts";
 import { markFieldControl, useFieldControl } from "./Field.tsx";
 import { Icon } from "./Icon.tsx";
 

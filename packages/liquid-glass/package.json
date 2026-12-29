@@ -1,0 +1,25 @@
+{
+  "name": "@vanr/liquid-glass",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./src/index.ts",
+    "./controls": "./src/controls/index.ts",
+    "./engine": "./src/engine.ts",
+    "./controls/runtime": "./src/controls/runtime.ts",
+    "./controls/tokens": "./src/controls/tokens.ts"
+  },
+  "peerDependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@happy-dom/global-registrator": "21.0.4",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

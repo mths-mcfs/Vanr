@@ -16,7 +16,9 @@ function subscribeRootStyle(listener: () => void): () => void {
   if (typeof document === "undefined" || typeof MutationObserver === "undefined") return () => {};
   rootStyleListeners.add(listener);
   if (!rootStyleObserver) {
-    rootStyleObserver = new MutationObserver(() => rootStyleListeners.forEach((fn) => fn()));
+    rootStyleObserver = new MutationObserver(() => {
+      for (const fn of rootStyleListeners) fn();
+    });
     rootStyleObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
   }
   return () => {
@@ -95,29 +97,20 @@ export function useGlassCanvas(spec: UseGlassCanvasSpec) {
   const deps = spec.deps;
   const depsVersion = useRef(0);
   const prevDeps = useRef<readonly unknown[] | undefined>(undefined);
-  if (
-    !deps ||
-    !prevDeps.current ||
-    prevDeps.current.length !== deps.length ||
-    deps.some((d, i) => !Object.is(d, prevDeps.current![i]))
-  ) {
+  const prev = prevDeps.current;
+  if (!deps || !prev || prev.length !== deps.length || deps.some((d, i) => !Object.is(d, prev[i]))) {
     depsVersion.current += 1;
     prevDeps.current = deps;
   }
 
-  // Repaint when dimensions, options, or caller-declared reactive inputs change.
+  const version = depsVersion.current;
+  const paintKey = `${spec.width}|${spec.height}|${spec.unit}|${spec.fgUnderLens}|${spec.cursorLight}|${spec.alwaysRender}|${effectiveDisabled}|${version}`;
+  const prevPaintKey = useRef<string | null>(null);
   useEffect(() => {
+    if (prevPaintKey.current === paintKey) return;
+    prevPaintKey.current = paintKey;
     handle.current?.invalidate();
-  }, [
-    spec.width,
-    spec.height,
-    spec.unit,
-    spec.fgUnderLens,
-    spec.cursorLight,
-    spec.alwaysRender,
-    effectiveDisabled,
-    depsVersion.current,
-  ]);
+  }, [paintKey]);
 
   const invalidate = useCallback(() => handle.current?.invalidate(), []);
   /** Running totals of GPU passes for this canvas (zero until the renderer is up). */

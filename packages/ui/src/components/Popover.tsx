@@ -1,8 +1,8 @@
+import { GlassLayer } from "@vanr/liquid-glass";
 import { Popover as PopoverPrimitive } from "radix-ui";
 import type { ComponentPropsWithRef } from "react";
 import { cx } from "../internal/cx.ts";
 import { OVERLAY_GLASS_OPTICS } from "../internal/overlay-glass.ts";
-import { GlassLayer } from "../liquid-glass/index.ts";
 
 export const Popover = PopoverPrimitive.Root;
 export const PopoverTrigger = PopoverPrimitive.Trigger;

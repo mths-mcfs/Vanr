@@ -16,12 +16,27 @@
 // COPY THIS FILE VERBATIM. Do not rewrite or "simplify" the shader: the look comes
 // from the exact constants below. MIT — https://github.com/bilalgursen/liquid-glass
 
+export function bindGlProgram(gl: WebGL2RenderingContext, program: WebGLProgram | null): void {
+  // biome-ignore lint/correctness/useHookAtTopLevel: WebGL2 API method, not a React hook
+  gl.useProgram(program);
+}
+
 import { parseColorSchemeMode } from "./controls/tokens.ts";
 import {
   beginDomSnapshotFrame,
   invalidateDomSnapshotCache,
   invalidateDomSnapshotElement,
 } from "./dom-snapshot.ts";
+
+export {
+  type GlassTempo,
+  glassTempo,
+  onGlassTempo,
+  QUICK,
+  setGlassTempo,
+  TEMPO_CSS,
+  tempoOf,
+} from "./tempo.ts";
 
 export type Rgb = [number, number, number];
 export type Rgba = [number, number, number, number];
@@ -835,43 +850,6 @@ export const HANDED_ON = new WeakSet<Event>();
  * disclosure by 300, a label that changes by 250. Only the time changes, never the shape. The page's tempo is `setGlassTempo`'s
  * (it also marks <html data-glass-tempo>); a component's `tempo` prop overrides it for that one.
  */
-export type GlassTempo = "default" | "quick";
-/** What `quick` plays the motions at. Popups: × their pace. Menu: its spring times (seconds). */
-export const QUICK = {
-  /** The stretch (Select, Dropdown Menu): 2.12 × as fast opening (in place by 250 ms), 1.12 × closing (gone by 200 ms). */
-  stretch: { open: 2.12, close: 1.12 },
-  /** The morph (Popover, Dropdown Menu `over`): the way down included, in place by 250 ms; back in by 200 ms. */
-  morph: { open: 3.4, close: 2.08 },
-  /** The growing menu (Menu): MENU.open and MENU.close in place of Glass HQ's 0.42 and 0.32. */
-  menu: { open: 0.4, close: 0.27 },
-};
-let tempoNow: GlassTempo = "default";
-const tempoListeners = new Set<() => void>();
-/** The page's tempo. */
-export const glassTempo = () => tempoNow;
-/** Sets the page's tempo, for every component that has no `tempo` of its own. */
-export function setGlassTempo(tempo: GlassTempo) {
-  tempoNow = tempo;
-  if (typeof document !== "undefined") {
-    if (tempo === "quick") document.documentElement.dataset.glassTempo = "quick";
-    else delete document.documentElement.dataset.glassTempo;
-  }
-  tempoListeners.forEach((l) => l());
-}
-/** Told whenever the page's tempo changes (for React: useGlassTempo in glass-layer.tsx). */
-export function onGlassTempo(listener: () => void) {
-  tempoListeners.add(listener);
-  return () => void tempoListeners.delete(listener);
-}
-/** A component's tempo: its own `tempo` prop, else the page's. */
-export const tempoOf = (own?: GlassTempo) => own ?? tempoNow;
-/**
- * The CSS times `quick` changes, as custom properties: a label or an icon that changes (GlassSwap,
- * Action Button's letters, a popup control's label). The nearest `data-glass-tempo` decides, so a
- * component's own `tempo` wins over the page's.
- */
-export const TEMPO_CSS = `[data-glass-tempo=quick]{--glass-swap-time:.25s;--glass-swap-ease:cubic-bezier(0.23,1,0.32,1);--glass-letter-time:.25s;--glass-letter-ease:cubic-bezier(0.23,1,0.32,1)}
-[data-glass-tempo=default]{--glass-swap-time:.38s;--glass-swap-ease:cubic-bezier(.2,.8,.2,1);--glass-letter-time:.4s;--glass-letter-ease:ease-out}`;
 
 /** A rubber band: a short pull follows almost one to one, a long one nears `limit` and never reaches it. */
 export function rubberBand(offset: number, limit: number, resistance = 0.55) {
@@ -2126,7 +2104,8 @@ export function createGlassEngine(): GlassEngine | null {
         for (const o of gone ? [gone.back, gone.front] : []) if (o) o.canvas.width = o.canvas.height = 0;
         layersOf.delete(oldest);
       }
-      layersOf.set(key, (l = { back: sized(w, h), front: null, used: 0 }));
+      l = { back: sized(w, h), front: null, used: 0 };
+      layersOf.set(key, l);
     }
     if (fw && !l.front) l.front = sized(fw, fh);
     l.used = ++layerUse;
@@ -2295,11 +2274,11 @@ export function createGlassEngine(): GlassEngine | null {
     }
     deleteShaderSafe(m.vs);
     deleteShaderSafe(m.fs);
-    gl.useProgram(m.program);
+    bindGlProgram(gl, m.program);
     gl.uniform1i(gl.getUniformLocation(m.program, "uWas"), 4);
     gl.uniform1i(gl.getUniformLocation(m.program, "uNext"), 5);
     const at = gl.getUniformLocation(m.program, "uMix");
-    if (program && !compiling) gl.useProgram(program);
+    if (program && !compiling) bindGlProgram(gl, program);
     const ready: ReadyMixer = { state: "ready", program: m.program, at, fbo: m.fbo, sure: false };
     mixer = ready;
     return ready;
@@ -2388,11 +2367,11 @@ export function createGlassEngine(): GlassEngine | null {
       glanceDiff = null;
       return null;
     }
-    gl.useProgram(g.program);
+    bindGlProgram(gl, g.program);
     gl.uniform1i(gl.getUniformLocation(g.program, "uWas"), 4);
     gl.uniform1i(gl.getUniformLocation(g.program, "uNext"), 5);
     const lod = gl.getUniformLocation(g.program, "uLod");
-    if (program && !compiling) gl.useProgram(program);
+    if (program && !compiling) bindGlProgram(gl, program);
     const ready: ReadyGlanceDiff = { state: "ready", program: g.program, lod, fbo, tex };
     glanceDiff = ready;
     return ready;
@@ -2579,12 +2558,12 @@ export function createGlassEngine(): GlassEngine | null {
     gl.viewport(slot, 0, 1, 1);
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(slot, 0, 1, 1);
-    gl.useProgram(gd.program);
+    bindGlProgram(gl, gd.program);
     gl.uniform1i(gd.lod, lod);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    if (program) gl.useProgram(program);
+    if (program) bindGlProgram(gl, program);
     const entry: GlanceProbe = { owner: a, view: v, batch: null, slot, cancelled: false, ...info };
     openProbes.push(entry);
     a.probe = entry;
@@ -2686,11 +2665,11 @@ export function createGlassEngine(): GlassEngine | null {
       }
     }
     gl.viewport(0, 0, a.w, a.h);
-    gl.useProgram(m.program);
+    bindGlProgram(gl, m.program);
     gl.uniform4f(m.at, a.dx, a.dy, share, 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    if (program) gl.useProgram(program);
+    if (program) bindGlProgram(gl, program);
     gl.generateMipmap(gl.TEXTURE_2D);
   };
   /** It is taken again this often, at most (ms). */
@@ -2930,8 +2909,10 @@ export function createGlassEngine(): GlassEngine | null {
       const d = sent[at + 3]!;
       let h = held.get(name);
       if (h && h[0] === a && h[1] === b && h[2] === c && h[3] === d) continue;
-      if (!h) held.set(name, (h = [a, b, c, d]));
-      else [h[0], h[1], h[2], h[3]] = [a, b, c, d];
+      if (!h) {
+        h = [a, b, c, d];
+        held.set(name, h);
+      } else [h[0], h[1], h[2], h[3]] = [a, b, c, d];
       const to = u(name);
       if (sizes[i] === 1) gl.uniform1f(to, a);
       else if (sizes[i] === 2) gl.uniform2f(to, a, b);
@@ -2973,7 +2954,7 @@ export function createGlassEngine(): GlassEngine | null {
     originHeldX = Number.NaN;
     originHeldY = Number.NaN;
     frostPassHeld = 0;
-    gl.useProgram(program);
+    bindGlProgram(gl, program);
     gl.uniform1i(gl.getUniformLocation(program, "uBack"), 0);
     gl.uniform1i(gl.getUniformLocation(program, "uFront"), 1);
     gl.uniform1i(gl.getUniformLocation(program, "uAround"), 2);
@@ -3254,25 +3235,24 @@ export function createGlassEngine(): GlassEngine | null {
     const host = hostOf(v);
     if (!host) return null;
     let f = flashes.get(v);
-    if (!f)
-      flashes.set(
-        v,
-        (f = {
-          glow: { x: 0, v: 0 },
-          spread: { x: 0, v: 0 },
-          x: 0,
-          y: 0,
-          hold: 0,
-          level: 0,
-          small: 0,
-          height: 0,
-          by: -1,
-          key: false,
-          choice: false,
-          halo: false,
-          brief: false,
-        }),
-      );
+    if (!f) {
+      f = {
+        glow: { x: 0, v: 0 },
+        spread: { x: 0, v: 0 },
+        x: 0,
+        y: 0,
+        hold: 0,
+        level: 0,
+        small: 0,
+        height: 0,
+        by: -1,
+        key: false,
+        choice: false,
+        halo: false,
+        brief: false,
+      };
+      flashes.set(v, f);
+    }
     const r = host.getBoundingClientRect();
     // A light that is still bright keeps spreading from where it is: only a fresh one starts small.
     if (f.glow.x < 0.08) f.spread.x = f.spread.v = 0;
@@ -3365,20 +3345,19 @@ export function createGlassEngine(): GlassEngine | null {
   const pulls = new Map<GlassView, Pulled>();
   const pulledOf = (v: GlassView) => {
     let p = pulls.get(v);
-    if (!p)
-      pulls.set(
-        v,
-        (p = {
-          x: { x: 0, v: 0 },
-          y: { x: 0, v: 0 },
-          by: null,
-          driftX: 0,
-          driftY: 0,
-          own: null,
-          moved: "",
-          scaled: "",
-        }),
-      );
+    if (!p) {
+      p = {
+        x: { x: 0, v: 0 },
+        y: { x: 0, v: 0 },
+        by: null,
+        driftX: 0,
+        driftY: 0,
+        own: null,
+        moved: "",
+        scaled: "",
+      };
+      pulls.set(v, p);
+    }
     return p;
   };
   /** The centre of the glass on screen where it rests, without the pull. */
@@ -3487,7 +3466,8 @@ export function createGlassEngine(): GlassEngine | null {
       host.style.scale = s.scaled = scaled;
       invalidateDomSnapshotCache();
     }
-    const at = v.pulled ?? (v.pulled = { x: 0, y: 0, sx: 1, sy: 1 });
+    if (!v.pulled) v.pulled = { x: 0, y: 0, sx: 1, sy: 1 };
+    const at = v.pulled;
     at.x = on ? s.x.x : 0;
     at.y = on ? s.y.x : 0;
     at.sx = even ? 1 : sx;
@@ -3607,7 +3587,7 @@ export function createGlassEngine(): GlassEngine | null {
     };
   };
   /** A host's own z-index (0 when it has none): read for the glasses that melt only, two a pair. */
-  const stackOf = (host: Element) => Number.parseInt(getComputedStyle(host).zIndex) || 0;
+  const stackOf = (host: Element) => Number.parseInt(getComputedStyle(host).zIndex, 10) || 0;
   /**
    * What glass `a` takes for its neighbour `b` (see uNear… in FRAGMENT), in a's design units, at
    * bridge softness `k` (screen px), the two `join`ed this much (0 = apart, 1 = one body for the light).
@@ -3677,7 +3657,10 @@ export function createGlassEngine(): GlassEngine | null {
       if (v.button !== true || !v.visible) continue;
       showing.add(v);
       let m = lensOf.get(v);
-      if (m === undefined) lensOf.set(v, (m = v.lens(false)));
+      if (m === undefined) {
+        m = v.lens(false);
+        lensOf.set(v, m);
+      }
       const at = measure(v, m);
       if (at) pool.push(at);
     }
@@ -3843,7 +3826,10 @@ export function createGlassEngine(): GlassEngine | null {
   ) => {
     const m = read !== undefined ? read : v.lens(refresh);
     let on = shown.get(v);
-    if (!on) shown.set(v, (on = { sent: [], box: "" }));
+    if (!on) {
+      on = { sent: [], box: "" };
+      shown.set(v, on);
+    }
     if (!m || m.width < 2 || m.height < 2) {
       v.ctx.clearRect(0, 0, v.canvas.width, v.canvas.height);
       on.sent.length = 0;
@@ -3885,20 +3871,19 @@ export function createGlassEngine(): GlassEngine | null {
     const part = r?.part ? partOf(v, m, dpr, devW, devH, skip) : null;
     if (r) {
       p = painted.get(v);
-      if (!p)
-        painted.set(
-          v,
-          (p = {
-            back: { tex: null, w: 0, h: 0 },
-            front: { tex: null, w: 0, h: 0 },
-            w: 0,
-            h: 0,
-            skip: 0,
-            at: 0,
-            held: null,
-            near: -Infinity,
-          }),
-        );
+      if (!p) {
+        p = {
+          back: { tex: null, w: 0, h: 0 },
+          front: { tex: null, w: 0, h: 0 },
+          w: 0,
+          h: 0,
+          skip: 0,
+          at: 0,
+          held: null,
+          near: -Infinity,
+        };
+        painted.set(v, p);
+      }
       const now = performance.now();
       const sized = p.w === devW && p.h === devH && p.skip === skip;
       // (A texture that holds only a part of the picture is painted again once the glass reads past it.)
@@ -3976,31 +3961,29 @@ export function createGlassEngine(): GlassEngine | null {
           mixerOf();
           glanceDiffOf();
         }
-        mirrored.set(
-          v,
-          (a = {
-            pic: { tex: null, w: 0, h: 0 },
-            was: { tex: null, w: 0, h: 0 },
-            next: { tex: null, w: 0, h: 0 },
-            since: 0,
-            over: 0,
-            even: false,
-            dx: 0,
-            dy: 0,
-            glance: null,
-            probe: null,
-            pendingMix: null,
-            w: 0,
-            h: 0,
-            at: 0,
-            left: 0,
-            top: 0,
-            reach: 0,
-            due: true,
-            timer: 0,
-            busy: false,
-          }),
-        );
+        a = {
+          pic: { tex: null, w: 0, h: 0 },
+          was: { tex: null, w: 0, h: 0 },
+          next: { tex: null, w: 0, h: 0 },
+          since: 0,
+          over: 0,
+          even: false,
+          dx: 0,
+          dy: 0,
+          glance: null,
+          probe: null,
+          pendingMix: null,
+          w: 0,
+          h: 0,
+          at: 0,
+          left: 0,
+          top: 0,
+          reach: 0,
+          due: true,
+          timer: 0,
+          busy: false,
+        };
+        mirrored.set(v, a);
       }
       seen = a;
       const taken = a;
