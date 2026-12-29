@@ -2,6 +2,7 @@
 import { configureSync, getLogger, type LogLevel, type LogRecord } from "@logtape/logtape";
 import { type RedactionPattern, redactByField, redactByPattern } from "@logtape/redaction";
 import { pgCode } from "./db-errors";
+import { getLogContext } from "./log-context";
 
 const LEVELS: readonly { name: string; level: LogLevel }[] = [
   { name: "debug", level: "debug" },
@@ -195,9 +196,11 @@ const logger = getLogger("vanr");
 const write =
   (level: "debug" | "info" | "warn" | "error") =>
   (msg: string, fields: Record<string, unknown> = {}): void => {
-    logger[level](withoutParams(msg), () =>
-      plainFields(fields, { path: new Set([fields]), left: MAX_VALUES }, 0),
-    );
+    const ctx = getLogContext();
+    logger[level](withoutParams(msg), () => {
+      const merged = ctx ? { ...ctx, ...fields } : fields;
+      return plainFields(merged, { path: new Set([fields]), left: MAX_VALUES }, 0);
+    });
   };
 
 export const log = {
