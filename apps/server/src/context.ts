@@ -200,6 +200,7 @@ export interface RuntimePort {
     | { ok: false; code: "budget" | "personal_plan" | "busy" | "fenced" | "archived" }
   >;
   activeRun(agentId: string, channelId: string, threadId: string | null): string | null;
+  activeRunCount?(): number;
   activeRuns(filter: { workspaceId: string; channelId?: string }): ActiveRun[];
   liveRun(runId: string): { workspaceId: string; channelId: string } | null;
   liveInfo(runId: string): { initiatedBy: string | null; ownerUserId: string } | null;

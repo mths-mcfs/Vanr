@@ -4,6 +4,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import { runWithLogContext } from "../log-context";
 import { log } from "../logger";
 import { businessCiStep, debateStep } from "./motor-checks";
 import { connectorEffect } from "./motor-connector";
@@ -129,92 +130,94 @@ export async function stepExecute(
   const { db } = deps;
   const run = await runById(db, runId);
   if (!run || isTerminal(run.status)) return "gone";
-  const spec = await pinnedSpec(db, run);
-  const step = spec ? stepOf(spec, stepId) : null;
-  if (!spec || !step) return "gone";
-  const stop = await stopReason(deps, cfg, run, spec, step);
-  if (stop) {
-    await pauseFor(deps, run, stop);
-    return "paused";
-  }
-  const latest = await latestSteps(db, run);
-  const ctxData = contextOf(spec, step, run.input, outputsOf(latest));
-  const at = deps.now();
-  const claim = await claimStep(db, run, step, attempt, ctxData, at, cfg.stepsPerSector);
-  if (claim.kind === "gone") return "gone";
-  if (claim.kind === "busy") return "busy";
-  if (claim.kind === "settled") return claim.outcome;
-  const { row } = claim;
-
-  const controller = new AbortController();
-  const activeSet = cfg.controllers?.get(runId) ?? new Set<AbortController>();
-  if (cfg.controllers) {
-    activeSet.add(controller);
-    cfg.controllers.set(runId, activeSet);
-  }
-  const limit = step.caps?.timeoutMs ?? spec.caps?.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    const risk = await riskBefore(deps, cfg, run, spec, latest);
-    const provenance = await provenanceOf(db, run);
-    const ctx: StepContext = {
-      workspaceId: run.workspaceId,
-      sectorId: run.sectorId,
-      processId: run.processId,
-      runId: run.id,
-      version: run.version,
-      stepId,
-      attempt,
-      input: ctxData.input,
-      steps: ctxData.steps,
-      trigger: run.trigger,
-      actor: run.startedBy ?? null,
-      untrusted: provenance.untrusted || risk.flags.has("A"),
-      risk: { flags: [...risk.flags], reasons: [...risk.reasons] },
-      signal: controller.signal,
-    };
-    const effect: EffectProgress = { claimed: false };
-    const work = runKind(deps, cfg, run, spec, step, row, ctx, risk, effect);
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        reject(timedOut(step, limit, effect, row));
-      }, limit);
-    });
-    let result: KindResult;
-    try {
-      result = await Promise.race([work, timeout]);
-    } catch (raceErr) {
-      if (step.kind === "fan_out") {
-        await Promise.race([work.catch(() => {}), Bun.sleep(5_000)]);
-      }
-      throw raceErr;
-    }
-    if (result === "waiting" || result === "recorded") return result === "waiting" ? "waiting" : "done";
-    const output = withServerRisk(result.output, result.risk);
-    tooLarge(output);
-    await deps.db.transaction((tx) => writeSuccess(tx, deps, run, row, { ...result, output }));
-    return "done";
-  } catch (err) {
-    if (err instanceof StepPaused) {
-      await recordStepTransition(deps, run, row, "pending", err.costUsd);
-      await pauseFor(deps, run, err.reason);
+  return runWithLogContext({ processRunId: runId, workspaceId: run.workspaceId }, async () => {
+    const spec = await pinnedSpec(db, run);
+    const step = spec ? stepOf(spec, stepId) : null;
+    if (!spec || !step) return "gone";
+    const stop = await stopReason(deps, cfg, run, spec, step);
+    if (stop) {
+      await pauseFor(deps, run, stop);
       return "paused";
     }
-    if (err instanceof StepCanceled) {
-      await recordStepTransition(deps, run, row, "canceled", err.costUsd);
-      return "gone";
-    }
-    if (!(err instanceof StepError)) log.warn("process.step_failed", { runId, stepId, attempt, err });
-    await failStep(deps, run, row, err, ["pending", "running"]);
-    return "failed";
-  } finally {
-    if (timer) clearTimeout(timer);
+    const latest = await latestSteps(db, run);
+    const ctxData = contextOf(spec, step, run.input, outputsOf(latest));
+    const at = deps.now();
+    const claim = await claimStep(db, run, step, attempt, ctxData, at, cfg.stepsPerSector);
+    if (claim.kind === "gone") return "gone";
+    if (claim.kind === "busy") return "busy";
+    if (claim.kind === "settled") return claim.outcome;
+    const { row } = claim;
+
+    const controller = new AbortController();
+    const activeSet = cfg.controllers?.get(runId) ?? new Set<AbortController>();
     if (cfg.controllers) {
-      activeSet.delete(controller);
-      if (activeSet.size === 0) cfg.controllers.delete(runId);
+      activeSet.add(controller);
+      cfg.controllers.set(runId, activeSet);
     }
-  }
+    const limit = step.caps?.timeoutMs ?? spec.caps?.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const risk = await riskBefore(deps, cfg, run, spec, latest);
+      const provenance = await provenanceOf(db, run);
+      const ctx: StepContext = {
+        workspaceId: run.workspaceId,
+        sectorId: run.sectorId,
+        processId: run.processId,
+        runId: run.id,
+        version: run.version,
+        stepId,
+        attempt,
+        input: ctxData.input,
+        steps: ctxData.steps,
+        trigger: run.trigger,
+        actor: run.startedBy ?? null,
+        untrusted: provenance.untrusted || risk.flags.has("A"),
+        risk: { flags: [...risk.flags], reasons: [...risk.reasons] },
+        signal: controller.signal,
+      };
+      const effect: EffectProgress = { claimed: false };
+      const work = runKind(deps, cfg, run, spec, step, row, ctx, risk, effect);
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(timedOut(step, limit, effect, row));
+        }, limit);
+      });
+      let result: KindResult;
+      try {
+        result = await Promise.race([work, timeout]);
+      } catch (raceErr) {
+        if (step.kind === "fan_out") {
+          await Promise.race([work.catch(() => {}), Bun.sleep(5_000)]);
+        }
+        throw raceErr;
+      }
+      if (result === "waiting" || result === "recorded") return result === "waiting" ? "waiting" : "done";
+      const output = withServerRisk(result.output, result.risk);
+      tooLarge(output);
+      await deps.db.transaction((tx) => writeSuccess(tx, deps, run, row, { ...result, output }));
+      return "done";
+    } catch (err) {
+      if (err instanceof StepPaused) {
+        await recordStepTransition(deps, run, row, "pending", err.costUsd);
+        await pauseFor(deps, run, err.reason);
+        return "paused";
+      }
+      if (err instanceof StepCanceled) {
+        await recordStepTransition(deps, run, row, "canceled", err.costUsd);
+        return "gone";
+      }
+      if (!(err instanceof StepError)) log.warn("process.step_failed", { runId, stepId, attempt, err });
+      await failStep(deps, run, row, err, ["pending", "running"]);
+      return "failed";
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (cfg.controllers) {
+        activeSet.delete(controller);
+        if (activeSet.size === 0) cfg.controllers.delete(runId);
+      }
+    }
+  });
 }
 
 async function recordStepTransition(

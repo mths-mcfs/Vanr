@@ -14,6 +14,8 @@ import type {
   SectorCompleteInput,
   SectorModelTurnInput,
 } from "../context";
+import { runWithLogContext } from "../log-context";
+import { metrics } from "../metrics";
 import { utilityPayer } from "../models";
 import { PERSONAL_PLAN_TEXT, withPlanOwner } from "../runners/plans";
 import { sectorIn, sectorUses } from "../sectors";
@@ -84,59 +86,69 @@ async function runAgentTurn(
   input: AgentModelTurnInput,
   promptBytesOverride?: number,
 ): Promise<ModelTurnResult> {
-  if (input.signal?.aborted) {
-    return { ok: false, code: "canceled", error: "Canceled", costUsd: 0 };
-  }
-  const { db } = host.deps;
-  const { agent } = input;
-  const [current] = await db
-    .select({ archivedAt: agents.archivedAt })
-    .from(agents)
-    .where(eq(agents.id, agent.id));
-  if (!current || current.archivedAt)
-    return { ok: false, code: "failed", error: `${agent.name} was archived`, costUsd: 0 };
-  const planOwner = (await withPlanOwner(db, agent)).planOwnerUserId;
-  if (planOwner !== null && planOwner !== input.initiatedBy)
-    return { ok: false, code: "personal_plan", error: `${agent.name} ${PERSONAL_PLAN_TEXT}`, costUsd: 0 };
-  const maxTokens = input.maxTokens ?? 4000;
-  const provider = await host.opts.providerFor(input.model ? await utilityPayer(db, agent) : agent);
-  if ("error" in provider) return { ok: false, code: "failed", error: provider.error, costUsd: 0 };
-  const model = input.model ? utilityModelFor(provider, input.model) : agent.model;
-  const channelId = input.channelId ?? null;
-  const sectorChannel = channelId ?? input.sourceChannelId ?? null;
-  const sectorId =
-    input.sectorId ??
-    (sectorChannel && !input.scopes?.some((s) => s.kind === "sector")
-      ? ((
-          await db
-            .select({ sectorId: channels.sectorId })
-            .from(channels)
-            .where(eq(channels.id, sectorChannel))
-        )[0]?.sectorId ?? null)
-      : null);
-  return executeBoundedTurn(host, {
-    payer: { agent },
-    label: agent.name,
-    provider,
-    model,
-    system: input.system,
-    messages: input.messages,
-    tools: input.tools ?? [],
-    maxTokens,
-    promptBytes: promptBytesOverride,
-    scopes: input.scopes,
-    channelId,
-    sectorId,
-    sourceChannelId: input.sourceChannelId ?? null,
-    debateId: input.debateId ?? null,
-    processRunId: input.processRunId ?? null,
-    assignmentId: input.assignmentId ?? null,
-    initiatedBy: input.initiatedBy,
-    source: input.source,
-    what: input.what,
-    timeoutMs: input.timeoutMs,
-    signal: input.signal,
-  });
+  return runWithLogContext(
+    { workspaceId: input.agent.workspaceId, processRunId: input.processRunId },
+    async () => {
+      if (input.signal?.aborted) {
+        return { ok: false, code: "canceled", error: "Canceled", costUsd: 0 };
+      }
+      const { db } = host.deps;
+      const { agent } = input;
+      const [current] = await db
+        .select({ archivedAt: agents.archivedAt })
+        .from(agents)
+        .where(eq(agents.id, agent.id));
+      if (!current || current.archivedAt)
+        return { ok: false, code: "failed", error: `${agent.name} was archived`, costUsd: 0 };
+      const planOwner = (await withPlanOwner(db, agent)).planOwnerUserId;
+      if (planOwner !== null && planOwner !== input.initiatedBy)
+        return {
+          ok: false,
+          code: "personal_plan",
+          error: `${agent.name} ${PERSONAL_PLAN_TEXT}`,
+          costUsd: 0,
+        };
+      const maxTokens = input.maxTokens ?? 4000;
+      const provider = await host.opts.providerFor(input.model ? await utilityPayer(db, agent) : agent);
+      if ("error" in provider) return { ok: false, code: "failed", error: provider.error, costUsd: 0 };
+      const model = input.model ? utilityModelFor(provider, input.model) : agent.model;
+      const channelId = input.channelId ?? null;
+      const sectorChannel = channelId ?? input.sourceChannelId ?? null;
+      const sectorId =
+        input.sectorId ??
+        (sectorChannel && !input.scopes?.some((s) => s.kind === "sector")
+          ? ((
+              await db
+                .select({ sectorId: channels.sectorId })
+                .from(channels)
+                .where(eq(channels.id, sectorChannel))
+            )[0]?.sectorId ?? null)
+          : null);
+      return executeBoundedTurn(host, {
+        payer: { agent },
+        label: agent.name,
+        provider,
+        model,
+        system: input.system,
+        messages: input.messages,
+        tools: input.tools ?? [],
+        maxTokens,
+        promptBytes: promptBytesOverride,
+        scopes: input.scopes,
+        channelId,
+        sectorId,
+        sourceChannelId: input.sourceChannelId ?? null,
+        debateId: input.debateId ?? null,
+        processRunId: input.processRunId ?? null,
+        assignmentId: input.assignmentId ?? null,
+        initiatedBy: input.initiatedBy,
+        source: input.source,
+        what: input.what,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+      });
+    },
+  );
 }
 
 export async function completeForSector(
@@ -183,41 +195,43 @@ async function runSectorTurn(
   input: SectorModelTurnInput,
   promptBytesOverride?: number,
 ): Promise<ModelTurnResult> {
-  if (input.signal?.aborted) {
-    return { ok: false, code: "canceled", error: "Canceled", costUsd: 0 };
-  }
-  const { db } = host.deps;
-  const sector = await sectorIn(db, input.workspaceId, input.sectorId);
-  if (!sector || sector.archivedAt)
-    return { ok: false, code: "failed", error: "This sector is gone or archived", costUsd: 0 };
-  const profile = sector.executionProfile;
-  const requested = input.model ?? profile.model ?? null;
-  const provider = await sectorProvider(host, sector, requested);
-  if ("error" in provider) return { ok: false, code: "failed", error: provider.error, costUsd: 0 };
-  const model = requested ?? utilityModelFor(provider, DEFAULT_MODEL);
-  const maxTokens = input.maxTokens ?? profile.maxTokens ?? 4000;
-  return executeBoundedTurn(host, {
-    payer: { agent: null, workspaceId: sector.workspaceId, model },
-    label: sector.name,
-    provider,
-    model,
-    system: input.system,
-    messages: input.messages,
-    tools: input.tools ?? [],
-    maxTokens,
-    promptBytes: promptBytesOverride,
-    scopes: [await workspaceBudgetScope(db, sector.workspaceId), ...(input.scopes ?? [])],
-    channelId: null,
-    sectorId: sector.id,
-    sourceChannelId: input.sourceChannelId ?? null,
-    debateId: input.debateId ?? null,
-    processRunId: input.processRunId ?? null,
-    assignmentId: null,
-    initiatedBy: input.initiatedBy,
-    source: input.source,
-    what: input.what,
-    timeoutMs: input.timeoutMs,
-    signal: input.signal,
+  return runWithLogContext({ workspaceId: input.workspaceId, processRunId: input.processRunId }, async () => {
+    if (input.signal?.aborted) {
+      return { ok: false, code: "canceled", error: "Canceled", costUsd: 0 };
+    }
+    const { db } = host.deps;
+    const sector = await sectorIn(db, input.workspaceId, input.sectorId);
+    if (!sector || sector.archivedAt)
+      return { ok: false, code: "failed", error: "This sector is gone or archived", costUsd: 0 };
+    const profile = sector.executionProfile;
+    const requested = input.model ?? profile.model ?? null;
+    const provider = await sectorProvider(host, sector, requested);
+    if ("error" in provider) return { ok: false, code: "failed", error: provider.error, costUsd: 0 };
+    const model = requested ?? utilityModelFor(provider, DEFAULT_MODEL);
+    const maxTokens = input.maxTokens ?? profile.maxTokens ?? 4000;
+    return executeBoundedTurn(host, {
+      payer: { agent: null, workspaceId: sector.workspaceId, model },
+      label: sector.name,
+      provider,
+      model,
+      system: input.system,
+      messages: input.messages,
+      tools: input.tools ?? [],
+      maxTokens,
+      promptBytes: promptBytesOverride,
+      scopes: [await workspaceBudgetScope(db, sector.workspaceId), ...(input.scopes ?? [])],
+      channelId: null,
+      sectorId: sector.id,
+      sourceChannelId: input.sourceChannelId ?? null,
+      debateId: input.debateId ?? null,
+      processRunId: input.processRunId ?? null,
+      assignmentId: null,
+      initiatedBy: input.initiatedBy,
+      source: input.source,
+      what: input.what,
+      timeoutMs: input.timeoutMs,
+      signal: input.signal,
+    });
   });
 }
 
@@ -265,6 +279,7 @@ async function executeBoundedTurn(
     maxTokens: req.maxTokens,
   });
   if (!held.ok) {
+    metrics.recordAiCall({ outcome: "budget" });
     const scope = held.scope.kind;
     if (scope === "channel" && req.channelId) {
       await channelBudgetCheck(host, req.channelId, req.initiatedBy, true);
@@ -313,92 +328,97 @@ async function executeBoundedTurn(
   const reservation = held.reservation;
   const at = host.deps.now();
   const runId = newId("run");
-  await releasing(host, reservation, () =>
-    db.insert(runs).values({
-      id: runId,
-      workspaceId: workspaceOf(req.payer),
-      agentId: req.payer.agent?.id ?? null,
-      sourceChannelId: req.sourceChannelId,
-      debateId: req.debateId,
-      processRunId: req.processRunId,
-      sectorId: req.sectorId,
-      status: "running",
-      what: whatOf(req.what),
-      model: req.model,
-      createdAt: at,
-      startedAt: at,
-    }),
-  );
-  let settledCost = 0;
-  let settledUsage: Usage | undefined;
-  try {
-    if (req.signal?.aborted) {
-      await host.deps.ledger.release(reservation);
+  return runWithLogContext({ runId }, async () => {
+    await releasing(host, reservation, () =>
+      db.insert(runs).values({
+        id: runId,
+        workspaceId: workspaceOf(req.payer),
+        agentId: req.payer.agent?.id ?? null,
+        sourceChannelId: req.sourceChannelId,
+        debateId: req.debateId,
+        processRunId: req.processRunId,
+        sectorId: req.sectorId,
+        status: "running",
+        what: whatOf(req.what),
+        model: req.model,
+        createdAt: at,
+        startedAt: at,
+      }),
+    );
+    let settledCost = 0;
+    let settledUsage: Usage | undefined;
+    try {
+      if (req.signal?.aborted) {
+        await host.deps.ledger.release(reservation);
+        await db
+          .update(runs)
+          .set({ status: "canceled", finishedAt: host.deps.now(), errorCode: "canceled", error: "Canceled" })
+          .where(eq(runs.id, runId));
+        metrics.recordAiCall({ outcome: "canceled" });
+        return { ok: false, code: "canceled", error: "Canceled", costUsd: 0, runId };
+      }
+      const timeout = AbortSignal.timeout(req.timeoutMs ?? CONSULT_TIMEOUT_MS);
+      const signal = req.signal ? AbortSignal.any([req.signal, timeout]) : timeout;
+      const turn = await ask(req.provider, {
+        model: req.model,
+        system: req.system,
+        messages: req.messages,
+        tools: req.tools,
+        maxTokens: req.maxTokens,
+        signal,
+      });
+      settledUsage = turn.usage;
+      settledCost = await settleCall(host, reservation, {
+        ...req.payer,
+        model: req.model,
+        userId: req.initiatedBy,
+        runId,
+        channelId: req.channelId,
+        source: req.source,
+        usage: turn.usage,
+        keySource: req.provider.keySource,
+        priceBook: req.provider.priceBook,
+        assignmentId: req.assignmentId,
+      });
+      const end = turn.failed ? {} : { status: "done" as const, finishedAt: host.deps.now() };
       await db
         .update(runs)
-        .set({ status: "canceled", finishedAt: host.deps.now(), errorCode: "canceled", error: "Canceled" })
+        .set({ ...runCost(turn.usage, settledCost), ...end })
         .where(eq(runs.id, runId));
-      return { ok: false, code: "canceled", error: "Canceled", costUsd: 0, runId };
+      if (turn.failed) throw turn.failed;
+      if (req.payer.agent) await budgetNotices(host, req.payer.agent, req.channelId, req.initiatedBy);
+      metrics.recordAiCall({ outcome: "ok", costUsd: settledCost });
+      return {
+        ok: true,
+        runId,
+        content: turn.content,
+        raw: turn.raw,
+        text: turn.text.trim(),
+        toolUses: turn.toolUses,
+        stop: turn.stop,
+        usage: turn.usage,
+        costUsd: settledCost,
+      };
+    } catch (err) {
+      await host.deps.ledger.release(reservation);
+      const canceled = Boolean(req.signal?.aborted);
+      const code = canceled ? ("canceled" as const) : ("failed" as const);
+      const error = err instanceof Error ? err.message : String(err);
+      await db
+        .update(runs)
+        .set({ status: code, finishedAt: host.deps.now(), errorCode: code, error })
+        .where(eq(runs.id, runId));
+      metrics.recordAiCall({ outcome: canceled ? "canceled" : "error", costUsd: settledCost });
+      return {
+        ok: false,
+        code,
+        error,
+        costUsd: settledCost,
+        ...(settledUsage ? { usage: settledUsage } : {}),
+        runId,
+      };
     }
-    const timeout = AbortSignal.timeout(req.timeoutMs ?? CONSULT_TIMEOUT_MS);
-    const signal = req.signal ? AbortSignal.any([req.signal, timeout]) : timeout;
-    const turn = await ask(req.provider, {
-      model: req.model,
-      system: req.system,
-      messages: req.messages,
-      tools: req.tools,
-      maxTokens: req.maxTokens,
-      signal,
-    });
-    settledUsage = turn.usage;
-    settledCost = await settleCall(host, reservation, {
-      ...req.payer,
-      model: req.model,
-      userId: req.initiatedBy,
-      runId,
-      channelId: req.channelId,
-      source: req.source,
-      usage: turn.usage,
-      keySource: req.provider.keySource,
-      priceBook: req.provider.priceBook,
-      assignmentId: req.assignmentId,
-    });
-    const end = turn.failed ? {} : { status: "done" as const, finishedAt: host.deps.now() };
-    await db
-      .update(runs)
-      .set({ ...runCost(turn.usage, settledCost), ...end })
-      .where(eq(runs.id, runId));
-    if (turn.failed) throw turn.failed;
-    if (req.payer.agent) await budgetNotices(host, req.payer.agent, req.channelId, req.initiatedBy);
-    return {
-      ok: true,
-      runId,
-      content: turn.content,
-      raw: turn.raw,
-      text: turn.text.trim(),
-      toolUses: turn.toolUses,
-      stop: turn.stop,
-      usage: turn.usage,
-      costUsd: settledCost,
-    };
-  } catch (err) {
-    await host.deps.ledger.release(reservation);
-    const canceled = Boolean(req.signal?.aborted);
-    const code = canceled ? ("canceled" as const) : ("failed" as const);
-    const error = err instanceof Error ? err.message : String(err);
-    await db
-      .update(runs)
-      .set({ status: code, finishedAt: host.deps.now(), errorCode: code, error })
-      .where(eq(runs.id, runId));
-    return {
-      ok: false,
-      code,
-      error,
-      costUsd: settledCost,
-      ...(settledUsage ? { usage: settledUsage } : {}),
-      runId,
-    };
-  }
+  });
 }
 
 export function providerForWorkspace(

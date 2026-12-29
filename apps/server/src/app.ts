@@ -1,12 +1,16 @@
 import { isIP } from "node:net";
-import { sql } from "drizzle-orm";
+import { schema } from "@vanr/engine/db";
+import { inArray, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { registerArchivedAgentGuard } from "./agents";
+import type { LeaderRole } from "./cluster/leader";
 import type { AppDeps, AppEnv, Ctx } from "./context";
 import { errorBody, HttpError } from "./http";
 import { redactDeskWebhookPath, resolveVerifiedClientAddress } from "./integrations/desk-bridges";
+import { runWithLogContext, sanitizeRequestId } from "./log-context";
 import { log } from "./logger";
 import { memoryTxWriter } from "./memory/agent-memory";
+import { metrics as defaultMetrics, isMetricsAuthorized, type MetricsRegistry } from "./metrics";
 import { registerPluginApi } from "./plugins/api-gateway";
 import { builderCompleter } from "./processes/completer";
 import { registerAccount } from "./routes/account";
@@ -78,17 +82,71 @@ function sanitizeAuthRequest(c: Ctx): Request {
   return new Request(c.req.raw, { headers });
 }
 
-export function createApp(
-  deps: AppDeps,
-  opts: { firstUser: FirstUserPlace; signupQueue: SignupQueueLimits },
-) {
+export type ReadinessState = "starting" | "ready" | "draining" | "stopped";
+
+export interface ReadinessInfo {
+  state: ReadinessState;
+  role: LeaderRole;
+}
+
+export interface CreateAppOptions {
+  firstUser: FirstUserPlace;
+  signupQueue: SignupQueueLimits;
+  readiness?: () => ReadinessInfo;
+  metrics?: MetricsRegistry;
+}
+
+function wantsJsonMetrics(format: string | undefined, accept: string | undefined): boolean {
+  if (format === "json") return true;
+  if (!accept) return false;
+  let jsonQ = -1;
+  let textQ = -1;
+  for (const raw of accept.toLowerCase().split(",")) {
+    const part = raw.trim();
+    const match = /;\s*q\s*=\s*([0-9.]+)/.exec(part);
+    const q = match ? Number(match[1]) : 1;
+    const weight = Number.isFinite(q) ? q : 1;
+    if (part.startsWith("application/json")) jsonQ = Math.max(jsonQ, weight);
+    else if (part.startsWith("text/plain")) textQ = Math.max(textQ, weight);
+  }
+  return jsonQ > 0 && jsonQ > textQ;
+}
+
+export function createApp(deps: AppDeps, opts: CreateAppOptions) {
   const app = new Hono<AppEnv>();
   const serveStatic = createStatic(deps.config.webDist);
+  const readiness = opts.readiness ?? (() => ({ state: "ready" as const, role: "leader" as const }));
+  const registry = opts.metrics ?? defaultMetrics;
 
   app.onError((err, c) => {
     if (err instanceof HttpError) return c.json(errorBody(err.code, err.message, err.params), err.status);
     log.error("request.failed", { path: redactDeskWebhookPath(c.req.path), method: c.req.method, err });
     return c.json(errorBody("internal", "Internal error"), 500);
+  });
+
+  app.use("*", async (c, next) => {
+    const requestId = sanitizeRequestId(c.req.header("x-request-id"));
+    c.header("X-Request-Id", requestId);
+    const started = performance.now();
+    try {
+      await runWithLogContext({ requestId }, () => next());
+    } finally {
+      if (!c.res.headers.has("x-request-id")) {
+        const headers = new Headers(c.res.headers);
+        headers.set("X-Request-Id", requestId);
+        c.res = new Response(c.res.body, {
+          status: c.res.status,
+          statusText: c.res.statusText,
+          headers,
+        });
+      }
+      registry.recordHttpRequest({
+        method: c.req.method,
+        path: c.req.path,
+        status: c.res.status,
+        durationMs: performance.now() - started,
+      });
+    }
   });
 
   app.use("*", async (c, next) => {
@@ -120,6 +178,57 @@ export function createApp(
       database,
       modules: [],
       signup: opts.firstUser.health(opts.signupQueue.stuckInsertMs),
+    });
+  });
+
+  app.get("/api/v1/ready", async (c) => {
+    const { state, role } = readiness();
+    if (state !== "ready") {
+      return c.json({ ready: false, reason: state, role, database: "skipped" }, 503);
+    }
+    try {
+      await deps.db.execute(sql`select 1`);
+      return c.json({ ready: true, role, database: "ok" });
+    } catch {
+      return c.json({ ready: false, reason: "database_error", role, database: "error" }, 503);
+    }
+  });
+
+  app.get("/api/v1/metrics", async (c) => {
+    const token = deps.config.metricsToken;
+    if (!token) {
+      return c.json(
+        errorBody("route_not_found", `No route for ${c.req.method} ${redactDeskWebhookPath(c.req.path)}`),
+        404,
+      );
+    }
+    if (!isMetricsAuthorized(c.req.header("authorization"), token)) {
+      return c.json(errorBody("unauthorized", "Unauthorized"), 401);
+    }
+    const outboxCounts = await deps.db
+      .select({ status: schema.outbox.status, n: sql<number>`count(*)::int` })
+      .from(schema.outbox)
+      .where(inArray(schema.outbox.status, ["pending", "failed"]))
+      .groupBy(schema.outbox.status);
+    let outboxPending = 0;
+    let outboxFailed = 0;
+    for (const row of outboxCounts) {
+      if (row.status === "pending") outboxPending = Number(row.n) || 0;
+      else if (row.status === "failed") outboxFailed = Number(row.n) || 0;
+    }
+    const gauges = {
+      outboxPending,
+      outboxFailed,
+      activeRuns: deps.runtime.activeRunCount?.() ?? 0,
+      runnersConnected: deps.runners.online().length,
+      browserSocketsConnected: deps.hub.sockets().length,
+    };
+    if (wantsJsonMetrics(c.req.query("format"), c.req.header("accept"))) {
+      return c.json(registry.snapshot(gauges));
+    }
+    return new Response(registry.renderPrometheus(gauges), {
+      status: 200,
+      headers: { "content-type": "text/plain; version=0.0.4; charset=utf-8" },
     });
   });
 
