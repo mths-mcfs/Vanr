@@ -14,7 +14,7 @@ import type { BusEvent, Subscriber } from "./events/bus";
 import { notFound } from "./http";
 import { log } from "./logger";
 import { decisionChanged } from "./realtime/signals";
-import { externalFaqPages } from "./wiki-official";
+import { externalFaqPages } from "./wiki/official";
 
 const {
   dbDatabases,

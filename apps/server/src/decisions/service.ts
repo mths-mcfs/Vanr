@@ -28,8 +28,8 @@ import {
 import { badRequest, conflict, forbidden, notFound } from "../http";
 import { log } from "../logger";
 import { actorName } from "../messages";
-import { governs } from "../wiki";
-import { readablePagesSql } from "../wiki-access";
+import { readablePagesSql } from "../wiki/access";
+import { governs } from "../wiki/wiki";
 import { approvalStatus, type DecisionInput, type DecisionRow, toDecisionItem } from "./projectors";
 
 const {

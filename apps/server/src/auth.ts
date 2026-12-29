@@ -6,7 +6,7 @@ import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { APIError } from "better-auth/api";
 import type { Config } from "./config";
 import type { Mailer } from "./mailer";
-import { authSubject, localeFromHeader } from "./notify-text";
+import { authSubject, localeFromHeader } from "./notify/text";
 
 export type SignupDecision = "allow" | "closed" | "busy";
 

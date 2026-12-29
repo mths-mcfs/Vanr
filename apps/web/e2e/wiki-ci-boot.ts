@@ -19,7 +19,7 @@ const { startServer } = (await import(server("server.ts"))) as {
 const { loadConfig } = (await import(server("config.ts"))) as {
   loadConfig(env: Record<string, string | undefined>): { trustedOrigins: string[] };
 };
-const { CHECK_SYSTEM } = (await import(server("wiki-checks.ts"))) as { CHECK_SYSTEM: string };
+const { CHECK_SYSTEM } = (await import(server("wiki/checks.ts"))) as { CHECK_SYSTEM: string };
 const { fakeProvider } = (await import(engine("models/fake.ts"))) as { fakeProvider(): ModelProvider };
 
 const PAGE = /<page title="([^"]*)">\n([\s\S]*?)\n<\/page>/g;

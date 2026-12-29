@@ -7,7 +7,6 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, inArray, isNull, ne, or } from "drizzle-orm";
 import { z } from "zod";
-import { type Author, changeMemory, memoryFilePath, memoryTxWriter, storeOf } from "../agent-memory";
 import { namesOf, publishRows } from "../bases/core";
 import {
   createRowTx,
@@ -28,17 +27,21 @@ import {
   ruleOf,
   timesFit,
   timezoneOf,
-} from "../calendar";
-import { ruleHereIfShared } from "../calendar-google";
+} from "../calendar/calendar";
+import { ruleHereIfShared } from "../calendar/google";
 import { readsOtherBases } from "../ci/evaluator";
 import type { AppDeps } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
 import { PRIORITIES } from "../issue-ai";
 import { createIssueTx, type IssueChange, type IssueRow, updateIssueTx } from "../issues";
+import { type Author, changeMemory, memoryFilePath, memoryTxWriter, storeOf } from "../memory/agent-memory";
 import { createEventBody } from "../routes/calendar";
 import { createIssueBody } from "../routes/issues";
 import { checkRule } from "../routines";
 import { reindexRows, unindex } from "../search-index";
+import { logChange } from "../wiki/changes";
+import { reresolveLinks, namesOf as wikiNamesOf } from "../wiki/links";
+import { wikiTxWriter } from "../wiki/official";
 import {
   governedSectors,
   governorOnly,
@@ -49,10 +52,7 @@ import {
   pageLocked,
   pinnedOfficialMeta,
   requireReader,
-} from "../wiki";
-import { logChange } from "../wiki-changes";
-import { reresolveLinks, namesOf as wikiNamesOf } from "../wiki-links";
-import { wikiTxWriter } from "../wiki-official";
+} from "../wiki/wiki";
 import { assertTaskAccess } from "../work-access";
 import { type StepContext, StepError, type WorkspaceMutationPort } from "./motor";
 import type { Tx } from "./service";

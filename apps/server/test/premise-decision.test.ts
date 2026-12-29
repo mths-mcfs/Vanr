@@ -3,7 +3,7 @@ import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
 import { premiseChallengedDecisions } from "../src/events/subscribers";
 import type { RunningServer } from "../src/server";
-import { pageBySlug } from "../src/wiki";
+import { pageBySlug } from "../src/wiki/wiki";
 import { basesApi } from "./bases-api";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { call } from "./route-calls";

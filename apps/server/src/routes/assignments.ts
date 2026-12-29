@@ -92,7 +92,7 @@ import { agentInChannel, canReadChannel, joinChannel, readableChannel } from "..
 import type { AppDeps, AppEnv } from "../context";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { messageInWorkspace } from "../messages";
-import { closeNotifications, notify } from "../notifications";
+import { closeNotifications, notify } from "../notify/notifications";
 import { withPlanOwner, withPlanOwners } from "../runners/plans";
 import { canUseRunner, runnerInWorkspace, toJob } from "../runners/runners";
 import { canTalkTo } from "../runtime/route";

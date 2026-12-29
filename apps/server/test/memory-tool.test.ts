@@ -3,7 +3,7 @@ import type { Memory, MemoryReview, MemoryVersion, Proposal, ProposalList } from
 import { RiskTracker } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
-import { createMemory } from "../src/agent-memory";
+import { createMemory } from "../src/memory/agent-memory";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";

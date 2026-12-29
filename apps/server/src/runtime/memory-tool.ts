@@ -16,6 +16,7 @@ import {
   virtualPath,
 } from "@vanr/core/memory";
 import { z } from "zod";
+import { HttpError } from "../http";
 import {
   type Author,
   changeMemory,
@@ -28,9 +29,8 @@ import {
   rememberedItem,
   type Store,
   storeEntries,
-} from "../agent-memory";
-import { HttpError } from "../http";
-import { queueMemoryReview } from "../memory-reviews";
+} from "../memory/agent-memory";
+import { queueMemoryReview } from "../memory/reviews";
 import { channelNameOf } from "../messages";
 import { defineStored } from "./base-tools";
 import { createProposal, recallCompactedHistory, type ToolContext, ToolInputError } from "./tools";

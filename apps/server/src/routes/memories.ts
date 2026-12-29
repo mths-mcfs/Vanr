@@ -5,6 +5,10 @@ import { newId } from "@vanr/engine/ids";
 import { and, asc, desc, eq, or } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { agentInWorkspace, requireActiveAgent } from "../agents";
+import { canReadChannel, readableChannel, writableChannel } from "../channels";
+import type { AppDeps, AppEnv, WorkspaceMember } from "../context";
+import { badRequest, conflict, forbidden, notFound, param, readJson, readQuery } from "../http";
 import {
   type Author,
   activeAtSql,
@@ -24,13 +28,9 @@ import {
   storeWhere,
   validAtSql,
   visibleTo,
-} from "../agent-memory";
-import { agentInWorkspace, requireActiveAgent } from "../agents";
-import { canReadChannel, readableChannel, writableChannel } from "../channels";
-import type { AppDeps, AppEnv, WorkspaceMember } from "../context";
-import { badRequest, conflict, forbidden, notFound, param, readJson, readQuery } from "../http";
-import { approveReview, rejectReview, reviewsFor } from "../memory-reviews";
-import { viewMemories, viewMemory, viewMemoryReview, viewMemoryReviews } from "../memory-view";
+} from "../memory/agent-memory";
+import { approveReview, rejectReview, reviewsFor } from "../memory/reviews";
+import { viewMemories, viewMemory, viewMemoryReview, viewMemoryReviews } from "../memory/view";
 import { channelNameOf, hydrateOne, memoriesFor, messageInWorkspace, postMessage } from "../messages";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 

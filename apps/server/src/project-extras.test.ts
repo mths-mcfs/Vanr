@@ -15,7 +15,7 @@ import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
 import { sqlText, wrapQuery } from "../test/lock-double";
 import { swapPrincipal } from "../test/principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
-import { createFile } from "./drive";
+import { createFile } from "./drive/drive";
 import { columnsOf, issueById, seesIssue, updateIssueTx } from "./issues";
 import type { RunningServer } from "./server";
 

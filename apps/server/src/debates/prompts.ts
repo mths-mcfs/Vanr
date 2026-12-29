@@ -20,7 +20,7 @@ import {
   officialRev,
   officialRevisionJoinOn,
   officialSectorEq,
-} from "../wiki";
+} from "../wiki/wiki";
 import { type DebatePostRow, type DebateRow, frozenLabel, modelSeat } from "./types";
 
 const { knowledgePages } = schema;

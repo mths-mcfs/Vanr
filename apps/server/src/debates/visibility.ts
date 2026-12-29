@@ -8,7 +8,7 @@ import { canReadChannel, channelInWorkspace, isChannelMember, readableChannelsSq
 import type { AppDeps, WorkspaceMember } from "../context";
 import { notFound } from "../http";
 import { type IssueViewer, visibleIssuesSql } from "../issues";
-import { notify } from "../notifications";
+import { notify } from "../notify/notifications";
 import {
   type DebatePostRow,
   type DebateRow,

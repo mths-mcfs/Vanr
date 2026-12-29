@@ -19,11 +19,11 @@ import {
   type TableRow,
 } from "../../bases/core";
 import { type InMemoryRow, queryRows } from "../../bases/query";
-import { canSeeFile, contentOf, textOf, versionOf, visibleFilesSql } from "../../drive";
+import { canSeeFile, contentOf, textOf, versionOf, visibleFilesSql } from "../../drive/drive";
 import { HttpError } from "../../http";
 import { pluginProvisionedSkillIds } from "../../plugins/skills";
-import { excerptOf } from "../../wiki";
-import { canReadPage, readablePagesSql } from "../../wiki-access";
+import { canReadPage, readablePagesSql } from "../../wiki/access";
+import { excerptOf } from "../../wiki/wiki";
 import { toFilter } from "../base-tools";
 import { SKILL_PART_CHARS, TOOL_OUTPUT_MAX, type ToolContext, ToolInputError } from "../tools";
 import { findBase, reachesBase } from "./knowledge";

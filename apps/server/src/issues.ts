@@ -14,17 +14,17 @@ import { newId } from "@vanr/engine/ids";
 import { and, asc, desc, eq, gte, inArray, isNull, lt, max, ne, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "./context";
-import { fileFor, visibleFilesSql } from "./drive";
+import { fileFor, visibleFilesSql } from "./drive/drive";
 import { type BusEvent, deliverNow, type Subscriber } from "./events/bus";
 import { conflict, forbidden, HttpError, notFound } from "./http";
 import { patchFields } from "./issue-fields";
 import { latestSessions, seesSessionSpend } from "./issue-sessions";
 import { log } from "./logger";
-import { notify } from "./notifications";
+import { notify } from "./notify/notifications";
 import { domainEventData, fireRoutineEvent } from "./routines";
 import { reindex, unindexMany } from "./search-index";
 import { sectorAccess } from "./sectors";
-import { readablePagesSql, viewerOfActor } from "./wiki-access";
+import { readablePagesSql, viewerOfActor } from "./wiki/access";
 import {
   assertTaskAccess,
   canDelegateToAgent,

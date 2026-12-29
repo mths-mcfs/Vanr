@@ -15,7 +15,7 @@ import {
   discardConsolidation,
   startConsolidation,
   toConsolidation,
-} from "../memory-consolidation";
+} from "../memory/consolidation";
 import { draftSkillFromRun } from "../skill-drafts";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 

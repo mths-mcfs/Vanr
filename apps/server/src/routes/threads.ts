@@ -6,7 +6,7 @@ import { z } from "zod";
 import { principalOf } from "../agents";
 import { existingDm, openDm, readableChannel, readableChannelsSql, writableChannel } from "../channels";
 import type { AppEnv, Ctx } from "../context";
-import { fileFor } from "../drive";
+import { fileFor } from "../drive/drive";
 import { badRequest, conflict, forbidden, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
 import { ensureThread, messageInWorkspace, type PostEffects, postMessage } from "../messages";

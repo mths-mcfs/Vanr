@@ -17,7 +17,7 @@ import type { ProcessMotor } from "../src/processes/motor";
 import { outputTooLarge } from "../src/processes/simulate";
 import { DEFAULT_POLICY, insertRoutine } from "../src/routines";
 import type { RunningServer } from "../src/server";
-import { wikiTxWriter } from "../src/wiki-official";
+import { wikiTxWriter } from "../src/wiki/official";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedWorkspace } from "./seed";
 import { seedAgent } from "./tool-run";

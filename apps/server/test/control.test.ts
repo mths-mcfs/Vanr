@@ -7,7 +7,7 @@ import { DECISION_TTL_MS, recordDecision, trailEntry, UNDO_WINDOW_MS } from "../
 import { columnsOf, createIssue, issueById, updateIssue } from "../src/issues";
 import { postMessage } from "../src/messages";
 import type { RunningServer } from "../src/server";
-import { createPage, savePage } from "../src/wiki";
+import { createPage, savePage } from "../src/wiki/wiki";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { swapPrincipal } from "./principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";

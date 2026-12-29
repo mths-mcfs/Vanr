@@ -8,7 +8,7 @@ import { channelInWorkspace, openDm } from "../channels";
 import { claim as claimEffect } from "../claims";
 import type { AppDeps } from "../context";
 import { openDebate } from "../debates";
-import { createFile } from "../drive";
+import { createFile } from "../drive/drive";
 import { ensureThread, postMessage } from "../messages";
 import { PERSONAL_PLAN_TEXT, withPlanOwner } from "../runners/plans";
 import type { RunLimits } from "../runtime/runtime";

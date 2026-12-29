@@ -18,7 +18,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, notFound } from "../http";
-import { readablePagesSql, type WikiViewer } from "../wiki-access";
+import { readablePagesSql, type WikiViewer } from "../wiki/access";
 
 const { dbDatabases, dbTables, dbRows, dbViews, members, users, agents, knowledgePages } = schema;
 

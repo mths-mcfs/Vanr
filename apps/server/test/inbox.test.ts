@@ -5,7 +5,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { createWorkspace, joinWorkspace } from "../src/members";
-import { notificationTick, notify } from "../src/notifications";
+import { notificationTick, notify } from "../src/notify/notifications";
 import type { RealtimeEvent } from "../src/realtime/hub";
 import type { RunningServer } from "../src/server";
 import { Browser, signedIn, startTestServer } from "./harness";

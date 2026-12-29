@@ -14,7 +14,7 @@ import { z } from "zod";
 import { type AgentRow, agentInWorkspace } from "./agents";
 import { canReadChannel, channelInWorkspace } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";
-import { fileBytes, fileFor, versionOf } from "./drive";
+import { fileBytes, fileFor, versionOf } from "./drive/drive";
 import { conflict, forbidden, HttpError, notFound } from "./http";
 import { columnsForBoard, type IssueRow } from "./issues";
 import { actorName, inMainFeed } from "./messages";

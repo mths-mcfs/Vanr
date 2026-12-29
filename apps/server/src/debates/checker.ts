@@ -8,7 +8,7 @@ import type { AgentRow } from "../agents";
 import { claim, forget } from "../claims";
 import type { AppDeps } from "../context";
 import { reindex } from "../search-index";
-import { readablePagesSql } from "../wiki-access";
+import { readablePagesSql } from "../wiki/access";
 import { callClaimed, recordedSources, recordedTurn, TURN_LEASE_MS } from "./claimed";
 import { changeDebate, liveAgents, lockDebate, publishRevealed, revealHidden } from "./crud";
 import {

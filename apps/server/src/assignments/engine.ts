@@ -7,15 +7,15 @@ import type { AppDeps, WorkspaceMember } from "../context";
 import { HttpError } from "../http";
 import { log } from "../logger";
 import { ensureThread, postMessage } from "../messages";
-import { closeNotifications, notify } from "../notifications";
+import { closeNotifications, notify } from "../notify/notifications";
 import { mayStopRun } from "../run-access";
 import { RunnerCallError } from "../runners/hub";
 import { onJobDone, startJob } from "../runners/jobs";
 import { canUsePlan } from "../runners/plans";
 import { type JobRow, runnerInWorkspace, toJob } from "../runners/runners";
 import { type ToolContext, ToolInputError } from "../runtime/tools";
-import { createPage, savePage } from "../wiki";
-import { audienceWithin, type WikiAccess } from "../wiki-access";
+import { audienceWithin, type WikiAccess } from "../wiki/access";
+import { createPage, savePage } from "../wiki/wiki";
 import {
   type AssignmentRow,
   agentOf,

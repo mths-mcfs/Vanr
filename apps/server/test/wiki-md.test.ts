@@ -5,7 +5,7 @@ import { splitFrontmatter } from "@vanr/core/wiki/frontmatter";
 import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/core/wiki/milkdown";
 import { VAULT_NOTES } from "@vanr/core/wiki/vault-fixture";
 import * as Y from "yjs";
-import { readSchemaVersion, wikiMarkdown, YFRAGMENT, YMETA } from "../src/wiki-md";
+import { readSchemaVersion, wikiMarkdown, YFRAGMENT, YMETA } from "../src/wiki/md";
 
 describe("wiki-md", () => {
   test("creates without leaving window/document in the process", async () => {

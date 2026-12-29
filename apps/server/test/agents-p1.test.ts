@@ -3,8 +3,8 @@ import type { AgentEval, AgentTestCase, MemoryConsolidation } from "@vanr/contra
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { failInterruptedAgentJobs } from "../src/agent-lab";
-import { createMemory } from "../src/agent-memory";
 import type { CompleteInput, CompleteResult } from "../src/context";
+import { createMemory } from "../src/memory/agent-memory";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "./harness";
 import { type Called, call, principalAgent, ws } from "./route-calls";

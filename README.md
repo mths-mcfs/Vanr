@@ -6,6 +6,8 @@ Vanr is an open source workspace where people and AI agents work together: chat,
 
 ## Monorepo architecture
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for dependency boundaries, server domain layout, safety invariants and the web client structure.
+
 Vanr is a Bun workspace (`bun@1.4.3`):
 
 | Path | Responsibility |

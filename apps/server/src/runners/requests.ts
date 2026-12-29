@@ -2,7 +2,7 @@ import type { BrowserIntervention, SecretRequest } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, gt, inArray, lte, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
-import { closeNotifications, notify } from "../notifications";
+import { closeNotifications, notify } from "../notify/notifications";
 import { canTalkTo } from "../runtime/route";
 import { pushPolicy } from "./browser-guard";
 import { refreshStream } from "./browser-live";

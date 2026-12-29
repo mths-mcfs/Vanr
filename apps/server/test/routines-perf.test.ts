@@ -3,7 +3,7 @@ import type { CalendarRange, Routine, RoutineTrigger } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
-import { routineSlots } from "../src/calendar-agenda";
+import { routineSlots } from "../src/calendar/agenda";
 import type { WorkspaceMember } from "../src/context";
 import { recentRoutineCosts } from "../src/estimates";
 import { canSeeRoutine, draftOf, editsRoutine, readsContent, toRoutines } from "../src/routines";

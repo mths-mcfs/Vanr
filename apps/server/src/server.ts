@@ -14,8 +14,8 @@ import { resumeRecalcs, stopRecalcs } from "./bases/write";
 import type { Config } from "./config";
 import type { AppDeps, RuntimePort } from "./context";
 import { registerDebateWorkflow } from "./debates";
-import { purgeTrash } from "./drive";
-import { extractPending } from "./drive-extract";
+import { purgeTrash } from "./drive/drive";
+import { extractPending } from "./drive/extract";
 import { bindDurableDeps } from "./durable";
 import { DomainEventBus } from "./events/bus";
 import { serverSubscribers } from "./events/subscribers";
@@ -29,9 +29,9 @@ import { routedBlobs } from "./integrations/storage";
 import { log } from "./logger";
 import { createMailer, type Mailer } from "./mailer";
 import { createProviderLookup, testModelCheck } from "./models";
+import { loadVapid, webPushSender } from "./notify/push";
 import { processExecutors } from "./processes/executors";
 import { ProcessMotor, type ProcessMotorOptions } from "./processes/motor";
-import { loadVapid, webPushSender } from "./push";
 import {
   browserClose,
   browserMessage,
@@ -56,20 +56,20 @@ import { sectorBudget } from "./sectors";
 import { FirstUserPlace, SIGNUP_QUEUE_LIMITS, type SignupQueueLimits, signupDecision } from "./signup-queue";
 import { postgresLedger } from "./usage-ledger";
 import {
-  createWhiteboardCollab,
-  WHITEBOARD_COLLAB_PATH,
-  WHITEBOARD_MAX_FRAME,
-  type WhiteboardSocketData,
-} from "./whiteboard-collab";
-import { purgeWikiTrash } from "./wiki";
-import {
   COLLAB_PATH,
   type CollabSocketData,
   createWikiCollab,
   MAX_FRAME as WIKI_MAX_FRAME,
-} from "./wiki-collab";
-import { wikiMarkdown } from "./wiki-md";
-import { faqCompiler } from "./wiki-official";
+} from "./wiki/collab";
+import { wikiMarkdown } from "./wiki/md";
+import { faqCompiler } from "./wiki/official";
+import {
+  createWhiteboardCollab,
+  WHITEBOARD_COLLAB_PATH,
+  WHITEBOARD_MAX_FRAME,
+  type WhiteboardSocketData,
+} from "./wiki/whiteboard-collab";
+import { purgeWikiTrash } from "./wiki/wiki";
 
 interface StartOptions {
   config: Config;

@@ -16,7 +16,6 @@ import { newId } from "@vanr/engine/ids";
 import { and, desc, eq, gte, inArray, ne, type SQL, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
-import { createMemory } from "../agent-memory";
 import { canReadChannel, readableChannel, readableChannelsSql } from "../channels";
 import type { AppEnv, WorkspaceMember } from "../context";
 import {
@@ -44,6 +43,7 @@ import {
 import { settleApprovalItem } from "../decisions/service";
 import { conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
+import { createMemory } from "../memory/agent-memory";
 import { actorName, toAction } from "../messages";
 import { rememberRule, revokeRule, rulesView } from "../standing-rules";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";

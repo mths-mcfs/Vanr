@@ -3,7 +3,7 @@ import type { CalendarEvent, CalendarRange } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
-import { ROUTINE_TIMES_MAX } from "../src/calendar-agenda";
+import { ROUTINE_TIMES_MAX } from "../src/calendar/agenda";
 import { MAX_RANGE_DAYS } from "../src/routes/calendar";
 import type { RunningServer } from "../src/server";
 import { Browser, body, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";

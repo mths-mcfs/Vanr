@@ -46,7 +46,7 @@ import {
 import { shownBody } from "./messages";
 import { ISSUE_SEQ_MAX, issueSeq } from "./routes/issues";
 import { readableChannelIds, searchAs, toApiHit } from "./routes/search";
-import { allPages, excerptOf, pageBySlug, viewerOf } from "./wiki";
+import { allPages, excerptOf, pageBySlug, viewerOf } from "./wiki/wiki";
 
 const { mcpTokens, members, channels, messages, workspaces, issues } = schema;
 

@@ -21,8 +21,8 @@ import { sqlText, wrapQuery } from "../test/lock-double";
 import { swapPrincipal } from "../test/principal";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "../test/seed";
 import { createDatabase } from "./bases/write";
-import { restoreFile, trashFile } from "./drive";
-import { drainDeliveries } from "./notify-delivery";
+import { restoreFile, trashFile } from "./drive/drive";
+import { drainDeliveries } from "./notify/delivery";
 import type { RunningServer } from "./server";
 
 const {

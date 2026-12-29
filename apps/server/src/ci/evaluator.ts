@@ -21,7 +21,6 @@ import { canonicalJson, type RunRisk } from "@vanr/core/effects";
 import type { PropDef } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
-import { precedentPort } from "../agent-memory";
 import { tableIn } from "../bases/core";
 import { aggregateRows } from "../bases/query";
 import {
@@ -30,6 +29,7 @@ import {
   runHeadlessVerificationDebate,
   verificationMaterialFits,
 } from "../debates";
+import { precedentPort } from "../memory/agent-memory";
 import {
   BUSINESS_CI_TOO_LONG,
   type BusinessCIModelAnswer,
@@ -41,6 +41,7 @@ import {
   runBusinessCISemanticReview,
 } from "../runtime/reviewer";
 import { sectorBudget } from "../sectors";
+import { canReadPage, viewerOfActor } from "../wiki/access";
 import {
   hasActiveOfficialSql,
   officialColumns,
@@ -49,8 +50,7 @@ import {
   officialRevisionJoinOn,
   officialSectorIn,
   parsePolicySpec,
-} from "../wiki";
-import { canReadPage, viewerOfActor } from "../wiki-access";
+} from "../wiki/wiki";
 
 const { knowledgePages, sectors, dbDatabases, sectorGrants } = schema;
 

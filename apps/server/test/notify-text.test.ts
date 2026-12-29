@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { authSubject, emailText, localeFromHeader, oneLine, pushText, snippetOf } from "../src/notify-text";
+import { authSubject, emailText, localeFromHeader, oneLine, pushText, snippetOf } from "../src/notify/text";
 
 describe("text that leaves the server", () => {
   test("the auth emails follow Accept-Language, pt-BR without one", () => {

@@ -5,14 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { strToU8, UnzipInflate, zipSync } from "fflate";
 import sharp from "sharp";
-import { extractInWorker } from "../src/drive-extract";
+import { extractInWorker } from "../src/drive/extract";
 import {
   DEFAULT_LIMITS,
   extractPages,
   extractPreparedZipDocument,
   prepareZipArchive,
   readZip,
-} from "../src/drive-extract-core";
+} from "../src/drive/extract-core";
 import { makeDocx, makeEpub, makeOdt, makePdf, makePptx, makeXlsx, makeZip } from "./files";
 
 const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -214,7 +214,7 @@ describe("hostile file", () => {
         const child = Bun.spawn(
           [
             process.execPath,
-            join(import.meta.dir, "../src/extract-native.ts"),
+            join(import.meta.dir, "../src/drive/extract-native.ts"),
             type,
             JSON.stringify(DEFAULT_LIMITS),
           ],

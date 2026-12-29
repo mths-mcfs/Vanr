@@ -8,7 +8,7 @@ import type { AppDeps, WorkspaceMember } from "../src/context";
 import { postMessage } from "../src/messages";
 import { askSources } from "../src/search-ask";
 import type { RunningServer } from "../src/server";
-import { checkWorkspace } from "../src/wiki-checks";
+import { checkWorkspace } from "../src/wiki/checks";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { call, ws } from "./route-calls";
 import { memberOf, principalIn, seedWorkspace } from "./seed";

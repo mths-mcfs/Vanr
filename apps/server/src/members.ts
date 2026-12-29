@@ -4,12 +4,12 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { DEFAULT_MODEL } from "@vanr/engine/models/catalog";
 import { and, count, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
-import { initialInstructions } from "./agent-memory";
 import { type AgentRow, lockPrincipal } from "./agents";
-import { RECONNECT } from "./calendar-google";
+import { RECONNECT } from "./calendar/google";
 import { archiveOrphans, lockPrivateChannels } from "./channels";
 import { conflict, forbidden, HttpError, notFound } from "./http";
 import { BUILTIN_SCOPES } from "./integrations/catalog";
+import { initialInstructions } from "./memory/agent-memory";
 
 const {
   members,

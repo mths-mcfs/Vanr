@@ -4,7 +4,7 @@ import { newId } from "@vanr/engine/ids";
 import { and, asc, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps } from "../context";
-import { fileFor } from "../drive";
+import { fileFor } from "../drive/drive";
 import { HttpError } from "../http";
 
 const { assignmentProofs } = schema;

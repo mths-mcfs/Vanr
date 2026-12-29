@@ -17,7 +17,7 @@ import {
   sha256Of,
   titleSchema,
   versionOf,
-} from "../drive";
+} from "../drive/drive";
 import { HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
 import { requireProjectAccess } from "../work-access";

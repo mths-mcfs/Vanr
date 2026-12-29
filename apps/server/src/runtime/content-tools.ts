@@ -21,9 +21,9 @@ import {
   recordChange,
   ruleOf,
   timezoneOf,
-} from "../calendar";
-import { freeImports, googleBusyOf } from "../calendar-google";
-import { unreadOutside } from "../calendar-ics";
+} from "../calendar/calendar";
+import { freeImports, googleBusyOf } from "../calendar/google";
+import { unreadOutside } from "../calendar/ics";
 import { canReadChannel, channelInWorkspace } from "../channels";
 import type { WorkspaceMember } from "../context";
 import {
@@ -35,6 +35,7 @@ import {
   openDebate,
   toPost,
 } from "../debates";
+import { artifactSpecSchema, generateAndStoreArtifact } from "../drive/artifacts";
 import {
   addVersion,
   canSeeFile,
@@ -45,8 +46,7 @@ import {
   textOf,
   versionOf,
   visibleFilesSql,
-} from "../drive";
-import { artifactSpecSchema, generateAndStoreArtifact } from "../drive-artifacts";
+} from "../drive/drive";
 import { HttpError } from "../http";
 import { allowance, grantsOf } from "../integrations/access";
 import { requireInScope, startSession } from "../issue-sessions";
@@ -59,7 +59,7 @@ import {
   visibleIssuesSql,
 } from "../issues";
 import { log } from "../logger";
-import { notify } from "../notifications";
+import { notify } from "../notify/notifications";
 import { checkAllDay, publishProposals, requireEditor } from "../routes/calendar";
 import {
   canSeeRoutine,
@@ -73,10 +73,10 @@ import {
   triggersOf,
 } from "../routines";
 import { requireCanTalk } from "../runners/plans";
-import { createPage, MAX_BODY, pageBySlug, recordRead, savePage } from "../wiki";
-import { audienceWithin, type WikiViewer } from "../wiki-access";
-import { annotationsOf, MAX_HUNKS, createProposal as proposeWikiChanges } from "../wiki-annotations";
-import { missingTargets } from "../wiki-links";
+import { audienceWithin, type WikiViewer } from "../wiki/access";
+import { annotationsOf, MAX_HUNKS, createProposal as proposeWikiChanges } from "../wiki/annotations";
+import { missingTargets } from "../wiki/links";
+import { createPage, MAX_BODY, pageBySlug, recordRead, savePage } from "../wiki/wiki";
 import { BASE_TOOLS, defineStored } from "./base-tools";
 import { CODE_MODE_TOOLS } from "./code-mode/tool";
 import { MEMORY_TOOLS } from "./memory-tool";

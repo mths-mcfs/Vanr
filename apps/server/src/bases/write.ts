@@ -32,7 +32,7 @@ import { pgCode } from "../db-errors";
 import { conflict, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { reindexRows, unindexMany } from "../search-index";
-import { readablePagesSql, viewerOfActor } from "../wiki-access";
+import { readablePagesSql, viewerOfActor } from "../wiki/access";
 import {
   type DatabaseRow,
   MAX_BODY,

@@ -32,6 +32,7 @@ import {
 } from "../processes/service";
 import { boundedInput, simulateFor } from "../processes/simulate-service";
 import { processChanged, processRunChanged } from "../realtime/signals";
+import { canReadPage } from "../wiki/access";
 import {
   hasActiveOfficialSql,
   officialColumns,
@@ -39,8 +40,7 @@ import {
   officialRev,
   officialRevisionJoinOn,
   officialSectorScope,
-} from "../wiki";
-import { canReadPage } from "../wiki-access";
+} from "../wiki/wiki";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const PROCESS = `${WORKSPACE}/processes/:processId`;

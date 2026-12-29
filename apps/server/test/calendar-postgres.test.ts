@@ -4,7 +4,7 @@ import type { CalendarEvent } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import postgres from "postgres";
-import { expand } from "../src/calendar";
+import { expand } from "../src/calendar/calendar";
 import type { AppDeps, WorkspaceMember } from "../src/context";
 import { editEvent } from "../src/routes/calendar";
 import type { RunningServer } from "../src/server";

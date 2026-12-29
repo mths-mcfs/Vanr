@@ -23,7 +23,7 @@ import {
   trashFile,
   versionOf,
   visibleFilesSql,
-} from "../drive";
+} from "../drive/drive";
 import { conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
 import { requireProjectAccess, writableProjectIds } from "../work-access";

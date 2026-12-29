@@ -3,7 +3,7 @@ import type { PropDef } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
-import { changeMemory } from "../src/agent-memory";
+import { changeMemory } from "../src/memory/agent-memory";
 import type { ProcessMotor } from "../src/processes/motor";
 import { mutationPort } from "../src/processes/mutations";
 import type { RunningServer } from "../src/server";

@@ -17,7 +17,7 @@ import {
   workspaceBudgetScope,
   workspaceCallsSince,
 } from "../agents";
-import { googleForget } from "../calendar-google";
+import { googleForget } from "../calendar/google";
 import { type AppEnv, type Ctx, requireUser } from "../context";
 import { approvalsWaitingFor } from "../control";
 import { isUniqueViolation } from "../db-errors";

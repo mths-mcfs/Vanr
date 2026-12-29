@@ -36,14 +36,14 @@ import { z } from "zod";
 import { workspaceBudgetScope } from "../agents";
 import { cellText, namesOf } from "../bases/core";
 import { queryRows } from "../bases/query";
-import { BUSY_LIMIT, busyOf, expand } from "../calendar";
-import { googleBusyOf } from "../calendar-google";
-import { unreadOutside } from "../calendar-ics";
+import { BUSY_LIMIT, busyOf, expand } from "../calendar/calendar";
+import { googleBusyOf } from "../calendar/google";
+import { unreadOutside } from "../calendar/ics";
 import type { AppDeps } from "../context";
 import { badRequest } from "../http";
 import { log } from "../logger";
 import { sectorBudget, sectorStopped } from "../sectors";
-import { faqCompiler } from "../wiki-official";
+import { faqCompiler } from "../wiki/official";
 import { attachmentSummary } from "./desk-media";
 
 const {

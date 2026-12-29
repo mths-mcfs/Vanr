@@ -24,7 +24,7 @@ import type { ProcessMotor } from "../src/processes/motor";
 import { RunnerCallError } from "../src/runners/hub";
 import { authorizeSectorPrincipal, runnerFolderResource } from "../src/runners/sector-scope";
 import type { RunningServer } from "../src/server";
-import { wikiTxWriter } from "../src/wiki-official";
+import { wikiTxWriter } from "../src/wiki/official";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { type Person, seedWorkspace } from "./seed";
 import { passThroughSandbox } from "./tool-run";

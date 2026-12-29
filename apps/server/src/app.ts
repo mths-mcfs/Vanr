@@ -1,12 +1,12 @@
 import { isIP } from "node:net";
 import { sql } from "drizzle-orm";
 import { Hono } from "hono";
-import { memoryTxWriter } from "./agent-memory";
 import { registerArchivedAgentGuard } from "./agents";
 import type { AppDeps, AppEnv, Ctx } from "./context";
 import { errorBody, HttpError } from "./http";
 import { redactDeskWebhookPath, resolveVerifiedClientAddress } from "./integrations/desk-bridges";
 import { log } from "./logger";
+import { memoryTxWriter } from "./memory/agent-memory";
 import { registerPluginApi } from "./plugins/api-gateway";
 import { builderCompleter } from "./processes/completer";
 import { registerAccount } from "./routes/account";
@@ -51,7 +51,7 @@ import { registerWorkProductivity } from "./routes/work-productivity";
 import { registerWorkspaces } from "./routes/workspaces";
 import { type FirstUserPlace, type SignupQueueLimits, signupGate } from "./signup-queue";
 import { createStatic } from "./static";
-import { wikiTxWriter } from "./wiki-official";
+import { wikiTxWriter } from "./wiki/official";
 import { registerWorkspaceScope } from "./workspace-scope";
 
 const MULTIPART = [/\/files\/files$/, /\/files\/[^/]+\/files$/, /\/wiki\/import\/vault$/];

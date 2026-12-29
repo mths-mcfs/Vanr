@@ -3,6 +3,7 @@ import type { WikiPageProvenance } from "@vanr/contract";
 import { provenanceBlockHash, splitMarkdownBlocks } from "@vanr/core/wiki/provenance";
 import type { BlobStore } from "@vanr/engine/blobs";
 import type { RunningServer } from "../src/server";
+import { wikiMarkdown } from "../src/wiki/md";
 import {
   pageBySlug,
   provenanceOf,
@@ -14,8 +15,7 @@ import {
   wikiProvIndexKey,
   wikiProvRevKey,
   writeProvenanceSidecar,
-} from "../src/wiki";
-import { wikiMarkdown } from "../src/wiki-md";
+} from "../src/wiki/wiki";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { call, seedAgent, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";

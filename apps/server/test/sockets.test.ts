@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/core/wiki/milkdown";
 import type { RunningServer } from "../src/server";
-import { COLLAB_PATH } from "../src/wiki-collab";
+import { COLLAB_PATH } from "../src/wiki/collab";
 import { type Browser, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { seedWorkspace } from "./seed";
 

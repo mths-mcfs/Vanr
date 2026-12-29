@@ -8,7 +8,7 @@ import { call } from "../../test/route-calls";
 import { memberOf, type Person, seedWorkspace } from "../../test/seed";
 import { wikiApi } from "../../test/wiki-api";
 import type { RunningServer } from "../server";
-import { checkWatchersForDatabase } from "../wiki-watchers";
+import { checkWatchersForDatabase } from "../wiki/watchers";
 import { premiseChallengedDecisions } from "./subscribers";
 
 let server: RunningServer;
