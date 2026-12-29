@@ -1,4 +1,3 @@
-// Desk IMAP/SMTP adapter: inbound polling, sender authentication, threading, and fenced SMTP delivery.
 import { createHash } from "node:crypto";
 import { isIPv4, isIPv6 } from "node:net";
 import type * as T from "@vanr/contract";
@@ -22,7 +21,13 @@ import {
   readMessage,
 } from "./mail-composio";
 import { isAddress } from "./mail-rules";
-import { buildMail, type ParsedMail, parseMail } from "./mime";
+import {
+  alignMailAttachments,
+  buildMail,
+  type ParsedMail,
+  type ParsedMailWithAttachments,
+  parseMailWithAttachments,
+} from "./mime";
 import { outsideText } from "./outside-text";
 import { isMailSendUncertain, SmtpError } from "./smtp";
 
@@ -57,7 +62,14 @@ export interface EmailPollHooks {
   pollMs: number;
   maxPerPoll: number;
   enqueue: <R>(key: string, fn: () => Promise<R>) => Promise<R>;
-  onCreated: (b: BridgeRow, c: ConvRow, m: MsgRow, senderId: string, senderAuth: boolean) => void;
+  onCreated: (
+    b: BridgeRow,
+    c: ConvRow,
+    m: MsgRow,
+    senderId: string,
+    senderAuth: boolean,
+    inlineBlobs?: readonly (Uint8Array | null)[],
+  ) => void;
 }
 
 const MAX_TEXT = 16_000;
@@ -363,18 +375,15 @@ function extractTrustedAuthSegs(
   trust: MailAuthTrust,
   requiredAuthServId?: string | null,
 ): "ignore" | "malformed" | AuthTok[][] {
-  // Classify an identifiable foreign authserv-id from only the leading token before parsing preamble comments
-  // or `;`, so syntax errors in a foreign header's preamble never veto a valid local result below.
   const leadId = readLeadingAuthServId(value);
   if (leadId !== null && isValidHostname(leadId) && !authServMatches(leadId, trust, requiredAuthServId)) {
     return "ignore";
   }
 
   const headRes = tokenizeAuthRes(value, 0, true);
-  if (!headRes || !headRes.toks.length) return "malformed";
+  if (!headRes?.toks.length) return "malformed";
   const { toks: seg0, semiIdx } = headRes;
 
-  // Microsoft EOP omits `authserv-id;` on its own header and starts directly with `method=result`.
   const firstPair = readAuthPair(seg0, 0);
   if (
     trust.profile === "outlook" &&
@@ -392,14 +401,12 @@ function extractTrustedAuthSegs(
     return segs;
   }
 
-  // Identify authserv-id before tokenizing the rest so malformed foreign headers never veto local results.
   const idTok = seg0[0];
   if (!idTok || (idTok.k !== "a" && idTok.k !== "q")) return "malformed";
   const authServId = idTok.t.toLowerCase();
   if (!isValidHostname(authServId) || !authServMatches(authServId, trust, requiredAuthServId))
     return "ignore";
 
-  // Trusted service matched: enforce RFC 8601 v1 syntax strictly and fail closed on any error.
   if (seg0.length > 2) return "malformed";
   const verTok = seg0[1];
   if (verTok && (verTok.k !== "a" || verTok.t !== "1")) return "malformed";
@@ -483,7 +490,6 @@ function isMicrosoftExchangeIp(ip: string): boolean {
   const g = expandIPv6(ip);
   if (!g) return false;
   const [g0, g1, g2] = g as [number, number, number];
-  // Official Microsoft Exchange Online / M365 internal IPv6 relay prefixes: 2603:1000::/24 and 2a01:111:f400::/38.
   return (
     (g0 === 0x2603 && (g1 & 0xff00) === 0x1000) ||
     (g0 === 0x2a01 && g1 === 0x0111 && (g2 & 0xfc00) === 0xf400)
@@ -566,7 +572,6 @@ function decodeRfc5322Year(rawYear: string): number {
   return num >= 1900 ? num : -1;
 }
 
-// Strict RFC 5322 §3.3 + §4.3 date-time parser preserving actual FWS vs CFWS boundaries.
 function isValidReceivedDate(raw: string): boolean {
   let pos = 0;
   const len = raw.length;
@@ -874,8 +879,6 @@ function canCrossReceivedHop(value: string, trust: MailAuthTrust, state: Receive
   }
 
   if (trust.profile === "fastmail") {
-    // Once we crossed the verified Authentication Milter hop, evaluate only its immediate Authentication-Results
-    // and stop at the next Received hop (protecting both external ingress and internal-only Fastmail mail).
     if (state.fastmailMilterHost !== null) return false;
     const isFmSlot = (h: string) => SINGLE_LABEL_RE.test(h) && /^slot[a-z0-9-]+$/.test(h);
     const isFmShortHost = (h: string) =>
@@ -937,7 +940,6 @@ function canCrossReceivedHop(value: string, trust: MailAuthTrust, state: Receive
     );
   }
 
-  // Explicit accountRef: strictly local no-from delivery or verified loopback-only handoff.
   const isCustomBy = (h: string) => isLoopbackName(h) || isLoopbackIp(h) || trust.internalHosts.includes(h);
   const isCustomFrom = (h: string) =>
     isIPv4(h) || isIPv6(h) ? isLoopbackIp(h) : isLoopbackName(h) || trust.internalHosts.includes(h);
@@ -948,7 +950,6 @@ function canCrossReceivedHop(value: string, trust: MailAuthTrust, state: Receive
   return inspectFromComments(hop.fromComments, isLoopbackIp, isCustomFrom);
 }
 
-/** Verifies aligned DMARC/DKIM pass from trusted Authentication-Results within the receiving service boundary. */
 export function isSenderAuthenticated(
   headers: readonly RawHeader[],
   from: string,
@@ -1306,7 +1307,12 @@ async function ingestEmail(
   account: MailAccountRow,
   uidValidity: number | null,
   imapHost: string,
-  item: { uid: number | string; raw: string; mail: ParsedMail; threadId?: string | null },
+  item: {
+    uid: number | string;
+    raw: string;
+    mail: ParsedMail | ParsedMailWithAttachments;
+    threadId?: string | null;
+  },
   hooks: EmailPollHooks,
 ): Promise<"created" | "duplicate" | "skipped" | "stopped"> {
   const { uid, raw, mail } = item;
@@ -1320,9 +1326,7 @@ async function ingestEmail(
   )
     return "skipped";
   const subj = oneLine(mail.subject).slice(0, 240);
-  const atts: T.DeskAttachment[] = mail.attachments
-    .slice(0, 10)
-    .map((n) => ({ kind: "file", name: n.slice(0, 200) }));
+  const { attachments: atts, inlineBlobs } = alignMailAttachments(mail);
   const body = (
     mail.text.trim() ||
     atts.map((a) => `[attachment: ${a.name ?? "file"}]`).join(" ") ||
@@ -1460,18 +1464,14 @@ async function ingestEmail(
     }),
   );
   if (out.kind !== "created") return out.kind;
-  hooks.onCreated(out.bridge, out.conv, out.msg, from, out.senderAuthenticated);
+  hooks.onCreated(out.bridge, out.conv, out.msg, from, out.senderAuthenticated, inlineBlobs);
   return "created";
 }
 
 type PollStep =
-  | { kind: "msg"; uid: number; raw: string; mail: ParsedMail }
+  | { kind: "msg"; uid: number; raw: string; mail: ParsedMailWithAttachments }
   | { kind: "expunged"; uid: number };
 
-// RFC 5322 §4.1/§4.4 allows backslash-quoted bare LF/CR inside comments, quoted strings, and
-// domain literals of CRLF-delimited headers; postal-mime splits headers on bare LF, so replace
-// only those quoted bare EOLs in the CRLF header slice for parseMail while keeping raw bytes
-// untouched for parseRawHeaders and authentication.
 function sanitizeQuotedBareEolForMime(buf: Buffer): Buffer {
   if (buf.length < 2 || buf[0] === 0x0a || (buf[0] === 0x0d && buf[1] === 0x0a)) return buf;
   const crlfEnd = buf.indexOf("\r\n\r\n");
@@ -1561,7 +1561,6 @@ async function pollOneComposio(
       );
   const plan = planComposioContinuation(existing, batchResult);
   if (!existing) {
-    // Baseline seen messages without firing; keep failed baseline IDs ignored so later arrivals are ingested.
     let cursor: ComposioCursor | null = null;
     for (const item of batchResult.items) {
       cursor = advanceComposioCursor(
@@ -1622,7 +1621,6 @@ async function pollOneComposio(
       msg = await readMessage(deps, account, item.id, { folder: "INBOX" });
     } catch (err) {
       if (isProviderNotFoundError(err)) {
-        // Terminally absent from folder: drop without holding the continuation or blocking later messages.
         pendingCarry.delete(item.id);
         pendingFailures.delete(item.id);
         cursor = advanceComposioCursor(
@@ -1643,7 +1641,6 @@ async function pollOneComposio(
         await save(cursor);
         continue;
       }
-      // Stop advancing watermark before the failed item and keep it and its unread tail pending for retry.
       pendingFailures.add(item.id);
       for (const rem of fresh.slice(i + 1)) pendingCarry.add(rem.id);
       await save(
@@ -1713,7 +1710,7 @@ async function pollOne(deps: AppDeps, bridge: BridgeRow, account: MailAccountRow
     if (!fresh.length)
       return { uidValidity, imapHost, baseline: null as number | null, steps: [] as PollStep[] };
     const batch = fresh.slice(0, Math.max(1, hooks.maxPerPoll));
-    const fetched = await imap.fetch(batch, 65_536);
+    const fetched = await imap.fetch(batch, 5 * 1024 * 1024);
     const byUid = new Map(fetched.map((m) => [m.uid, m]));
     const steps: PollStep[] = [];
     for (const uid of batch) {
@@ -1723,11 +1720,10 @@ async function pollOne(deps: AppDeps, bridge: BridgeRow, account: MailAccountRow
           kind: "msg",
           uid,
           raw: m.raw.toString("latin1"),
-          mail: await parseMail(sanitizeQuotedBareEolForMime(m.raw)),
+          mail: await parseMailWithAttachments(sanitizeQuotedBareEolForMime(m.raw)),
         });
         continue;
       }
-      // Missing from FETCH: advance past this UID only if IMAP confirms it was genuinely expunged.
       const stillPresent = await imap.search({ uid: `${uid}:${uid}` });
       if (stillPresent.includes(uid)) break;
       steps.push({ kind: "expunged", uid });

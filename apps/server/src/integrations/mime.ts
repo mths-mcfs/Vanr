@@ -486,6 +486,31 @@ export async function parseMailWithAttachments(
   return { ...mailHeaders(raw.toString()), ...body };
 }
 
+export function alignMailAttachments(mail: ParsedMail | ParsedMailWithAttachments): {
+  attachments: { kind: string; name: string; mimeType?: string; size?: number }[];
+  inlineBlobs?: (Uint8Array | null)[];
+} {
+  const blobs = "attachmentBlobs" in mail ? mail.attachmentBlobs : undefined;
+  const attachments: { kind: string; name: string; mimeType?: string; size?: number }[] = [];
+  const inlineBlobs: (Uint8Array | null)[] = [];
+  let cursor = 0;
+  for (const rawName of mail.attachments.slice(0, 10)) {
+    const candidate = blobs?.[cursor];
+    const matched = candidate && candidate.filename === rawName ? candidate : null;
+    if (matched) cursor++;
+    const mime = matched?.mimeType;
+    const kind = mime?.startsWith("image/") ? "image" : mime?.startsWith("audio/") ? "audio" : "file";
+    attachments.push({
+      kind,
+      name: rawName.slice(0, 200),
+      ...(mime ? { mimeType: mime.slice(0, 120) } : {}),
+      ...(matched ? { size: matched.size } : {}),
+    });
+    inlineBlobs.push(matched ? matched.bytes : null);
+  }
+  return { attachments, ...(blobs ? { inlineBlobs } : {}) };
+}
+
 /**
  * A header value can't carry CR, LF or NUL: a line break starts a header of its own (a hidden Bcc), so the
  * value is rejected, not cleaned: whoever sent it has a bug or is attacking.

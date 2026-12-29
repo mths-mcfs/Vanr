@@ -1,13 +1,15 @@
 import type * as T from "@vanr/contract";
 import { isTextual, isZipDocument, SNIFF_BYTES, sniffType } from "@vanr/core/file-type";
 import { injectionNotice, injectionSignals } from "@vanr/core/injection";
+import { type DeskInbound, type DeskInboundAttachment, MAX_DESK_TURN_IMAGES } from "@vanr/desk-runtime";
 import { schema } from "@vanr/engine/db";
 import { IMAGE_MEDIA_TYPES, type ImageMediaType } from "@vanr/engine/models/types";
 import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
 import type { AppDeps } from "../context";
 import { extractInWorker, MAX_AUDIO_BYTES, WHISPER_TIMEOUT_MS } from "../drive/extract";
-import { HttpError } from "../http";
+import { badRequest, HttpError, notFound } from "../http";
+import { attachmentSummary } from "./desk-media";
 import { type NetPolicy, netPolicy, preparePinnedRequest, type Resolver, raceSignal } from "./net";
 
 const { externalBridges: bridges, externalMessages: msgs } = schema;
@@ -495,7 +497,7 @@ async function runIngestDeskMedia(deps: AppDeps, input: IngestDeskMediaInput): P
         attachment,
         policy,
         signal,
-        fetch: input.fetch,
+        fetch: input.fetch ?? deps.fetchExternal,
         resolve: input.resolve,
       });
       if (!downloaded.ok) {
@@ -613,17 +615,124 @@ export async function awaitPendingDeskMedia(
   );
 }
 
-export async function loadDeskMessageImages(
+export function hasPendingDeskMedia(attachments: readonly T.DeskAttachment[]): boolean {
+  return attachments.some((item) => isPending(item));
+}
+
+export function scheduleDeskMediaIngest(deps: AppDeps, input: IngestDeskMediaInput): void {
+  deps.runtime.track(
+    ingestDeskMessageMedia(deps, input).catch(() => {}),
+    "desk.media_ingest",
+  );
+}
+
+export async function prepareTurnInboundMedia<M extends { id: string; attachmentsJson: T.DeskAttachment[] }>(
+  load: () => Promise<M[]>,
+  ingest: ((messageId: string, signal: AbortSignal) => Promise<void>) | undefined,
+  signal: AbortSignal,
+): Promise<M[]> {
+  let inbound = await load();
+  if (!inbound.some((m) => m.attachmentsJson.length > 0)) return inbound;
+  await awaitPendingDeskMedia(
+    inbound.map((m) => m.id),
+    signal,
+  );
+  inbound = await load();
+  let ran = false;
+  for (const m of inbound) {
+    if (hasPendingDeskMedia(m.attachmentsJson) && ingest) {
+      await ingest(m.id, signal);
+      ran = true;
+    }
+  }
+  return ran ? load() : inbound;
+}
+
+export function toDeskRuntimeAttachments(attachments: readonly T.DeskAttachment[]): DeskInboundAttachment[] {
+  return attachments.map((item) => ({
+    kind: item.kind,
+    ...(item.name ? { name: item.name } : {}),
+    status: item.mediaStatus ?? "pending",
+    ...(item.extractedText ? { extractedText: item.extractedText } : {}),
+    ...(item.mediaError ? { error: item.mediaError } : {}),
+  }));
+}
+
+export function formatDeskExtractedText(
+  attachments: readonly T.DeskAttachment[],
+  maxPerAttachment = 4_000,
+): string {
+  const parts: string[] = [];
+  for (const item of attachments) {
+    if (item.mediaStatus !== "ready" || !item.extractedText?.trim()) continue;
+    const label =
+      item.kind === "audio" || item.kind === "voice" ? "audio transcript" : item.name || item.kind;
+    parts.push(`[${label}: ${item.extractedText.trim().slice(0, maxPerAttachment)}]`);
+  }
+  return parts.join("\n");
+}
+
+export function formatDeskHistoryText(body: string, attachments: readonly T.DeskAttachment[]): string {
+  return [body || attachmentSummary(attachments), formatDeskExtractedText(attachments)]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export async function buildDeskTurnBatch(
+  deps: Pick<AppDeps, "blobs">,
+  workspaceId: string,
+  inbound: readonly { id: string; body: string; createdAt: Date; attachmentsJson: T.DeskAttachment[] }[],
+): Promise<DeskInbound[]> {
+  const imagesByMsg = await loadDeskMessageImagesByMessage(
+    deps,
+    workspaceId,
+    inbound.map((m) => ({ id: m.id, attachments: m.attachmentsJson })),
+    MAX_DESK_TURN_IMAGES,
+  );
+  return inbound.map((m) => ({
+    id: m.id,
+    text: m.body || attachmentSummary(m.attachmentsJson),
+    at: m.createdAt,
+    images: imagesByMsg.get(m.id),
+    attachments: toDeskRuntimeAttachments(m.attachmentsJson),
+  }));
+}
+
+export async function readDeskAttachmentBlob(
+  deps: Pick<AppDeps, "db" | "blobs">,
+  workspaceId: string,
+  conversationId: string,
+  messageId: string,
+  rawIndex: string,
+): Promise<{ bytes: Uint8Array; contentType: string }> {
+  if (!/^[0-9]$/.test(rawIndex)) throw badRequest("Invalid attachment index", { field: "index" });
+  const index = Number(rawIndex);
+  const [msg] = await deps.db
+    .select({ id: msgs.id, attachmentsJson: msgs.attachmentsJson })
+    .from(msgs)
+    .where(
+      and(eq(msgs.id, messageId), eq(msgs.conversationId, conversationId), eq(msgs.workspaceId, workspaceId)),
+    );
+  const att = msg?.attachmentsJson[index];
+  if (!msg || !att || att.mediaStatus !== "ready" || !att.storedMimeType?.startsWith("image/"))
+    throw notFound("Attachment not found");
+  const blob = await deps.blobs.get(deskMediaBlobKey(workspaceId, msg.id, index));
+  if (!blob) throw notFound("Attachment not found");
+  return blob;
+}
+
+export async function loadDeskMessageImagesByMessage(
   deps: Pick<AppDeps, "blobs">,
   workspaceId: string,
   messages: readonly { id: string; attachments: readonly T.DeskAttachment[] }[],
   maxImages = 4,
-): Promise<DeskModelImage[]> {
-  if (maxImages <= 0) return [];
-  const out: DeskModelImage[] = [];
+): Promise<Map<string, DeskModelImage[]>> {
+  const out = new Map<string, DeskModelImage[]>();
+  if (maxImages <= 0) return out;
+  let total = 0;
   for (const msg of messages) {
     for (const [index, attachment] of msg.attachments.entries()) {
-      if (out.length >= maxImages) return out;
+      if (total >= maxImages) return out;
       if (attachment.mediaStatus !== "ready" || !attachment.storedMimeType) continue;
       if (!MODEL_IMAGE_TYPES.has(attachment.storedMimeType)) continue;
       let key: string;
@@ -634,13 +743,25 @@ export async function loadDeskMessageImages(
       }
       const blob = await deps.blobs.get(key);
       if (!blob) continue;
-      out.push({
+      const list = out.get(msg.id) ?? [];
+      list.push({
         mediaType: attachment.storedMimeType as ImageMediaType,
         data: Buffer.from(blob.bytes).toString("base64"),
       });
+      out.set(msg.id, list);
+      total++;
     }
   }
   return out;
+}
+
+export async function loadDeskMessageImages(
+  deps: Pick<AppDeps, "blobs">,
+  workspaceId: string,
+  messages: readonly { id: string; attachments: readonly T.DeskAttachment[] }[],
+  maxImages = 4,
+): Promise<DeskModelImage[]> {
+  return [...(await loadDeskMessageImagesByMessage(deps, workspaceId, messages, maxImages)).values()].flat();
 }
 
 export function modelSupportsVision(modelId: string, _providerKind: string): boolean {
