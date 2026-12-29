@@ -267,6 +267,8 @@ export type {
   CreateDeskDraftInput,
   CreateDeskMessageInput,
   DeskAttachment,
+  DeskAttachmentStatus,
+  DeskAudienceMode,
   DeskAutoReplyOverride,
   DeskAutoReplyStop,
   DeskBaseGrant,
@@ -286,6 +288,7 @@ export type {
   DeskMessageDirection,
   DeskMessagePage,
   DeskMessagesQuery,
+  DeskOpenPolicy,
   DeskOutboundPersona,
   DeskPlatform,
   DeskProvider,
@@ -297,6 +300,8 @@ export type {
   UpdateDeskConversationInput,
 } from "./desk.ts";
 export {
+  DESK_ATTACHMENT_STATUSES,
+  DESK_AUDIENCE_MODES,
   DESK_AUTO_REPLY_OVERRIDES,
   DESK_CONVERSATION_STATUSES,
   DESK_PLATFORMS,

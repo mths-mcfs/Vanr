@@ -74,7 +74,9 @@ export class FakeDesk {
         mailConnectionId: null,
         baseUrl: null,
         accountRef: null,
+        audienceMode: "allowlist",
         allowlist: [],
+        blocklist: [],
         autoReplyEnabled: false,
         enabled: true,
         destinationEpoch: 1,
@@ -274,8 +276,11 @@ export class FakeDesk {
       if (p.baseUrl !== undefined) b.baseUrl = optStr(p.baseUrl) ?? null;
       if (p.accountRef !== undefined) b.accountRef = optStr(p.accountRef) ?? null;
       if (p.mailConnectionId !== undefined) b.mailConnectionId = optStr(p.mailConnectionId) ?? null;
+      if (p.audienceMode === "allowlist" || p.audienceMode === "open") b.audienceMode = p.audienceMode;
       if (Array.isArray(p.allowlist))
         b.allowlist = p.allowlist.filter((x): x is string => typeof x === "string");
+      if (Array.isArray(p.blocklist))
+        b.blocklist = p.blocklist.filter((x): x is string => typeof x === "string");
       if (typeof p.autoReplyEnabled === "boolean") b.autoReplyEnabled = p.autoReplyEnabled;
       if (typeof p.enabled === "boolean") b.enabled = p.enabled;
       if (typeof p.apiToken === "string" && p.apiToken) b.apiTokenConfigured = true;
@@ -339,7 +344,9 @@ export class FakeDesk {
           mailConnectionId: null,
           baseUrl: null,
           accountRef: null,
+          audienceMode: "allowlist",
           allowlist: [],
+          blocklist: [],
           autoReplyEnabled: false,
           enabled: true,
           destinationEpoch: 1,

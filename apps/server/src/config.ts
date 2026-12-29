@@ -93,10 +93,11 @@ const EnvSchema = z.object({
   E2B_API_KEY: z.string().min(1).optional(),
   /** The machine's template: `desktop` has a screen, for screen control. */
   E2B_TEMPLATE: z.string().min(1).default("desktop"),
-  /** Gotenberg (LibreOffice) for the PDF preview of docx, xlsx and pptx. Without it, the preview is the extracted text. */
   GOTENBERG_URL: z.string().url().optional(),
-  /** whisper.cpp server (with `--convert` and a multilingual model) that transcribes audio. Without it, audio has no text. */
   WHISPER_URL: z.string().url().optional(),
+  DESK_TRANSCRIPTION_URL: z.string().url().optional(),
+  DESK_TRANSCRIPTION_API_KEY: z.string().min(1).optional(),
+  DESK_TRANSCRIPTION_MODEL: z.string().trim().min(1).max(120).default("whisper-1"),
   COMPOSIO_API_KEY: z.string().optional(),
   COMPOSIO_API_URL: z.string().url().default("https://backend.composio.dev"),
   COMPOSIO_GMAIL_AUTH_CONFIG: z.string().optional(),
@@ -180,6 +181,7 @@ export interface Config {
     reranker: { kind: "local"; url: string; model: string | null; protocol: LocalRerankProtocol } | null;
   };
   drive: { gotenbergUrl: string | null; whisperUrl: string | null };
+  desk: { transcription: { url: string; apiKey: string | null; model: string } | null };
   cloud: { provider: "e2b"; apiKey: string; template: string } | null;
   runnerSigning: { seed: string; publicKey: string } | null;
   integrations: {
@@ -361,6 +363,15 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     drive: {
       gotenbergUrl: e.GOTENBERG_URL?.replace(/\/$/, "") ?? null,
       whisperUrl: e.WHISPER_URL?.replace(/\/$/, "") ?? null,
+    },
+    desk: {
+      transcription: e.DESK_TRANSCRIPTION_URL
+        ? {
+            url: e.DESK_TRANSCRIPTION_URL.replace(/\/$/, ""),
+            apiKey: e.DESK_TRANSCRIPTION_API_KEY?.trim() || null,
+            model: e.DESK_TRANSCRIPTION_MODEL,
+          }
+        : null,
     },
     cloud: e.E2B_API_KEY ? { provider: "e2b", apiKey: e.E2B_API_KEY, template: e.E2B_TEMPLATE } : null,
     runnerSigning: e.RUNNER_SIGNING_KEY
