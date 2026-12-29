@@ -1,8 +1,8 @@
+import { GlassLayer } from "@vanr/liquid-glass";
 import { X } from "lucide-react";
 import { Toast as ToastPrimitive } from "radix-ui";
 import { createContext, type ReactNode, useCallback, useContext, useMemo, useRef, useState } from "react";
 import { OVERLAY_GLASS_OPTICS } from "../internal/overlay-glass.ts";
-import { GlassLayer } from "../liquid-glass/index.ts";
 import { Icon } from "./Icon.tsx";
 import { TONE_ICON, type Tone } from "./tone.ts";
 

@@ -224,6 +224,21 @@
         "drizzle-kit": "0.31.11",
       },
     },
+    "packages/liquid-glass": {
+      "name": "@vanr/liquid-glass",
+      "version": "0.0.0",
+      "devDependencies": {
+        "@happy-dom/global-registrator": "21.0.4",
+        "@types/react": "19.3.0",
+        "@types/react-dom": "19.3.0",
+        "react": "19.3.1",
+        "react-dom": "19.3.1",
+      },
+      "peerDependencies": {
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
+      },
+    },
     "packages/product": {
       "name": "@vanr/product",
       "version": "0.1.0",
@@ -235,6 +250,7 @@
         "@fontsource/ibm-plex-sans": "5.3.0",
         "@fontsource/jetbrains-mono": "5.3.0",
         "@vanr/contract": "workspace:*",
+        "@vanr/liquid-glass": "workspace:*",
         "lucide-react": "1.64.0",
         "radix-ui": "1.8.1",
       },
@@ -1097,6 +1113,8 @@
     "@vanr/desktop": ["@vanr/desktop@workspace:apps/desktop"],
 
     "@vanr/engine": ["@vanr/engine@workspace:packages/engine"],
+
+    "@vanr/liquid-glass": ["@vanr/liquid-glass@workspace:packages/liquid-glass"],
 
     "@vanr/product": ["@vanr/product@workspace:packages/product"],
 

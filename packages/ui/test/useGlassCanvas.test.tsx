@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import * as runtimeMod from "@vanr/liquid-glass/controls/runtime";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { Checkbox, SwitchControl } from "../../components/Choice.tsx";
-import * as runtimeMod from "./runtime.ts";
+import { Checkbox, SwitchControl } from "../src/components/Choice.tsx";
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;

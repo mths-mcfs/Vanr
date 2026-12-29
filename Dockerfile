@@ -17,6 +17,7 @@ COPY packages/contract/package.json packages/contract/
 COPY packages/core/package.json packages/core/
 COPY packages/desk-runtime/package.json packages/desk-runtime/
 COPY packages/engine/package.json packages/engine/
+COPY packages/liquid-glass/package.json packages/liquid-glass/
 COPY packages/product/package.json packages/product/
 COPY packages/ui/package.json packages/ui/
 

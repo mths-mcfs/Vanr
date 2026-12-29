@@ -41,26 +41,5 @@
         "organizeImports": "on"
       }
     }
-  },
-  "overrides": [
-    {
-      "includes": ["packages/ui/src/liquid-glass/**"],
-      "linter": {
-        "rules": {
-          "correctness": {
-            "useExhaustiveDependencies": "off",
-            "useHookAtTopLevel": "off"
-          },
-          "style": {
-            "noNonNullAssertion": "off"
-          },
-          "suspicious": {
-            "noArrayIndexKey": "off",
-            "noAssignInExpressions": "off",
-            "useIterableCallbackReturn": "off"
-          }
-        }
-      }
-    }
-  ]
+  }
 }

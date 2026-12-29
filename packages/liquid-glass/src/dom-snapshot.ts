@@ -148,13 +148,14 @@ function isLoaded(image: HTMLImageElement, onStale?: () => void) {
   if (!onStale) return false;
   let callbacks = waiting.get(image);
   if (!callbacks) {
-    const pending = (callbacks = new Set());
+    callbacks = new Set();
+    const pending = callbacks;
     waiting.set(image, pending);
     image.addEventListener(
       "load",
       () => {
         waiting.delete(image);
-        pending.forEach((notify) => notify());
+        for (const notify of pending) notify();
       },
       { once: true },
     );
@@ -730,10 +731,11 @@ function paintMasked(ctx: CanvasRenderingContext2D, box: Box, mask: Gradient, pa
   const w = Math.min(ctx.canvas.width, Math.ceil((box.x + box.w) * matrix.a + matrix.e)) - left;
   const h = Math.min(ctx.canvas.height, Math.ceil((box.y + box.h) * matrix.d + matrix.f)) - top;
   if (w < 1 || h < 1) return;
-  const pair = (maskScratch[maskDepth] ??= [
-    document.createElement("canvas"),
-    document.createElement("canvas"),
-  ]);
+  let pair = maskScratch[maskDepth];
+  if (!pair) {
+    pair = [document.createElement("canvas"), document.createElement("canvas")];
+    maskScratch[maskDepth] = pair;
+  }
   const contexts = pair.map((canvas) => {
     canvas.width = w;
     canvas.height = h;

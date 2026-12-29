@@ -1,8 +1,8 @@
+import { GlassLayer } from "@vanr/liquid-glass";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { type ComponentPropsWithRef, type ReactNode, useEffect, useRef } from "react";
 import { cx } from "../internal/cx.ts";
 import { OVERLAY_GLASS_OPTICS } from "../internal/overlay-glass.ts";
-import { GlassLayer } from "../liquid-glass/index.ts";
 
 export const Drawer = DialogPrimitive.Root;
 export const DrawerTrigger = DialogPrimitive.Trigger;

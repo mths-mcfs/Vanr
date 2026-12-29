@@ -1,3 +1,16 @@
+import {
+  drawTrack,
+  PRESS,
+  pressedLens,
+  resolveCssColor,
+  roundRect,
+  type Spring,
+  saturate,
+  scaleOptics,
+  sliderOptics,
+  stepSpring,
+  useGlassCanvas,
+} from "@vanr/liquid-glass/controls";
 import { Check, Minus } from "lucide-react";
 import {
   Checkbox as CheckboxPrimitive,
@@ -6,17 +19,6 @@ import {
 } from "radix-ui";
 import { type ComponentPropsWithRef, type ReactNode, useId, useRef, useState } from "react";
 import { cx } from "../internal/cx.ts";
-import { drawTrack, roundRect, scaleOptics } from "../liquid-glass/controls/draw.ts";
-import {
-  PRESS,
-  pressedLens,
-  type Spring,
-  saturate,
-  sliderOptics,
-  stepSpring,
-} from "../liquid-glass/controls/physics.ts";
-import { resolveCssColor } from "../liquid-glass/controls/tokens.ts";
-import { useGlassCanvas } from "../liquid-glass/controls/useGlassCanvas.ts";
 import { joinIds, markFieldControl, useFieldControl } from "./Field.tsx";
 import { Icon } from "./Icon.tsx";
 
