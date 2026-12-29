@@ -195,6 +195,20 @@ describe("a model that rejects images", () => {
       [usage(7, 0), reply.usage],
       1,
     ],
+    [
+      "a single-quoted image_url restriction",
+      new ModelError("bad_request", "Invalid content type. 'image_url' is only supported by certain models."),
+      1,
+      [reply.usage],
+      1,
+    ],
+    [
+      "a backtick-quoted unknown image_url variant",
+      new ModelError("bad_request", "unknown variant `image_url`, expected `text`"),
+      1,
+      [reply.usage],
+      1,
+    ],
   ])("%s is retried once without the images", async (_, error, released, settled, maxSteps) => {
     const { log, result } = run({ images: pngs(6) }, [error, reply], { maxSteps });
     const r = await result;
@@ -232,6 +246,12 @@ describe("a model that rejects images", () => {
     [
       "multimodal model name in lookup error",
       new ModelError("bad_request", "Unknown model multimodal-router"),
+      1,
+    ],
+    ["non-vision modality error", new ModelError("bad_request", "Unsupported modality: audio"), 1],
+    [
+      "hyphenated vision deployment name",
+      new ModelError("bad_request", "The requested model is not a vision-pro deployment"),
       1,
     ],
     ["a text-only turn", rejection, 0],
@@ -284,35 +304,41 @@ describe("a model that rejects images", () => {
     expect(log.requests).toHaveLength(1);
   });
 
-  test("an abort during the retry reservation releases both holds without calling the provider again", async () => {
-    const controller = new AbortController();
-    const { log, reserve } = ledger();
-    let providerCalls = 0;
-    const provider: DeskTurnInput["provider"] = {
-      kind: "fake",
-      async *stream() {
-        providerCalls++;
-        if (providerCalls === 1) throw rejection;
-        yield reply;
-      },
-    };
-    const result = runDeskTurn({
-      provider,
-      model: "m",
-      prefix,
-      tools: toolset,
-      history: [],
-      batch: [{ ...inbound("m1", "hello"), images: pngs(1) }],
-      stage: "greeting",
-      reserve: async (req, step) => {
-        const hold = await reserve(req, step);
-        if (step === 1) controller.abort(new Error("cancelled during retry reservation"));
-        return hold;
-      },
-      signal: controller.signal,
-    });
-    await expect(result).rejects.toThrow("cancelled during retry reservation");
-    expect(providerCalls).toBe(1);
-    expect(log).toMatchObject({ released: 2, settled: [] });
-  });
+  test.each([
+    ["a plain abort reason", new Error("cancelled during retry reservation")],
+    ["a usage-bearing abort reason", new ModelError("bad_request", "cancelled", usage(7, 0))],
+  ])(
+    "an abort during the retry reservation with %s releases both holds without settling or calling the provider again",
+    async (_, reason) => {
+      const controller = new AbortController();
+      const { log, reserve } = ledger();
+      let providerCalls = 0;
+      const provider: DeskTurnInput["provider"] = {
+        kind: "fake",
+        async *stream() {
+          providerCalls++;
+          if (providerCalls === 1) throw rejection;
+          yield reply;
+        },
+      };
+      const result = runDeskTurn({
+        provider,
+        model: "m",
+        prefix,
+        tools: toolset,
+        history: [],
+        batch: [{ ...inbound("m1", "hello"), images: pngs(1) }],
+        stage: "greeting",
+        reserve: async (req, step) => {
+          const hold = await reserve(req, step);
+          if (step === 1) controller.abort(reason);
+          return hold;
+        },
+        signal: controller.signal,
+      });
+      await expect(result).rejects.toBe(reason);
+      expect(providerCalls).toBe(1);
+      expect(log).toMatchObject({ released: 2, settled: [] });
+    },
+  );
 });

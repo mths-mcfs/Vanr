@@ -111,16 +111,18 @@ function openingMessage(input: DeskTurnInput, vision: boolean): ModelMessage {
 }
 
 const VISION_REJECTION_PATTERNS = [
-  /(?:does\s+not|doesn't|cannot|can't)\s+(?:support|accept|handle|process|take)\s+(?:the\s+|an?\s+|any\s+)?(?:[\w-]+\s+){0,2}(?<![a-z0-9_-])(?:vision|images?|image_url|multi-?modal|modalit(?:y|ies))(?![a-z0-9_-])/i,
-  /(?<![a-z0-9_-])(?:vision|images?|image_url|multi-?modal|modalit(?:y|ies))(?:[\s_-]+(?:input|content|support|blocks?|parts?|uploads?))?(?:,\s*which\s+(?:is|are)\s+|[\s_-]+(?:(?:is|are)[\s_-]+)?)(?:not[\s_-]+(?:supported|allowed|accepted|valid)|unsupported|disabled|disallowed|rejected|only\s+supported\s+by)(?![a-z0-9_-])/i,
-  /(?<![a-z0-9_-])(?:invalid|unsupported|corrupt(?:ed)?|malformed|unreadable|unprocessable|rejected|unknown\s+variant\s+[`'"]?)(?:[\s_-]+(?:input|base64))?[\s_-]+(?:images?|image_url|vision|multi-?modal|modalit(?:y|ies))(?![a-z0-9_-])|\b(?:could\s+not|unable\s+to|failed\s+to)\s+(?:process|decode|read|parse|load)\s+(?:the\s+|an?\s+)?images?(?![a-z0-9_-])/i,
-  /\b(?:not\s+a\s+(?:vision|multi-?modal)(?:\s+model)?|no\s+(?:vision|image|multi-?modal)\s+(?:support|input|capabilit(?:y|ies))|without\s+vision(?:\s+support)?)\b/i,
+  /(?:does\s+not|doesn't|cannot|can't)\s+(?:support|accept|handle|process|take)\s+(?:(?:the|an?|any|base64|inline)\s+){0,2}(?<![a-z0-9_-])(?:vision|images?|image_url|multi-?modal)(?![a-z0-9_-])/i,
+  /(?<![a-z0-9_-])(?:vision|images?|image_url|multi-?modal)(?:[\s_-]+(?:input|content|support|modality|blocks?|parts?|uploads?))?(?:,\s*which\s+(?:is|are)\s+|[\s_-]+(?:(?:is|are)[\s_-]+)?)(?:not[\s_-]+(?:supported|allowed|accepted|valid)|unsupported|disabled|disallowed|rejected|only\s+supported\s+by)(?![a-z0-9_-])/i,
+  /(?<![a-z0-9_-])(?:invalid|unsupported|corrupt(?:ed)?|malformed|unreadable|unprocessable|rejected|unknown\s+variant)(?:[\s_-]+(?:input|base64|content\s+type|modality(?:\s*:)?))?[\s_-]+(?:images?|image_url|vision|multi-?modal)(?![a-z0-9_-])/i,
+  /(?<![a-z0-9_-])(?:could\s+not|unable\s+to|failed\s+to)\s+(?:process|decode|read|parse|load)\s+(?:the\s+|an?\s+)?images?(?![a-z0-9_-])/i,
+  /(?<![a-z0-9_-])(?:not\s+a\s+(?:vision|multi-?modal)(?:\s+model)?|no\s+(?:vision|images?|multi-?modal)\s+(?:support|input|capabilit(?:y|ies))|without\s+vision(?:\s+support)?)(?![a-z0-9_-])/i,
 ];
 
 function rejectsImages(err: unknown): boolean {
   if (!(err instanceof Error) || err.name === "AbortError") return false;
   if (err instanceof ModelError && ["auth", "rate_limit", "overloaded"].includes(err.code)) return false;
-  return VISION_REJECTION_PATTERNS.some((pattern) => pattern.test(err.message));
+  const message = err.message.replace(/[`'"](vision|images?|image_url|multi-?modal)[`'"]/gi, "$1");
+  return VISION_REJECTION_PATTERNS.some((pattern) => pattern.test(message));
 }
 
 async function complete(provider: ModelProvider, req: ModelRequest) {
@@ -197,10 +199,13 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     const hold = await input.reserve(req, steps);
     if (!hold)
       return finish(runtimeHandoff("budget", "The channel's budget refused the next model call.", null));
+    if (input.signal.aborted) {
+      await hold.release();
+      input.signal.throwIfAborted();
+    }
     steps++;
     let turn: Awaited<ReturnType<typeof complete>>;
     try {
-      input.signal.throwIfAborted();
       turn = await complete(input.provider, req);
     } catch (err) {
       const billed = billedUsage(err);
