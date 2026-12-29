@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { HttpError } from "../http";
-import { buildMail, parseMail } from "./mime";
+import { buildMail, parseMail, parseMailWithAttachments } from "./mime";
 
 const MAIL = {
   from: "agent@corp.test",
@@ -166,5 +166,85 @@ describe("buildMail attachments", () => {
       expect(raw).not.toContain(`${contentType.split(";")[0]}; name="file.bin"`);
       expect((await parseMail(raw)).attachments).toEqual(["file.bin"]);
     }
+  });
+});
+
+describe("parseMailWithAttachments", () => {
+  test("extracts real binary bytes and sanitized filenames while keeping parseMail compatible", async () => {
+    const bin = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    const raw = buildMail({
+      ...MAIL,
+      attachments: [
+        { filename: "../../nota-ação.png", contentType: "image/png", content: bin },
+        { filename: "notes.txt", contentType: "text/plain", content: "hello attachment" },
+      ],
+    });
+    const plain = await parseMail(raw);
+    expect("attachmentBlobs" in plain).toBe(false);
+    expect(plain.attachments).toEqual(["nota-ação.png", "notes.txt"]);
+
+    const full = await parseMailWithAttachments(Buffer.from(raw, "utf8"));
+    expect(full.text).toBe("Hello body");
+    expect(full.attachments).toEqual(["nota-ação.png", "notes.txt"]);
+    expect(full.attachmentBlobs).toHaveLength(2);
+    expect(full.attachmentBlobs[0]?.filename).toBe("nota-ação.png");
+    expect(full.attachmentBlobs[0]?.mimeType).toBe("image/png");
+    expect(full.attachmentBlobs[0]?.size).toBe(bin.byteLength);
+    expect(Array.from(full.attachmentBlobs[0]?.bytes ?? [])).toEqual(Array.from(bin));
+    expect(full.attachmentBlobs[1]?.filename).toBe("notes.txt");
+    expect(new TextDecoder().decode(full.attachmentBlobs[1]?.bytes)).toBe("hello attachment");
+  });
+
+  test("enforces maxAttachmentBytes, maxTotalBytes, and maxAttachments without dropping names", async () => {
+    const raw = buildMail({
+      ...MAIL,
+      attachments: [
+        { filename: "big.bin", contentType: "application/octet-stream", content: new Uint8Array(12).fill(1) },
+        { filename: "a.txt", contentType: "text/plain", content: "12345" },
+        { filename: "b.txt", contentType: "text/plain", content: "67890" },
+        { filename: "c.txt", contentType: "text/plain", content: "xyz" },
+      ],
+    });
+    const bySingle = await parseMailWithAttachments(raw, {
+      maxAttachmentBytes: 8,
+      maxTotalBytes: 100,
+      maxAttachments: 5,
+    });
+    expect(bySingle.attachments).toEqual(["big.bin", "a.txt", "b.txt", "c.txt"]);
+    expect(bySingle.attachmentBlobs.map((a) => a.filename)).toEqual(["a.txt", "b.txt", "c.txt"]);
+
+    const byTotal = await parseMailWithAttachments(raw, {
+      maxAttachmentBytes: 20,
+      maxTotalBytes: 15,
+      maxAttachments: 5,
+    });
+    expect(byTotal.attachments).toEqual(["big.bin", "a.txt", "b.txt", "c.txt"]);
+    expect(byTotal.attachmentBlobs.map((a) => a.filename)).toEqual(["big.bin", "c.txt"]);
+
+    const manyRaw = buildMail({
+      ...MAIL,
+      attachments: Array.from({ length: 7 }, (_, i) => ({
+        filename: `f${i}.txt`,
+        contentType: "text/plain",
+        content: "ok",
+      })),
+    });
+    const byDefaultCount = await parseMailWithAttachments(manyRaw);
+    expect(byDefaultCount.attachments).toHaveLength(7);
+    expect(byDefaultCount.attachmentBlobs).toHaveLength(5);
+    expect(byDefaultCount.attachmentBlobs.map((a) => a.filename)).toEqual([
+      "f0.txt",
+      "f1.txt",
+      "f2.txt",
+      "f3.txt",
+      "f4.txt",
+    ]);
+  });
+
+  test("handles malformed or empty messages safely", async () => {
+    const parsed = await parseMailWithAttachments("");
+    expect(parsed.text).toBe("");
+    expect(parsed.attachments).toEqual([]);
+    expect(parsed.attachmentBlobs).toEqual([]);
   });
 });
