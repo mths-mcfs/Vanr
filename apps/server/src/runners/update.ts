@@ -1,7 +1,6 @@
 // Signed runner update manifests; without RUNNER_SIGNING_KEY, no manifest or welcome hint is served.
 import { compareVersions, signManifest, type UpdateManifest } from "@vanr/engine/runner-update";
-import { PRODUCT } from "@vanr/product";
-import { RUNNER_VERSION } from "@vanr/runner/config";
+import { RUNNER_BUNDLE_NAME, RUNNER_VERSION } from "@vanr/product";
 import type { AppDeps } from "../context";
 import { runnerBundle } from "./install";
 
@@ -12,7 +11,7 @@ export async function latestManifest(deps: AppDeps): Promise<UpdateManifest | nu
   const signed = { version: RUNNER_VERSION, sha256: bundle.sha256, size: bundle.bytes.byteLength };
   return {
     ...signed,
-    url: `/runner/${PRODUCT.runnerName}.mjs`,
+    url: `/runner/${RUNNER_BUNDLE_NAME}`,
     signature: signManifest(signed, signing.seed),
   };
 }
