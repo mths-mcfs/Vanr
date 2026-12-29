@@ -7,6 +7,7 @@ import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import {
   type BaseGrantStatus,
+  DEBOUNCE_PRESETS,
   type DeskRuntimeForm,
   formOf,
   patchOf,
@@ -35,6 +36,11 @@ function errorKey(err: unknown): ErrorKey | null {
   if (field === "deskConfig") return "deskRuntime.error.deskConfig";
   return null;
 }
+
+const hasAdvancedTuning = (form: DeskRuntimeForm) =>
+  (form.debounceMs !== null && !(DEBOUNCE_PRESETS as readonly number[]).includes(form.debounceMs)) ||
+  form.openPolicy.maxMessagesPerContactPerMin !== null ||
+  form.openPolicy.maxNewContactsPerDay !== null;
 
 export const RUNTIME_PARTS = ["speaks", "sector", "may", "limits"] as const;
 export type RuntimePart = (typeof RUNTIME_PARTS)[number];
@@ -73,6 +79,7 @@ export function DeskRuntimeDialog({
   current.current = f;
   // Bumped when the form moves onto newer settings, so the sections that keep their own state start over.
   const [rev, setRev] = useState(0);
+  const [advanced, setAdvanced] = useState(() => hasAdvancedTuning(formOf(bridge)));
   const [baseStatus, setBaseStatus] = useState<Record<string, BaseGrantStatus>>({});
   const onBaseStatus = useCallback(
     (id: string, s: BaseGrantStatus) => setBaseStatus((cur) => (cur[id] === s ? cur : { ...cur, [id]: s })),
@@ -89,7 +96,7 @@ export function DeskRuntimeDialog({
   const busy = update.isPending;
   const stale = live.version > opened.version;
   const body = patchOf(opened, f);
-  const problems = problemsOf(f);
+  const problems = problemsOf(f, opened.audienceMode);
   // A changed `deskConfig` is checked whole by the server: every granted Base must hold against the Base as it is.
   const grants = body.deskConfig ? f.bases.map((g) => baseStatus[g.databaseId] ?? "loading") : [];
   const grantsInvalid = grants.some((s) => s !== "ok" && s !== "loading");
@@ -102,21 +109,29 @@ export function DeskRuntimeDialog({
       p === "deskRuntime.grants.tooManyColumns" ||
       p === "deskRuntime.grants.tooManyCalendars",
   );
+  const rangeProblem =
+    part !== "limits" || !advanced
+      ? problems.find(
+          (p) =>
+            p === "deskRuntime.debounce.outOfRange" ||
+            p === "deskRuntime.openPolicy.perMinOutOfRange" ||
+            p === "deskRuntime.openPolicy.dailyCapOutOfRange",
+        )
+      : undefined;
   const footerWarning = stale
     ? "deskRuntime.stale.saveBlocked"
     : hasBaseConflicts
       ? "deskRuntime.stale.baseConflictSaveBlocked"
-      : (limitProblem ?? (grantsInvalid ? "deskRuntime.grants.basesInvalid" : null));
+      : (limitProblem ?? rangeProblem ?? (grantsInvalid ? "deskRuntime.grants.basesInvalid" : null));
 
   const review = () => {
-    setDraft((cur) => {
-      const next = rebaseFormWithConflicts(opened, live, cur.form);
-      const surviving = cur.baseConflicts.filter((id) => next.form.bases.some((g) => g.databaseId === id));
-      return {
-        form: next.form,
-        baseConflicts: [...new Set([...surviving, ...next.baseConflicts])],
-      };
+    const next = rebaseFormWithConflicts(opened, live, f);
+    const surviving = baseConflicts.filter((id) => next.form.bases.some((g) => g.databaseId === id));
+    setDraft({
+      form: next.form,
+      baseConflicts: [...new Set([...surviving, ...next.baseConflicts])],
     });
+    setAdvanced((cur) => cur || hasAdvancedTuning(next.form));
     setOpened(live);
     setRev((r) => r + 1);
   };
@@ -270,8 +285,13 @@ export function DeskRuntimeDialog({
               <RuntimeTuning
                 model={f.model}
                 debounceMs={f.debounceMs}
+                audienceMode={opened.audienceMode}
+                openPolicy={f.openPolicy}
+                advanced={advanced}
+                onAdvancedChange={setAdvanced}
                 onModelChange={(model) => set({ model })}
                 onDebounceChange={(debounceMs) => set({ debounceMs })}
+                onOpenPolicyChange={(openPolicy) => set({ openPolicy })}
               />
             )}
           </fieldset>

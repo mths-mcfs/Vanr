@@ -9,8 +9,14 @@ import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
+import {
+  AudienceFields,
+  BridgeNote as Note,
+  parseSenderLines,
+  BridgeTextField as TextField,
+} from "./AudienceFields.tsx";
 import { DeskRuntimeDialog, RUNTIME_PARTS, type RuntimePart } from "./DeskRuntimeDialog.tsx";
-import { DEFAULT_DEBOUNCE_MS, DESK_TOOLS, formOf } from "./deskRuntime.ts";
+import { DEFAULT_DEBOUNCE_MS, DESK_TOOLS, formOf, same } from "./deskRuntime.ts";
 import { PlatformIcon, PROVIDERS_BY_PLATFORM } from "./PlatformIcon.tsx";
 
 const SECRET_OPT = { gcTime: 0 } as const;
@@ -45,8 +51,13 @@ type View = NonNullable<Search["view"]>;
 
 function bridgeFieldErrorKey(
   err: unknown,
-): `bridges.error.${"apiToken" | "clientToken" | "webhookSecret" | "verifyToken"}` | null {
-  if (!isApiError(err) || err.code !== "invalid_request") return null;
+):
+  | `bridges.error.${"apiToken" | "clientToken" | "webhookSecret" | "verifyToken"}`
+  | "deskRuntime.stale.title"
+  | null {
+  if (!isApiError(err)) return null;
+  if (err.code === "version.stale") return "deskRuntime.stale.title";
+  if (err.code !== "invalid_request") return null;
   const field = err.params?.field;
   if (field === "apiToken") return "bridges.error.apiToken";
   if (field === "clientToken") return "bridges.error.clientToken";
@@ -55,49 +66,6 @@ function bridgeFieldErrorKey(
   return null;
 }
 
-function TextField({
-  label,
-  value,
-  onChange,
-  type,
-  placeholder,
-  hint,
-  error,
-  required,
-  disabled,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  type?: string;
-  placeholder?: string;
-  hint?: string;
-  error?: string;
-  required?: boolean;
-  disabled?: boolean;
-}) {
-  return (
-    <UI.Field label={label} hint={hint} error={error} required={required} disabled={disabled}>
-      <UI.Input
-        type={type}
-        autoComplete={type === "password" ? "off" : undefined}
-        value={value}
-        placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
-      />
-    </UI.Field>
-  );
-}
-
-function Note({ tone, children }: { tone?: "warn" | "bad"; children: ReactNode }) {
-  return (
-    <p className="bridges-note" data-tone={tone}>
-      {children}
-    </p>
-  );
-}
-
-/** A value to read whole and copy: a webhook address or a secret shown once. */
 function CopyRow({ label, value, onCopy }: { label: string; value: string; onCopy: () => void }) {
   const t = useMessages("desk");
   return (
@@ -151,6 +119,7 @@ export function BridgesSection() {
   const closePart = () => open(search.bridge !== undefined ? { bridge: search.bridge } : {});
   const failToast = (err: unknown) => {
     const key = bridgeFieldErrorKey(err);
+    if (key === "deskRuntime.stale.title") void bridgesQuery.refetch();
     toast.push({ tone: "danger", title: key ? t(key) : describe(err) });
   };
   const copy = async (val: string) => {
@@ -365,7 +334,7 @@ export function BridgesSection() {
               <UI.Row
                 kind="property"
                 title={t("bridges.row.connection")}
-                value={t(`provider.${b.provider}`)}
+                value={`${t(`provider.${b.provider}`)} · ${t(`bridges.audience.${b.audienceMode}`)}`}
                 link={link(b, "connection")}
               />
               <UI.GroupActions className="bridges-actions">
@@ -458,6 +427,7 @@ export function BridgesSection() {
           onClose={close}
           onSecrets={setSecrets}
           onCopy={(v) => void copy(v)}
+          onStale={() => void bridgesQuery.refetch()}
         />
       )}
       {opened && search.view === "connection" && (
@@ -470,6 +440,7 @@ export function BridgesSection() {
           onClose={closePart}
           onSecrets={setSecrets}
           onCopy={(v) => void copy(v)}
+          onStale={() => void bridgesQuery.refetch()}
         />
       )}
       {opened && search.view !== undefined && search.view !== "connection" && (
@@ -609,6 +580,7 @@ function BridgeDialog({
   onClose,
   onSecrets,
   onCopy,
+  onStale,
 }: {
   workspaceId: string;
   bridge: T.DeskBridge | null;
@@ -617,26 +589,30 @@ function BridgeDialog({
   onClose: () => void;
   onSecrets: (b: SecretBanner) => void;
   onCopy: (value: string) => void;
+  onStale: () => void;
 }) {
   const t = useMessages("desk");
   const common = useMessages("common");
   const describe = useErrorMessage("desk");
   const toast = UI.useToast();
+  const [opened] = useState(bridge);
   const [f, setF] = useState({
-    provider: (bridge?.provider ??
+    provider: (opened?.provider ??
       PROVIDERS_BY_PLATFORM[platform ?? "whatsapp"][0] ??
       "uazapi") as T.DeskProvider,
-    label: bridge?.label ?? "",
-    baseUrl: bridge?.baseUrl ?? "",
-    accountRef: bridge?.accountRef ?? "",
+    label: opened?.label ?? "",
+    baseUrl: opened?.baseUrl ?? "",
+    accountRef: opened?.accountRef ?? "",
     apiToken: "",
     clientToken: "",
     clearClientToken: false,
     webhookSecret: "",
     verifyToken: "",
-    mailConnectionId: bridge?.mailConnectionId ?? "",
-    pluginInstallationId: bridge?.pluginInstallationId ?? "",
-    allowlist: (bridge?.allowlist ?? []).join("\n"),
+    mailConnectionId: opened?.mailConnectionId ?? "",
+    pluginInstallationId: opened?.pluginInstallationId ?? "",
+    audienceMode: (opened?.audienceMode ?? "allowlist") as T.DeskAudienceMode,
+    allowlist: (opened?.allowlist ?? []).join("\n"),
+    blocklist: (opened?.blocklist ?? []).join("\n"),
   });
   const set = (patch: Partial<typeof f>) => setF((cur) => ({ ...cur, ...patch }));
   const mailQuery = useApiQuery("listMailAccounts", { workspaceId }, { enabled: platform === "email" });
@@ -654,21 +630,21 @@ function BridgeDialog({
   const needsBaseUrl = f.provider === "uazapi" || f.provider === "zapi";
   const norm = (v: string | null | undefined) => v?.trim() || null;
   const urlChanged =
-    bridge !== null &&
+    opened !== null &&
     f.provider !== "email_imap" &&
     (f.provider === "plugin_adapter"
-      ? norm(f.baseUrl) !== norm(bridge.baseUrl)
-      : f.baseUrl.trim() !== "" && f.baseUrl.trim() !== (bridge.baseUrl ?? ""));
+      ? norm(f.baseUrl) !== norm(opened.baseUrl)
+      : f.baseUrl.trim() !== "" && f.baseUrl.trim() !== (opened.baseUrl ?? ""));
   const refChanged =
-    bridge !== null && f.provider !== "email_imap" && norm(f.accountRef) !== norm(bridge.accountRef);
+    opened !== null && f.provider !== "email_imap" && norm(f.accountRef) !== norm(opened.accountRef);
   const mailChanged =
-    bridge !== null &&
+    opened !== null &&
     f.provider === "email_imap" &&
-    norm(f.mailConnectionId) !== norm(bridge.mailConnectionId);
+    norm(f.mailConnectionId) !== norm(opened.mailConnectionId);
   const pluginChanged =
-    bridge !== null &&
+    opened !== null &&
     f.provider === "plugin_adapter" &&
-    norm(f.pluginInstallationId) !== norm(bridge.pluginInstallationId);
+    norm(f.pluginInstallationId) !== norm(opened.pluginInstallationId);
   const destChanged = urlChanged || refChanged || mailChanged || pluginChanged;
 
   const hasValidImap = f.provider !== "email_imap" || activeImap.some((a) => a.id === f.mailConnectionId);
@@ -676,18 +652,18 @@ function BridgeDialog({
     f.provider !== "plugin_adapter" || deskPlugins.some((p) => p.id === f.pluginInstallationId);
   const staleImap =
     f.provider === "email_imap" &&
-    bridge !== null &&
+    opened !== null &&
     !mailQuery.isPending &&
     activeImap.length > 0 &&
     !hasValidImap;
 
   const selectedPlugin = deskPlugins.find((p) => p.id === f.pluginInstallationId);
-  const prevPlugin = (pluginsQuery.data ?? []).find((p) => p.id === bridge?.pluginInstallationId);
+  const prevPlugin = (pluginsQuery.data ?? []).find((p) => p.id === opened?.pluginInstallationId);
   const pluginApiTokenRequired =
-    bridge === null
+    opened === null
       ? f.baseUrl.trim() !== "" && (selectedPlugin?.secretKeys.length ?? 0) > 0
       : destChanged &&
-        (bridge.apiTokenConfigured ||
+        (opened.apiTokenConfigured ||
           (selectedPlugin?.secretKeys.length ?? 0) > 0 ||
           (prevPlugin?.secretKeys.length ?? 0) > 0);
   const apiTokenRequired =
@@ -695,13 +671,13 @@ function BridgeDialog({
       ? false
       : f.provider === "plugin_adapter"
         ? pluginApiTokenRequired
-        : bridge === null || destChanged;
+        : opened === null || destChanged;
   const webhookSecretTrim = f.webhookSecret.trim();
   const verifyTokenTrim = f.verifyToken.trim();
-  const webhookSecretRequired = isMeta && (bridge === null || destChanged);
+  const webhookSecretRequired = isMeta && (opened === null || destChanged);
   const webhookSecretTooShort = webhookSecretTrim.length > 0 && webhookSecretTrim.length < MIN_SECRET_LEN;
   const verifyTokenTooShort = verifyTokenTrim.length > 0 && verifyTokenTrim.length < MIN_SECRET_LEN;
-  const zapiClientRequired = f.provider === "zapi" && bridge !== null && destChanged;
+  const zapiClientRequired = f.provider === "zapi" && opened !== null && destChanged;
   const zapiClientOk = !zapiClientRequired || f.clientToken.trim() !== "" || f.clearClientToken;
   const webhookSecretOk =
     !isMeta ||
@@ -724,28 +700,31 @@ function BridgeDialog({
 
   const submit = () => {
     if (!canSubmit || busy || platform === null) return;
+    const nextBlocklist = parseSenderLines(f.blocklist);
+    const sendAudienceMode =
+      opened === null ? f.audienceMode !== "allowlist" : f.audienceMode !== opened.audienceMode;
+    const sendBlocklist = opened === null ? nextBlocklist.length > 0 : !same(nextBlocklist, opened.blocklist);
     const shared: T.UpdateDeskBridgeInput = {
       label: f.label.trim(),
-      allowlist: f.allowlist
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean),
-      ...(f.provider === "email_imap" && (bridge === null || mailChanged)
+      allowlist: parseSenderLines(f.allowlist),
+      ...(sendAudienceMode ? { audienceMode: f.audienceMode } : {}),
+      ...(sendBlocklist ? { blocklist: nextBlocklist } : {}),
+      ...(f.provider === "email_imap" && (opened === null || mailChanged)
         ? { mailConnectionId: f.mailConnectionId || null }
         : {}),
-      ...(f.provider === "plugin_adapter" && (bridge === null || pluginChanged)
+      ...(f.provider === "plugin_adapter" && (opened === null || pluginChanged)
         ? { pluginInstallationId: f.pluginInstallationId || null }
         : {}),
-      ...(f.provider === "plugin_adapter" && (bridge === null || urlChanged)
+      ...(f.provider === "plugin_adapter" && (opened === null || urlChanged)
         ? f.baseUrl.trim()
           ? { baseUrl: f.baseUrl.trim() }
-          : bridge !== null
+          : opened !== null
             ? { baseUrl: null }
             : {}
-        : f.provider !== "email_imap" && f.baseUrl.trim() && (bridge === null || urlChanged)
+        : f.provider !== "email_imap" && f.baseUrl.trim() && (opened === null || urlChanged)
           ? { baseUrl: f.baseUrl.trim() }
           : {}),
-      ...(f.provider !== "email_imap" && f.accountRef.trim() && (bridge === null || refChanged)
+      ...(f.provider !== "email_imap" && f.accountRef.trim() && (opened === null || refChanged)
         ? { accountRef: f.accountRef.trim() }
         : {}),
       ...(f.provider !== "email_imap" && f.apiToken.trim() ? { apiToken: f.apiToken.trim() } : {}),
@@ -760,9 +739,10 @@ function BridgeDialog({
     };
     const fail = (err: unknown) => {
       const key = bridgeFieldErrorKey(err);
+      if (key === "deskRuntime.stale.title") onStale();
       toast.push({ tone: "danger", title: key ? t(key) : describe(err) });
     };
-    if (bridge === null) {
+    if (opened === null) {
       const body: T.CreateDeskBridgeInput = {
         ...shared,
         platform,
@@ -783,18 +763,24 @@ function BridgeDialog({
         onClose();
       }, fail);
     } else {
-      void updateMut.mutateAsync({ workspaceId, bridgeId: bridge.id, body: shared }).then((r) => {
-        toast.push({ tone: "success", title: t("bridges.updated") });
-        if (r.webhookSecret || r.tokenizedWebhookUrl || r.verifyToken) {
-          onSecrets({
-            label: r.bridge.label,
-            url: r.tokenizedWebhookUrl ?? r.bridge.webhookUrl,
-            secret: r.webhookSecret ?? "",
-            verifyToken: r.verifyToken ?? null,
-          });
-        }
-        onClose();
-      }, fail);
+      void updateMut
+        .mutateAsync({
+          workspaceId,
+          bridgeId: opened.id,
+          body: { ...shared, expectedVersion: opened.version },
+        })
+        .then((r) => {
+          toast.push({ tone: "success", title: t("bridges.updated") });
+          if (r.webhookSecret || r.tokenizedWebhookUrl || r.verifyToken) {
+            onSecrets({
+              label: r.bridge.label,
+              url: r.tokenizedWebhookUrl ?? r.bridge.webhookUrl,
+              secret: r.webhookSecret ?? "",
+              verifyToken: r.verifyToken ?? null,
+            });
+          }
+          onClose();
+        }, fail);
     }
   };
 
@@ -812,8 +798,8 @@ function BridgeDialog({
       }}
     >
       <UI.DialogContent
-        title={bridge ? t("bridges.row.connection") : t("bridges.add")}
-        description={bridge ? bridge.label : undefined}
+        title={opened ? t("bridges.row.connection") : t("bridges.add")}
+        description={opened ? opened.label : undefined}
         closeLabel={common("action.close")}
         footer={
           platform === null ? undefined : (
@@ -822,7 +808,7 @@ function BridgeDialog({
                 {common("action.cancel")}
               </UI.Button>
               <UI.Button variant="primary" loading={busy} disabled={!canSubmit} onClick={submit}>
-                {t(bridge ? "bridges.dialog.save" : "bridges.dialog.create")}
+                {t(opened ? "bridges.dialog.save" : "bridges.dialog.create")}
               </UI.Button>
             </>
           )
@@ -848,7 +834,7 @@ function BridgeDialog({
               submit();
             }}
           >
-            {bridge === null ? (
+            {opened === null ? (
               <UI.Group>
                 <UI.Row
                   kind="property"
@@ -860,20 +846,20 @@ function BridgeDialog({
                 />
               </UI.Group>
             ) : (
-              bridge.webhookUrl !== "" &&
-              bridge.provider !== "email_imap" && (
+              opened.webhookUrl !== "" &&
+              opened.provider !== "email_imap" && (
                 <UI.Group>
                   <CopyRow
                     label={t("bridges.webhookUrl")}
-                    value={bridge.webhookUrl}
-                    onCopy={() => onCopy(bridge.webhookUrl)}
+                    value={opened.webhookUrl}
+                    onCopy={() => onCopy(opened.webhookUrl)}
                   />
                 </UI.Group>
               )
             )}
             {destChanged && <Note tone="warn">{t("bridges.dialog.destChangeNotice")}</Note>}
             <UI.Group className="bridges-fields">
-              {bridge === null && platform === "whatsapp" && (
+              {opened === null && platform === "whatsapp" && (
                 <UI.Field label={t("bridges.dialog.provider")}>
                   <UI.Select
                     value={f.provider}
@@ -976,9 +962,9 @@ function BridgeDialog({
                     label={t("bridges.dialog.apiToken")}
                     required={apiTokenRequired}
                     value={f.apiToken}
-                    placeholder={bridge && !apiTokenRequired ? t("bridges.dialog.apiTokenKeep") : undefined}
+                    placeholder={opened && !apiTokenRequired ? t("bridges.dialog.apiTokenKeep") : undefined}
                     hint={
-                      bridge !== null && destChanged && apiTokenRequired
+                      opened !== null && destChanged && apiTokenRequired
                         ? t("bridges.dialog.apiTokenDestHint")
                         : undefined
                     }
@@ -1008,7 +994,7 @@ function BridgeDialog({
                     label={t("bridges.dialog.apiToken")}
                     value={f.apiToken}
                     placeholder={
-                      bridge
+                      opened
                         ? t(destChanged ? "bridges.dialog.apiTokenRequired" : "bridges.dialog.apiTokenKeep")
                         : undefined
                     }
@@ -1023,7 +1009,7 @@ function BridgeDialog({
                         label={t("bridges.dialog.webhookSecret")}
                         value={f.webhookSecret}
                         placeholder={
-                          bridge
+                          opened
                             ? t(
                                 destChanged
                                   ? "bridges.dialog.webhookSecretRequired"
@@ -1056,7 +1042,7 @@ function BridgeDialog({
                         disabled={f.clearClientToken}
                         onChange={(v) => set({ clientToken: v, clearClientToken: false })}
                       />
-                      {bridge !== null && (
+                      {opened !== null && (
                         <div className="bridges-field">
                           <UI.Checkbox
                             label={t("bridges.dialog.clientTokenClear")}
@@ -1074,13 +1060,14 @@ function BridgeDialog({
                   )}
                 </>
               )}
-              <UI.Field label={t("bridges.dialog.allowlist")} hint={t("bridges.dialog.allowlistHint")}>
-                <UI.Textarea
-                  rows={3}
-                  value={f.allowlist}
-                  onChange={(e) => set({ allowlist: e.target.value })}
-                />
-              </UI.Field>
+              <AudienceFields
+                audienceMode={f.audienceMode}
+                allowlist={f.allowlist}
+                blocklist={f.blocklist}
+                onAudienceModeChange={(audienceMode) => set({ audienceMode })}
+                onAllowlistChange={(allowlist) => set({ allowlist })}
+                onBlocklistChange={(blocklist) => set({ blocklist })}
+              />
             </UI.Group>
           </form>
         )}

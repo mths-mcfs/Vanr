@@ -320,16 +320,6 @@
     color: var(--vr-danger-fg);
   }
 
-  .desk-msg__files {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--vr-space-1) var(--vr-space-3);
-    margin: 0;
-    padding: 0 4px;
-    list-style: none;
-    color: var(--vr-fg-muted);
-  }
-
   .desk-convo__foot {
     display: grid;
     gap: var(--vr-space-3);
@@ -805,5 +795,100 @@
   .desk-faq__empty {
     color: var(--vr-fg);
     font-weight: var(--vr-weight-medium);
+  }
+
+  .desk-att-list {
+    display: grid;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0 4px;
+    list-style: none;
+  }
+
+  .desk-att {
+    display: grid;
+    gap: var(--vr-space-1);
+    min-width: 0;
+  }
+
+  .desk-att__head {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .desk-att__name {
+    color: var(--vr-fg);
+    font-weight: var(--vr-weight-medium);
+    overflow-wrap: anywhere;
+  }
+
+  .desk-att__status {
+    color: var(--vr-fg-subtle);
+  }
+
+  .desk-att__img-link {
+    display: inline-block;
+    max-width: 18rem;
+    border-radius: var(--vr-radius-2);
+    overflow: hidden;
+  }
+
+  .desk-att__img {
+    display: block;
+    max-width: 100%;
+    max-height: 16rem;
+    object-fit: cover;
+    border-radius: var(--vr-radius-2);
+    border: var(--vr-border) solid var(--vr-line);
+  }
+
+  .desk-att__transcript {
+    display: grid;
+    gap: 2px;
+    margin: 0;
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .desk-att__transcript-label {
+    color: var(--vr-fg-subtle);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .desk-att__doc {
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    color: var(--vr-fg-muted);
+  }
+
+  .desk-att__doc > summary {
+    cursor: pointer;
+    color: var(--vr-fg-muted);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .desk-att__doc > summary:hover {
+    color: var(--vr-fg);
+  }
+
+  .desk-att__doc-body {
+    margin: var(--vr-space-1) 0 0;
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-2);
+    background-color: var(--vr-bg-sunken);
+    color: var(--vr-fg);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 }
