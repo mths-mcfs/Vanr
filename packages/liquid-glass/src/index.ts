@@ -1,7 +1,11 @@
 import { useSyncExternalStore } from "react";
 
-const glassListeners = new Set<() => void>();
-let glassObserver: MutationObserver | null = null;
+type RootSubscription = {
+  listeners: Set<() => void>;
+  observer: MutationObserver;
+};
+
+const glassRoots = new WeakMap<Element, RootSubscription>();
 
 function readGlassEnabled(): boolean {
   if (typeof document === "undefined") return true;
@@ -16,21 +20,26 @@ function subscribeGlassEnabled(listener: () => void): () => void {
   if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
     return () => {};
   }
-  glassListeners.add(listener);
-  if (!glassObserver) {
-    glassObserver = new MutationObserver(() => {
-      for (const notify of glassListeners) notify();
+  const root = document.documentElement;
+  let entry = glassRoots.get(root);
+  if (!entry) {
+    const listeners = new Set<() => void>();
+    const observer = new MutationObserver(() => {
+      for (const notify of listeners) notify();
     });
-    glassObserver.observe(document.documentElement, {
+    observer.observe(root, {
       attributes: true,
       attributeFilter: ["data-glass"],
     });
+    entry = { listeners, observer };
+    glassRoots.set(root, entry);
   }
+  entry.listeners.add(listener);
   return () => {
-    glassListeners.delete(listener);
-    if (glassListeners.size === 0 && glassObserver) {
-      glassObserver.disconnect();
-      glassObserver = null;
+    entry.listeners.delete(listener);
+    if (entry.listeners.size === 0) {
+      entry.observer.disconnect();
+      glassRoots.delete(root);
     }
   };
 }

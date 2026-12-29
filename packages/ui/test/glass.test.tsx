@@ -2,11 +2,11 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { GlassStyles, useGlassEnabled } from "@vanr/liquid-glass";
+import { isReducedMotion, isSoftwareWebGL } from "@vanr/liquid-glass/engine";
 import { act } from "react";
 import { renderToString } from "react-dom/server";
 import { GlassLayer, GlassLens } from "../src/index.ts";
-import { isReducedMotion, isSoftwareWebGL } from "../src/liquid-glass/engine.ts";
-import { GlassStyles, useGlassEnabled } from "../src/liquid-glass/index.ts";
 
 const STYLES = join(import.meta.dir, "..", "src", "styles");
 
@@ -240,7 +240,10 @@ describe("Liquid Glass fallback and Vanr attributes", () => {
   });
 
   test("engine observes all Vanr root attributes", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "src", "liquid-glass", "engine.ts"), "utf8");
+    const source = readFileSync(
+      join(import.meta.dir, "..", "..", "liquid-glass", "src", "engine.ts"),
+      "utf8",
+    );
     const match = source.match(/attributeFilter:\s*\[([^\]]+)\]/);
     expect(match).not.toBeNull();
     const filter = match?.[1] ?? "";

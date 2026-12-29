@@ -11,6 +11,7 @@
 // MIT — https://github.com/bilalgursen/liquid-glass (commit 81a9f3aa)
 
 import {
+  bindGlProgram,
   HANDED_ON,
   isReducedMotion,
   isSoftwareWebGL,
@@ -499,7 +500,7 @@ async function createRuntime() {
       if (gl.isContextLost()) return false;
       return false;
     }
-    gl.useProgram(program);
+    bindGlProgram(gl, program);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(gl.ARRAY_BUFFER, QUAD, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);

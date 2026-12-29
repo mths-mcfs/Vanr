@@ -1,7 +1,7 @@
+import { GlassLens } from "@vanr/liquid-glass";
 import { Tabs as TabsPrimitive } from "radix-ui";
 import { type ComponentPropsWithRef, createContext, useContext, useState } from "react";
 import { cx } from "../internal/cx.ts";
-import { GlassLens } from "../liquid-glass/index.ts";
 
 const TabsContext = createContext<string | null>(null);
 

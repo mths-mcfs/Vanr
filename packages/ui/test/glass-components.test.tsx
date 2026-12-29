@@ -57,10 +57,11 @@ if (process.env.VANR_GLASS_DOM_TEST !== "1") {
     ToastProvider,
     useToast,
   } = await import("../src/index.ts");
-  const { themeOf } = await import("../src/liquid-glass/controls/runtime.ts");
-  const { cssColorToRgb, resolveCssColor } = await import("../src/liquid-glass/controls/tokens.ts");
+  const { themeOf } = await import("@vanr/liquid-glass/controls/runtime");
+  const { cssColorToRgb, resolveCssColor } = await import("@vanr/liquid-glass/controls/tokens");
 
   const SRC = join(import.meta.dir, "..", "src");
+  const LIQUID_GLASS_SRC = join(import.meta.dir, "..", "..", "liquid-glass", "src");
 
   let logged: string[] = [];
   const originalConsole = { error: console.error, warn: console.warn };
@@ -454,8 +455,8 @@ if (process.env.VANR_GLASS_DOM_TEST !== "1") {
     });
 
     test("controls runtime observes Vanr attributes and useGlassCanvas never calls console.warn", () => {
-      const runtimeSource = readFileSync(join(SRC, "liquid-glass", "controls", "runtime.ts"), "utf8");
-      const hookSource = readFileSync(join(SRC, "liquid-glass", "controls", "useGlassCanvas.ts"), "utf8");
+      const runtimeSource = readFileSync(join(LIQUID_GLASS_SRC, "controls", "runtime.ts"), "utf8");
+      const hookSource = readFileSync(join(LIQUID_GLASS_SRC, "controls", "useGlassCanvas.ts"), "utf8");
 
       for (const attr of [
         "class",

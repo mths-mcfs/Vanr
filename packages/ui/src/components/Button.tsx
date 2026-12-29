@@ -1,6 +1,6 @@
+import { GlassLayer, type GlassOptics } from "@vanr/liquid-glass";
 import type { ComponentPropsWithRef, MouseEvent, ReactNode } from "react";
 import { cx } from "../internal/cx.ts";
-import { GlassLayer, type GlassOptics } from "../liquid-glass/index.ts";
 import { Spinner } from "./Spinner.tsx";
 
 export type ButtonVariant = "primary" | "quiet" | "secondary" | "ghost" | "danger";

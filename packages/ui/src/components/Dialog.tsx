@@ -1,9 +1,9 @@
+import { GlassLayer } from "@vanr/liquid-glass";
 import { X } from "lucide-react";
 import { AlertDialog as AlertPrimitive, Dialog as DialogPrimitive } from "radix-ui";
 import type { ComponentPropsWithRef, ReactNode } from "react";
 import { cx } from "../internal/cx.ts";
 import { OVERLAY_GLASS_OPTICS } from "../internal/overlay-glass.ts";
-import { GlassLayer } from "../liquid-glass/index.ts";
 import { Button } from "./Button.tsx";
 import { Icon } from "./Icon.tsx";
 

@@ -637,7 +637,10 @@ describe("GlassLayer scrollbox riding, unchanged backdrop skip, and Intersection
       observe(el: Element) {
         this.watched.add(el);
         let set = roTargets.get(el);
-        if (!set) roTargets.set(el, (set = new Set()));
+        if (!set) {
+          set = new Set();
+          roTargets.set(el, set);
+        }
         set.add(this.cb);
       }
       disconnect() {
@@ -1423,7 +1426,10 @@ describe("GlassLayer scrollbox riding, unchanged backdrop skip, and Intersection
       options?: boolean | AddEventListenerOptions,
     ) => {
       let set = activeListeners.get(type);
-      if (!set) activeListeners.set(type, (set = new Set()));
+      if (!set) {
+        set = new Set();
+        activeListeners.set(type, set);
+      }
       set.add(listener);
       origAdd(type, listener, options);
     }) as typeof scrollbox.addEventListener;
