@@ -9,8 +9,6 @@ import {
   type PrecedentWrite,
   type Role,
 } from "@vanr/contract";
-import { type Db, schema } from "@vanr/engine/db";
-import { newId } from "@vanr/engine/ids";
 import {
   contentSha256,
   detectMemoryContradiction,
@@ -21,7 +19,9 @@ import {
   parseMemoryPath,
   utf8Bytes,
   virtualPath,
-} from "@vanr/engine/memory";
+} from "@vanr/core/memory";
+import { type Db, schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import {
   and,
   count,

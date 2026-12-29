@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Issue, RoutineTarget } from "@vanr/contract";
+import type { Embedder } from "@vanr/core/embeddings";
 import { schema } from "@vanr/engine/db";
-import type { Embedder } from "@vanr/engine/embeddings";
 import { newId } from "@vanr/engine/ids";
 import { PgSearchIndex } from "@vanr/engine/search-pg";
 import { and, eq, inArray } from "drizzle-orm";

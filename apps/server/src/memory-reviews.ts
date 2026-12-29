@@ -1,7 +1,7 @@
 import { can, type MemoryReviewResolution } from "@vanr/contract";
+import { contentSha256 } from "@vanr/core/memory";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { contentSha256 } from "@vanr/engine/memory";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   type Author,

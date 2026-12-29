@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Precedent, SectorBudgetCheck, SectorBudgetPort } from "@vanr/contract";
-import type { BusinessCIAction } from "@vanr/engine/business-ci";
+import type { BusinessCIAction } from "@vanr/core/business-ci";
+import { RiskTracker } from "@vanr/core/effects";
 import { type Db, type OpenDb, openDb, schema } from "@vanr/engine/db";
-import { RiskTracker } from "@vanr/engine/effects";
 import { eq } from "drizzle-orm";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "../../test/postgres";
 import {

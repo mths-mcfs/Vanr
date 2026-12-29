@@ -1,4 +1,5 @@
-import type { ModelEvent, ModelProvider, ModelRequest, Usage } from "@vanr/engine/models/types";
+import type { Usage } from "@vanr/core/usage";
+import type { ModelEvent, ModelProvider, ModelRequest } from "@vanr/engine/models/types";
 import type { ReserveStep } from "../src/loop";
 import { compilePrefix } from "../src/prompt-cache";
 import { DeskToolset } from "../src/tools";

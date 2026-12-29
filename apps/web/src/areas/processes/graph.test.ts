@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { validateProcessSpec } from "@vanr/engine/process-spec";
+import { validateProcessSpec } from "@vanr/core/process-spec";
 import { graphShape, graphToSpec, type StepCardData, specToGraph } from "./graph.ts";
 import { addEdge, addStep, labelEdge, moveStep, newStep, removeStep, setEntry } from "./spec.ts";
 import { invoiceSpec } from "./testing.test.ts";

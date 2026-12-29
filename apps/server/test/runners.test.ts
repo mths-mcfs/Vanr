@@ -4,8 +4,6 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFile
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sealSecret } from "@vanr/contract";
-import { schema } from "@vanr/engine/db";
-import { newId } from "@vanr/engine/ids";
 import {
   BROWSER_GUARD_FEATURE,
   connectUrl,
@@ -14,7 +12,9 @@ import {
   type ListResult,
   type ReadResult,
   RUNNER_PROTOCOL,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
+import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { PRODUCT } from "@vanr/product";
 import { RunnerClient } from "@vanr/runner/client";
 import { RUNNER_VERSION, readConfig, writeConfig } from "@vanr/runner/config";

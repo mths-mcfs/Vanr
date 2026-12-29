@@ -14,7 +14,7 @@ import {
   rememberedPath,
   utf8Bytes,
   virtualPath,
-} from "@vanr/engine/memory";
+} from "@vanr/core/memory";
 import { z } from "zod";
 import {
   type Author,

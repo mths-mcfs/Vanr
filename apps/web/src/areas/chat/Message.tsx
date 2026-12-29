@@ -1,6 +1,6 @@
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import { can, type HandledStatus, type Message, type ReactionCount } from "@vanr/contract";
-import { parsePluginCard } from "@vanr/engine/plugin-card";
+import { parsePluginCard } from "@vanr/core/plugin-card";
 import {
   AgentSigil,
   Avatar,

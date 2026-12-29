@@ -8,9 +8,9 @@ import type {
   NotificationReason,
   NotificationSettings,
 } from "@vanr/contract";
+import { classify, notificationWorkState } from "@vanr/core/notify-rules";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { classify, notificationWorkState } from "@vanr/engine/notify-rules";
 import {
   and,
   desc,

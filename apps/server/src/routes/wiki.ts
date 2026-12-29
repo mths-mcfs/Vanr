@@ -8,11 +8,11 @@ import type {
   WikiTrashedPage,
 } from "@vanr/contract";
 import { can, WIKI_MENTION_KINDS, WIKI_MENTION_SEARCH_KINDS } from "@vanr/contract";
+import { PROP_TYPES, propText } from "@vanr/core/props";
+import { diffText } from "@vanr/core/wiki/diff";
+import { isValidMentionId } from "@vanr/core/wiki/mentions";
+import { WIKI_PROP_LIMITS } from "@vanr/core/wiki/props-vault";
 import { type Db, schema } from "@vanr/engine/db";
-import { PROP_TYPES, propText } from "@vanr/engine/props";
-import { diffText } from "@vanr/engine/wiki/diff";
-import { isValidMentionId } from "@vanr/engine/wiki/mentions";
-import { WIKI_PROP_LIMITS } from "@vanr/engine/wiki/props-vault";
 import { and, desc, eq, gte, ilike, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { type ZodType, z } from "zod";

@@ -30,7 +30,7 @@ import {
   STAGING_OVERLAY_FEATURE,
   serverFrame,
   VALIDATE_RUN_FEATURE,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { compareVersions } from "@vanr/engine/runner-update";
 import { z } from "zod";
 import { Access, type Principal, RunnerError, reduceRunnerAccess, scopeKey, sectorPrincipal } from "./access";

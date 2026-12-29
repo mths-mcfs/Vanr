@@ -4,9 +4,9 @@ import { Plugin, PluginKey } from "@milkdown/kit/prose/state";
 import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
 import { $inputRule, $prose, $view } from "@milkdown/kit/utils";
 import type { WikiMentionKind, WikiMentionRef, WikiResolvedMention } from "@vanr/contract";
-import { parseLinkInner } from "@vanr/engine/wiki/links";
-import { isValidMentionId, isWikiMentionKind } from "@vanr/engine/wiki/mentions";
-import { linkLabel, wikiLinkNode, wikiMentionNode } from "@vanr/engine/wiki/milkdown";
+import { parseLinkInner } from "@vanr/core/wiki/links";
+import { isValidMentionId, isWikiMentionKind } from "@vanr/core/wiki/mentions";
+import { linkLabel, wikiLinkNode, wikiMentionNode } from "@vanr/core/wiki/milkdown";
 import { ySyncPluginKey } from "y-prosemirror";
 import type { SlashPlace } from "./slash.ts";
 

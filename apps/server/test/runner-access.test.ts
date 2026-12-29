@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { MAX_INFLIGHT } from "@vanr/core/runner-protocol";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { MAX_INFLIGHT } from "@vanr/engine/runner-protocol";
 import { and, eq, inArray } from "drizzle-orm";
 import { createWorkspace, joinWorkspace } from "../src/members";
 import { revalidateBrowsers } from "../src/realtime/browser-socket";

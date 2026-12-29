@@ -7,7 +7,7 @@ import type {
   DatabaseUpdateInput,
   SetAgentDatabaseInput,
 } from "@vanr/contract";
-import { effectiveLevel } from "@vanr/engine/action-credential";
+import { effectiveLevel } from "@vanr/core/action-credential";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { createSealer, type Sealer } from "@vanr/engine/seal";

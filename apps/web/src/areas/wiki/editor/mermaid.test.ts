@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { defaultValueCtx, Editor, editorViewCtx, rootCtx } from "@milkdown/kit/core";
 import { waitFor } from "@testing-library/react";
-import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/core/wiki/milkdown";
 import { codeBlocks } from "./code-block.ts";
 import { checkedDrawing, type Drawing, diagrams, drawDiagram, loadsOutside } from "./mermaid.ts";
 

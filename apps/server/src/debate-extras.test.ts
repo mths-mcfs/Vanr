@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { estimateUsd, utf8Bytes } from "@vanr/core/usage";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { PRICES } from "@vanr/engine/models/prices";
-import { estimateUsd, utf8Bytes } from "@vanr/engine/usage";
 import { eq } from "drizzle-orm";
 import { arithmeticItems, report, simulatedPanel } from "../test/debate-benchmark";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";

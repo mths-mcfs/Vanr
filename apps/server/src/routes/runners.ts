@@ -7,8 +7,8 @@ import type {
   RunTerminalStatus,
   SandboxSettings,
 } from "@vanr/contract";
+import { RUNNER_PROTOCOL, RUNNER_TOOLS, TERMINAL_INPUT_MAX_BYTES } from "@vanr/core/runner-protocol";
 import { schema } from "@vanr/engine/db";
-import { RUNNER_PROTOCOL, RUNNER_TOOLS, TERMINAL_INPUT_MAX_BYTES } from "@vanr/engine/runner-protocol";
 import { PRODUCT } from "@vanr/product";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";

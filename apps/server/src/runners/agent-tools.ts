@@ -14,12 +14,10 @@ import {
   type ElementFacts,
   SECRET_FIELDS,
   secretBrowserBinding,
-} from "@vanr/engine/browser-policy";
-import { judgeCommand, judgePath } from "@vanr/engine/command-policy";
-import { schema } from "@vanr/engine/db";
-import { newId } from "@vanr/engine/ids";
-import { injectionWarning, pageSignals } from "@vanr/engine/injection";
-import { storableText } from "@vanr/engine/props";
+} from "@vanr/core/browser-policy";
+import { judgeCommand, judgePath } from "@vanr/core/command-policy";
+import { injectionWarning, pageSignals } from "@vanr/core/injection";
+import { storableText } from "@vanr/core/props";
 import {
   type AgentRef,
   type BlockedLoad,
@@ -37,9 +35,11 @@ import {
   type ReadResult,
   type RunnerOp,
   reservedSecretName,
-} from "@vanr/engine/runner-protocol";
-import { plainTerminal, TERMINAL_SIZE } from "@vanr/engine/terminal";
-import { cutText } from "@vanr/engine/text";
+} from "@vanr/core/runner-protocol";
+import { plainTerminal, TERMINAL_SIZE } from "@vanr/core/terminal";
+import { cutText } from "@vanr/core/text";
+import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { and, desc, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { lockActiveAgent } from "../agent-memory";

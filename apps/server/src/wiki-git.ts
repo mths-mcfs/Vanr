@@ -11,13 +11,13 @@ import type {
   WikiGitSyncSummary,
 } from "@vanr/contract";
 import { can } from "@vanr/contract";
+import type { PropDef, Props } from "@vanr/core/props";
+import { formatFrontmatter, splitFrontmatter, vaultMeta } from "@vanr/core/wiki/frontmatter";
+import { bodyTags } from "@vanr/core/wiki/links";
+import { merge3 } from "@vanr/core/wiki/merge";
+import { frontmatterToProps, propsToFrontmatter } from "@vanr/core/wiki/props-vault";
 import { type Db, schema } from "@vanr/engine/db";
-import type { PropDef, Props } from "@vanr/engine/props";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { formatFrontmatter, splitFrontmatter, vaultMeta } from "@vanr/engine/wiki/frontmatter";
-import { bodyTags } from "@vanr/engine/wiki/links";
-import { merge3 } from "@vanr/engine/wiki/merge";
-import { frontmatterToProps, propsToFrontmatter } from "@vanr/engine/wiki/props-vault";
 import { and, eq, gt, inArray, isNull, lte, or } from "drizzle-orm";
 import { deflateSync, inflateSync } from "fflate";
 import git, {

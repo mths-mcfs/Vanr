@@ -17,4 +17,4 @@ export {
   type SafeExcalidrawFile,
   sanitizeWhiteboardUrl,
   serializeExcalidraw,
-} from "@vanr/engine/wiki/whiteboard";
+} from "@vanr/core/wiki/whiteboard";

@@ -1,8 +1,8 @@
 // Live browser view relay: 1 fps viewers, 15 fps active controller, with rate limiting and slow-watcher frame skipping.
 
 import { encodeLiveFrame, type Role, type RunnerAccess } from "@vanr/contract";
+import { RUNNER_TOOLS, type RunnerFrame } from "@vanr/core/runner-protocol";
 import { type Db, schema } from "@vanr/engine/db";
-import { RUNNER_TOOLS, type RunnerFrame } from "@vanr/engine/runner-protocol";
 import { and, eq, inArray } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";

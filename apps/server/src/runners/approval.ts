@@ -6,7 +6,7 @@ import {
   type CommandApprovalMode,
   type CommandRule,
 } from "@vanr/contract";
-import type { ApprovalPolicy, AskWhy, Verdict } from "@vanr/engine/command-policy";
+import type { ApprovalPolicy, AskWhy, Verdict } from "@vanr/core/command-policy";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import { z } from "zod";

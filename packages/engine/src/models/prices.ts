@@ -1,6 +1,12 @@
 import { calcPrice, type ModelPrice } from "@pydantic/genai-prices";
 import type { CustomModelSpec } from "@vanr/contract";
-import { type DatedPrice, datedPriceBook, type Price, type PriceBook, type TokenPrice } from "../usage";
+import {
+  type DatedPrice,
+  datedPriceBook,
+  type Price,
+  type PriceBook,
+  type TokenPrice,
+} from "@vanr/core/usage";
 
 const tokens = (input: number, output: number, cacheRead: number): TokenPrice => ({
   input,

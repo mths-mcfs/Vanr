@@ -1,5 +1,13 @@
 import type { CredentialProvider } from "@vanr/contract";
-import type { PriceBook } from "../usage";
+import {
+  ModelError,
+  type ModelErrorCode,
+  type PriceBook,
+  type Usage,
+  type UsageIteration,
+} from "@vanr/core/usage";
+
+export { ModelError, type ModelErrorCode, type Usage, type UsageIteration };
 
 export interface ToolSpec {
   name: string;
@@ -80,28 +88,6 @@ export interface AdvisorSpec {
   maxTokens: number;
 }
 
-export interface Usage {
-  inputTokens: number;
-  cachedTokens: number;
-  cacheWriteTokens: number;
-  outputTokens: number;
-  /** Part of `cacheWriteTokens` written to the 1 h cache (costs 2x the input, against 1.25x for 5 min). */
-  cacheWrite1hTokens?: number;
-  /** `fast`: fast mode (higher price). Any other value but `standard` is charged as `fast`. */
-  speed?: string;
-  inferenceGeo?: string;
-  serviceTier?: string;
-  /** Top-level `usage` covers only the executor; ledger writes one line per iteration. */
-  iterations?: UsageIteration[];
-  /** What the provider says it billed for the whole call (OpenRouter): the ledger charges it, not the list price. */
-  reportedCostUsd?: number;
-}
-
-export interface UsageIteration extends Omit<Usage, "iterations" | "reportedCostUsd"> {
-  type: string;
-  model?: string;
-}
-
 /** `pause`: the API stopped in the middle of one of its own tools (tool search) and the turn goes on. */
 export type StopReason = "end_turn" | "tool_use" | "max_tokens" | "refusal" | "pause" | "other";
 
@@ -118,27 +104,6 @@ export interface ModelProvider {
   readonly utilityModel?: (claudeModel: string) => string;
   readonly contextWindowOf?: (model: string) => number;
   stream(req: ModelRequest): AsyncIterable<ModelEvent>;
-}
-
-export type ModelErrorCode =
-  | "auth"
-  | "rate_limit"
-  | "overloaded"
-  | "bad_request"
-  | "network"
-  | "invalid_tool_input"
-  | "invalid_response"
-  | "fake_failure";
-
-export class ModelError extends Error {
-  constructor(
-    readonly code: ModelErrorCode,
-    message: string,
-    readonly usage?: Usage,
-  ) {
-    super(message);
-    this.name = "ModelError";
-  }
 }
 
 export const billedUsage = (err: unknown) => (err instanceof ModelError ? err.usage : undefined);

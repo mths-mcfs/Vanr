@@ -1,11 +1,11 @@
 // Ephemeral read-only parallel subagents (`spawn_subagents`, 1..12) under requester ACLs.
 import type { ActorRef, BaseLinkedRow } from "@vanr/contract";
-import { effectiveFilter, type Filter, type Sort } from "@vanr/engine/bases/view";
+import { effectiveFilter, type Filter, type Sort } from "@vanr/core/bases/view";
+import { resolveProp } from "@vanr/core/formula/index";
+import { injectionNotice } from "@vanr/core/injection";
+import { isStorable, type PropDef } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
-import { resolveProp } from "@vanr/engine/formula/index";
-import { injectionNotice } from "@vanr/engine/injection";
 import type { ModelContent, ModelMessage, ToolSpec } from "@vanr/engine/models/types";
-import { isStorable, type PropDef } from "@vanr/engine/props";
 import { and, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { workspaceBudgetScope } from "../../agents";

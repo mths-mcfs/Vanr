@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import vm from "node:vm";
-import { type RunnerFrame, runnerFrame } from "@vanr/engine/runner-protocol";
+import { type RunnerFrame, runnerFrame } from "@vanr/core/runner-protocol";
 import type { z } from "zod";
 import { RunnerClient } from "./client";
 import {

@@ -9,7 +9,7 @@ import {
   STEP_KINDS,
   type StepKind,
   validateProcessSpec,
-} from "@vanr/engine/process-spec";
+} from "@vanr/core/process-spec";
 
 export type { ProcessEdge, ProcessSpec, ProcessStep, ProcessTrigger, StepKind };
 

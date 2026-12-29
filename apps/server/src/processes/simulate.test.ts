@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { type ProcessSpec, validateProcessSpec } from "@vanr/engine/process-spec";
+import { type ProcessSpec, validateProcessSpec } from "@vanr/core/process-spec";
 import { effectCall, evaluateTemplate, inputSummary, simulateProcess, TemplateError, walk } from "./simulate";
 
 function valid(spec: unknown): ProcessSpec {

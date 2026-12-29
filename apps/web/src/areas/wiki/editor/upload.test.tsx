@@ -16,7 +16,7 @@ import {
   configureWikiMarkdown,
   WIKI_EDITOR_SCHEMA_VERSION,
   wikiMarkdownPlugins,
-} from "@vanr/engine/wiki/milkdown";
+} from "@vanr/core/wiki/milkdown";
 import { createRef } from "react";
 import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
 import * as Y from "yjs";

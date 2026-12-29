@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ApiError, RealtimeClient } from "@vanr/client";
 import { fakeSockets, ManualClock } from "@vanr/client/testing";
 import type { ActiveRun } from "@vanr/contract";
-import { TERMINAL_MAX } from "@vanr/engine/terminal";
+import { TERMINAL_MAX } from "@vanr/core/terminal";
 import { stepsOf } from "../../frame/RunStepsView.tsx";
 import {
   applyRunEvent,

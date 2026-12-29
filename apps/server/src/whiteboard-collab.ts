@@ -1,11 +1,12 @@
 // Live Excalidraw collab: zero-cache live ACL checks on upgrade, every message, and every recipient broadcast.
-import { schema } from "@vanr/engine/db";
+
 import {
   EXCALIDRAW_MAX_BYTES,
   parseExcalidraw,
   reconcileExcalidrawDocuments,
   type SafeExcalidrawDocument,
-} from "@vanr/engine/wiki/whiteboard";
+} from "@vanr/core/wiki/whiteboard";
+import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "./context";
 import { canSeeFile, type FileRow, fileFor, versionOf } from "./drive";

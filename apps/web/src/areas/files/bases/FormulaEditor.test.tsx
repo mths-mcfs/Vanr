@@ -4,7 +4,7 @@ import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import type { BasePropDef } from "@vanr/contract";
-import { FORMULA_LIMITS } from "@vanr/engine/formula/syntax";
+import { FORMULA_LIMITS } from "@vanr/core/formula/syntax";
 import { accentPalettes, contrast, readStyles } from "../../../../../../packages/ui/test/tokens.ts";
 import { newServer, renderApp } from "../../../../test/app.tsx";
 import { formulaView, writeFormula } from "../../../../test/formula.ts";

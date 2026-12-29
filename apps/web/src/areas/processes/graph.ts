@@ -7,7 +7,7 @@ import {
   type ProcessStep,
   STEP_KINDS,
   type StepKind,
-} from "@vanr/engine/process-spec";
+} from "@vanr/core/process-spec";
 import type { GraphCardNodeData, GraphEdgeInput, GraphNodeInput } from "../work/GraphCanvas.tsx";
 
 export interface StepCardData extends GraphCardNodeData {

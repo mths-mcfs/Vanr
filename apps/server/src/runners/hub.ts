@@ -1,5 +1,4 @@
 import type { RunTerminalReason } from "@vanr/contract";
-import { newId } from "@vanr/engine/ids";
 import {
   type AgentRef,
   BROWSER_FILL_EXPECT_FEATURE,
@@ -26,7 +25,8 @@ import {
   type TerminalState,
   VALIDATE_RUN_DEFAULT_SECONDS,
   VALIDATE_RUN_MAX_SECONDS,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
+import { newId } from "@vanr/engine/ids";
 import type { ServerWebSocket } from "bun";
 import { log } from "../logger";
 import type { AuthorizedSectorScope } from "./sector-scope";

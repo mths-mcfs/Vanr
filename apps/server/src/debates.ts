@@ -19,8 +19,7 @@ import type {
   DebateSynthesis,
   SectorBudgetPort,
 } from "@vanr/contract";
-import { type BusinessCIOutcome, parseSemanticVerdict, worstOutcome } from "@vanr/engine/business-ci";
-import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
+import { type BusinessCIOutcome, parseSemanticVerdict, worstOutcome } from "@vanr/core/business-ci";
 import {
   afterRound,
   answerKey,
@@ -41,10 +40,11 @@ import {
   shuffled,
   voteSynthesis,
   votesInMajority,
-} from "@vanr/engine/debate-protocol";
-import { payloadHash } from "@vanr/engine/effects";
+} from "@vanr/core/debate-protocol";
+import { payloadHash } from "@vanr/core/effects";
+import type { BudgetScope } from "@vanr/core/usage";
+import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId, randomId } from "@vanr/engine/ids";
-import type { BudgetScope } from "@vanr/engine/usage";
 import { PRODUCT } from "@vanr/product";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";

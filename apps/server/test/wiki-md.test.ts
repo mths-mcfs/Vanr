@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { Fragment, Slice } from "@milkdown/kit/prose/model";
 import { Transform } from "@milkdown/kit/prose/transform";
-import { splitFrontmatter } from "@vanr/engine/wiki/frontmatter";
-import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/engine/wiki/milkdown";
-import { VAULT_NOTES } from "@vanr/engine/wiki/vault-fixture";
+import { splitFrontmatter } from "@vanr/core/wiki/frontmatter";
+import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/core/wiki/milkdown";
+import { VAULT_NOTES } from "@vanr/core/wiki/vault-fixture";
 import * as Y from "yjs";
 import { readSchemaVersion, wikiMarkdown, YFRAGMENT, YMETA } from "../src/wiki-md";
 

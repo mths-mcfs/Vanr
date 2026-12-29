@@ -7,8 +7,8 @@ import type {
   SourceKind,
   SourceRef,
   Viewer,
-} from "./search";
-import { canRead } from "./search";
+} from "@vanr/core/search";
+import { canRead } from "@vanr/core/search";
 
 export function rng(seed: number) {
   let a = seed >>> 0;

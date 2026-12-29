@@ -3,7 +3,7 @@ import { Editor as Milkdown, parserCtx } from "@milkdown/kit/core";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { WikiPromotionReport } from "@vanr/client";
 import type { KnowledgeWatcher, Sector, SectorMember, WikiDraft } from "@vanr/contract";
-import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/core/wiki/milkdown";
 import { prosemirrorToYXmlFragment } from "y-prosemirror";
 import * as Y from "yjs";
 import type { FakeServer } from "../../../../dev/fake-server.ts";

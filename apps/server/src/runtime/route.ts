@@ -1,6 +1,6 @@
 // Pure message routing rule; personal runner plans override visibility.
 
-import { type AnswerMode, type AnswerPick, whoAnswers } from "@vanr/engine/reply-rule";
+import { type AnswerMode, type AnswerPick, whoAnswers } from "@vanr/core/reply-rule";
 
 export interface RouteAgent {
   id: string;

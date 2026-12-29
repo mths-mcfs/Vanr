@@ -1,5 +1,5 @@
 // Customer text enters only inside the tagged transcript, never the system prompt.
-import type { Usage } from "@vanr/engine/models/types";
+import type { Usage } from "@vanr/core/usage";
 
 export interface DeskInbound {
   id: string;

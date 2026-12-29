@@ -6,9 +6,9 @@ import {
   judgePath,
   type PathFlavor,
   type Verdict,
-} from "@vanr/engine/command-policy";
-import type { ApprovalPolicyFrame, NetworkPolicyFrame } from "@vanr/engine/runner-protocol";
-import { cutText } from "@vanr/engine/text";
+} from "@vanr/core/command-policy";
+import type { ApprovalPolicyFrame, NetworkPolicyFrame } from "@vanr/core/runner-protocol";
+import { cutText } from "@vanr/core/text";
 import { z } from "zod";
 import { inside, protectedPath, RunnerError, real, realExisting } from "../access";
 import { execOp, type OpContext } from "../ops";

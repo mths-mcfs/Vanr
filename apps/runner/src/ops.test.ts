@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RunnerFrame, TerminalState } from "@vanr/engine/runner-protocol";
+import type { RunnerFrame, TerminalState } from "@vanr/core/runner-protocol";
 import { Access } from "./access";
 import { RunnerClient } from "./client";
 import { execOp, type InteractiveTerminalHandle, listOp, type OpContext, ptyAvailable, readOp } from "./ops";

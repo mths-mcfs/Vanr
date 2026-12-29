@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { SectorBudgetPort, SectorBudgetStatus } from "@vanr/contract";
+import type { ProcessStep } from "@vanr/core/process-spec";
+import type { StagingPromoteResult, ValidateRunResult } from "@vanr/core/runner-protocol";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { newId, sha256Hex } from "@vanr/engine/ids";
-import type { ProcessStep } from "@vanr/engine/process-spec";
-import type { StagingPromoteResult, ValidateRunResult } from "@vanr/engine/runner-protocol";
 import { and, eq } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { resolveDecision } from "../decisions/service";

@@ -1,9 +1,7 @@
 // Postgres search over `search_chunks` (FTS + pg_trgm + optional pgvector).
 // All three legs enforce viewer permissions in SQL WHERE before `LIMIT` and only then fuse via RRF.
 import { createHash } from "node:crypto";
-import { type SQL, sql } from "drizzle-orm";
-import type { Db } from "./db";
-import { EMBED_DIMS, type Embedder, embedderStorageKey, type Reranker } from "./embeddings";
+import { EMBED_DIMS, type Embedder, embedderStorageKey, type Reranker } from "@vanr/core/embeddings";
 import type {
   AccessWorld,
   ChunkInput,
@@ -14,10 +12,12 @@ import type {
   SourceKind,
   SourceRef,
   Viewer,
-} from "./search";
+} from "@vanr/core/search";
+import { parseText, snippetFor, type TextQuery, words } from "@vanr/core/search-query";
+import { fold } from "@vanr/core/text";
+import { type SQL, sql } from "drizzle-orm";
+import type { Db } from "./db";
 import { boostWithGraph, type GraphEdge, pageRank } from "./search-graph";
-import { parseText, snippetFor, type TextQuery, words } from "./search-query";
-import { fold } from "./text";
 
 export interface SearchAccess {
   /** Returns null if not in workspace; agents read only member channels. */

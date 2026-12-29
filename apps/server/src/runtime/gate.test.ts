@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { CredentialRef } from "@vanr/engine/action-credential";
-import { payloadHash, RiskTracker } from "@vanr/engine/effects";
+import type { CredentialRef } from "@vanr/core/action-credential";
+import { payloadHash, RiskTracker } from "@vanr/core/effects";
 import { z } from "zod";
 import type { AgentRow } from "../agents";
 import type { AppDeps } from "../context";

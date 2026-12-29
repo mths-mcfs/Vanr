@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type { BudgetScope, ModelCall } from "@vanr/core/usage";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { DEFAULT_MODEL, MODELS } from "@vanr/engine/models/catalog";
-import type { BudgetScope, ModelCall } from "@vanr/engine/usage";
 import { CONTRACT_PRICES } from "@vanr/engine/usage-contract";
 import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";

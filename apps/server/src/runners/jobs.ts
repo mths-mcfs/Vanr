@@ -1,6 +1,6 @@
+import { type AgentRef, JOB_DENY_FEATURE, type JobSnapshot } from "@vanr/core/runner-protocol";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { type AgentRef, JOB_DENY_FEATURE, type JobSnapshot } from "@vanr/engine/runner-protocol";
 import { and, eq, inArray } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";

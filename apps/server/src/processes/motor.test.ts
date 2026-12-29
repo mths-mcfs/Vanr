@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { ProcessLaunchInput, SectorBudgetPort, SectorBudgetStatus } from "@vanr/contract";
-import type { BusinessCIOutcome } from "@vanr/engine/business-ci";
+import type { BusinessCIOutcome } from "@vanr/core/business-ci";
+import type { ProcessSpec } from "@vanr/core/process-spec";
 import { insertDomainEvent, type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import type { ProcessSpec } from "@vanr/engine/process-spec";
 import { and, eq, inArray } from "drizzle-orm";
 import { swapPrincipal } from "../../test/principal";
 import type { AppDeps, WorkspaceMember } from "../context";

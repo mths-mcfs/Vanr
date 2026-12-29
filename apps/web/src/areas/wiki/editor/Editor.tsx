@@ -24,7 +24,7 @@ import {
   wikiLinkNode,
   wikiMarkdownPlugins,
   wikiMentionNode,
-} from "@vanr/engine/wiki/milkdown";
+} from "@vanr/core/wiki/milkdown";
 import { Button, Callout, ConfirmDialog, Icon } from "@vanr/ui";
 import { GripVertical, type LucideIcon, Plus } from "lucide-react";
 import {

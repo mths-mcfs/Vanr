@@ -1,7 +1,7 @@
 import type { PluginScope } from "@vanr/contract";
+import { parsePluginCard } from "@vanr/core/plugin-card";
 import { schema } from "@vanr/engine/db";
 import { sha256Hex } from "@vanr/engine/ids";
-import { parsePluginCard } from "@vanr/engine/plugin-card";
 import { and, desc, eq, gt, isNull, ne, or, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";

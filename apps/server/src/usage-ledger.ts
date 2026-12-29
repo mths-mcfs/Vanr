@@ -1,6 +1,5 @@
 // Postgres usage ledger: `reserve` locks scope counters `FOR UPDATE` in COLLATE "C" order to prevent deadlocks.
-import { type Db, schema } from "@vanr/engine/db";
-import { newId } from "@vanr/engine/ids";
+
 import {
   type BudgetScope,
   type ModelCall,
@@ -12,7 +11,9 @@ import {
   type Reservation,
   type UsageLedger,
   usageLines,
-} from "@vanr/engine/usage";
+} from "@vanr/core/usage";
+import { type Db, schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { and, eq, gt, gte, lt, sql } from "drizzle-orm";
 
 const {

@@ -1,5 +1,5 @@
-import { filterKind } from "@vanr/engine/bases/view";
-import type { PropDef } from "@vanr/engine/props";
+import { filterKind } from "@vanr/core/bases/view";
+import type { PropDef } from "@vanr/core/props";
 import { EmptyState } from "@vanr/ui";
 import type { ReactElement } from "react";
 import {

@@ -1,9 +1,9 @@
 // Agent email tools: enforce mailbox policies, narrow-only channel rules, and outbox queueing (never direct send).
-import { effectiveLevel } from "@vanr/engine/action-credential";
+import { effectiveLevel } from "@vanr/core/action-credential";
+import type { Preview } from "@vanr/core/effects";
+import { injectionNotice } from "@vanr/core/injection";
 import { schema } from "@vanr/engine/db";
-import type { Preview } from "@vanr/engine/effects";
 import { randomId } from "@vanr/engine/ids";
-import { injectionNotice } from "@vanr/engine/injection";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps } from "../context";

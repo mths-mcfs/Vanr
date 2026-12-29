@@ -4,7 +4,7 @@ import type { Node } from "@milkdown/kit/prose/model";
 import { RouterContextProvider } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
-import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/engine/wiki/milkdown";
+import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/core/wiki/milkdown";
 import { createRef } from "react";
 import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
 import * as Y from "yjs";

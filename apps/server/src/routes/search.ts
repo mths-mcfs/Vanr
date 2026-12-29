@@ -1,8 +1,8 @@
 import type { SearchHit as ApiHit, PaletteResult, SearchKind } from "@vanr/contract";
+import type { SearchHit, SourceKind, Viewer } from "@vanr/core/search";
+import { parseQuery, textOf } from "@vanr/core/search-query";
+import { fold } from "@vanr/core/text";
 import { type Db, schema } from "@vanr/engine/db";
-import type { SearchHit, SourceKind, Viewer } from "@vanr/engine/search";
-import { parseQuery, textOf } from "@vanr/engine/search-query";
-import { fold } from "@vanr/engine/text";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";

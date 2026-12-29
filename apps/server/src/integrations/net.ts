@@ -1,7 +1,7 @@
 // Outbound integration network guard: blocks internal IPs when private networks are disabled and pins DNS results to prevent rebinding.
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { addressKind } from "@vanr/engine/net-address";
+import { addressKind } from "@vanr/core/net-address";
 import { HttpError } from "../http";
 
 /** True for non-public IPs and non-IP strings (matches browser net-address rules). */

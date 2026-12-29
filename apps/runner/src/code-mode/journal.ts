@@ -8,7 +8,7 @@
 // - Added explicit rollback-boundary tracking for non-journaled side effects (`bash` commands).
 
 import { closeSync } from "node:fs";
-import type { CodeModeMutationSummary, CodeModeUndoBoundary } from "@vanr/engine/runner-protocol";
+import type { CodeModeMutationSummary, CodeModeUndoBoundary } from "@vanr/core/runner-protocol";
 import { RunnerError } from "../access";
 import {
   atomicWriteFileSafe,

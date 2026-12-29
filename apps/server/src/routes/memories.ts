@@ -1,7 +1,7 @@
 import { can, type MemoryVersion, type Message, type Reminder } from "@vanr/contract";
+import { contentSha256, MEMORY_ITEM_MAX_BYTES, MEMORY_PATH_MAX, MemoryPathError } from "@vanr/core/memory";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { contentSha256, MEMORY_ITEM_MAX_BYTES, MEMORY_PATH_MAX, MemoryPathError } from "@vanr/engine/memory";
 import { and, asc, desc, eq, or } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";

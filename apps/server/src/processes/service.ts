@@ -8,15 +8,15 @@ import {
   type ProcessSpecDocument,
   type ProcessVersion,
 } from "@vanr/contract";
-import { type Db, schema } from "@vanr/engine/db";
-import { canonicalJson } from "@vanr/engine/effects";
-import { newId, sha256Hex } from "@vanr/engine/ids";
+import { canonicalJson } from "@vanr/core/effects";
 import {
   type ProcessSpec,
   type ProcessSpecIssue,
   processSpecSchema,
   validateProcessSpec,
-} from "@vanr/engine/process-spec";
+} from "@vanr/core/process-spec";
+import { type Db, schema } from "@vanr/engine/db";
+import { newId, sha256Hex } from "@vanr/engine/ids";
 import { and, desc, eq, inArray, lt, max, or, type SQL, sql } from "drizzle-orm";
 import type { WorkspaceMember } from "../context";
 import { pgCode } from "../db-errors";

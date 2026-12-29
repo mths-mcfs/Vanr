@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type { PropDef } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import type { PropDef } from "@vanr/engine/props";
 import { and, eq } from "drizzle-orm";
 import { changeMemory } from "../src/agent-memory";
 import type { ProcessMotor } from "../src/processes/motor";

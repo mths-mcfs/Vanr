@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { getEventListeners } from "node:events";
-import { openDb, schema } from "@vanr/engine/db";
 import {
   INTERACTIVE_TERMINAL_FEATURE,
   MAX_INFLIGHT,
@@ -8,7 +7,8 @@ import {
   SECTOR_SCOPE_FEATURE,
   STAGING_OVERLAY_FEATURE,
   VALIDATE_RUN_FEATURE,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
+import { openDb, schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import { createWorkspace } from "../members";
 import {

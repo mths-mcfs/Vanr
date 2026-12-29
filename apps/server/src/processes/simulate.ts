@@ -6,7 +6,7 @@ import {
   type BusinessCIPolicy,
   evaluateDeterministicPolicies,
   worstOutcome,
-} from "@vanr/engine/business-ci";
+} from "@vanr/core/business-ci";
 import {
   EFFECT_CLASSES,
   type GateCall,
@@ -14,8 +14,8 @@ import {
   gate,
   RiskTracker,
   type RunRisk,
-} from "@vanr/engine/effects";
-import { type ProcessSpec, type ProcessStep, runnerOfService } from "@vanr/engine/process-spec";
+} from "@vanr/core/effects";
+import { type ProcessSpec, type ProcessStep, runnerOfService } from "@vanr/core/process-spec";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
 
 export interface StepState {

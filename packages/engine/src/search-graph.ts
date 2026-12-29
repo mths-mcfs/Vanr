@@ -1,6 +1,7 @@
 // Viewer-scoped wiki PageRank; callers pre-filter both endpoints via `readablePagesSql`.
+
+import { words } from "@vanr/core/search-query";
 import { DirectedGraph } from "graphology";
-import { words } from "./search-query";
 
 export interface GraphEdge {
   readonly from: string;

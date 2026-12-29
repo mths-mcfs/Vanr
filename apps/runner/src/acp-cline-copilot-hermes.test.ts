@@ -20,7 +20,7 @@ import {
   type RunnerFrame,
   runnerFrame,
   serverFrame,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { Access, RunnerError } from "./access";
 import { detectAcpExecutors, getAcpPreset } from "./acp-presets";
 import { CliWatch, cliEnv, createCliRun, reservedSecretName } from "./cli";

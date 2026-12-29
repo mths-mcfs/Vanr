@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { SectorBudgetPort } from "@vanr/contract";
+import { estimateUsd } from "@vanr/core/usage";
 import { batchIdempotencyKey, DeskToolset } from "@vanr/desk-runtime";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { PRICES } from "@vanr/engine/models/prices";
-import { estimateUsd } from "@vanr/engine/usage";
 import { and, asc, eq } from "drizzle-orm";
 import { createDatabase } from "../src/bases/write";
 import { configureDeskLimitsForTest, recoverPendingDeskDeliveries } from "../src/integrations/desk-bridges";

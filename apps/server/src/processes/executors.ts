@@ -6,14 +6,14 @@ import type {
   SectorBudgetPort,
   SectorGrantMode,
 } from "@vanr/contract";
-import { effectiveFilter } from "@vanr/engine/bases/view";
-import { type BusinessCIFinding, worstOutcome } from "@vanr/engine/business-ci";
+import { effectiveFilter } from "@vanr/core/bases/view";
+import { type BusinessCIFinding, worstOutcome } from "@vanr/core/business-ci";
+import { type GateCall, gate } from "@vanr/core/effects";
+import { parsePluginCard } from "@vanr/core/plugin-card";
+import { RUNNER_WRITE_ACTION, runnerOfService } from "@vanr/core/process-spec";
 import { type Db, schema } from "@vanr/engine/db";
-import { type GateCall, gate } from "@vanr/engine/effects";
 import { DEFAULT_MODEL, utilityModel, utilityModelFor } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
-import { parsePluginCard } from "@vanr/engine/plugin-card";
-import { RUNNER_WRITE_ACTION, runnerOfService } from "@vanr/engine/process-spec";
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { queryRows } from "../bases/query";

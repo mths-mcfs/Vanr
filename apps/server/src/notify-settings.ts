@@ -1,6 +1,6 @@
 import type { NotificationKind, NotificationSettings } from "@vanr/contract";
+import { DEFAULT_SETTINGS, MAX_RULES } from "@vanr/core/notify-rules";
 import { type Db, schema } from "@vanr/engine/db";
-import { DEFAULT_SETTINGS, MAX_RULES } from "@vanr/engine/notify-rules";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { checkVersion } from "./integrations/versions";

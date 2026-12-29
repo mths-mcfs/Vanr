@@ -1,9 +1,9 @@
 import type { ActorRef, WikiAnnotations, WikiComment, WikiCommentInput, WikiProposal } from "@vanr/contract";
 import { can } from "@vanr/contract";
+import { anchorAt, LOCATE_CANDIDATES, locate, MIN_CONTEXT_SHARE, MIN_SIDE } from "@vanr/core/wiki/anchor";
+import { applyEdits, editFailureMessage, type TextEdit } from "@vanr/core/wiki-edit";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { anchorAt, LOCATE_CANDIDATES, locate, MIN_CONTEXT_SHARE, MIN_SIDE } from "@vanr/engine/wiki/anchor";
-import { applyEdits, editFailureMessage, type TextEdit } from "@vanr/engine/wiki-edit";
 import { and, asc, count, eq, isNull } from "drizzle-orm";
 import { channelInWorkspace, openDm } from "./channels";
 import type { AppDeps, WorkspaceMember } from "./context";

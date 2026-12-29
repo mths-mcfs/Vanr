@@ -1,5 +1,5 @@
 // Runner WebSocket (/api/v1/runners/connect): single-use hello session within 10s, max 24h connection, newer connection replaces older.
-import { schema } from "@vanr/engine/db";
+
 import {
   BROWSER_GUARD_FEATURE,
   CODE_MODE_FEATURE,
@@ -10,7 +10,8 @@ import {
   type RunnerFrame,
   runnerFrame,
   type ServerFrame,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
+import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";

@@ -1,12 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { EffectPreview } from "@vanr/contract";
+import { BROWSER_FILL_EXPECT_FEATURE, BROWSER_GUARD_FEATURE, MAX_INFLIGHT } from "@vanr/core/runner-protocol";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import {
-  BROWSER_FILL_EXPECT_FEATURE,
-  BROWSER_GUARD_FEATURE,
-  MAX_INFLIGHT,
-} from "@vanr/engine/runner-protocol";
 import { eq } from "drizzle-orm";
 import { environmentToolsFor } from "../src/runners/agent-tools";
 import { RunnerCallError, RunnerHub, type RunnerSocket } from "../src/runners/hub";

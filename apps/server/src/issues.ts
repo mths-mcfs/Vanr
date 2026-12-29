@@ -8,9 +8,9 @@ import type {
   IssueStage,
   Role,
 } from "@vanr/contract";
+import { parseMentions } from "@vanr/core/text";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { parseMentions } from "@vanr/engine/text";
 import { and, asc, desc, eq, gte, inArray, isNull, lt, max, ne, or, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { AppDeps, WorkspaceMember } from "./context";

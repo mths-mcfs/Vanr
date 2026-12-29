@@ -9,7 +9,7 @@ import {
   processSpecSchema,
   runnerOfService,
   validateProcessSpec,
-} from "@vanr/engine/process-spec";
+} from "@vanr/core/process-spec";
 import { classifyConnectorAction, stricter } from "./simulate";
 
 export interface BuilderContext {

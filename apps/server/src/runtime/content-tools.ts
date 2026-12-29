@@ -1,11 +1,11 @@
 import type { ActorRef, CalendarEvent, IssueStage, RoutineTrigger } from "@vanr/contract";
+import { injectionNotice } from "@vanr/core/injection";
+import { untrustedSources } from "@vanr/core/memory";
+import { localParts } from "@vanr/core/recurrence";
+import { parseSchedulePhrase } from "@vanr/core/recurrence-text";
+import { applyEdits, editFailureMessage } from "@vanr/core/wiki-edit";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { injectionNotice } from "@vanr/engine/injection";
-import { untrustedSources } from "@vanr/engine/memory";
-import { localParts } from "@vanr/engine/recurrence";
-import { parseSchedulePhrase } from "@vanr/engine/recurrence-text";
-import { applyEdits, editFailureMessage } from "@vanr/engine/wiki-edit";
 import { and, asc, desc, eq, ilike, inArray, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { agentInWorkspace } from "../agents";

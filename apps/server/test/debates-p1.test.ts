@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { DebateDestination } from "@vanr/contract";
+import { payloadHash } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
-import { payloadHash } from "@vanr/engine/effects";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import type { ModelRequest } from "@vanr/engine/models/types";
 import { eq } from "drizzle-orm";

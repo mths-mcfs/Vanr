@@ -1,4 +1,4 @@
-import { newId } from "../ids";
+import { newId } from "../crypto";
 import {
   applyProps,
   COMPUTED_TYPES,

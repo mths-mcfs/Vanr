@@ -69,6 +69,7 @@ describe("the package boundary", () => {
     const allowed = (spec: string) =>
       spec === "zod" ||
       spec.startsWith("node:") ||
+      /^@vanr\/core\/[a-z-]+$/.test(spec) ||
       /^@vanr\/engine\/models\/[a-z-]+$/.test(spec) ||
       /^\.\/[a-z-]+$/.test(spec);
     const specifiers = await specifiersOf(files.map((f) => readFileSync(f, "utf8")));
@@ -78,9 +79,9 @@ describe("the package boundary", () => {
     expect(offending).toEqual([]);
   });
 
-  test("the manifest depends only on the engine and zod", () => {
+  test("the manifest depends only on the engine, core, and zod", () => {
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-    expect(Object.keys(pkg.dependencies).sort()).toEqual(["@vanr/engine", "zod"]);
+    expect(Object.keys(pkg.dependencies).sort()).toEqual(["@vanr/core", "@vanr/engine", "zod"]);
     expect(pkg.devDependencies).toBeUndefined();
   });
 });

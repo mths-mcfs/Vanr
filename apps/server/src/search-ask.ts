@@ -1,9 +1,9 @@
 // Tool-free cited search Q&A (prevents retrieved text exfiltration), billed to workspace month budget.
 import type { AskAnswer, AskSource } from "@vanr/contract";
+import { utf8Bytes } from "@vanr/core/usage";
 import { utilityModelFor } from "@vanr/engine/models/catalog";
 import type { ModelContent, ModelProvider, Usage } from "@vanr/engine/models/types";
 import { emptyUsage } from "@vanr/engine/models/types";
-import { utf8Bytes } from "@vanr/engine/usage";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { HttpError } from "./http";
 import { createSlidingWindowLimiter } from "./rate-limit";

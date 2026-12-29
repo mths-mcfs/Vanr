@@ -22,12 +22,12 @@ import type {
   ProcessSpecDocument,
 } from "@vanr/contract";
 import { can, PLUGIN_SCOPES } from "@vanr/contract";
+import { canonicalJson } from "@vanr/core/effects";
+import { PLUGIN_CATALOG, pluginCatalogEntry } from "@vanr/core/plugin-catalog";
+import { parsePluginCard, validatePluginManifest } from "@vanr/core/plugin-manifest";
+import { validateProcessSpec } from "@vanr/core/process-spec";
 import { type Db, schema } from "@vanr/engine/db";
-import { canonicalJson } from "@vanr/engine/effects";
 import { newId, sha256Hex } from "@vanr/engine/ids";
-import { PLUGIN_CATALOG, pluginCatalogEntry } from "@vanr/engine/plugin-catalog";
-import { parsePluginCard, validatePluginManifest } from "@vanr/engine/plugin-manifest";
-import { validateProcessSpec } from "@vanr/engine/process-spec";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { pgCode } from "../db-errors";

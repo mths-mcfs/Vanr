@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { costUsd, usageLines } from "../usage";
+import { costUsd, usageLines } from "@vanr/core/usage";
 import { anthropicProvider, usageOf } from "./anthropic";
 import { PRICES } from "./prices";
 import { addUsage, emptyUsage, ModelError, type ModelEvent } from "./types";

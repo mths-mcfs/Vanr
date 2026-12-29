@@ -16,7 +16,7 @@ import {
   type JobUsage,
   type NetworkPolicyFrame,
   sectorScope,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { z } from "zod";
 import { type Access, inside, type Principal, RunnerError, scopeKey } from "./access";
 import { type CliWatch, noPlanEnv } from "./cli";

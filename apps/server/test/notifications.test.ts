@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { AppNotification, NotificationSettings } from "@vanr/contract";
+import { DEFAULT_SETTINGS } from "@vanr/core/notify-rules";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { DEFAULT_SETTINGS } from "@vanr/engine/notify-rules";
 import { eq, inArray } from "drizzle-orm";
 import postgres from "postgres";
 import { createWorkspace, joinWorkspace } from "../src/members";

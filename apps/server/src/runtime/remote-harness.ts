@@ -1,6 +1,6 @@
 import type { MessageMeta } from "@vanr/contract";
+import { HARNESS_PROMPT_MAX, HARNESS_SYSTEM_MAX, type HarnessTurnResult } from "@vanr/core/runner-protocol";
 import type { ModelEvent, ModelMessage, ModelProvider, ModelRequest } from "@vanr/engine/models/types";
-import { HARNESS_PROMPT_MAX, HARNESS_SYSTEM_MAX, type HarnessTurnResult } from "@vanr/engine/runner-protocol";
 import { z } from "zod";
 import type { AppDeps } from "../context";
 import { RunnerCallError } from "../runners/hub";

@@ -5,7 +5,7 @@ import {
   RUNNER_PROTOCOL,
   type ServerFrame,
   serverFrame,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { RUNNER_VERSION } from "@vanr/runner/config";
 
 type Request = Extract<ServerFrame, { type: "request" }>;

@@ -1,6 +1,6 @@
 import type * as T from "@vanr/contract";
 import { can } from "@vanr/contract";
-import { PLUGIN_CATALOG, pluginCatalogEntry } from "@vanr/engine/plugin-catalog";
+import { PLUGIN_CATALOG, pluginCatalogEntry } from "@vanr/core/plugin-catalog";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 type FakePluginRow = {

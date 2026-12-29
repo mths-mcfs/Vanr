@@ -9,7 +9,7 @@ import {
   type SiteVerdict,
   sensitiveCategory,
   siteAccess,
-} from "@vanr/engine/browser-policy";
+} from "@vanr/core/browser-policy";
 import type {
   BlockedLoad,
   BrowserActResult,
@@ -17,7 +17,7 @@ import type {
   OpArgs,
   RunnerFrame,
   RunnerOp,
-} from "@vanr/engine/runner-protocol";
+} from "@vanr/core/runner-protocol";
 import { z } from "zod";
 import { type Access, agentDir, type Principal, RunnerError, scopeKey } from "./access";
 import type { BrowserDriver } from "./browser";
