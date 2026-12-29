@@ -23,7 +23,7 @@ import { AgentSigil, Avatar, Button, Chip } from "@vanr/ui";
 import { ExternalLink, Maximize2, Minus, Plus, Redo2, Trash2, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
-import "../../styles/work.css";
+import "./styles/graph.css";
 
 export type GraphNodeTone =
   | "neutral"

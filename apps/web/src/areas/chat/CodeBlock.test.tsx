@@ -198,17 +198,13 @@ describe("CodeBlock", () => {
     expect(root?.querySelector("code")?.textContent).toBe(hugeDiff);
   });
 
-  test("all Shiki and diff tokens in chat.css avoid --vr-decision and pass WCAG >= 4.5:1 across all themes and accents", () => {
-    const chatCss = readFileSync(join(import.meta.dir, "../../styles/chat.css"), "utf8");
-    const start = chatCss.indexOf(".chat-code {");
-    const end = chatCss.indexOf("/* GFM pipe tables", start);
-    expect(start).toBeGreaterThan(-1);
-    expect(end).toBeGreaterThan(start);
-    const codeSection = chatCss.slice(start, end);
+  test("all Shiki and diff tokens in chat/styles/code.css avoid --vr-decision and pass WCAG >= 4.5:1 across all themes and accents", () => {
+    const codeSection = readFileSync(join(import.meta.dir, "./styles/code.css"), "utf8");
+    expect(codeSection).toContain(".chat-code {");
     expect(codeSection).not.toContain("--vr-decision");
 
     const shikiVars = new Map(
-      [...chatCss.matchAll(/(--chat-shiki-[a-z-]+)\s*:\s*var\(--vr-([a-z0-9-]+)\)/g)].map((m) => [
+      [...codeSection.matchAll(/(--chat-shiki-[a-z-]+)\s*:\s*var\(--vr-([a-z0-9-]+)\)/g)].map((m) => [
         m[1] ?? "",
         m[2] ?? "",
       ]),

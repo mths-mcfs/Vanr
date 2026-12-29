@@ -1,0 +1,231 @@
+@layer vanr.app {
+  .work-routines__bar {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .work-routines__bar + .vr-group-label {
+    margin-top: var(--vr-space-2);
+  }
+
+  .work-routine-row__link {
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .work-routine-row__link::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+
+  .work-routine-row__link:focus-visible {
+    outline: none;
+  }
+
+  .work-routine-row__link:focus-visible::after {
+    outline: 2px solid var(--vr-focus);
+    outline-offset: -2px;
+  }
+
+  .work-routine-row:has(.work-routine-row__link:hover) {
+    background-color: var(--vr-bg-hover);
+  }
+
+  .work-routine-row .work-routine-switch {
+    position: relative;
+    z-index: 2;
+  }
+
+  .work-routine-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin: -1.5rem 0 0.5rem -3px;
+    color: var(--vr-fg-muted);
+    text-decoration: none;
+  }
+
+  .work-routine-back:hover {
+    color: var(--vr-fg);
+  }
+
+  .work-routine-back + .vr-group-label {
+    margin-top: var(--vr-space-2);
+  }
+
+  .work-routine-gone {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .work-routine-row--text .vr-row__value {
+    flex: 0 1 65%;
+    padding-block: var(--vr-space-2);
+    white-space: normal;
+    text-align: end;
+  }
+
+  .work-routine-code {
+    font-family: var(--vr-font-mono);
+    font-size: 0.92em;
+    overflow-wrap: anywhere;
+  }
+
+  .work-routine-text {
+    display: grid;
+    gap: var(--vr-space-1);
+    padding: 0.875rem 1.125rem;
+  }
+
+  .work-routine-text__label {
+    color: var(--vr-fg-muted);
+  }
+
+  .work-routine-text__body {
+    margin: 0;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+  }
+
+  .work-routine-form > .vr-callout:first-child {
+    margin-bottom: 1.125rem;
+  }
+
+  .work-routine-form > .vr-group + .vr-callout {
+    margin-top: 1.125rem;
+  }
+
+  .work-routine-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    min-width: 0;
+    margin: 0;
+    padding: 0.875rem 1.125rem;
+  }
+
+  .work-routine-field > .vr-button {
+    align-self: flex-start;
+  }
+
+  .work-routine-field--note {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .work-section > .vr-button {
+    align-self: flex-start;
+  }
+
+  .work-subhead {
+    margin: 0;
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-strong);
+  }
+
+  .work-code {
+    display: block;
+    padding: var(--vr-space-2) var(--vr-space-3);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-sunken);
+    font-family: var(--vr-font-mono);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    overflow-wrap: anywhere;
+  }
+
+  .work-routine-graph .work-graph__frame {
+    border: 0;
+    border-radius: 0;
+    background-color: transparent;
+  }
+
+  .work-triggers {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .work-triggers > .vr-button {
+    align-self: flex-start;
+  }
+
+  .work-triggers > legend {
+    padding: 0;
+  }
+
+  .work-triggers__hint {
+    margin: 0;
+    color: var(--vr-fg-muted);
+  }
+
+  .work-trigger__head {
+    display: flex;
+    align-items: flex-end;
+    gap: var(--vr-space-3);
+  }
+
+  .work-trigger__head > :first-child {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .work-process-target {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .work-process-target > legend {
+    float: left;
+    padding: 0;
+  }
+
+  .work-process-target > .vr-button {
+    align-self: flex-start;
+  }
+
+  .work-mapping {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .work-mapping__row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto;
+    align-items: end;
+    gap: var(--vr-space-2);
+  }
+
+  @media (max-width: 40rem) {
+    .work-mapping__row {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+
+    .work-mapping__row > :nth-child(2) {
+      grid-column: 1;
+    }
+  }
+
+  .work-pill {
+    min-height: 1.25rem;
+    border-color: transparent;
+    border-radius: var(--vr-radius-pill);
+    background-color: var(--vr-bg-active);
+    font-weight: var(--vr-weight-medium);
+  }
+}
