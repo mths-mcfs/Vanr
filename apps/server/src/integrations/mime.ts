@@ -1,5 +1,6 @@
 // Email parsing/building (RFC 5322 + MIME): sender and filename checks read raw headers to fail closed where postal-mime does not.
 import { randomBytes } from "node:crypto";
+import { storableText } from "@vanr/core/props";
 import PostalMime, { decodeWords } from "postal-mime";
 import { HttpError } from "../http";
 
@@ -16,6 +17,52 @@ export interface ParsedMail {
   references: string | null;
   text: string;
   attachments: string[];
+}
+
+export interface MailInboundAttachment {
+  index?: number;
+  filename: string;
+  mimeType: string;
+  bytes: Uint8Array;
+  size: number;
+}
+
+export interface ParsedMailWithAttachments extends ParsedMail {
+  attachmentBlobs: MailInboundAttachment[];
+}
+
+const DEFAULT_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_BYTES = 25 * 1024 * 1024;
+const DEFAULT_MAX_ATTACHMENTS = 5;
+const MIME_TOKEN = /^[A-Za-z0-9!#$&^_.+-]+$/;
+
+function truncateUtf16(raw: string, max: number): string {
+  const clean = storableText(raw);
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
+function normalizeInboundMimeType(raw: string | undefined): string {
+  if (!raw || storableText(raw) !== raw) return "application/octet-stream";
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if ((code < 0x20 && code !== 0x09) || code === 0x7f) return "application/octet-stream";
+  }
+  const base = raw.split(";")[0]?.trim().toLowerCase() ?? "";
+  const slash = base.indexOf("/");
+  if (slash <= 0 || slash !== base.lastIndexOf("/") || base.length > 120) {
+    return "application/octet-stream";
+  }
+  const type = base.slice(0, slash);
+  const subtype = base.slice(slash + 1);
+  if (!type || !subtype || type.length > 127 || subtype.length > 127) {
+    return "application/octet-stream";
+  }
+  if (!MIME_TOKEN.test(type) || !MIME_TOKEN.test(subtype)) return "application/octet-stream";
+  if (type === "multipart" || type === "message") return "application/octet-stream";
+  return base;
 }
 
 function headersOf(raw: string): Map<string, string> {
@@ -220,7 +267,7 @@ export function htmlToText(html: string): string {
 /** Strips path traversal and control characters from untrusted attachment names. */
 export function attachmentName(raw: string | null | undefined): string {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what is removed
-  const decoded = decodeWords(raw ?? "").replace(/[\u0000-\u001f\u007f]/g, "");
+  const decoded = storableText(decodeWords(raw ?? "")).replace(/[\u0000-\u001f\u007f]/g, "");
   const base = decoded.split(/[/\\]/).pop()?.trim() ?? "";
   return base && base !== "." && base !== ".." ? base : "anexo";
 }
@@ -247,6 +294,7 @@ interface MimePart {
   childNodes: MimePart[];
   contentType: MimeHeader & { multipart: string | false };
   contentDisposition: MimeHeader;
+  content: ArrayBuffer | Uint8Array | string | null;
   getTextContent(): string;
   parseStructuredHeader(value: string): MimeHeader["parsed"];
 }
@@ -378,13 +426,25 @@ function fileName(part: MimePart): string | undefined {
   );
 }
 
-/** Extracts text (plain, HTML, other text, then inline named) and attachments; returns empty on oversized/deeply-nested messages. */
-async function bodyOf(raw: string | Buffer): Promise<{ text: string; attachments: string[] }> {
+function normalizeContentBytes(
+  content: ArrayBuffer | Uint8Array | string | null | undefined,
+): Uint8Array | null {
+  if (content === null || content === undefined) return null;
+  if (content instanceof Uint8Array) return content;
+  if (content instanceof ArrayBuffer) return new Uint8Array(content);
+  if (typeof content === "string") return new TextEncoder().encode(content);
+  return null;
+}
+
+async function bodyOf(
+  raw: string | Buffer,
+  blobOpts?: { maxAttachmentBytes: number; maxTotalBytes: number; maxAttachments: number },
+): Promise<{ text: string; attachments: string[]; attachmentBlobs: MailInboundAttachment[] }> {
   const parser = new PostalMime({ forceRfc822Attachments: true });
   try {
     await parser.parse(raw);
   } catch {
-    return { text: "", attachments: [] };
+    return { text: "", attachments: [], attachmentBlobs: [] };
   }
   const parts = leaves((parser as unknown as { root: MimePart }).root).map((part) => {
     const type = part.contentType.parsed.value;
@@ -404,16 +464,34 @@ async function bodyOf(raw: string | Buffer): Promise<{ text: string; attachments
     }
   }
   const files = parts.filter((part) => part !== body && (part.attached || part.name));
-  return { text, attachments: files.map(({ name }) => attachmentName(name)) };
+  const attachments = files.map(({ name }) => attachmentName(name));
+  const attachmentBlobs: MailInboundAttachment[] = [];
+  if (blobOpts) {
+    let totalBytes = 0;
+    for (const [i, file] of files.entries()) {
+      if (attachmentBlobs.length >= blobOpts.maxAttachments) break;
+      const bytes = normalizeContentBytes(file.part.content);
+      if (!bytes) continue;
+      if (bytes.byteLength > blobOpts.maxAttachmentBytes) continue;
+      if (totalBytes + bytes.byteLength > blobOpts.maxTotalBytes) continue;
+      totalBytes += bytes.byteLength;
+      attachmentBlobs.push({
+        index: i,
+        filename: attachments[i] ?? "anexo",
+        mimeType: normalizeInboundMimeType(file.type),
+        bytes,
+        size: bytes.byteLength,
+      });
+    }
+  }
+  return { text, attachments, attachmentBlobs };
 }
 
-export async function parseMail(raw: string | Buffer): Promise<ParsedMail> {
-  const source = raw.toString();
+function mailHeaders(source: string) {
   const headers = headersOf(source);
   return {
     messageId: headers.get("message-id") ?? null,
     from: decodeWords(headers.get("from") ?? ""),
-    // From the raw header: a display name in encoded words decodes to anything, an allowed address included.
     fromAddress: senderOf(source),
     to: addresses(headers.get("to")),
     cc: addresses(headers.get("cc")),
@@ -421,8 +499,63 @@ export async function parseMail(raw: string | Buffer): Promise<ParsedMail> {
     date: headers.get("date") ?? null,
     inReplyTo: headers.get("in-reply-to") ?? null,
     references: headers.get("references") ?? null,
-    ...(await bodyOf(raw)),
   };
+}
+
+export async function parseMail(raw: string | Buffer): Promise<ParsedMail> {
+  const { text, attachments } = await bodyOf(raw);
+  return { ...mailHeaders(raw.toString()), text, attachments };
+}
+
+export async function parseMailWithAttachments(
+  raw: string | Buffer,
+  opts?: { maxAttachmentBytes?: number; maxTotalBytes?: number; maxAttachments?: number },
+): Promise<ParsedMailWithAttachments> {
+  const body = await bodyOf(raw, {
+    maxAttachmentBytes: opts?.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES,
+    maxTotalBytes: opts?.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES,
+    maxAttachments: opts?.maxAttachments ?? DEFAULT_MAX_ATTACHMENTS,
+  });
+  return { ...mailHeaders(raw.toString()), ...body };
+}
+
+export function alignMailAttachments(mail: ParsedMail | ParsedMailWithAttachments): {
+  attachments: { kind: string; name: string; mimeType?: string; size?: number }[];
+  inlineBlobs?: (Uint8Array | null)[];
+} {
+  const blobs = "attachmentBlobs" in mail ? mail.attachmentBlobs : undefined;
+  const useIndex = Boolean(blobs?.some((blob) => blob.index !== undefined));
+  const byIndex = new Map<number, MailInboundAttachment>();
+  if (useIndex && blobs) {
+    for (const blob of blobs) {
+      if (blob.index !== undefined && !byIndex.has(blob.index)) byIndex.set(blob.index, blob);
+    }
+  }
+  const attachments: { kind: string; name: string; mimeType?: string; size?: number }[] = [];
+  const inlineBlobs: (Uint8Array | null)[] = [];
+  let cursor = 0;
+  for (const [i, rawName] of mail.attachments.slice(0, 10).entries()) {
+    let matched: MailInboundAttachment | null = null;
+    if (useIndex) {
+      matched = byIndex.get(i) ?? null;
+    } else {
+      const candidate = blobs?.[cursor];
+      if (candidate && candidate.filename === rawName) {
+        matched = candidate;
+        cursor++;
+      }
+    }
+    const mime = matched ? normalizeInboundMimeType(matched.mimeType) : undefined;
+    const kind = mime?.startsWith("image/") ? "image" : mime?.startsWith("audio/") ? "audio" : "file";
+    attachments.push({
+      kind,
+      name: truncateUtf16(rawName, 200),
+      ...(mime ? { mimeType: mime } : {}),
+      ...(matched ? { size: matched.size } : {}),
+    });
+    inlineBlobs.push(matched ? matched.bytes : null);
+  }
+  return { attachments, ...(blobs ? { inlineBlobs } : {}) };
 }
 
 /**
@@ -466,8 +599,6 @@ const asciiFilenameFallback = (name: string): string => {
 
 const rfc2231Filename = (name: string): string =>
   `UTF-8''${encodeURIComponent(name).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
-
-const MIME_TOKEN = /^[A-Za-z0-9!#$&^_.+-]+$/;
 
 const safeAttachmentContentType = (raw: string): string => {
   assertHeaderValue("content-type", raw);
