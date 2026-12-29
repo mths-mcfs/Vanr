@@ -6,7 +6,7 @@ import type { ModelContent, ModelProvider, Usage } from "@vanr/engine/models/typ
 import { emptyUsage } from "@vanr/engine/models/types";
 import type { AppDeps, WorkspaceMember } from "./context";
 import { HttpError } from "./http";
-import { createSlidingWindowLimiter } from "./rate-limit";
+import { createBoundRateLimiter } from "./rate-limit";
 import { searchAs, toApiHit } from "./routes/search";
 import { onWorkspaceBudget } from "./workspace-spend";
 
@@ -14,11 +14,10 @@ export const ASK_MODEL = "claude-haiku-5-5";
 const ASK_SOURCES = 8;
 const ASK_MAX_TOKENS = 1024;
 export const ASK_LIMIT = { max: 20, windowMs: 10 * 60_000 };
-const askLimiter = createSlidingWindowLimiter(ASK_LIMIT);
+const askLimiter = createBoundRateLimiter(ASK_LIMIT, "search:ask");
 
-/** Per-process rate limit across all workspaces of the user. */
-function takeAsk(me: WorkspaceMember, now: number): void {
-  const verdict = askLimiter.take(me.userId, now);
+async function takeAsk(deps: AppDeps, me: WorkspaceMember, now: number): Promise<void> {
+  const verdict = await askLimiter.take(deps.rateLimitStore, me.userId, now);
   if (!verdict.ok) {
     throw new HttpError(429, "search.ask_limit", "Too many questions; try again in a few minutes", {
       max: ASK_LIMIT.max,
@@ -43,7 +42,7 @@ function providerOrFail(lookup: ModelProvider | { error: string }): ModelProvide
 
 export async function askSources(deps: AppDeps, me: WorkspaceMember, q: string): Promise<AskAnswer> {
   const lookup = await deps.runtime.providerForWorkspace(me.workspaceId);
-  takeAsk(me, deps.now().getTime());
+  await takeAsk(deps, me, deps.now().getTime());
   const hits = await searchAs(deps, me, q, {
     limit: ASK_SOURCES,
     match: "any",

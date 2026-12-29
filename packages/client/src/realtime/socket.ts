@@ -81,6 +81,7 @@ export function reconnectDelay(attempt: number, random: () => number): number {
 const ServerFrame = s.union(
   s.object({ type: s.literal("ready"), workspaceId: s.string, userId: s.string }),
   s.object({ type: s.literal("pong") }),
+  s.object({ type: s.literal("resync"), scope: s.optional(s.literal("user", "workspace")) }),
   s.object({
     type: s.literal("subscribed"),
     channelId: s.string,
@@ -486,6 +487,10 @@ export class RealtimeClient {
         }
         return;
       case "pong":
+        return;
+      case "resync":
+        this.options.onReconnect?.();
+        for (const l of this.reconnectListeners) l();
         return;
       case "subscribed": {
         const prevEpoch = this.channelEpoch.get(frame.channelId);

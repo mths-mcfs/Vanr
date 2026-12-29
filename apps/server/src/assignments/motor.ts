@@ -8,7 +8,7 @@ import { and, eq, gt, inArray, isNotNull, isNull, lt, max, ne, sql } from "drizz
 import { seesSpend } from "../agents";
 import { channelInWorkspace } from "../channels";
 import type { AppDeps } from "../context";
-import { launchDurable } from "../durable";
+import { type DurableConfig, launchDurable } from "../durable";
 import { HttpError } from "../http";
 import { log } from "../logger";
 import { postMessage } from "../messages";
@@ -1477,7 +1477,7 @@ export class DbosEngine implements AssignmentEngine {
 
   constructor(
     private readonly getDeps: () => AppDeps,
-    private readonly opts: { url: string; version: string; poolSize: number; sweepEveryMs?: number },
+    private readonly opts: DurableConfig & { sweepEveryMs?: number },
   ) {}
 
   async start(): Promise<void> {
@@ -1487,11 +1487,7 @@ export class DbosEngine implements AssignmentEngine {
     watchRuns(this.getDeps, this);
     await recoverPlans(deps);
     try {
-      this.engine = await launchDurable({
-        url: this.opts.url,
-        version: this.opts.version,
-        poolSize: this.opts.poolSize,
-      });
+      this.engine = await launchDurable(this.opts);
     } catch (err) {
       durableDeps = null;
       throw err;
@@ -1587,16 +1583,11 @@ async function recoverPlans(deps: AppDeps): Promise<void> {
 export function createEngine(
   getDeps: () => AppDeps,
   kind: "dbos" | "local",
-  opts: { url: string | null; version: string; poolSize: number; sweepEveryMs?: number },
+  opts: Omit<DurableConfig, "url"> & { url: string | null; sweepEveryMs?: number },
 ): AssignmentEngine {
   if (kind === "dbos") {
     if (!opts.url) throw new Error("the durable assignment engine needs Postgres (DATABASE_URL)");
-    return new DbosEngine(getDeps, {
-      url: opts.url,
-      version: opts.version,
-      poolSize: opts.poolSize,
-      ...(opts.sweepEveryMs !== undefined ? { sweepEveryMs: opts.sweepEveryMs } : {}),
-    });
+    return new DbosEngine(getDeps, { ...opts, url: opts.url });
   }
   return new LocalEngine(getDeps);
 }

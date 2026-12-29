@@ -192,7 +192,7 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
     if (target !== me.userId && !can(me.role, "manage_members")) throw forbidden();
     const { db, now, hub, wikiLive } = c.get("deps");
     await removeMember(db, { workspaceId: me.workspaceId, actorId: me.userId, target, at: now() });
-    hub.dropUser(me.workspaceId, target);
+    await hub.dropUser(me.workspaceId, target);
     try {
       await wikiLive.recheckUser(me.workspaceId, target);
     } finally {

@@ -117,8 +117,14 @@ const EnvSchema = z.object({
   RUNNER_SIGNING_KEY: z.string().optional(),
   /** Default debate mode: `debate` (round 0 + 1 challenge on disagreement) or `vote`. */
   DEBATE_DEFAULT_MODE: z.enum(["debate", "vote"]).default("debate"),
-  /** Default cap of a debate, in % of the monthly budget of the cheapest agent at the table. */
   DEBATE_CAP_PCT: z.coerce.number().min(0.1).max(100).default(5),
+  METRICS_TOKEN: z.string().optional(),
+  INSTANCE_LOCK_WAIT_MS: z.coerce.number().int().min(0).max(300_000).default(0),
+  DRAIN_GRACE_MS: z.coerce.number().int().min(0).max(60_000).default(0),
+  INSTANCE_MODE: z.enum(["single", "cluster"]).default("single"),
+  INSTANCE_ID: z.string().optional(),
+  DBOS__VMID: z.string().optional(),
+  REALTIME_BROKER: z.enum(["memory", "postgres"]).default("memory"),
 });
 
 export interface Config {
@@ -156,6 +162,14 @@ export interface Config {
   undoSendMs: number;
   edition: "selfhost" | "cloud";
   version: string;
+  metricsToken: string | null;
+  cluster: {
+    mode: "single" | "cluster";
+    instanceId: string | null;
+    instanceLockWaitMs: number;
+    drainGraceMs: number;
+    realtimeBroker: "memory" | "postgres";
+  };
   durable: { version: string; poolSize: number };
   search: {
     embedder:
@@ -284,6 +298,18 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
   const trustedOrigins = parseOrigins(e.TRUSTED_ORIGINS);
   if (production && !trustedOrigins.length)
     throw new Error("TRUSTED_ORIGINS is required in production (comma-separated origins)");
+  const rawInstanceId = e.INSTANCE_ID?.trim() || e.DBOS__VMID?.trim() || null;
+  if (rawInstanceId && !/^[A-Za-z0-9._-]{1,64}$/.test(rawInstanceId)) {
+    throw new Error("INSTANCE_ID must be 1..64 characters of [A-Za-z0-9._-]");
+  }
+  if (e.INSTANCE_MODE === "cluster" && !e.DATABASE_URL)
+    throw new Error("INSTANCE_MODE=cluster requires DATABASE_URL (Postgres)");
+  if (e.INSTANCE_MODE === "cluster" && (!rawInstanceId || rawInstanceId === "local"))
+    throw new Error(
+      "INSTANCE_MODE=cluster requires a stable non-'local' INSTANCE_ID (or DBOS__VMID) per replica",
+    );
+  if (e.REALTIME_BROKER === "postgres" && !e.DATABASE_URL)
+    throw new Error("REALTIME_BROKER=postgres requires DATABASE_URL (Postgres)");
   return {
     port,
     publicUrl:
@@ -322,6 +348,14 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     undoSendMs: e.UNDO_SEND_SECONDS * 1000,
     edition: e.EDITION,
     version: VERSION,
+    metricsToken: e.METRICS_TOKEN?.trim() || null,
+    cluster: {
+      mode: e.INSTANCE_MODE,
+      instanceId: rawInstanceId,
+      instanceLockWaitMs: e.INSTANCE_LOCK_WAIT_MS,
+      drainGraceMs: e.DRAIN_GRACE_MS,
+      realtimeBroker: e.REALTIME_BROKER,
+    },
     durable: { version: e.DURABLE_VERSION, poolSize: e.DURABLE_POOL },
     search: { embedder, reranker },
     drive: {

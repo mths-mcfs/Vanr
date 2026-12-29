@@ -28,6 +28,7 @@ import type { Mailer } from "./mailer";
 import type { MessageRow } from "./messages";
 import type { PushSender } from "./notify/push";
 import type { ProcessMotor } from "./processes/motor";
+import type { AsyncRateLimitStore } from "./rate-limit";
 import type { Hub } from "./realtime/hub";
 import type { ComputerProvider } from "./runners/cloud-provider";
 import type { RunnerHub } from "./runners/hub";
@@ -67,6 +68,7 @@ export interface AppDeps {
   assignmentVerifier?: Verifier;
   /** Unset in hand-built test deps (process routes return 503). */
   processes?: ProcessMotor;
+  rateLimitStore?: AsyncRateLimitStore;
 }
 
 export interface CompleteInput {
@@ -200,6 +202,7 @@ export interface RuntimePort {
     | { ok: false; code: "budget" | "personal_plan" | "busy" | "fenced" | "archived" }
   >;
   activeRun(agentId: string, channelId: string, threadId: string | null): string | null;
+  activeRunCount?(): number;
   activeRuns(filter: { workspaceId: string; channelId?: string }): ActiveRun[];
   liveRun(runId: string): { workspaceId: string; channelId: string } | null;
   liveInfo(runId: string): { initiatedBy: string | null; ownerUserId: string } | null;

@@ -39,7 +39,7 @@ import {
   stopInfo,
   type UnresolvedFinish,
 } from "./state";
-import { createSweeper, type Sweeper } from "./sweep";
+import { createSweeper, type StartBackgroundOptions, type Sweeper } from "./sweep";
 import type { ApprovalOutcome, ApprovalRequest } from "./tools";
 
 export {
@@ -122,8 +122,8 @@ export class AgentRuntime implements RuntimePort {
     return cleanupInterruptedRuns(this.host);
   }
 
-  startBackground(): Promise<void> {
-    return this.sweeper.startBackground();
+  startBackground(opts?: StartBackgroundOptions): Promise<void> {
+    return this.sweeper.startBackground(opts);
   }
 
   async start(): Promise<void> {
@@ -172,6 +172,7 @@ export class AgentRuntime implements RuntimePort {
       completeForSector: bind("completeForSector"),
       runFor: bind("runFor"),
       activeRun: bind("activeRun"),
+      activeRunCount: bind("activeRunCount"),
       activeRuns: bind("activeRuns"),
       liveRun: bind("liveRun"),
       liveInfo: bind("liveInfo"),
@@ -294,6 +295,10 @@ export class AgentRuntime implements RuntimePort {
 
   activeRun(agentId: string, channelId: string, threadId: string | null): string | null {
     return this.byKey.get(`${agentId}:${channelId}:${threadId ?? "-"}`) ?? null;
+  }
+
+  activeRunCount(): number {
+    return this.live.size;
   }
 
   dropFences(match: { key: string } | { prefix: string }): void {

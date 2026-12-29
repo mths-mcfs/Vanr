@@ -2,6 +2,7 @@
 import { configureSync, getLogger, type LogLevel, type LogRecord } from "@logtape/logtape";
 import { type RedactionPattern, redactByField, redactByPattern } from "@logtape/redaction";
 import { pgCode } from "./db-errors";
+import { getLogContext } from "./log-context";
 
 const LEVELS: readonly { name: string; level: LogLevel }[] = [
   { name: "debug", level: "debug" },
@@ -108,6 +109,7 @@ function plainFields(from: object, walk: Walk, depth: number): Record<string, un
     try {
       return plain(Reflect.get(from, key), walk, depth + 1);
     } catch {
+      walk.left--;
       return UNREADABLE;
     }
   };
@@ -195,9 +197,14 @@ const logger = getLogger("vanr");
 const write =
   (level: "debug" | "info" | "warn" | "error") =>
   (msg: string, fields: Record<string, unknown> = {}): void => {
-    logger[level](withoutParams(msg), () =>
-      plainFields(fields, { path: new Set([fields]), left: MAX_VALUES }, 0),
-    );
+    const ctx = getLogContext();
+    logger[level](withoutParams(msg), () => {
+      if (!ctx) return plainFields(fields, { path: new Set([fields]), left: MAX_VALUES }, 0);
+      const sanitizedCtx = plainFields(ctx, { path: new Set([ctx]), left: MAX_VALUES }, 0);
+      const budget = Math.max(1, MAX_VALUES - Object.keys(sanitizedCtx).length);
+      const sanitized = plainFields(fields, { path: new Set([fields]), left: budget }, 0);
+      return { ...sanitizedCtx, ...sanitized };
+    });
   };
 
 export const log = {

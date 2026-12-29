@@ -21,8 +21,12 @@ import type { RuntimeHost } from "./state";
 
 const { agents, channels, reminders } = schema;
 
+export interface StartBackgroundOptions {
+  skipGlobalRecovery?: boolean;
+}
+
 export interface Sweeper {
-  startBackground(): Promise<void>;
+  startBackground(opts?: StartBackgroundOptions): Promise<void>;
   stop(): void;
   wakeAt(at: Date): void;
   tick(): Promise<number>;
@@ -120,11 +124,13 @@ export function createSweeper(host: RuntimeHost): Sweeper {
   };
 
   return {
-    async startBackground() {
+    async startBackground(opts?: StartBackgroundOptions) {
       await resumeDebates(host.deps);
       await resumeRoutineHandoffs(host.deps);
       await resumeStorageMigrations(host.deps);
-      await failInterruptedAgentJobs(host.deps.db);
+      if (!opts?.skipGlobalRecovery) {
+        await failInterruptedAgentJobs(host.deps.db);
+      }
       await recoverPendingDeskDeliveries(host.deps).catch((err) => log.warn("desk.recover_failed", { err }));
       const every = host.opts.tickEveryMs ?? 15_000;
       if (every > 0) {

@@ -21,6 +21,7 @@ import {
 import { UNDO_WINDOW_MS } from "../control";
 import { syncSessions } from "../issue-sessions";
 import { log } from "../logger";
+import { metrics } from "../metrics";
 import type { runHarnessFor } from "../runners/plans";
 import { matchRule } from "../standing-rules";
 import { channelBudgetCheck, recordPlanCall, scopesOf, settleCall } from "./budget";
@@ -49,6 +50,7 @@ import {
   type Live,
   markHandled,
   personOf,
+  RunCanceled,
   type RuntimeHost,
   requesterOf,
   TimeLimit,
@@ -413,6 +415,11 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
       invoke,
     });
 
+  const aiOutcome = (err: unknown) =>
+    !(live.controller.signal.reason instanceof TimeLimit) &&
+    (err instanceof RunCanceled || live.controller.signal.aborted)
+      ? "canceled"
+      : "error";
   const advisorFor = (p: ModelProvider | null) =>
     !remote && p?.kind === "anthropic" ? advisorOf(live.agent) : undefined;
   let advisor = advisorFor(provider);
@@ -474,6 +481,7 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
           advisor,
         });
     if (held && !held.ok) {
+      metrics.recordAiCall({ outcome: "budget" });
       if (held.scope.kind === "channel") {
         await channelBudgetCheck(host, live.channel.id, personOf(live.trigger), true);
         throw new BudgetExhausted("channel");
@@ -511,6 +519,7 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
       if (reservation && !billedUsage(err)) await host.deps.ledger.release(reservation);
       const untouched = !usedTools && !turnText.trim() && !live.controller.signal.aborted;
       if (err instanceof HarnessError && remote && live.agent.harnessFallback && untouched) {
+        metrics.recordAiCall({ outcome: "error" });
         remote = null;
         live.plan = null;
         usageModel = live.agent.model;
@@ -530,11 +539,15 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
         turn--;
         continue;
       }
-      if (!reservation || !billedUsage(err)) throw err;
+      if (!reservation || !billedUsage(err)) {
+        metrics.recordAiCall({ outcome: aiOutcome(err) });
+        throw err;
+      }
     }
     const spent = result?.usage ?? billedUsage(failed);
     if (!spent) {
       if (reservation) await host.deps.ledger.release(reservation);
+      metrics.recordAiCall({ outcome: "error" });
       throw new ModelError("network", "Stream ended without a turn");
     }
     usage = addUsage(usage, spent);
@@ -555,9 +568,11 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
       priceBook: provider?.priceBook,
       assignmentId: live.assignment?.assignmentId ?? null,
     };
-    cost += reservation
+    const callCost = reservation
       ? await settleCall(host, reservation, call)
       : await recordPlanCall(host, call, usageModel);
+    metrics.recordAiCall({ outcome: result ? "ok" : aiOutcome(failed), costUsd: callCost });
+    cost += callCost;
     params.onUsageUpdate(usage, cost);
     await params.persistUsage();
     if (!result) throw failed;

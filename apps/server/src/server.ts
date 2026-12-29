@@ -6,11 +6,13 @@ import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelProvider } from "@vanr/engine/models/types";
 import { createSealer } from "@vanr/engine/seal";
 import { count } from "drizzle-orm";
-import { createApp } from "./app";
+import postgres from "postgres";
+import { createApp, type ReadinessState } from "./app";
 import { createEngine } from "./assignments/motor";
 import type { Verifier } from "./assignments/verify";
 import { createAuth, type PasswordHasher, type SignupDecision } from "./auth";
 import { resumeRecalcs, stopRecalcs } from "./bases/write";
+import { createPostgresLeaderElector, createSingleLeaderElector, type LeaderRole } from "./cluster/leader";
 import type { Config } from "./config";
 import type { AppDeps, RuntimePort } from "./context";
 import { registerDebateWorkflow } from "./debates";
@@ -20,7 +22,7 @@ import { bindDurableDeps } from "./durable";
 import { DomainEventBus } from "./events/bus";
 import { serverSubscribers } from "./events/subscribers";
 import { errorBody } from "./http";
-import { holdInstanceLock } from "./instance-lock";
+import { executorLockKey, holdInstanceLock } from "./instance-lock";
 import { bindDeskRuntime, stopDeskRuntime } from "./integrations/desk-compiler";
 import { createGoogleCalendarApi } from "./integrations/google-calendar";
 import { guardedFetch } from "./integrations/net";
@@ -28,14 +30,18 @@ import { type GuardedConnector, postgresGuardedConnector } from "./integrations/
 import { routedBlobs } from "./integrations/storage";
 import { log } from "./logger";
 import { createMailer, type Mailer } from "./mailer";
+import { metrics } from "./metrics";
 import { createProviderLookup, testModelCheck } from "./models";
 import { loadVapid, webPushSender } from "./notify/push";
 import { processExecutors } from "./processes/executors";
 import { ProcessMotor, type ProcessMotorOptions } from "./processes/motor";
+import { type AsyncRateLimitStore, createPostgresRateLimitStore } from "./rate-limit";
+import { createPostgresNotifyBroker, type RealtimeBroker } from "./realtime/broker";
 import {
   browserClose,
   browserMessage,
   browserOpen,
+  canDeliverToSocket,
   checkBrowserUpgrade,
   REVALIDATE_MS,
   revalidateBrowsers,
@@ -101,6 +107,24 @@ export interface BootSteps {
   holdInstanceLock: typeof holdInstanceLock;
   openDb: typeof openDb;
   loadVapid: typeof loadVapid;
+  createLeaderElector?: typeof createPostgresLeaderElector;
+  createRealtimeBroker?: (url: string) => Promise<RealtimeBroker>;
+  createRateLimitStore?: (url: string) => Promise<{ store: AsyncRateLimitStore; close(): Promise<void> }>;
+}
+
+export async function runLeaderServices(
+  services: readonly { name: string; run: () => Promise<unknown> }[],
+  shouldContinue: () => boolean,
+  onError: (service: string, err: unknown) => void,
+): Promise<void> {
+  for (const svc of services) {
+    if (!shouldContinue()) break;
+    try {
+      await svc.run();
+    } catch (err) {
+      onError(svc.name, err);
+    }
+  }
 }
 
 export interface RunningServer {
@@ -110,6 +134,7 @@ export interface RunningServer {
   mailer: Mailer;
   routes: { method: string; path: string }[];
   runtime: AgentRuntime;
+  role?: () => LeaderRole;
   stop(): Promise<void>;
 }
 
@@ -140,30 +165,107 @@ export async function startServer(opts: StartOptions): Promise<RunningServer> {
   }
 }
 
+async function defaultCreateRateLimitStore(
+  url: string,
+): Promise<{ store: AsyncRateLimitStore; close(): Promise<void> }> {
+  const sql = postgres(url, {
+    max: 4,
+    onnotice: () => {},
+    connection: { application_name: "vanr_rate_limit" },
+  });
+  try {
+    const store = createPostgresRateLimitStore(sql);
+    await store.ensureTable();
+    return {
+      store,
+      close: () => sql.end({ timeout: 5 }),
+    };
+  } catch (err) {
+    await sql.end({ timeout: 5 }).catch(() => {});
+    throw err;
+  }
+}
+
 async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   const { config } = opts;
   const steps: BootSteps = { holdInstanceLock, openDb, loadVapid, ...opts.steps };
-  // Postgres single-instance lock precedes migration and cleanupInterruptedRuns().
+  const onInstanceLockLost = opts.onInstanceLockLost ?? (() => log.error("server.instance_lock_lost"));
   const lock =
     config.db.kind === "postgres"
-      ? await steps.holdInstanceLock(
-          config.db.url,
-          opts.onInstanceLockLost ?? (() => log.error("server.instance_lock_lost")),
-        )
+      ? await steps.holdInstanceLock(config.db.url, onInstanceLockLost, {
+          mode: config.cluster.mode === "cluster" ? "shared" : "exclusive",
+          ...(config.cluster.mode === "cluster" ? { durableVersion: config.durable.version } : {}),
+          waitMs: config.cluster.instanceLockWaitMs,
+          onWaiting: (info) => log.info("server.instance_lock_waiting", info),
+        })
       : null;
   if (lock) undo.push(() => lock.release());
+  const executorLock =
+    config.db.kind === "postgres" && config.cluster.mode === "cluster" && config.cluster.instanceId
+      ? await steps.holdInstanceLock(config.db.url, onInstanceLockLost, {
+          lockKey: executorLockKey(config.cluster.instanceId),
+          mode: "exclusive",
+          applicationName: "vanr_executor",
+          waitMs: config.cluster.instanceLockWaitMs,
+          onWaiting: (info) => log.info("server.executor_lock_waiting", info),
+        })
+      : null;
+  if (executorLock) undo.push(() => executorLock.release());
   const opened = await steps.openDb(config.db);
   undo.push(() => opened.close());
+  if (config.cluster.mode === "cluster" && !config.signupOpen) {
+    const [row] = await opened.db.select({ n: count() }).from(schema.users);
+    if ((row?.n ?? 0) === 0) {
+      throw new Error(
+        "INSTANCE_MODE=cluster with SIGNUP_OPEN=false requires at least one existing user; " +
+          "bootstrap the first user in single mode or enable SIGNUP_OPEN=true.",
+      );
+    }
+  }
+  const rateLimitResource =
+    config.db.kind === "postgres" && config.cluster.mode === "cluster"
+      ? await (steps.createRateLimitStore ?? defaultCreateRateLimitStore)(config.db.url)
+      : null;
+  if (rateLimitResource) undo.push(() => rateLimitResource.close());
+  const elector =
+    config.db.kind === "postgres" && config.cluster.mode === "cluster"
+      ? (steps.createLeaderElector ?? createPostgresLeaderElector)({ url: config.db.url })
+      : createSingleLeaderElector();
+  elector.onChange((role) => log.info("server.leader_role_changed", { role }));
+  undo.push(() => elector.stop());
+  await elector.start();
+  const broker =
+    config.db.kind === "postgres" && config.cluster.realtimeBroker === "postgres"
+      ? await (steps.createRealtimeBroker ?? ((url: string) => createPostgresNotifyBroker({ url })))(
+          config.db.url,
+        )
+      : null;
+  if (broker) undo.push(() => broker.close());
   const mailer = createMailer(config.mail, opts.memoryMail);
-  const hub = new Hub();
-  let handler: (req: Request, srv: Bun.Server<SocketData>) => Response | Promise<Response> = () =>
-    new Response("starting", { status: 503 });
+  let depsRef: AppDeps | null = null;
+  const hub =
+    broker || config.cluster.mode === "cluster"
+      ? new Hub({
+          ...(broker ? { broker } : {}),
+          authorizeDelivery: (ws, target) => (depsRef ? canDeliverToSocket(depsRef, ws, target) : false),
+        })
+      : new Hub();
+  undo.push(() => hub.close());
+  let readinessState: ReadinessState = "starting";
+  let handler: (req: Request, srv: Bun.Server<SocketData>) => Response | Promise<Response> = (req) => {
+    if (new URL(req.url).pathname === "/api/v1/ready") {
+      return Response.json(
+        { ready: false, reason: "starting", role: "stopped", database: "skipped" },
+        { status: 503 },
+      );
+    }
+    return new Response("starting", { status: 503 });
+  };
 
   const runnersHub = new RunnerHub();
   // Drain runner transitions after listener stops and before DB closes.
   undo.push(() => runnersHub.settled());
   await wikiMarkdown();
-  let depsRef: AppDeps | null = null;
   let origins: string[] = [];
   const collab = createWikiCollab(
     () => {
@@ -327,7 +429,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     password: opts.password,
     // Revoked/signed-out sessions immediately close realtime, wiki sockets, and active interventions.
     onSessionEnded: async (sessionId) => {
-      hub.dropSession(sessionId);
+      await hub.dropSession(sessionId);
       collab.live.sessionEnded(sessionId);
       whiteboard.live.sessionEnded(sessionId);
       if (depsRef) await revalidateInterventions(depsRef, sessionId);
@@ -386,10 +488,14 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
         url: effective.db.kind === "postgres" ? effective.db.url : null,
         version: effective.durable.version,
         poolSize: effective.durable.poolSize,
+        ...(effective.cluster.mode === "cluster" && effective.cluster.instanceId
+          ? { executorId: effective.cluster.instanceId }
+          : {}),
       },
     ),
     ...(opts.assignmentVerifier ? { assignmentVerifier: opts.assignmentVerifier } : {}),
     processes: motor,
+    ...(rateLimitResource ? { rateLimitStore: rateLimitResource.store } : {}),
   };
   const lookup = createProviderLookup(deps, {
     forceFake: opts.forceFakeModels,
@@ -416,26 +522,25 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     await sweeping;
   });
   if (effective.search.embedder.kind !== "off") await deps.search.ensureVector();
-  await backfillSearch(deps);
+  if (elector.isLeader()) await backfillSearch(deps);
   let stopped = false;
   let work = Promise.resolve();
   let timer = setTimeout(cycle, opts.fileServicesMs ?? 60_000);
+  const fileServices = [
+    { name: "expireUploads", run: () => expireUploads(deps) },
+    { name: "purgeTrash", run: () => purgeTrash(deps) },
+    { name: "purgeWikiTrash", run: () => purgeWikiTrash(deps) },
+    { name: "extractPending", run: () => extractPending(deps) },
+    { name: "backfillSearch", run: () => backfillSearch(deps) },
+    { name: "searchTick", run: () => searchTick(deps) },
+  ];
   function cycle() {
     work = (async () => {
-      for (const run of [
-        expireUploads,
-        purgeTrash,
-        purgeWikiTrash,
-        extractPending,
-        backfillSearch,
-        searchTick,
-      ]) {
-        try {
-          await run(deps);
-        } catch (err) {
-          log.error("server.file_service_failed", { service: run.name, err });
-        }
-      }
+      await runLeaderServices(
+        fileServices,
+        () => !stopped && elector.isLeader(),
+        (service, err) => log.error("server.file_service_failed", { service, err }),
+      );
       if (!stopped) timer = setTimeout(cycle, opts.fileServicesMs ?? 60_000);
     })();
   }
@@ -444,7 +549,9 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     clearTimeout(timer);
     await work;
   });
-  await runtime.cleanupInterruptedRuns();
+  if (config.cluster.mode === "single") {
+    await runtime.cleanupInterruptedRuns();
+  }
   // 2. Only the DBOS owner registers workflows and binds durable deps before launch.
   if (deps.assignmentEngine.kind === "dbos") {
     registerDebateWorkflow();
@@ -472,21 +579,32 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     await stopDeskRuntime(deps);
     bindDeskRuntime(deps, null);
   });
-  await runtime.startBackground();
+  await runtime.startBackground({ skipGlobalRecovery: config.cluster.mode === "cluster" });
   undo.push(() => stopRecalcs(deps));
   await resumeRecalcs(deps);
-  const app = createApp(deps, { firstUser, signupQueue: signupLimits });
+  const app = createApp(deps, {
+    firstUser,
+    signupQueue: signupLimits,
+    readiness: () => ({ state: readinessState, role: elector.role() }),
+    metrics,
+  });
   handler = (req, srv) => app.fetch(req, { remoteAddress: srv.requestIP(req)?.address ?? null });
   depsRef = deps;
-  log.info("server.started", { url: publicUrl, db: opened.kind });
+  readinessState = "ready";
+  log.info("server.started", { url: publicUrl, db: opened.kind, mode: config.cluster.mode });
 
-  // First stop step: refuse new traffic and halt recalculations before awaiting handlers.
   undo.push(async () => {
+    readinessState = "draining";
+    if (config.cluster.drainGraceMs > 0) await Bun.sleep(config.cluster.drainGraceMs);
     closing = true;
     const halting = stopRecalcs(deps);
     runnersHub.closeAll();
-    while (admitted.size > 0) await Promise.allSettled([...admitted]);
-    await halting;
+    try {
+      while (admitted.size > 0) await Promise.allSettled([...admitted]);
+      await halting;
+    } finally {
+      readinessState = "stopped";
+    }
   });
   let stopping: Promise<void> | null = null;
   return {
@@ -496,6 +614,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     mailer,
     routes: app.routes.map((r) => ({ method: r.method, path: r.path })),
     runtime,
+    role: () => elector.role(),
     stop: () => {
       stopping ??= undoAll(undo);
       return stopping;

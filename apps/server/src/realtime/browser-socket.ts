@@ -104,6 +104,27 @@ async function stillAllowed(deps: AppDeps, ws: BrowserSocket): Promise<Role | nu
   return null;
 }
 
+export async function canDeliverToSocket(
+  deps: AppDeps,
+  ws: BrowserSocket,
+  target: { kind: "channel" | "user" | "workspace"; channelId?: string },
+): Promise<boolean> {
+  if (!(await stillAllowed(deps, ws))) return false;
+  if (target.channelId) {
+    const allowed = await canReadChannel(deps.db, {
+      workspaceId: ws.data.workspaceId,
+      userId: ws.data.userId,
+      channelId: target.channelId,
+    });
+    if (!allowed) {
+      deps.hub.unsubscribe(ws, target.channelId);
+      reply(ws, { type: "unsubscribed", channelId: target.channelId });
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function revalidateBrowsers(deps: AppDeps): Promise<void> {
   await expireRunnerRequests(deps);
   await revalidateInterventions(deps);

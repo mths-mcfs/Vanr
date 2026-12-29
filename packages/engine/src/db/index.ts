@@ -60,6 +60,32 @@ function getMemorySnapshot(): Promise<Blob | File> {
   return memorySnapshot;
 }
 
+const DB_MIGRATE_LOCK = 7_310_014;
+
+async function migratePostgresSerialized(
+  sql: ReturnType<typeof postgres>,
+  db: ReturnType<typeof drizzlePostgres<typeof schema>>,
+): Promise<void> {
+  const reserved = await sql.reserve();
+  let locked = false;
+  try {
+    for (;;) {
+      const [row] = await reserved<{ ok: boolean }[]>`select pg_try_advisory_lock(${DB_MIGRATE_LOCK}) as ok`;
+      if (row?.ok) {
+        locked = true;
+        break;
+      }
+      await Bun.sleep(100);
+    }
+    await migratePostgres(db, { migrationsFolder: MIGRATIONS_DIR });
+  } finally {
+    if (locked) {
+      await reserved`select pg_advisory_unlock(${DB_MIGRATE_LOCK})`.catch(() => null);
+    }
+    reserved.release();
+  }
+}
+
 /** Loads `pg_trgm` upfront on PGlite; a PGlite dir allows only one open handle at a time. */
 export async function openDb(target: DbTarget): Promise<OpenDb> {
   if (target.kind === "postgres") {
@@ -67,7 +93,7 @@ export async function openDb(target: DbTarget): Promise<OpenDb> {
     const close = once(() => sql.end({ timeout: 5 }));
     try {
       const db = drizzlePostgres({ client: sql, schema });
-      await migratePostgres(db, { migrationsFolder: MIGRATIONS_DIR });
+      await migratePostgresSerialized(sql, db);
       return { db, kind: "postgres", close };
     } catch (e) {
       await close();

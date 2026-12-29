@@ -39,7 +39,7 @@ import { estimateRoutine, recentRoutineCosts } from "../estimates";
 import { errorBody, forbidden, HttpError, notFound, param, readJson } from "../http";
 import { resolveVerifiedClientAddress } from "../integrations/desk-bridges";
 import { mailAccountById, mailboxesOf } from "../integrations/mail";
-import { createSlidingWindowLimiter } from "../rate-limit";
+import { createBoundRateLimiter } from "../rate-limit";
 import {
   canSeeRoutine,
   canSeeRoutineWithAccess,
@@ -104,10 +104,10 @@ export const WEBHOOK_HOOK_LIMIT = { max: 60, windowMs: 60_000 };
 export const WEBHOOK_AUTH_FAIL_LIMIT = { max: 15, windowMs: 60_000 };
 export const WEBHOOK_UNKNOWN_HOOK_LIMIT = { max: 15, windowMs: 60_000 };
 export const WEBHOOK_PRE_AUTH_IP_LIMIT = { max: 600, windowMs: 60_000 };
-const webhookHookLimiter = createSlidingWindowLimiter(WEBHOOK_HOOK_LIMIT);
-const webhookAuthFailLimiter = createSlidingWindowLimiter(WEBHOOK_AUTH_FAIL_LIMIT);
-const webhookUnknownLimiter = createSlidingWindowLimiter(WEBHOOK_UNKNOWN_HOOK_LIMIT);
-const webhookPreAuthIpLimiter = createSlidingWindowLimiter(WEBHOOK_PRE_AUTH_IP_LIMIT);
+const webhookHookLimiter = createBoundRateLimiter(WEBHOOK_HOOK_LIMIT, "webhook:hook");
+const webhookAuthFailLimiter = createBoundRateLimiter(WEBHOOK_AUTH_FAIL_LIMIT, "webhook:auth");
+const webhookUnknownLimiter = createBoundRateLimiter(WEBHOOK_UNKNOWN_HOOK_LIMIT, "webhook:unknown");
+const webhookPreAuthIpLimiter = createBoundRateLimiter(WEBHOOK_PRE_AUTH_IP_LIMIT, "webhook:ip");
 
 function webhookRateLimited(c: Ctx, retryAfterSeconds: number) {
   c.header("retry-after", String(retryAfterSeconds));
@@ -963,28 +963,28 @@ export function registerRoutines(app: Hono<AppEnv>) {
       { xForwardedFor: c.req.header("x-forwarded-for"), xRealIp: c.req.header("x-real-ip") },
       deps.config.trustedProxies,
     );
-    // Reject malformed hook IDs before hitting DB or valid-hook rate-limit buckets.
+    const store = deps.rateLimitStore;
+    const nowMs = deps.now().getTime();
     if (!HOOK_ID_RE.test(hookId)) {
-      const miss = webhookUnknownLimiter.take(clientIp, deps.now().getTime());
+      const miss = await webhookUnknownLimiter.take(store, clientIp, nowMs);
       if (!miss.ok) return webhookRateLimited(c, miss.retryAfterSeconds);
       return c.json(errorBody("not_found", "Unknown webhook"), 404);
     }
-    const ipCap = webhookPreAuthIpLimiter.take(clientIp, deps.now().getTime());
+    const ipCap = await webhookPreAuthIpLimiter.take(store, clientIp, nowMs);
     if (!ipCap.ok) return webhookRateLimited(c, ipCap.retryAfterSeconds);
-    // Scope strict 401 throttling to (IP, hookId) so failures on hook A do not block signed hook B deliveries.
     const authKey = `${clientIp}:${hookId}`;
-    const blocked = webhookAuthFailLimiter.check(authKey, deps.now().getTime());
+    const blocked = await webhookAuthFailLimiter.check(store, authKey, nowMs);
     if (!blocked.ok) return webhookRateLimited(c, blocked.retryAfterSeconds);
     const [row] = await deps.db.select().from(routines).where(eq(routines.hookId, hookId));
     if (!row || !hasWebhook(triggersOf(row))) {
-      const miss = webhookUnknownLimiter.take(clientIp, deps.now().getTime());
+      const miss = await webhookUnknownLimiter.take(store, clientIp, nowMs);
       if (!miss.ok) return webhookRateLimited(c, miss.retryAfterSeconds);
       return c.json(errorBody("not_found", "Unknown webhook"), 404);
     }
-    const hookHit = webhookHookLimiter.take(hookId, deps.now().getTime());
+    const hookHit = await webhookHookLimiter.take(store, hookId, nowMs);
     if (!hookHit.ok) return webhookRateLimited(c, hookHit.retryAfterSeconds);
     if (!row.webhookSecret) {
-      const failed = webhookAuthFailLimiter.take(authKey, deps.now().getTime());
+      const failed = await webhookAuthFailLimiter.take(store, authKey, nowMs);
       if (!failed.ok) return webhookRateLimited(c, failed.retryAfterSeconds);
       return c.json(errorBody("webhook.no_secret", "Generate the webhook secret first"), 401);
     }
@@ -1004,7 +1004,7 @@ export function registerRoutines(app: Hono<AppEnv>) {
       deps.now(),
     );
     if (!check.ok) {
-      const failed = webhookAuthFailLimiter.take(authKey, deps.now().getTime());
+      const failed = await webhookAuthFailLimiter.take(store, authKey, nowMs);
       if (!failed.ok) return webhookRateLimited(c, failed.retryAfterSeconds);
       return c.json(errorBody(check.code, "Invalid webhook signature"), 401);
     }
