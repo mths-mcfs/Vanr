@@ -9,13 +9,13 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { createDatabase, createRow } from "../src/bases/write";
-import { createFile } from "../src/drive";
+import { createFile } from "../src/drive/drive";
 import { createIssue } from "../src/issues";
 import { createProject } from "../src/projects";
 import { createSector } from "../src/sectors";
 import type { RunningServer } from "../src/server";
-import { createPage, createPages } from "../src/wiki";
-import { unzipVault } from "../src/wiki-vault";
+import { unzipVault } from "../src/wiki/vault";
+import { createPage, createPages } from "../src/wiki/wiki";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, principalIn, seedChannel, seedWorkspace } from "./seed";
 

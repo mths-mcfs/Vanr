@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
-import { purgeTrash } from "../src/drive";
-import { extractPending } from "../src/drive-extract";
+import { purgeTrash } from "../src/drive/drive";
+import { extractPending } from "../src/drive/extract";
 import { bucketDeadlines, saveStorage } from "../src/integrations/storage";
 import type { RunningServer } from "../src/server";
 import { type FakeS3, startFakeS3 } from "./fake-s3";

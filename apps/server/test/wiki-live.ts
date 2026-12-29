@@ -2,8 +2,8 @@ import { HocuspocusProvider, HocuspocusProviderWebsocket } from "@hocuspocus/pro
 import { WIKI_EDITOR_SCHEMA_VERSION } from "@vanr/core/wiki/milkdown";
 import * as Y from "yjs";
 import type { RunningServer } from "../src/server";
-import { COLLAB_PATH } from "../src/wiki-collab";
-import { wikiMarkdown, YFRAGMENT } from "../src/wiki-md";
+import { COLLAB_PATH } from "../src/wiki/collab";
+import { wikiMarkdown, YFRAGMENT } from "../src/wiki/md";
 import type { Browser } from "./harness";
 
 export async function until(cond: () => boolean | Promise<boolean>, ms = 20_000): Promise<void> {

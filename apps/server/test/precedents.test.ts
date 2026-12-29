@@ -5,6 +5,7 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import postgres from "postgres";
+import { HttpError } from "../src/http";
 import {
   type Author,
   changeMemory,
@@ -19,8 +20,7 @@ import {
   precedentStore,
   restoreMemory,
   storeWhere,
-} from "../src/agent-memory";
-import { HttpError } from "../src/http";
+} from "../src/memory/agent-memory";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";

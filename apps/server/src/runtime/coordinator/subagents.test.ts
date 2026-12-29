@@ -16,7 +16,7 @@ import { seedAgent, toolRun } from "../../../test/tool-run";
 import { wikiApi } from "../../../test/wiki-api";
 import { createDatabase, newPropId, rewriteRows } from "../../bases/write";
 import { openDm } from "../../channels";
-import { createFile } from "../../drive";
+import { createFile } from "../../drive/drive";
 import type { RunningServer } from "../../server";
 import { TOOL_OUTPUT_MAX, toolSpecs } from "../tools";
 import {

@@ -10,7 +10,7 @@ import { and, eq } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
-import { fileFor } from "../drive";
+import { fileFor } from "../drive/drive";
 import { conflict, notFound, param, readJson } from "../http";
 import {
   checkCriteria,

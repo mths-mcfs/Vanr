@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
-import { createFile, type DriveQuotaDeps, purgeTrash, workspaceDriveUsageBytes } from "../src/drive";
+import { createFile, type DriveQuotaDeps, purgeTrash, workspaceDriveUsageBytes } from "../src/drive/drive";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { seedWorkspace } from "./seed";

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type Db, schema } from "@vanr/engine/db";
 import { eq } from "drizzle-orm";
 import type { RunningServer } from "../src/server";
-import { checkWatchersForDatabase, listWatchers } from "../src/wiki-watchers";
+import { checkWatchersForDatabase, listWatchers } from "../src/wiki/watchers";
 import { basesApi } from "./bases-api";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { call } from "./route-calls";

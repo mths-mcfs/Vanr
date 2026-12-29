@@ -6,7 +6,6 @@ import type { ModelProvider } from "@vanr/engine/models/types";
 import { and, count, eq, isNull } from "drizzle-orm";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import type { RunningServer } from "../src/server";
-import { createPage, pageBySlug, recordRead } from "../src/wiki";
 import {
   agentKey,
   canReadPage,
@@ -14,7 +13,7 @@ import {
   userKey,
   type WikiAccess,
   type WikiViewer,
-} from "../src/wiki-access";
+} from "../src/wiki/access";
 import {
   anchorAt,
   createProposal,
@@ -22,9 +21,10 @@ import {
   locate,
   MAX_COMMENTS,
   MAX_HUNKS,
-} from "../src/wiki-annotations";
-import { summaryLine } from "../src/wiki-changes";
-import { CHECK_NOW_GAP_MS, checkWorkspace, parseCheck } from "../src/wiki-checks";
+} from "../src/wiki/annotations";
+import { summaryLine } from "../src/wiki/changes";
+import { CHECK_NOW_GAP_MS, checkWorkspace, parseCheck } from "../src/wiki/checks";
+import { createPage, pageBySlug, recordRead } from "../src/wiki/wiki";
 import { apiError as baseError, basesApi } from "./bases-api";
 import { Browser, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { swapPrincipal } from "./principal";

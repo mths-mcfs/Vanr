@@ -4,10 +4,16 @@ import { contentSha256, MEMORY_ITEM_MAX_BYTES, MEMORY_STORE_MAX_ITEMS } from "@v
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, sql } from "drizzle-orm";
-import { changeMemory, createMemory, memoriesAt, memoryPrompt, storeEntries } from "../src/agent-memory";
 import { channelInWorkspace } from "../src/channels";
 import { HttpError } from "../src/http";
-import { queueMemoryReview } from "../src/memory-reviews";
+import {
+  changeMemory,
+  createMemory,
+  memoriesAt,
+  memoryPrompt,
+  storeEntries,
+} from "../src/memory/agent-memory";
+import { queueMemoryReview } from "../src/memory/reviews";
 import { postMessage } from "../src/messages";
 import {
   MEMORY_NOTE_MAX,

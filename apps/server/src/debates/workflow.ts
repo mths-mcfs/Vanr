@@ -12,7 +12,7 @@ import {
   trackDurableWorkflow,
 } from "../durable";
 import { log } from "../logger";
-import { closeNotifications } from "../notifications";
+import { closeNotifications } from "../notify/notifications";
 import { registerRoutineWorkflow, routineWorkflowId } from "../routines";
 import { changeDebate, dropOutside } from "./crud";
 import { CONCLUDED_OUTBOX_PREFIX, hasPendingConcludedOutbox } from "./outbox";

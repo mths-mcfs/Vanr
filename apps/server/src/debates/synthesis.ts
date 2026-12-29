@@ -9,7 +9,7 @@ import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import { claim, forget } from "../claims";
 import type { AppDeps } from "../context";
-import { closeNotifications, notify } from "../notifications";
+import { closeNotifications, notify } from "../notify/notifications";
 import { reindex } from "../search-index";
 import { callClaimed, recordedTurn, TURN_LEASE_MS } from "./claimed";
 import { changeDebate, liveAgents, publishRevealed, revealHidden } from "./crud";

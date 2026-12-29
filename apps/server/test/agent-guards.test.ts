@@ -5,7 +5,7 @@ import { eq } from "drizzle-orm";
 import { createAssignment } from "../src/assignments/engine";
 import { assignmentEvent, SYSTEM } from "../src/assignments/events";
 import { act } from "../src/assignments/motor";
-import { queueMemoryReview } from "../src/memory-reviews";
+import { queueMemoryReview } from "../src/memory/reviews";
 import { postMessage } from "../src/messages";
 import { recheckLiveViews } from "../src/runners/browser-live";
 import { revalidateInterventions } from "../src/runners/requests";

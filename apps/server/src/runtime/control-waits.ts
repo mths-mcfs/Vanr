@@ -19,7 +19,7 @@ import {
 } from "../control";
 import { fromApproval } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
-import { closeNotifications } from "../notifications";
+import { closeNotifications } from "../notify/notifications";
 import { scopesOf } from "./budget";
 import {
   personSaid,

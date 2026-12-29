@@ -9,7 +9,7 @@ import { swapPrincipal } from "../../test/principal";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { resolveDecision } from "../decisions/service";
 import { createWorkspace } from "../members";
-import { wikiTxWriter } from "../wiki-official";
+import { wikiTxWriter } from "../wiki/official";
 import {
   DEFAULT_SECTOR_CONCURRENCY,
   EffectNotSent,

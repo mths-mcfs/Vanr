@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
 import type { RunningServer } from "../src/server";
-import { WHITEBOARD_COLLAB_PATH } from "../src/whiteboard-collab";
+import { WHITEBOARD_COLLAB_PATH } from "../src/wiki/whiteboard-collab";
 import { type Browser, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";
 

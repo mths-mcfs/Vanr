@@ -31,7 +31,7 @@ import {
 import type { AppEnv, Ctx } from "../context";
 import { isUniqueViolation } from "../db-errors";
 import { releaseSeats } from "../debates";
-import { fileFor } from "../drive";
+import { fileFor } from "../drive/drive";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
 import {
@@ -47,7 +47,7 @@ import {
   reactionsFor,
   resumePost,
 } from "../messages";
-import { notifyReaction } from "../notify-sources";
+import { notifyReaction } from "../notify/sources";
 import { requireCanTalk } from "../runners/plans";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 

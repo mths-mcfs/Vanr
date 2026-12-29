@@ -63,7 +63,7 @@ import {
 } from "../bases/write";
 import type { AppEnv, Ctx, WorkspaceMember } from "../context";
 import { HttpError, notFound, param, readJson, readQuery } from "../http";
-import { viewerOf } from "../wiki";
+import { viewerOf } from "../wiki/wiki";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
 const { dbDatabases, dbTables } = schema;

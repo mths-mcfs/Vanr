@@ -13,6 +13,16 @@ import {
 import { contentSha256 } from "@vanr/core/memory";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { lockPrincipal } from "./agents";
+import { cancelJobs } from "./assignments/engine";
+import { BASE_UNDOERS } from "./bases/undo";
+import { canSeeEvent } from "./calendar/calendar";
+import { canReadChannel } from "./channels";
+import { CONTENT_UNDOERS } from "./content-undo";
+import type { AppDeps, WorkspaceMember } from "./context";
+import { conflict, HttpError, notFound } from "./http";
+import { seesIssue } from "./issues";
+import { log } from "./logger";
 import {
   changeMemory,
   createMemory,
@@ -20,25 +30,15 @@ import {
   lockActiveAgent,
   storeWhere,
   writeInstructions,
-} from "./agent-memory";
-import { lockPrincipal } from "./agents";
-import { cancelJobs } from "./assignments/engine";
-import { BASE_UNDOERS } from "./bases/undo";
-import { canSeeEvent } from "./calendar";
-import { canReadChannel } from "./channels";
-import { CONTENT_UNDOERS } from "./content-undo";
-import type { AppDeps, WorkspaceMember } from "./context";
-import { conflict, HttpError, notFound } from "./http";
-import { seesIssue } from "./issues";
-import { log } from "./logger";
-import { reviewsFor } from "./memory-reviews";
+} from "./memory/agent-memory";
+import { reviewsFor } from "./memory/reviews";
 import { forgetMessageText, republishMessage } from "./messages";
-import { closeNotifications, notify, publishNotifications } from "./notifications";
+import { closeNotifications, notify, publishNotifications } from "./notify/notifications";
 import { cancelQueued } from "./outbox";
 import { publishMemory } from "./routes/memories";
 import { canSeeRoutine } from "./routines";
 import { reindex, unindex } from "./search-index";
-import { canReadPage } from "./wiki-access";
+import { canReadPage } from "./wiki/access";
 
 const {
   approvals,

@@ -3,6 +3,7 @@ import type { ProcessSpec, ProcessStep } from "@vanr/core/process-spec";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import { canReadPage, type WikiViewer } from "../wiki/access";
 import {
   hasActiveOfficialSql,
   officialColumns,
@@ -11,8 +12,7 @@ import {
   officialRevisionJoinOn,
   officialSectorScope,
   parsePolicySpec,
-} from "../wiki";
-import { canReadPage, type WikiViewer } from "../wiki-access";
+} from "../wiki/wiki";
 import type { EffectStep, MotorConfig, RunRow, Scope, StepRow } from "./motor-ports";
 import { readStepRisk, stepOf } from "./motor-ports";
 import type { Tx } from "./service";

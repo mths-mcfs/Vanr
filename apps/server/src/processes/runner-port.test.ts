@@ -10,7 +10,7 @@ import { resolveDecision } from "../decisions/service";
 import { createWorkspace } from "../members";
 import { RunnerCallError } from "../runners/hub";
 import { runnerFolderResource } from "../runners/sector-scope";
-import { wikiTxWriter } from "../wiki-official";
+import { wikiTxWriter } from "../wiki/official";
 import { ProcessMotor } from "./motor";
 import {
   type CheckRun,

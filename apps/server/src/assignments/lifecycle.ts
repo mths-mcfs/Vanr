@@ -14,7 +14,7 @@ import type { AgentRow } from "../agents";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { badRequest, conflict, HttpError } from "../http";
 import { log } from "../logger";
-import { closeNotificationGroups, closeNotifications } from "../notifications";
+import { closeNotificationGroups, closeNotifications } from "../notify/notifications";
 import { canUsePlan, EXECUTOR_MODELS, executorModelOk, executorProblem } from "../runners/plans";
 import type { RunnerRow } from "../runners/runners";
 import {

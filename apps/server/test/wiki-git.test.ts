@@ -17,8 +17,8 @@ import {
   syncWikiGit,
   validateCanonicalGitPath,
   WIKI_GIT_CONNECTOR,
-} from "../src/wiki-git";
-import { extractPackBytes, inspectAndBoundPackPayload } from "../src/wiki-git-pack";
+} from "../src/wiki/git";
+import { extractPackBytes, inspectAndBoundPackPayload } from "../src/wiki/git-pack";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { call, ws } from "./route-calls";
 import { memberOf, type Person, seedChannel, seedWorkspace } from "./seed";

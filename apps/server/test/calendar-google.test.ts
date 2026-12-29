@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import type { CalendarEvent, CalendarRange, GoogleCalendarStatus } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, eq, inArray } from "drizzle-orm";
-import { copyIdOf, GOOGLE_LIMITS, googleSweep, syncGoogle } from "../src/calendar-google";
+import { copyIdOf, GOOGLE_LIMITS, googleSweep, syncGoogle } from "../src/calendar/google";
 import { removeMember } from "../src/members";
 import type { RunningServer } from "../src/server";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "./harness";

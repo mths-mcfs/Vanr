@@ -32,6 +32,14 @@ import { newId } from "@vanr/engine/ids";
 import type { SearchResultBlock, ToolImage, ToolSpec } from "@vanr/engine/models/types";
 import { and, desc, eq, inArray, isNull, lt, lte, or, type SQL } from "drizzle-orm";
 import { z } from "zod";
+import type { AgentRow } from "../agents";
+import { agentCanPost, type ChannelRow, canReadChannel } from "../channels";
+import type { AppDeps } from "../context";
+import { proposalTrail, publishProposal } from "../control";
+import { HttpError } from "../http";
+import { allowance, channelRulesOf, grantsOf } from "../integrations/access";
+import { mailboxesOf } from "../integrations/mail";
+import { actionMode, type MailAction } from "../integrations/mail-rules";
 import {
   type Author,
   changeMemory,
@@ -41,19 +49,11 @@ import {
   type MemoryRow,
   type Store,
   storeWhere,
-} from "../agent-memory";
-import type { AgentRow } from "../agents";
-import { agentCanPost, type ChannelRow, canReadChannel } from "../channels";
-import type { AppDeps } from "../context";
-import { proposalTrail, publishProposal } from "../control";
-import { HttpError } from "../http";
-import { allowance, channelRulesOf, grantsOf } from "../integrations/access";
-import { mailboxesOf } from "../integrations/mail";
-import { actionMode, type MailAction } from "../integrations/mail-rules";
-import { queueMemoryReview } from "../memory-reviews";
-import { viewMemory } from "../memory-view";
+} from "../memory/agent-memory";
+import { queueMemoryReview } from "../memory/reviews";
+import { viewMemory } from "../memory/view";
 import { channelNameOf, postMessage, reactionsFor } from "../messages";
-import { notifyReaction } from "../notify-sources";
+import { notifyReaction } from "../notify/sources";
 import { queueSend } from "../outbox";
 import { pluginProvisionedSkillIds } from "../plugins/skills";
 import { resolveFilters } from "../search-index";

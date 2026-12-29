@@ -10,16 +10,16 @@ import type { DatabaseRow, TableRow } from "../../bases/core";
 import { createDatabase, createView, newOptionId, newPropId, saveSchema } from "../../bases/write";
 import type { WorkspaceMember } from "../../context";
 import { HttpError } from "../../http";
-import { isTipOfficial, viewerOf, type WikiRow } from "../../wiki";
-import { canReadPage, readablePagesSql } from "../../wiki-access";
+import { canReadPage, readablePagesSql } from "../../wiki/access";
 import {
   blocksPromotion,
   checkWikiPromotion,
   officialSnapshot,
   type PromotionReport,
-} from "../../wiki-checks";
-import { type PromotionOutcome, promotePage, requireGovernorOf } from "../../wiki-official";
-import { createWatcher, listWatchers, watcherQuery } from "../../wiki-watchers";
+} from "../../wiki/checks";
+import { type PromotionOutcome, promotePage, requireGovernorOf } from "../../wiki/official";
+import { createWatcher, listWatchers, watcherQuery } from "../../wiki/watchers";
+import { isTipOfficial, viewerOf, type WikiRow } from "../../wiki/wiki";
 import { toFilter } from "../base-tools";
 import { type ToolContext, ToolInputError } from "../tools";
 import { coordinatorRequester, findSector, type Requester, scoped, sectorRef, short } from "./requester";

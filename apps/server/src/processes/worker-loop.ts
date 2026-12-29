@@ -9,14 +9,14 @@ import { schema } from "@vanr/engine/db";
 import type { ModelContent, ModelMessage, ToolSpec } from "@vanr/engine/models/types";
 import { and, asc, desc, eq, ilike, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { findPrecedents } from "../agent-memory";
 import { queryRows } from "../bases/query";
 import { baseReadable, filterColumns, readsOtherBases } from "../ci/evaluator";
 import type { AppDeps } from "../context";
+import { findPrecedents } from "../memory/agent-memory";
 import { toFilter } from "../runtime/base-tools";
 import { SKILL_PART_CHARS, ToolInputError } from "../runtime/tools";
 import { sectorStopped } from "../sectors";
-import { excerptOf } from "../wiki";
+import { excerptOf } from "../wiki/wiki";
 import {
   DEFAULT_SECTOR_CONCURRENCY,
   redactSecrets,

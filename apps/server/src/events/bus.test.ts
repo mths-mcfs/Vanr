@@ -7,7 +7,7 @@ import { body, SERVER_TEST_MS, settle, signedIn, startTestServer } from "../../t
 import { seedAgent } from "../../test/route-calls";
 import { type Person, seedWorkspace } from "../../test/seed";
 import { createDatabase, createRow, deleteRows, updateRow } from "../bases/write";
-import { recordChange } from "../calendar";
+import { recordChange } from "../calendar/calendar";
 import type { AppDeps } from "../context";
 import { addComment, createIssue, issueRoutines, updateIssue } from "../issues";
 import type { RunningServer } from "../server";

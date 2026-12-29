@@ -38,7 +38,6 @@ import { keyPreview } from "@vanr/engine/seal";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
-import { type InstructionVersionRow, initialInstructions, writeInstructions } from "../agent-memory";
 import {
   AGENT_ROLES,
   type AgentRow,
@@ -66,6 +65,7 @@ import { BUILTIN_SCOPES } from "../integrations/catalog";
 import { followOwner } from "../integrations/connector-tasks";
 import { repoReadToken } from "../integrations/github-app";
 import { takenHandles } from "../members";
+import { type InstructionVersionRow, initialInstructions, writeInstructions } from "../memory/agent-memory";
 import {
   type AnsweringTarget,
   answeringTarget,

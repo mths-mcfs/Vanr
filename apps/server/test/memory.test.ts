@@ -4,7 +4,7 @@ import { MEMORY_STORE_MAX_ITEMS } from "@vanr/core/memory";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
-import { createMemory } from "../src/agent-memory";
+import { createMemory } from "../src/memory/agent-memory";
 import type { RunningServer } from "../src/server";
 import { body, SERVER_TEST_MS, signedIn, startTestServer } from "./harness";
 import { swapPrincipal } from "./principal";

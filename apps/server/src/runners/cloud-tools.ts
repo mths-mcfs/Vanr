@@ -5,9 +5,9 @@ import { schema } from "@vanr/engine/db";
 import { COMPUTER_ACTIONS, COMPUTER_TOOL, COMPUTER_TOOLSET, SCREEN } from "@vanr/engine/models/computer";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { lockActiveAgent } from "../agent-memory";
 import type { AgentRow } from "../agents";
 import type { AppDeps } from "../context";
+import { lockActiveAgent } from "../memory/agent-memory";
 import { defineStored } from "../runtime/base-tools";
 import {
   define,

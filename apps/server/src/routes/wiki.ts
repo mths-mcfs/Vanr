@@ -17,7 +17,7 @@ import { and, desc, eq, gte, ilike, inArray, isNotNull, isNull, or, sql } from "
 import type { Context, Hono } from "hono";
 import { type ZodType, z } from "zod";
 import type { AppEnv, Ctx, WorkspaceMember } from "../context";
-import { type Form, readFormFile } from "../drive";
+import { type Form, readFormFile } from "../drive/drive";
 import {
   badRequest,
   forbidden,
@@ -29,6 +29,49 @@ import {
   readQuery,
 } from "../http";
 import { unindex } from "../search-index";
+import { audienceWithin, parseAccess, readablePagesSql } from "../wiki/access";
+import {
+  annotationsOf,
+  createComment,
+  decideProposal,
+  deleteComment,
+  MAX_QUOTE,
+  resolveComment,
+} from "../wiki/annotations";
+import { CHANGES_PAGE, readChanges, readIndex } from "../wiki/changes";
+import {
+  CHECK_NOW_GAP_MS,
+  checkWikiPromotion,
+  checkWorkspace,
+  PROMOTION_NEIGHBORS,
+  readChecks,
+} from "../wiki/checks";
+import { deleteWikiGitConfig, getWikiGitConfig, saveWikiGitConfig, syncWikiGit } from "../wiki/git";
+import { linkingPages, panelOf, planRenames, viewerEdges } from "../wiki/links";
+import {
+  MAX_RESOLVE_REFS,
+  resolveWikiMentions,
+  sanitizeMentionsLimit,
+  searchWikiMentions,
+} from "../wiki/mentions";
+import {
+  checkNewDoc,
+  compileExternalFaqPackage,
+  patchMeta,
+  promotePage,
+  requireGovernorOf,
+} from "../wiki/official";
+import { attachmentsOf, exportVault, importVault, unzipVault } from "../wiki/vault";
+import {
+  checkWatcher,
+  createWatcher,
+  deleteWatcher,
+  listWatchers,
+  toWatcher,
+  updateWatcher,
+  watcherAssertion,
+  watcherQuery,
+} from "../wiki/watchers";
 import {
   type Author,
   accessManagerOnly,
@@ -71,50 +114,7 @@ import {
   type WikiRow,
   wikiRead,
   writeProps,
-} from "../wiki";
-import { audienceWithin, parseAccess, readablePagesSql } from "../wiki-access";
-import {
-  annotationsOf,
-  createComment,
-  decideProposal,
-  deleteComment,
-  MAX_QUOTE,
-  resolveComment,
-} from "../wiki-annotations";
-import { CHANGES_PAGE, readChanges, readIndex } from "../wiki-changes";
-import {
-  CHECK_NOW_GAP_MS,
-  checkWikiPromotion,
-  checkWorkspace,
-  PROMOTION_NEIGHBORS,
-  readChecks,
-} from "../wiki-checks";
-import { deleteWikiGitConfig, getWikiGitConfig, saveWikiGitConfig, syncWikiGit } from "../wiki-git";
-import { linkingPages, panelOf, planRenames, viewerEdges } from "../wiki-links";
-import {
-  MAX_RESOLVE_REFS,
-  resolveWikiMentions,
-  sanitizeMentionsLimit,
-  searchWikiMentions,
-} from "../wiki-mentions";
-import {
-  checkNewDoc,
-  compileExternalFaqPackage,
-  patchMeta,
-  promotePage,
-  requireGovernorOf,
-} from "../wiki-official";
-import { attachmentsOf, exportVault, importVault, unzipVault } from "../wiki-vault";
-import {
-  checkWatcher,
-  createWatcher,
-  deleteWatcher,
-  listWatchers,
-  toWatcher,
-  updateWatcher,
-  watcherAssertion,
-  watcherQuery,
-} from "../wiki-watchers";
+} from "../wiki/wiki";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 import { workspaceOutOfBudget } from "../workspace-spend";
 

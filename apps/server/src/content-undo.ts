@@ -3,7 +3,7 @@ import { type ActorRef, can } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { canSeeEvent, eventSnapshot, isPersonIn, publishEvent, recordChange } from "./calendar";
+import { canSeeEvent, eventSnapshot, isPersonIn, publishEvent, recordChange } from "./calendar/calendar";
 import type { AppDeps } from "./context";
 import type { ActionRow, Undoer } from "./control";
 import { isUniqueViolation } from "./db-errors";
@@ -17,13 +17,13 @@ import {
   type StructuredContent,
   trashFile,
   versionOf,
-} from "./drive";
+} from "./drive/drive";
 import { forbidden, HttpError, notFound } from "./http";
 import { columnsOf, type IssueChange, seesIssue, updateIssue } from "./issues";
 import { anchorOf, editsRoutine, nextRunOf, stopsRoutine, triggersOf } from "./routines";
 import { unindex } from "./search-index";
-import { refreshPage, savePage } from "./wiki";
-import { canReadPage } from "./wiki-access";
+import { canReadPage } from "./wiki/access";
+import { refreshPage, savePage } from "./wiki/wiki";
 
 const {
   reversibleActions,
