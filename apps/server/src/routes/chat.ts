@@ -584,7 +584,7 @@ export function registerChat(app: Hono<AppEnv>) {
     }).catch(async (err: unknown) => {
       // Leaving an already-left private channel stays 404 while still releasing debate seats.
       if (err instanceof HttpError && err.status === 404 && type === "person" && id === me.userId) {
-        hub.dropUser(me.workspaceId, id, channelId);
+        await hub.dropUser(me.workspaceId, id, channelId);
         await wikiLive.recheckUser(me.workspaceId, id);
         await releaseSeats(c.get("deps"), {
           workspaceId: me.workspaceId,
@@ -602,7 +602,7 @@ export function registerChat(app: Hono<AppEnv>) {
     }
     const removed = await removeChannelMember(db, { channelId: channel.id, member: { type, id }, at: now() });
     if (type === "person" && channel.visibility === "private") {
-      hub.dropUser(me.workspaceId, id, channel.id);
+      await hub.dropUser(me.workspaceId, id, channel.id);
       await wikiLive.recheckUser(me.workspaceId, id);
     }
     // Release debate seats even on retries after a partial failure.

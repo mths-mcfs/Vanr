@@ -2,10 +2,27 @@ import { createHash } from "node:crypto";
 import postgres from "postgres";
 
 export const INSTANCE_LOCK = 7_310_012;
+export const CLUSTER_VERSION_LOCK = 7_310_015;
 const RESERVED_LOCK_MIN = 7_310_010n;
 const RESERVED_LOCK_MAX = 7_310_029n;
+const VERSION_APP_PREFIX = "vanr_v:";
 
 export type InstanceLockMode = "exclusive" | "shared";
+
+export function durableVersionAppName(version: string): string {
+  const hash = createHash("sha256").update(version, "utf8").digest("hex").slice(0, 16);
+  return `${VERSION_APP_PREFIX}${hash}`;
+}
+
+export class DurableVersionMismatch extends Error {
+  constructor(version: string) {
+    super(
+      `Cannot join cluster with DURABLE_VERSION=${version}: another live replica is running a different ` +
+        "DURABLE_VERSION. Drain and stop replicas on the previous version before starting the new version.",
+    );
+    this.name = "DurableVersionMismatch";
+  }
+}
 
 export function executorLockKey(instanceId: string): bigint {
   const digest = createHash("sha256").update(`vanr:executor:${instanceId}`, "utf8").digest();
@@ -39,6 +56,7 @@ export interface HoldInstanceLockOptions {
   onWaiting?: (info: { elapsedMs: number; attempt: number }) => void;
   lockKey?: number | bigint;
   mode?: InstanceLockMode;
+  durableVersion?: string;
   applicationName?: string;
 }
 
@@ -112,7 +130,9 @@ export async function holdInstanceLock(
   const lockKey = opts.lockKey ?? INSTANCE_LOCK;
   const lockParam = typeof lockKey === "bigint" ? lockKey.toString() : lockKey;
   const mode = opts.mode ?? "exclusive";
-  const applicationName = opts.applicationName ?? "vanr_instance";
+  const versionApp = opts.durableVersion ? durableVersionAppName(opts.durableVersion) : null;
+  const applicationName =
+    opts.applicationName ?? (mode === "shared" && versionApp ? versionApp : "vanr_instance");
   let acquired = false;
   let releasing = false;
 
@@ -129,13 +149,48 @@ export async function holdInstanceLock(
 
   let ok = false;
   try {
-    ok = await acquireWithRetry(async () => {
-      const [row] =
-        mode === "shared"
-          ? await sql<{ ok: boolean }[]>`select pg_try_advisory_lock_shared(${lockParam}::bigint) as ok`
-          : await sql<{ ok: boolean }[]>`select pg_try_advisory_lock(${lockParam}::bigint) as ok`;
-      return row?.ok === true;
-    }, opts);
+    if (mode === "shared" && versionApp && lockKey === INSTANCE_LOCK) {
+      ok = await acquireWithRetry(async () => {
+        const gateOk = await acquireWithRetry(
+          async () => {
+            const [row] = await sql<{ ok: boolean }[]>`
+              select pg_try_advisory_lock(${CLUSTER_VERSION_LOCK}) as ok`;
+            return row?.ok === true;
+          },
+          { waitMs: Math.max(opts.waitMs ?? 0, 5_000), pollMs: 10, signal: opts.signal },
+        );
+        if (!gateOk) throw new InstanceLocked(CLUSTER_VERSION_LOCK);
+        try {
+          const peers = await sql<{ application_name: string }[]>`
+            select distinct a.application_name
+            from pg_locks l
+            join pg_stat_activity a on a.pid = l.pid
+            where l.locktype = 'advisory'
+              and l.classid = 0
+              and l.objid = ${INSTANCE_LOCK}
+              and l.objsubid = 1
+              and l.granted
+              and a.pid <> pg_backend_pid()
+              and a.application_name like ${`${VERSION_APP_PREFIX}%`}`;
+          if (peers.some((p) => p.application_name !== versionApp)) {
+            throw new DurableVersionMismatch(opts.durableVersion as string);
+          }
+          const [row] = await sql<{ ok: boolean }[]>`
+            select pg_try_advisory_lock_shared(${lockParam}::bigint) as ok`;
+          return row?.ok === true;
+        } finally {
+          await sql`select pg_advisory_unlock(${CLUSTER_VERSION_LOCK})`.catch(() => null);
+        }
+      }, opts);
+    } else {
+      ok = await acquireWithRetry(async () => {
+        const [row] =
+          mode === "shared"
+            ? await sql<{ ok: boolean }[]>`select pg_try_advisory_lock_shared(${lockParam}::bigint) as ok`
+            : await sql<{ ok: boolean }[]>`select pg_try_advisory_lock(${lockParam}::bigint) as ok`;
+        return row?.ok === true;
+      }, opts);
+    }
   } finally {
     if (!ok) {
       releasing = true;

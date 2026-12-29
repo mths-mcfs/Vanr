@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { acquireWithRetry, executorLockKey, INSTANCE_LOCK, InstanceLocked } from "../src/instance-lock";
+import {
+  acquireWithRetry,
+  DurableVersionMismatch,
+  durableVersionAppName,
+  executorLockKey,
+  INSTANCE_LOCK,
+  InstanceLocked,
+} from "../src/instance-lock";
 
 describe("instance-lock", () => {
   test("preserves INSTANCE_LOCK key and InstanceLocked error messages", () => {
@@ -166,5 +173,19 @@ describe("instance-lock", () => {
     expect(a1).toBeGreaterThan(0n);
     expect(a1).toBeLessThanOrEqual(0x7fff_ffff_ffff_ffffn);
     expect(a1).not.toBe(BigInt(INSTANCE_LOCK));
+  });
+
+  test("durableVersionAppName fits Postgres 63-byte application_name limit and DurableVersionMismatch identifies version", () => {
+    const v1 = durableVersionAppName("1");
+    const v2 = durableVersionAppName("2");
+    const longV = durableVersionAppName("v".repeat(64));
+    expect(v1).toBe(durableVersionAppName("1"));
+    expect(v1).not.toBe(v2);
+    expect(v1.startsWith("vanr_v:")).toBe(true);
+    expect(Buffer.byteLength(longV, "utf8")).toBeLessThanOrEqual(63);
+
+    const err = new DurableVersionMismatch("2");
+    expect(err.name).toBe("DurableVersionMismatch");
+    expect(err.message).toContain("DURABLE_VERSION=2");
   });
 });

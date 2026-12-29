@@ -193,6 +193,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     config.db.kind === "postgres"
       ? await steps.holdInstanceLock(config.db.url, onInstanceLockLost, {
           mode: config.cluster.mode === "cluster" ? "shared" : "exclusive",
+          ...(config.cluster.mode === "cluster" ? { durableVersion: config.durable.version } : {}),
           waitMs: config.cluster.instanceLockWaitMs,
           onWaiting: (info) => log.info("server.instance_lock_waiting", info),
         })
@@ -421,7 +422,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     password: opts.password,
     // Revoked/signed-out sessions immediately close realtime, wiki sockets, and active interventions.
     onSessionEnded: async (sessionId) => {
-      hub.dropSession(sessionId);
+      await hub.dropSession(sessionId);
       collab.live.sessionEnded(sessionId);
       whiteboard.live.sessionEnded(sessionId);
       if (depsRef) await revalidateInterventions(depsRef, sessionId);

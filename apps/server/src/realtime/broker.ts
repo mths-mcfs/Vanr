@@ -283,6 +283,7 @@ export async function createPostgresNotifyBroker(opts: PostgresNotifyBrokerOptio
   const handlers = new Set<(envelope: BrokerEnvelope) => void>();
   let closed = false;
   let closing: Promise<void> | null = null;
+  let publishQueue: Promise<void> = Promise.resolve();
 
   let handle: PostgresNotifyHandle;
   try {
@@ -306,14 +307,19 @@ export async function createPostgresNotifyBroker(opts: PostgresNotifyBrokerOptio
   }
 
   return {
-    async publish(envelope) {
-      if (closed) return;
-      try {
+    publish(envelope) {
+      if (closed) return Promise.resolve();
+      const isRevocation = envelope.kind === "drop_session" || envelope.kind === "drop_user";
+      const run = publishQueue.then(async () => {
+        if (closed) return;
         const payload = encodeBrokerEnvelope(envelope);
         await client.notify(channel, payload);
-      } catch (err) {
+      });
+      publishQueue = run.catch(() => {});
+      return run.catch((err) => {
         onError(err);
-      }
+        if (isRevocation) throw err;
+      });
     },
     subscribe(handler) {
       if (closed) return () => {};

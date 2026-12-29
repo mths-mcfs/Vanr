@@ -59,6 +59,7 @@ export interface HubOptions {
   replayBudget?: ReplayBudgetOptions;
   broker?: RealtimeBroker;
   nodeId?: string;
+  revocationHoldMs?: number;
 }
 
 export const DEFAULT_CHANNEL_BUFFER_SIZE = 500;
@@ -66,6 +67,7 @@ export const DEFAULT_REPLAY_WINDOW_MS = 10_000;
 export const DEFAULT_REPLAY_MAX_REQUESTS = 30;
 export const DEFAULT_REPLAY_MAX_EVENTS = 1_000;
 export const DEFAULT_REPLAY_MAX_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_REVOCATION_HOLD_MS = 15_000;
 
 interface ReplayCharge {
   at: number;
@@ -129,6 +131,9 @@ export class Hub implements Publisher {
   private readonly now: () => number;
   private readonly budget: ResolvedReplayBudget;
   private readonly broker: RealtimeBroker | null;
+  private readonly revocationHoldMs: number;
+  private brokerQueue: Promise<void> = Promise.resolve();
+  private revocationUncertainUntil = Number.NEGATIVE_INFINITY;
   private unsubBroker: (() => void) | null;
   readonly streamEpoch: string;
   readonly nodeId: string;
@@ -138,6 +143,7 @@ export class Hub implements Publisher {
     this.streamEpoch = opts.streamEpoch ?? newId("gen");
     this.nodeId = opts.nodeId ?? newId("node");
     this.broker = opts.broker ?? null;
+    this.revocationHoldMs = Math.max(1, opts.revocationHoldMs ?? DEFAULT_REVOCATION_HOLD_MS);
     this.unsubBroker = this.broker ? this.broker.subscribe((envelope) => this.applyRemote(envelope)) : null;
     this.now = makeMonotonicClock(opts.now);
     const rb = opts.replayBudget;
@@ -370,9 +376,9 @@ export class Hub implements Publisher {
     return [...this.byWorkspace.values()].flatMap((set) => [...set]);
   }
 
-  dropSession(sessionId: string): void {
+  dropSession(sessionId: string): Promise<void> {
     this.dropSessionLocal(sessionId);
-    this.publishBroker({ originNodeId: this.nodeId, kind: "drop_session", sessionId });
+    return this.publishBroker({ originNodeId: this.nodeId, kind: "drop_session", sessionId });
   }
 
   private dropSessionLocal(sessionId: string): void {
@@ -393,9 +399,9 @@ export class Hub implements Publisher {
     return evicted;
   }
 
-  dropUser(workspaceId: string, userId: string, channelId?: string): void {
+  dropUser(workspaceId: string, userId: string, channelId?: string): Promise<void> {
     this.dropUserLocal(workspaceId, userId, channelId);
-    this.publishBroker({
+    return this.publishBroker({
       originNodeId: this.nodeId,
       kind: "drop_user",
       workspaceId,
@@ -421,6 +427,7 @@ export class Hub implements Publisher {
   }
 
   async close(): Promise<void> {
+    await this.brokerQueue;
     this.unsubBroker?.();
     this.unsubBroker = null;
     if (this.sessionSweepTimer !== null) {
@@ -498,16 +505,28 @@ export class Hub implements Publisher {
     for (const ws of this.byWorkspace.get(workspaceId) ?? []) send(ws, frame);
   }
 
-  private publishBroker(envelope: BrokerEnvelope): void {
-    if (!this.broker) return;
-    try {
-      const result = this.broker.publish(envelope);
-      if (result && typeof result.then === "function") {
-        void result.catch((err: unknown) => log.warn("hub.broker_publish_failed", { err }));
+  private publishBroker(envelope: BrokerEnvelope): Promise<void> {
+    const broker = this.broker;
+    if (!broker) return Promise.resolve();
+    const isRevocation = envelope.kind === "drop_session" || envelope.kind === "drop_user";
+    const run = this.brokerQueue.then(async () => {
+      if (!isRevocation && this.now() < this.revocationUncertainUntil) return;
+      try {
+        await broker.publish(envelope);
+      } catch (err) {
+        if (isRevocation) {
+          this.revocationUncertainUntil = Math.max(
+            this.revocationUncertainUntil,
+            this.now() + this.revocationHoldMs,
+          );
+          log.warn("hub.revocation_publish_failed", { kind: envelope.kind, err });
+          return;
+        }
+        log.warn("hub.broker_publish_failed", { err });
       }
-    } catch (err) {
-      log.warn("hub.broker_publish_failed", { err });
-    }
+    });
+    this.brokerQueue = run;
+    return run;
   }
 
   private applyRemote(envelope: BrokerEnvelope): void {

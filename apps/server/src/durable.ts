@@ -174,12 +174,39 @@ export async function partitionPendingWorkflows(
   return { active, staleVersion };
 }
 
+export async function assertNoLegacyLocalWorkflows(url: string, executorId: string): Promise<void> {
+  if (!executorId || executorId === "local") return;
+  const sql = postgres(url, {
+    max: 1,
+    onnotice: () => {},
+    connection: { application_name: "vanr_durable_check" },
+  });
+  try {
+    const [row] = await sql<{ n: number }[]>`
+      select count(*)::int as n
+      from ${sql(DURABLE_SCHEMA)}.workflow_status
+      where executor_id = 'local' and status in ('PENDING', 'ENQUEUED')`;
+    const count = row?.n ?? 0;
+    if (count > 0) {
+      throw new Error(
+        `Cannot start cluster replica '${executorId}' while ${count} pending/enqueued single-instance ` +
+          "('local') DBOS workflow(s) exist. Drain them in single mode before switching to INSTANCE_MODE=cluster.",
+      );
+    }
+  } finally {
+    await sql.end({ timeout: 5 }).catch(() => {});
+  }
+}
+
 /** Single DBOS instance per process; workflows must be registered before calling. */
 export async function launchDurable(cfg: DurableConfig): Promise<{ stop(): Promise<void> }> {
   if (owner) throw new Error("durable engine already launched in this process");
   owner = cfg;
   try {
     await migrateDurable(cfg.url);
+    if (cfg.executorId && cfg.executorId !== "local") {
+      await assertNoLegacyLocalWorkflows(cfg.url, cfg.executorId);
+    }
     DBOS.setConfig({
       name: DURABLE_APP,
       systemDatabaseUrl: cfg.url,
