@@ -1,10 +1,11 @@
 import type * as T from "@vanr/contract";
-import { estimateUsd, type PriceBook, utf8Bytes } from "@vanr/core/usage";
+import { costUsd, type PriceBook, utf8Bytes } from "@vanr/core/usage";
 import type { DebounceClock } from "@vanr/desk-runtime";
 import { PRICES } from "@vanr/engine/models/prices";
 import type { ModelRequest } from "@vanr/engine/models/types";
 
-export const DESK_CACHE_WRITE_FACTOR = 2;
+export const DESK_ESTIMATE_BYTES_PER_TOKEN = 3;
+export const DESK_CACHE_WRITE_FACTOR = 1.5;
 export const IMAGE_PROMPT_BYTES = 5000;
 
 export type DeskFenceReason =
@@ -68,7 +69,22 @@ export function deskStepEstimateUsd(
   },
   book: PriceBook = PRICES,
 ): number {
-  return estimateUsd(book, { ...req, promptBytes: req.promptBytes * DESK_CACHE_WRITE_FACTOR });
+  const promptTokens = Math.max(
+    0,
+    Math.ceil((req.promptBytes / DESK_ESTIMATE_BYTES_PER_TOKEN) * DESK_CACHE_WRITE_FACTOR),
+  );
+  return costUsd(book, {
+    model: req.model,
+    at: req.at,
+    usage: {
+      inputTokens: 0,
+      cachedTokens: 0,
+      cacheWriteTokens: promptTokens,
+      cacheWrite1hTokens: promptTokens,
+      outputTokens: req.maxTokens,
+      inferenceGeo: "us",
+    },
+  });
 }
 
 export function requestBytes(req: Pick<ModelRequest, "system" | "messages" | "tools">): number {

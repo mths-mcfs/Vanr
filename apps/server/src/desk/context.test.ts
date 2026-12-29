@@ -1,0 +1,254 @@
+import { describe, expect, test } from "bun:test";
+import { MAX_PREFIX_TOKENS, PrefixTooLargeError } from "@vanr/desk-runtime";
+import { PRICES } from "@vanr/engine/models/prices";
+import {
+  DESK_CACHE_WRITE_FACTOR,
+  DESK_ESTIMATE_BYTES_PER_TOKEN,
+  deskStepEstimateUsd,
+} from "../integrations/desk-turn-helpers";
+import {
+  buildDeskTurnContext,
+  classifyDeskSource,
+  DEFAULT_DESK_PROCESS_REPLY,
+  deskConfigBody,
+  deskOutcomeReply,
+  deskSourceRiskReasons,
+  evaluateExternalFaqBudget,
+  formatLocalIso,
+  freeSlotsInWindows,
+  localBusinessWindows,
+  prefixTooLargeOutcome,
+  resolveDeskPrefixLimit,
+  resolveDeskTimezone,
+} from "./context";
+
+describe("desk context & guardrails", () => {
+  test("resolves timezone with bridge override, workspace fallback, and UTC default", () => {
+    expect(resolveDeskTimezone({ timezone: "America/Sao_Paulo" }, "UTC")).toBe("America/Sao_Paulo");
+    expect(
+      resolveDeskTimezone(
+        {
+          timezone: "UTC",
+          businessHours: { timezone: "America/New_York", start: "09:00", end: "17:00" },
+        },
+        "America/Sao_Paulo",
+      ),
+    ).toBe("America/New_York");
+    expect(resolveDeskTimezone({}, "America/Sao_Paulo")).toBe("America/Sao_Paulo");
+    expect(resolveDeskTimezone({ timezone: "Not/A_Zone" }, "Invalid/Zone")).toBe("UTC");
+  });
+
+  test("validates new deskConfig guardrail fields and rejects invalid values", () => {
+    expect(
+      deskConfigBody.safeParse({
+        timezone: "America/Sao_Paulo",
+        businessHours: { days: ["MO", "TU", "WE"], start: "09:00", end: "18:00" },
+        processReplyTemplate: "Recebemos sua solicitacao.",
+        prefixTokenLimit: 6_000,
+      }).success,
+    ).toBe(true);
+
+    const invalidCases: Record<string, unknown>[] = [
+      { timezone: "Mars/Olympus" },
+      { businessHours: { start: "18:00", end: "09:00" } },
+      { businessHours: { start: "25:00", end: "26:00" } },
+      { businessHours: { days: ["MO", "MO"], start: "09:00", end: "18:00" } },
+      { processReplyTemplate: "   " },
+      { processReplyTemplate: "bad\0text" },
+      { prefixTokenLimit: 100 },
+      { prefixTokenLimit: MAX_PREFIX_TOKENS + 1 },
+    ];
+    for (const bad of invalidCases) expect(deskConfigBody.safeParse(bad).success).toBe(false);
+  });
+
+  test("builds dynamic turn context with local date, weekday, timezone and open/closed status", () => {
+    const tuesdayOpen = new Date("2026-12-29T15:30:00.000Z");
+    const open = buildDeskTurnContext(tuesdayOpen, {}, "America/Sao_Paulo");
+    expect(open).toEqual({
+      nowIso: "2026-12-29T12:30:00-03:00",
+      localDateTime: "2026-12-29 12:30",
+      weekday: "Tuesday",
+      timezone: "America/Sao_Paulo",
+      businessHours: { days: ["MO", "TU", "WE", "TH", "FR"], start: "08:00", end: "18:00" },
+      isWithinBusinessHours: true,
+    });
+
+    const tuesdayNight = new Date("2026-12-29T23:30:00.000Z");
+    const closed = buildDeskTurnContext(tuesdayNight, {}, "America/Sao_Paulo");
+    expect(closed.localDateTime).toBe("2026-12-29 20:30");
+    expect(closed.isWithinBusinessHours).toBe(false);
+
+    const sundayMidday = new Date("2026-12-27T15:00:00.000Z");
+    expect(buildDeskTurnContext(sundayMidday, {}, "America/Sao_Paulo").isWithinBusinessHours).toBe(false);
+  });
+
+  test("clamps calendar availability to local business hours and never offers madrugada slots", () => {
+    const now = new Date("2026-12-28T10:00:00.000Z");
+    const { timezone, windows } = localBusinessWindows(
+      "2026-12-29",
+      "2026-12-29",
+      now,
+      { businessHours: { days: ["MO", "TU", "WE", "TH", "FR"], start: "09:00", end: "17:00" } },
+      "America/Sao_Paulo",
+    );
+    expect(timezone).toBe("America/Sao_Paulo");
+    expect(windows).toEqual([
+      {
+        start: new Date("2026-12-29T12:00:00.000Z"),
+        end: new Date("2026-12-29T20:00:00.000Z"),
+      },
+    ]);
+    const busy = [{ start: new Date("2026-12-29T13:00:00.000Z"), end: new Date("2026-12-29T14:00:00.000Z") }];
+    const slots = freeSlotsInWindows(busy, windows, 30 * 60_000, 50, timezone);
+    expect(slots).toEqual([
+      { start: "2026-12-29T09:00:00-03:00", end: "2026-12-29T10:00:00-03:00" },
+      { start: "2026-12-29T11:00:00-03:00", end: "2026-12-29T17:00:00-03:00" },
+    ]);
+    for (const s of slots) {
+      expect(s.start).not.toContain("T03:");
+      expect(s.start).not.toContain("T00:");
+    }
+
+    const weekend = localBusinessWindows("2026-12-26", "2026-12-27", now, {}, "America/Sao_Paulo");
+    expect(weekend.windows).toEqual([]);
+    expect(formatLocalIso(new Date("2026-12-29T12:00:00.000Z"), "UTC")).toBe("2026-12-29T12:00:00.000Z");
+  });
+
+  test("ignores model free text on triggered_process and uses configured or default template", () => {
+    const triggered = {
+      kind: "triggered_process" as const,
+      process: "intake",
+      summary: "Visit",
+      fields: {},
+      text: "Visita confirmada!",
+    };
+    expect(deskOutcomeReply(triggered, {})).toBe(DEFAULT_DESK_PROCESS_REPLY);
+    expect(deskOutcomeReply(triggered, { processReplyTemplate: "Recebi seu pedido de visita." })).toBe(
+      "Recebi seu pedido de visita.",
+    );
+    expect(deskOutcomeReply(prefixTooLargeOutcome(new PrefixTooLargeError(9000, 8000)), {})).toBeNull();
+  });
+
+  test("calibrates 1h cache-write estimate conservatively without tripping longPrompt cliff on 8k FAQ", () => {
+    const at = new Date("2026-12-29T12:00:00.000Z");
+    const price = PRICES.at("claude-haiku-5-5", at);
+    if (!price) throw new Error("missing haiku price");
+    expect(DESK_ESTIMATE_BYTES_PER_TOKEN).toBe(3);
+    expect(DESK_CACHE_WRITE_FACTOR).toBe(1.5);
+
+    const faq8kPlusHistoryAndImages = 24_000 + 16_000 + 20_000;
+    const estimate = deskStepEstimateUsd(
+      { model: "claude-haiku-5-5", promptBytes: faq8kPlusHistoryAndImages, maxTokens: 1000, at },
+      PRICES,
+    );
+    const realCold1h =
+      (((faq8kPlusHistoryAndImages / 3) * price.cacheWrite1h + 1000 * price.output) * (price.usGeo ?? 1)) /
+      1_000_000;
+    expect(estimate).toBeGreaterThan(realCold1h);
+    expect(estimate).toBeLessThan(0.01);
+  });
+
+  test("resolves model-aware prefix limit and evaluates FAQ budget warnings and overflows across sectors", () => {
+    expect(resolveDeskPrefixLimit({ model: "claude-haiku-5-5", provider: {} }, {})).toBe(8_000);
+    expect(
+      resolveDeskPrefixLimit(
+        { model: "small-local", provider: { contextWindowOf: () => 16_000 } },
+        { prefixTokenLimit: 7_000 },
+      ),
+    ).toBe(4_000);
+
+    const small = evaluateExternalFaqBudget({
+      pages: [],
+      candidate: { id: "p1", slug: "hours", title: "Hours", body: "9 to 5", sectorId: "sec_1" },
+      limit: 1_000,
+    });
+    expect([small.warning, small.overBudget, small.overflowSectorIds]).toEqual([false, false, []]);
+
+    const near = evaluateExternalFaqBudget({
+      pages: [],
+      candidate: {
+        id: "p1",
+        slug: "near",
+        title: "Near",
+        body: "a".repeat(1_850),
+        sectorId: "sec_1",
+      },
+      limit: 1_000,
+    });
+    expect(near.warning).toBe(true);
+    expect(near.overBudget).toBe(false);
+
+    const globalOverflow = evaluateExternalFaqBudget({
+      pages: [
+        { id: "s1", slug: "sec-faq", title: "Sector FAQ", body: "x".repeat(1_800), sectorId: "sec_sales" },
+      ],
+      candidate: { id: "g1", slug: "global", title: "Global", body: "y".repeat(1_500), sectorId: null },
+      limit: 1_000,
+    });
+    expect(globalOverflow.overBudget).toBe(true);
+    expect(globalOverflow.overflowSectorIds).toEqual(["sec_sales"]);
+  });
+
+  test("classifies published vs private Desk sources fail-closed (E5)", () => {
+    const publishedCases = [
+      {
+        kind: "faq_external_official" as const,
+        official: true,
+        docKind: "faq_external",
+        restrictedAccess: false,
+        resourceId: "pg_1",
+      },
+      {
+        kind: "base_external_projection" as const,
+        approvedViewGrant: true,
+        derivedColumnsExcluded: true,
+        resourceId: "db_1",
+      },
+      {
+        kind: "calendar_availability" as const,
+        freeBusyOnly: true,
+        resourceId: "cal_1",
+      },
+    ];
+    for (const src of publishedCases) {
+      const p = classifyDeskSource(src);
+      expect(p.classification).toBe("published");
+      expect(p.raisesFlagB).toBe(false);
+      expect(deskSourceRiskReasons(p)).toEqual([]);
+    }
+
+    const privateCases = [
+      null,
+      undefined,
+      {
+        kind: "faq_external_official" as const,
+        official: false,
+        docKind: "faq_external",
+        restrictedAccess: false,
+      },
+      { kind: "faq_external_official" as const, official: true, docKind: "doc", restrictedAccess: false },
+      {
+        kind: "faq_external_official" as const,
+        official: true,
+        docKind: "faq_external",
+        restrictedAccess: true,
+      },
+      { kind: "faq_external_official" as const, official: true, docKind: "faq_external" },
+      { kind: "base_external_projection" as const, approvedViewGrant: false, derivedColumnsExcluded: true },
+      { kind: "base_external_projection" as const, approvedViewGrant: true, derivedColumnsExcluded: false },
+      { kind: "calendar_availability" as const, freeBusyOnly: false },
+      { kind: "wiki_internal" as const, resourceId: "pg_2" },
+      { kind: "base_internal" as const, resourceId: "db_2" },
+      { kind: "internal_note" as const, resourceId: "ems_1" },
+      { kind: "conversation_history" as const },
+      { kind: "workspace_secret" as const },
+      { kind: "unknown" as const },
+    ];
+    for (const src of privateCases) {
+      const p = classifyDeskSource(src);
+      expect(p.classification).toBe("private");
+      expect(p.raisesFlagB).toBe(true);
+      expect(deskSourceRiskReasons(p)).toEqual([{ flag: "B", source: expect.any(String) }]);
+    }
+  });
+});

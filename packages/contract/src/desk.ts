@@ -72,6 +72,37 @@ export interface DeskBaseGrant {
   viewIds: string[];
 }
 
+export type DeskWeekday = "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU";
+export const DESK_WEEKDAYS = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"] as const;
+
+export type DeskDataClassification = "published" | "private";
+export const DESK_DATA_CLASSIFICATIONS = ["published", "private"] as const;
+
+export type DeskDataSourceKind =
+  | "faq_external_official"
+  | "base_external_projection"
+  | "calendar_availability"
+  | "wiki_internal"
+  | "base_internal"
+  | "internal_note"
+  | "conversation_history"
+  | "workspace_secret"
+  | "unknown";
+
+export interface DeskSourceProvenance {
+  kind: DeskDataSourceKind;
+  classification: DeskDataClassification;
+  raisesFlagB: boolean;
+  resourceId?: string;
+}
+
+export interface DeskBusinessHours {
+  timezone?: string;
+  days?: DeskWeekday[];
+  start: string;
+  end: string;
+}
+
 export interface DeskOpenPolicy {
   maxMessagesPerContactPerMin?: number;
   maxNewContactsPerDay?: number;
@@ -85,6 +116,10 @@ export interface DeskConfig {
   model?: string;
   tools?: string[];
   openPolicy?: DeskOpenPolicy;
+  timezone?: string;
+  businessHours?: DeskBusinessHours | null;
+  processReplyTemplate?: string | null;
+  prefixTokenLimit?: number;
 }
 
 export interface DeskBridge {

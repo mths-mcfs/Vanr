@@ -20,8 +20,10 @@ export {
   compilePrefix,
   type DeskPrefixInput,
   MAX_PREFIX_TOKENS,
+  MAX_PREFIX_WINDOW_SHARE,
   neutralize,
   PrefixTooLargeError,
+  prefixTokenLimitForModel,
   prefixTokens,
 } from "./prompt-cache";
 export {

@@ -24,6 +24,7 @@ import {
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import type { AppDeps } from "../context";
+import { checkExternalFaqBudgetForPage, type ExternalFaqBudgetStatus } from "../desk/context";
 import { HttpError } from "../http";
 import { log } from "../logger";
 import { dbAccess, embedderFor, rowsOf } from "../search-index";
@@ -361,6 +362,7 @@ export interface PromotionReport {
   reportHash: string;
   outOfBudget: boolean;
   testModel: boolean;
+  faqBudget?: ExternalFaqBudgetStatus;
 }
 
 export function brokenLinksHash(links: readonly { target: string; state: string }[]): string {
@@ -377,6 +379,7 @@ export function promotionReportHash(
     | "uncheckedNeighbors"
     | "brokenLinks"
     | "contradictions"
+    | "faqBudget"
   >,
 ): string {
   const broken = r.brokenLinks.map((l) => `${l.state}:${l.target}`).sort();
@@ -392,13 +395,17 @@ export function promotionReportHash(
         uncheckedNeighbors: r.uncheckedNeighbors,
         brokenLinks: broken,
         contradictions,
+        ...(r.faqBudget?.overBudget ? { faqBudgetOver: true } : {}),
       }),
     )
     .digest("hex");
 }
 
 export const blocksPromotion = (r: PromotionReport) =>
-  r.brokenLinks.length > 0 || r.contradictions.length > 0 || r.uncheckedNeighbors > 0;
+  r.brokenLinks.length > 0 ||
+  r.contradictions.length > 0 ||
+  r.uncheckedNeighbors > 0 ||
+  Boolean(r.faqBudget?.overBudget);
 
 export function neighborQuery(title: string, body: string): string {
   const words = new Set<string>();
@@ -721,11 +728,12 @@ export async function checkWikiPromotion(
   opts: { model: () => Promise<ModelProvider | { error: string }> },
 ): Promise<PromotionReport> {
   const snapshot = await officialSnapshot(deps.db, page, viewer);
-  const [brokenLinks, { rows: neighbors, unsearched }, impacted, lookup] = await Promise.all([
+  const [brokenLinks, { rows: neighbors, unsearched }, impacted, lookup, faqBudget] = await Promise.all([
     brokenLinksOf(deps.db, page, viewer),
     neighborsOf(deps, page, viewer),
     impactedOf(deps.db, page),
     opts.model(),
+    checkExternalFaqBudgetForPage(deps.db, page),
   ]);
   const test = (await deps.testModelFor(page.workspaceId))({ credentialId: null, harnessKind: "model" });
   const model: CheckModel | null = "error" in lookup ? null : { provider: lookup, test };
@@ -760,34 +768,23 @@ export async function checkWikiPromotion(
       }
     }
   const testModel = model?.test ?? false;
-  const modelChecked = !testModel && neighbors.length === evaluated && unsearched === 0;
-  const uncheckedNeighbors = neighbors.length - answered + unsearched;
-  const reportHash = promotionReportHash({
+  const summary = {
     officialSnapshot: snapshot,
     testModel,
-    modelChecked,
-    uncheckedNeighbors,
+    modelChecked: !testModel && neighbors.length === evaluated && unsearched === 0,
+    uncheckedNeighbors: neighbors.length - answered + unsearched,
     brokenLinks,
     contradictions,
-  });
+    ...(faqBudget ? { faqBudget } : {}),
+  };
   return {
     pageId: page.id,
     version: page.version,
     document: { docKind: page.docKind, sectorId: page.sectorId, policySpec: page.policySpec ?? null },
-    brokenLinks,
-    contradictions,
-    neighbors: neighbors.map((n) => ({
-      slug: n.slug,
-      title: n.title,
-      docKind: n.docKind,
-      sectorId: n.sectorId,
-    })),
+    neighbors: neighbors.map(({ slug, title, docKind, sectorId }) => ({ slug, title, docKind, sectorId })),
     ...impacted,
-    modelChecked,
-    uncheckedNeighbors,
-    officialSnapshot: snapshot,
-    reportHash,
+    ...summary,
+    reportHash: promotionReportHash(summary),
     outOfBudget,
-    testModel,
   };
 }

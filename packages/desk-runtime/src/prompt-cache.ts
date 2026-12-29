@@ -11,7 +11,21 @@ export interface CompiledPrefix {
   cacheTtl: "1h";
 }
 
-export const MAX_PREFIX_TOKENS = 1500;
+export const MAX_PREFIX_TOKENS = 8_000;
+export const MAX_PREFIX_WINDOW_SHARE = 0.25;
+
+export function prefixTokenLimitForModel(contextWindow: number, requestedLimit?: number): number {
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0)
+    throw new RangeError(`Invalid context window: ${contextWindow}`);
+  const modelCap = Math.max(
+    1,
+    Math.min(MAX_PREFIX_TOKENS, Math.floor(contextWindow * MAX_PREFIX_WINDOW_SHARE)),
+  );
+  if (requestedLimit === undefined) return modelCap;
+  if (!Number.isFinite(requestedLimit) || requestedLimit <= 0)
+    throw new RangeError(`Invalid prefix limit: ${requestedLimit}`);
+  return Math.min(Math.floor(requestedLimit), modelCap);
+}
 
 export class PrefixTooLargeError extends Error {
   constructor(

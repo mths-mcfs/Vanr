@@ -40,7 +40,10 @@ const blankEdit = (): Edit => ({ id: nextEdit++, oldStr: "", newStr: "" });
 const NO_FIX: Fix = { note: "", edits: [{ id: -1, oldStr: "", newStr: "" }] };
 
 export const blocks = (report: WikiPromotionReport) =>
-  report.brokenLinks.length > 0 || report.contradictions.length > 0 || report.uncheckedNeighbors > 0;
+  report.brokenLinks.length > 0 ||
+  report.contradictions.length > 0 ||
+  report.uncheckedNeighbors > 0 ||
+  Boolean(report.faqBudget?.overBudget);
 
 export function PromotionView({
   workspaceId,

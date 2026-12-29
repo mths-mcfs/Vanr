@@ -127,15 +127,16 @@ describe("bridge binding validation", () => {
 });
 
 describe("pure helpers", () => {
-  test("a desk step reserves 1 h cache writes at twice the 5 min estimate", () => {
+  test("a desk step reserves 1 h cache writes conservatively without over-inflating 8k FAQs", () => {
     const at = new Date("2026-12-07T12:00:00Z");
     const req = { model: "claude-haiku-5-5", promptBytes: 10_000, maxTokens: 1000, at };
-    expect(DESK_CACHE_WRITE_FACTOR).toBe(2);
-    expect(deskStepEstimateUsd(req)).toBeCloseTo(estimateUsd(PRICES, { ...req, promptBytes: 20_000 }), 12);
+    expect(DESK_CACHE_WRITE_FACTOR).toBe(1.5);
     const price = PRICES.at("claude-haiku-5-5", at);
     if (!price) throw new Error("no price");
-    const floor = (10_000 * price.cacheWrite1h + 1000 * price.output) / 1_000_000;
-    expect(deskStepEstimateUsd(req)).toBeGreaterThan(floor);
+    const real1hFloor =
+      (((10_000 / 3) * price.cacheWrite1h + 1000 * price.output) * (price.usGeo ?? 1)) / 1_000_000;
+    expect(deskStepEstimateUsd(req)).toBeGreaterThan(real1hFloor);
+    expect(deskStepEstimateUsd(req)).toBeLessThan(estimateUsd(PRICES, { ...req, promptBytes: 20_000 }));
   });
 
   test("free slots take the busy intervals out and drop gaps shorter than the duration", () => {

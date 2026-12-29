@@ -4,6 +4,7 @@ import { schema } from "@vanr/engine/db";
 import { IMAGE_MEDIA_TYPES, type ImageMediaType } from "@vanr/engine/models/types";
 import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import { extractUntrustedPromptMeta } from "../desk/context";
 import { badRequest, notFound } from "../http";
 import { attachmentSummary } from "./desk-media";
 
@@ -133,7 +134,13 @@ export async function loadDeskMessageImages(
 export async function buildDeskTurnBatch(
   deps: Pick<AppDeps, "blobs">,
   workspaceId: string,
-  inbound: readonly { id: string; body: string; createdAt: Date; attachmentsJson: T.DeskAttachment[] }[],
+  inbound: readonly {
+    id: string;
+    body: string;
+    createdAt: Date;
+    attachmentsJson: T.DeskAttachment[];
+    untrustedMetaJson?: T.DeskUntrustedMeta | null;
+  }[],
 ): Promise<DeskInbound[]> {
   const { byMessage, omittedCount, lastOmittedIndex } = await loadDeskMessageImagesWithCap(
     deps,
@@ -157,6 +164,7 @@ export async function buildDeskTurnBatch(
       at: m.createdAt,
       images: byMessage.get(m.id),
       attachments: toDeskRuntimeAttachments(m.attachmentsJson),
+      ...extractUntrustedPromptMeta(m.untrustedMetaJson),
     };
   });
 }

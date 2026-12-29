@@ -16,6 +16,11 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { type DecisionRow, fromWikiPromoteConflict } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
+import {
+  checkExternalFaqBudgetForPage,
+  enforceExternalFaqBudget,
+  warnExternalFaqBudget,
+} from "../desk/context";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { decisionChanged } from "../realtime/signals";
@@ -368,6 +373,9 @@ export async function promotePage(
       brokenLinksHash(await brokenLinksOf(tx, locked, viewerOf(me))) !== brokenLinksHash(report.brokenLinks)
     )
       throw promotionChanged();
+    const liveFaqBudget = await checkExternalFaqBudgetForPage(tx, locked);
+    if (liveFaqBudget?.overBudget && !blocked) throw promotionChanged();
+    warnExternalFaqBudget(locked, liveFaqBudget);
     const { row: updated } = await writeVersion(
       tx,
       locked.id,
@@ -673,6 +681,8 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
         row = saved.row;
       }
       const written = row;
+      if (written.docKind === "faq_external" && hasActiveOfficial(written))
+        await enforceExternalFaqBudget(tx, written);
       const recheckLive =
         doc.docKind !== undefined || doc.docStatus !== undefined || doc.sectorId !== undefined;
       return {
@@ -726,6 +736,8 @@ export async function externalFaqPages(
     .sort((a, b) => Number(!!a.sectorId) - Number(!!b.sectorId) || cmp(a.slug, b.slug) || cmp(a.id, b.id))
     .map((p) => ({ id: p.id, title: p.title, body: p.body.trim() }));
 }
+
+export { checkExternalFaqBudgetForPage };
 
 export async function compileExternalFaqPackage(
   deps: AppDeps,

@@ -647,6 +647,63 @@ describe("the external FAQ", () => {
     expect(route.body.hash).toBe(one.hash);
     expect((await call(ana, "GET", `${W(workspaceId)}/faq?sectorId=sec_other`)).status).toBe(404);
   });
+
+  test("warns and blocks faq_external promotion or direct official publish when package exceeds desk prefix budget", async () => {
+    const { workspaceId, ana } = await team();
+    const sales = await sector(workspaceId, "Sales", [{ who: ana, role: "lead" }]);
+    const hugeBody = "Detailed external FAQ policy answer for customers. ".repeat(600);
+    const created = await call(ana, "POST", `${W(workspaceId)}/pages`, {
+      title: "Huge FAQ",
+      body: hugeBody,
+      docKind: "faq_external",
+      sectorId: sales,
+    });
+    expect(created.status).toBe(201);
+    const slug = created.body.slug as string;
+    const version = created.body.version as number;
+
+    const checked = await call(ana, "POST", `${W(workspaceId)}/pages/${slug}/promotion/check`, {});
+    expect(checked.status).toBe(200);
+    expect(checked.body.faqBudget).toMatchObject({
+      limit: 8_000,
+      warning: true,
+      overBudget: true,
+      overflowSectorIds: [sales],
+    });
+    expect(checked.body.faqBudget.tokens).toBeGreaterThan(8_000);
+
+    const blocked = await call(ana, "POST", `${W(workspaceId)}/pages/${slug}/promote`, {
+      parentVersion: version,
+    });
+    expect(blocked.status).toBe(200);
+    expect(blocked.body.outcome).toBe("conflicts");
+    expect(blocked.body.report.faqBudget.overBudget).toBe(true);
+
+    const overridden = await call(ana, "POST", `${W(workspaceId)}/pages/${slug}/promote`, {
+      parentVersion: version,
+      resolution: "override",
+      reason: "Temporary large FAQ during migration",
+      expect: { reportHash: checked.body.reportHash },
+    });
+    expect(overridden.status).toBe(200);
+    expect(overridden.body.outcome).toBe("promoted");
+
+    const writer = wikiTxWriter(server.deps);
+    await expect(
+      server.deps.db.transaction((tx) =>
+        writer.writePage(tx, {
+          workspaceId,
+          pageId: null,
+          title: "Direct Huge FAQ",
+          body: hugeBody,
+          docKind: "faq_external",
+          docStatus: "official",
+          sectorId: sales,
+          actor: { type: "person", id: ana.user.id },
+        }),
+      ),
+    ).rejects.toMatchObject({ code: "wiki.faq_external.over_budget" });
+  });
 });
 
 describe("knowledge watchers", () => {

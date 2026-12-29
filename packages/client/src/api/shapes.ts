@@ -305,6 +305,15 @@ export const WikiPromotionReport = s.object({
   reportHash: s.string,
   outOfBudget: s.boolean,
   testModel: s.boolean,
+  faqBudget: s.optional(
+    s.object({
+      tokens: s.number,
+      limit: s.number,
+      warning: s.boolean,
+      overBudget: s.boolean,
+      overflowSectorIds: s.array(s.string),
+    }),
+  ),
 });
 export type WikiPromotionReport = Infer<typeof WikiPromotionReport>;
 
