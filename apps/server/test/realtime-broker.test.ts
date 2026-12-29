@@ -536,7 +536,7 @@ describe("realtime broker", () => {
     await encodedBroker.close();
   });
 
-  test("delayed async notification client cannot reorder private event ahead of revocation, and failed revocation fails closed", async () => {
+  test("delayed async notification client cannot reorder private event ahead of revocation, and failed revocation still blocks events from B and C via receiver-side authorization", async () => {
     const handlers = new Set<(env: BrokerEnvelope) => void>();
     const deliveredKinds: string[] = [];
     let failRevocation = false;
@@ -560,14 +560,13 @@ describe("realtime broker", () => {
       },
     };
 
-    let fakeNow = 10_000;
-    const hubA = new Hub({
-      broker: delayedBroker,
-      nodeId: "node_a",
-      now: () => fakeNow,
-      revocationHoldMs: 5_000,
-    });
-    const hubB = new Hub({ broker: delayedBroker, nodeId: "node_b" });
+    const allowedAccess = new Set<string>(["u_delayed:ch_delayed", "u_revoked:ch_priv"]);
+    const authorizeDelivery = async (ws: BrowserSocket, target: { channelId?: string }) =>
+      target.channelId ? allowedAccess.has(`${ws.data.userId}:${target.channelId}`) : true;
+
+    const hubA = new Hub({ broker: delayedBroker, nodeId: "node_a", authorizeDelivery });
+    const hubB = new Hub({ broker: delayedBroker, nodeId: "node_b", authorizeDelivery });
+    const hubC = new Hub({ broker: delayedBroker, nodeId: "node_c", authorizeDelivery });
 
     const remote = await connectTo(hubB, "w1", "u_delayed", "s_delayed");
     hubB.subscribe(remote.socket, "ch_delayed");
@@ -580,24 +579,26 @@ describe("realtime broker", () => {
     expect(deliveredKinds).toEqual(["drop_user", "channel"]);
     expect(remote.frames).toEqual([{ type: "unsubscribed", channelId: "ch_delayed" }]);
 
-    const bystander = await connectTo(hubB, "w1", "u_other", "s_other");
-    hubB.subscribe(bystander.socket, "ch_delayed");
-    failRevocation = true;
-    await hubA.dropSession("s_other");
-    hubA.toChannel("ch_delayed", { type: "message.posted", secret: "held-during-uncertain-window" });
-    await settle();
-    expect(JSON.stringify(bystander.frames)).not.toContain("held-during-uncertain-window");
+    const revokedOnB = await connectTo(hubB, "w1", "u_revoked", "s_revoked");
+    hubB.subscribe(revokedOnB.socket, "ch_priv");
 
-    fakeNow += 6_000;
-    failRevocation = false;
-    hubA.toChannel("ch_delayed", { type: "message.posted", text: "after-revalidation-window" });
+    failRevocation = true;
+    allowedAccess.delete("u_revoked:ch_priv");
+    await hubA.dropUser("w1", "u_revoked", "ch_priv");
+
+    hubB.toChannel("ch_priv", { type: "message.posted", secret: "from-replica-b" });
+    hubC.toChannel("ch_priv", { type: "message.posted", secret: "from-replica-c" });
     await settle();
-    expect(JSON.stringify(bystander.frames)).toContain("after-revalidation-window");
+
+    expect(revokedOnB.frames).toEqual([{ type: "unsubscribed", channelId: "ch_priv" }]);
+    expect(JSON.stringify(revokedOnB.frames)).not.toContain("from-replica-b");
+    expect(JSON.stringify(revokedOnB.frames)).not.toContain("from-replica-c");
 
     remote.ws.close();
-    bystander.ws.close();
+    revokedOnB.ws.close();
     await hubA.close();
     await hubB.close();
+    await hubC.close();
     await delayedBroker.close();
   });
 });

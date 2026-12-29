@@ -41,6 +41,7 @@ import {
   browserClose,
   browserMessage,
   browserOpen,
+  canDeliverToSocket,
   checkBrowserUpgrade,
   REVALIDATE_MS,
   revalidateBrowsers,
@@ -241,7 +242,13 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
       : null;
   if (broker) undo.push(() => broker.close());
   const mailer = createMailer(config.mail, opts.memoryMail);
-  const hub = broker ? new Hub({ broker }) : new Hub();
+  let depsRef: AppDeps | null = null;
+  const hub = broker
+    ? new Hub({
+        broker,
+        authorizeDelivery: (ws, target) => (depsRef ? canDeliverToSocket(depsRef, ws, target) : false),
+      })
+    : new Hub();
   undo.push(() => hub.close());
   let readinessState: ReadinessState = "starting";
   let handler: (req: Request, srv: Bun.Server<SocketData>) => Response | Promise<Response> = (req) => {
@@ -258,7 +265,6 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   // Drain runner transitions after listener stops and before DB closes.
   undo.push(() => runnersHub.settled());
   await wikiMarkdown();
-  let depsRef: AppDeps | null = null;
   let origins: string[] = [];
   const collab = createWikiCollab(
     () => {

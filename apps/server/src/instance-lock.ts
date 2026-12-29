@@ -150,6 +150,11 @@ export async function holdInstanceLock(
   let ok = false;
   try {
     if (mode === "shared" && versionApp && lockKey === INSTANCE_LOCK) {
+      await sql`select set_config('application_name', ${versionApp}, false)`;
+      const [applied] = await sql<{ app: string }[]>`select current_setting('application_name') as app`;
+      if (applied?.app !== versionApp) {
+        throw new DurableVersionMismatch(opts.durableVersion as string);
+      }
       ok = await acquireWithRetry(async () => {
         const gateOk = await acquireWithRetry(
           async () => {
@@ -170,8 +175,8 @@ export async function holdInstanceLock(
               and l.objid = ${INSTANCE_LOCK}
               and l.objsubid = 1
               and l.granted
-              and a.pid <> pg_backend_pid()
-              and a.application_name like ${`${VERSION_APP_PREFIX}%`}`;
+              and a.datname = current_database()
+              and a.pid <> pg_backend_pid()`;
           if (peers.some((p) => p.application_name !== versionApp)) {
             throw new DurableVersionMismatch(opts.durableVersion as string);
           }

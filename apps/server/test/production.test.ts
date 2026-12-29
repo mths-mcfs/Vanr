@@ -85,17 +85,24 @@ describe.skipIf(!TEST_POSTGRES_URL)(
   onPostgres("cluster locks, version fencing, legacy workflow guard, and atomic rate limits on Postgres"),
   () => {
     test(
-      "shared cluster locks coexist, enforce single active DURABLE_VERSION, exclude single mode, and enforce unique executor locks",
+      "shared cluster locks coexist, enforce single active DURABLE_VERSION even with URL application_name override, exclude single mode and unrecognized holders, and enforce unique executor locks",
       async () => {
         const url = await testDatabaseUrl("cluster_locks");
-        const sharedA = await holdInstanceLock(url, undefined, { mode: "shared", durableVersion: "1" });
-        const sharedB = await holdInstanceLock(url, undefined, { mode: "shared", durableVersion: "1" });
+        const urlWithApp = `${url}${url.includes("?") ? "&" : "?"}application_name=vanr`;
+        const sharedA = await holdInstanceLock(urlWithApp, undefined, {
+          mode: "shared",
+          durableVersion: "1",
+        });
+        const sharedB = await holdInstanceLock(urlWithApp, undefined, {
+          mode: "shared",
+          durableVersion: "1",
+        });
         try {
           await expect(holdInstanceLock(url, undefined, { mode: "exclusive" })).rejects.toBeInstanceOf(
             InstanceLocked,
           );
           await expect(
-            holdInstanceLock(url, undefined, { mode: "shared", durableVersion: "2" }),
+            holdInstanceLock(urlWithApp, undefined, { mode: "shared", durableVersion: "2" }),
           ).rejects.toBeInstanceOf(DurableVersionMismatch);
           const execA = await holdInstanceLock(url, undefined, {
             lockKey: executorLockKey("node-1"),
@@ -117,31 +124,42 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           await sharedB.release();
           await sharedA.release();
         }
-        const v2 = await holdInstanceLock(url, undefined, { mode: "shared", durableVersion: "2" });
+        const unrecognized = await holdInstanceLock(url, undefined, { mode: "shared" });
+        try {
+          await expect(
+            holdInstanceLock(urlWithApp, undefined, { mode: "shared", durableVersion: "2" }),
+          ).rejects.toBeInstanceOf(DurableVersionMismatch);
+        } finally {
+          await unrecognized.release();
+        }
+        const v2 = await holdInstanceLock(urlWithApp, undefined, { mode: "shared", durableVersion: "2" });
         await v2.release();
       },
       SERVER_TEST_MS,
     );
 
     test(
-      "assertNoLegacyLocalWorkflows blocks cluster boot while pending local DBOS workflows exist",
+      "assertNoLegacyLocalWorkflows blocks cluster boot while pending or enqueued local DBOS workflows exist",
       async () => {
         const url = await testDatabaseUrl("legacy_wf");
         await migrateDurable(url);
         const sql = postgres(url, { max: 1, onnotice: () => {} });
         try {
           await assertNoLegacyLocalWorkflows(url, "replica-1");
-          await sql`
-            insert into ${sql(DURABLE_SCHEMA)}.workflow_status (workflow_uuid, status, name, executor_id)
-            values ('wf-legacy-1', 'PENDING', 'assignment', 'local')`;
-          await expect(assertNoLegacyLocalWorkflows(url, "replica-1")).rejects.toThrow(
-            /pending\/enqueued single-instance \('local'\) DBOS workflow/,
-          );
-          await sql`
-            update ${sql(DURABLE_SCHEMA)}.workflow_status
-            set status = 'SUCCESS'
-            where workflow_uuid = 'wf-legacy-1'`;
-          await assertNoLegacyLocalWorkflows(url, "replica-1");
+          for (const status of ["PENDING", "ENQUEUED"] as const) {
+            const wfId = `wf-legacy-${status.toLowerCase()}`;
+            await sql`
+              insert into ${sql(DURABLE_SCHEMA)}.workflow_status (workflow_uuid, status, name, executor_id)
+              values (${wfId}, ${status}, 'assignment', 'local')`;
+            await expect(assertNoLegacyLocalWorkflows(url, "replica-1")).rejects.toThrow(
+              /pending\/enqueued single-instance \('local'\) DBOS workflow/,
+            );
+            await sql`
+              update ${sql(DURABLE_SCHEMA)}.workflow_status
+              set status = 'SUCCESS'
+              where workflow_uuid = ${wfId}`;
+            await assertNoLegacyLocalWorkflows(url, "replica-1");
+          }
         } finally {
           await sql.end({ timeout: 5 });
         }

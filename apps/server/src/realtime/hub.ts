@@ -5,6 +5,19 @@ import { log } from "../logger";
 import { toAgUiEvents } from "./ag-ui";
 import type { BrokerEnvelope, RealtimeBroker } from "./broker";
 import { recordEmitted } from "./coverage";
+import {
+  addToMapSet as add,
+  makeMonotonicClock,
+  pruneLedger,
+  type ReplayBudgetOptions,
+  type ReplayLedger,
+  type ResolvedReplayBudget,
+  recordLedger,
+  removeFromMapSet as remove,
+  sendFrame as send,
+} from "./hub-helpers";
+
+export type { ReplayBudgetOptions };
 
 export interface RealtimeEvent {
   type: string;
@@ -42,15 +55,14 @@ export interface SubscribeResult {
   reason?: "evicted" | "cursor_ahead" | "epoch_mismatch" | "replay_budget";
 }
 
-export interface ReplayBudgetOptions {
-  windowMs?: number;
-  maxRequests?: number;
-  maxEvents?: number;
-  maxBytes?: number;
-  maxSessionRequests?: number;
-  maxSessionEvents?: number;
-  maxSessionBytes?: number;
+export interface DeliveryTarget {
+  kind: "channel" | "user" | "workspace";
+  channelId?: string;
+  workspaceId?: string;
+  userId?: string;
 }
+
+export type DeliveryAuthorizer = (ws: BrowserSocket, target: DeliveryTarget) => boolean | Promise<boolean>;
 
 export interface HubOptions {
   bufferSize?: number;
@@ -59,7 +71,7 @@ export interface HubOptions {
   replayBudget?: ReplayBudgetOptions;
   broker?: RealtimeBroker;
   nodeId?: string;
-  revocationHoldMs?: number;
+  authorizeDelivery?: DeliveryAuthorizer;
 }
 
 export const DEFAULT_CHANNEL_BUFFER_SIZE = 500;
@@ -67,30 +79,6 @@ export const DEFAULT_REPLAY_WINDOW_MS = 10_000;
 export const DEFAULT_REPLAY_MAX_REQUESTS = 30;
 export const DEFAULT_REPLAY_MAX_EVENTS = 1_000;
 export const DEFAULT_REPLAY_MAX_BYTES = 2 * 1024 * 1024;
-export const DEFAULT_REVOCATION_HOLD_MS = 15_000;
-
-interface ReplayCharge {
-  at: number;
-  events: number;
-  bytes: number;
-}
-
-interface ReplayLedger {
-  entries: ReplayCharge[];
-  events: number;
-  bytes: number;
-  lastAt: number;
-}
-
-interface ResolvedReplayBudget {
-  windowMs: number;
-  maxRequests: number;
-  maxEvents: number;
-  maxBytes: number;
-  maxSessionRequests: number;
-  maxSessionEvents: number;
-  maxSessionBytes: number;
-}
 
 interface ChannelStream {
   nextSeq: number;
@@ -131,9 +119,9 @@ export class Hub implements Publisher {
   private readonly now: () => number;
   private readonly budget: ResolvedReplayBudget;
   private readonly broker: RealtimeBroker | null;
-  private readonly revocationHoldMs: number;
+  private readonly authorizeDelivery: DeliveryAuthorizer | null;
   private brokerQueue: Promise<void> = Promise.resolve();
-  private revocationUncertainUntil = Number.NEGATIVE_INFINITY;
+  private deliveryQueue: Promise<void> = Promise.resolve();
   private unsubBroker: (() => void) | null;
   readonly streamEpoch: string;
   readonly nodeId: string;
@@ -143,7 +131,7 @@ export class Hub implements Publisher {
     this.streamEpoch = opts.streamEpoch ?? newId("gen");
     this.nodeId = opts.nodeId ?? newId("node");
     this.broker = opts.broker ?? null;
-    this.revocationHoldMs = Math.max(1, opts.revocationHoldMs ?? DEFAULT_REVOCATION_HOLD_MS);
+    this.authorizeDelivery = opts.authorizeDelivery ?? null;
     this.unsubBroker = this.broker ? this.broker.subscribe((envelope) => this.applyRemote(envelope)) : null;
     this.now = makeMonotonicClock(opts.now);
     const rb = opts.replayBudget;
@@ -294,12 +282,12 @@ export class Hub implements Publisher {
               frames.push({ seq: entry.seq, serialized });
             }
             if (exceeded) {
-              this.recordLedger(connLedger, now, 0, 0);
+              recordLedger(connLedger, now, 0, 0);
               this.recordSessionLedger(sessKey, now, 0, 0);
               resync = true;
               reason = "replay_budget";
             } else {
-              this.recordLedger(connLedger, now, frames.length, replayBytes);
+              recordLedger(connLedger, now, frames.length, replayBytes);
               this.recordSessionLedger(sessKey, now, frames.length, replayBytes);
               replayFrames = frames;
             }
@@ -428,6 +416,7 @@ export class Hub implements Publisher {
 
   async close(): Promise<void> {
     await this.brokerQueue;
+    await this.deliveryQueue;
     this.unsubBroker?.();
     this.unsubBroker = null;
     if (this.sessionSweepTimer !== null) {
@@ -477,32 +466,73 @@ export class Hub implements Publisher {
       ...(exceptUserId ? { exceptUserId } : {}),
     });
     const frame = JSON.stringify({ type: "event", channelId, seq, event });
-    for (const ws of this.byChannel.get(channelId) ?? []) {
-      if (exceptUserId && ws.data.userId === exceptUserId) continue;
-      send(ws, frame);
-      this.noteSent(ws, channelId, seq);
-    }
+    const sockets = [...(this.byChannel.get(channelId) ?? [])].filter(
+      (ws) => !(exceptUserId && ws.data.userId === exceptUserId),
+    );
+    this.dispatchFrames(sockets, { kind: "channel", channelId }, frame, channelId, seq);
   }
 
   private deliverUser(workspaceId: string, userId: string, event: RealtimeEvent, channelId?: string): void {
     this.emit(`user:${workspaceId}:${userId}`, event);
+    const sockets = [...(this.byUser.get(`${workspaceId}:${userId}`) ?? [])];
     if (channelId) {
       const seq = this.recordChannelEvent(channelId, event, { kind: "user", workspaceId, userId });
       const frame = JSON.stringify({ type: "event", scope: "user", channelId, seq, event });
-      for (const ws of this.byUser.get(`${workspaceId}:${userId}`) ?? []) {
-        send(ws, frame);
-        this.noteSent(ws, channelId, seq);
-      }
+      this.dispatchFrames(sockets, { kind: "user", workspaceId, userId, channelId }, frame, channelId, seq);
       return;
     }
     const frame = JSON.stringify({ type: "event", scope: "user", event });
-    for (const ws of this.byUser.get(`${workspaceId}:${userId}`) ?? []) send(ws, frame);
+    this.dispatchFrames(sockets, { kind: "user", workspaceId, userId }, frame);
   }
 
   private deliverWorkspace(workspaceId: string, event: RealtimeEvent): void {
     this.emit(`workspace:${workspaceId}`, event);
     const frame = JSON.stringify({ type: "event", scope: "workspace", event });
-    for (const ws of this.byWorkspace.get(workspaceId) ?? []) send(ws, frame);
+    const sockets = [...(this.byWorkspace.get(workspaceId) ?? [])];
+    this.dispatchFrames(sockets, { kind: "workspace", workspaceId }, frame);
+  }
+
+  private dispatchFrames(
+    sockets: BrowserSocket[],
+    target: DeliveryTarget,
+    frame: string,
+    channelId?: string,
+    seq?: number,
+  ): void {
+    if (sockets.length === 0) return;
+    const authorizer = this.authorizeDelivery;
+    if (!authorizer) {
+      for (const ws of sockets) {
+        send(ws, frame);
+        if (channelId !== undefined && seq !== undefined) this.noteSent(ws, channelId, seq);
+      }
+      return;
+    }
+    const run = this.deliveryQueue.then(async () => {
+      for (const ws of sockets) {
+        if (!this.byWorkspace.get(ws.data.workspaceId)?.has(ws)) continue;
+        if (target.kind === "channel" && channelId && !ws.data.channels.has(channelId)) continue;
+        let allowed = false;
+        try {
+          allowed = await authorizer(ws, target);
+        } catch (err) {
+          log.warn("hub.delivery_authorize_failed", { kind: target.kind, err });
+          allowed = false;
+        }
+        if (!allowed) {
+          if (channelId && ws.data.channels.has(channelId)) {
+            this.unsubscribe(ws, channelId);
+            send(ws, JSON.stringify({ type: "unsubscribed", channelId }));
+          }
+          continue;
+        }
+        if (!this.byWorkspace.get(ws.data.workspaceId)?.has(ws)) continue;
+        if (target.kind === "channel" && channelId && !ws.data.channels.has(channelId)) continue;
+        send(ws, frame);
+        if (channelId !== undefined && seq !== undefined) this.noteSent(ws, channelId, seq);
+      }
+    });
+    this.deliveryQueue = run;
   }
 
   private publishBroker(envelope: BrokerEnvelope): Promise<void> {
@@ -510,19 +540,13 @@ export class Hub implements Publisher {
     if (!broker) return Promise.resolve();
     const isRevocation = envelope.kind === "drop_session" || envelope.kind === "drop_user";
     const run = this.brokerQueue.then(async () => {
-      if (!isRevocation && this.now() < this.revocationUncertainUntil) return;
       try {
         await broker.publish(envelope);
       } catch (err) {
-        if (isRevocation) {
-          this.revocationUncertainUntil = Math.max(
-            this.revocationUncertainUntil,
-            this.now() + this.revocationHoldMs,
-          );
-          log.warn("hub.revocation_publish_failed", { kind: envelope.kind, err });
-          return;
-        }
-        log.warn("hub.broker_publish_failed", { err });
+        log.warn(isRevocation ? "hub.revocation_publish_failed" : "hub.broker_publish_failed", {
+          ...(isRevocation ? { kind: envelope.kind } : {}),
+          err,
+        });
       }
     });
     this.brokerQueue = run;
@@ -652,7 +676,7 @@ export class Hub implements Publisher {
       ledger = { entries: [], events: 0, bytes: 0, lastAt: Number.NEGATIVE_INFINITY };
       this.connBudgets.set(ws, ledger);
     } else {
-      this.pruneLedger(ledger, cutoff);
+      pruneLedger(ledger, cutoff);
     }
     return ledger;
   }
@@ -660,7 +684,7 @@ export class Hub implements Publisher {
   private sessionLedgerFor(sessionId: string, cutoff: number): ReplayLedger | undefined {
     const ledger = this.sessionBudgets.get(sessionId);
     if (!ledger) return undefined;
-    this.pruneLedger(ledger, cutoff);
+    pruneLedger(ledger, cutoff);
     if (ledger.entries.length === 0) {
       this.sessionBudgets.delete(sessionId);
       this.syncSessionSweep(cutoff + this.budget.windowMs);
@@ -672,7 +696,7 @@ export class Hub implements Publisher {
   private recordSessionLedger(sessionId: string, at: number, events: number, bytes: number): void {
     const existing = this.sessionBudgets.get(sessionId);
     const ledger = existing ?? { entries: [], events: 0, bytes: 0, lastAt: at };
-    this.recordLedger(ledger, at, events, bytes);
+    recordLedger(ledger, at, events, bytes);
     if (existing) this.sessionBudgets.delete(sessionId);
     this.sessionBudgets.set(sessionId, ledger);
     this.syncSessionSweep(at);
@@ -709,72 +733,8 @@ export class Hub implements Publisher {
     this.sessionSweepTimer = timer;
   }
 
-  private pruneLedger(ledger: ReplayLedger, cutoff: number): void {
-    let drop = 0;
-    while (drop < ledger.entries.length && (ledger.entries[drop]?.at ?? 0) <= cutoff) {
-      const entry = ledger.entries[drop];
-      if (entry) {
-        ledger.events -= entry.events;
-        ledger.bytes -= entry.bytes;
-      }
-      drop++;
-    }
-    if (drop > 0) ledger.entries.splice(0, drop);
-  }
-
-  private recordLedger(ledger: ReplayLedger, at: number, events: number, bytes: number): void {
-    ledger.entries.push({ at, events, bytes });
-    ledger.events += events;
-    ledger.bytes += bytes;
-    if (at > ledger.lastAt) ledger.lastAt = at;
-  }
-
   private emit(target: string, event: RealtimeEvent) {
     recordEmitted(event.type);
     for (const l of this.listeners) l(target, event);
-  }
-}
-
-function makeMonotonicClock(customNow?: () => number): () => number {
-  if (!customNow) return () => performance.now();
-  let lastRaw = customNow();
-  let lastMono = performance.now();
-  let logical = lastRaw;
-  return () => {
-    const raw = customNow();
-    const mono = performance.now();
-    const monoDelta = Math.max(0, mono - lastMono);
-    lastMono = mono;
-    if (raw >= lastRaw) {
-      logical += raw - lastRaw;
-    } else {
-      logical += monoDelta;
-    }
-    lastRaw = raw;
-    return logical;
-  };
-}
-
-function add<K, V>(map: Map<K, Set<V>>, key: K, value: V) {
-  let set = map.get(key);
-  if (!set) {
-    set = new Set();
-    map.set(key, set);
-  }
-  set.add(value);
-}
-
-function remove<K, V>(map: Map<K, Set<V>>, key: K, value: V) {
-  const set = map.get(key);
-  if (!set) return;
-  set.delete(value);
-  if (set.size === 0) map.delete(key);
-}
-
-function send(ws: BrowserSocket, frame: string) {
-  try {
-    ws.send(frame);
-  } catch (err) {
-    log.warn("ws.send_failed", { err });
   }
 }
