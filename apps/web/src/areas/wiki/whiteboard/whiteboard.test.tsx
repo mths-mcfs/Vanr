@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { act, screen, waitFor } from "@testing-library/react";
 import type { SocketLike } from "@vanr/client";
@@ -812,12 +812,8 @@ describe("Lazy-loaded Excalidraw whiteboard in Drive preview (isolated from .can
     app.unmount();
   });
 
-  test("P1 #1: renders .wiki-whiteboard__canvas matched by explicit non-zero height CSS in wiki/styles", async () => {
-    const stylesDir = join(import.meta.dir, "../styles");
-    const css = readdirSync(stylesDir)
-      .filter((file) => file.endsWith(".css"))
-      .map((file) => readFileSync(join(stylesDir, file), "utf8"))
-      .join("\n");
+  test("P1 #1: renders .wiki-whiteboard__canvas matched by explicit non-zero height CSS in wiki/styles/whiteboard.css", async () => {
+    const css = readFileSync(join(import.meta.dir, "../styles/whiteboard.css"), "utf8");
     expect(css).toContain(".wiki-whiteboard__canvas");
     expect(css).not.toContain(".wiki-whiteboard__stage");
     expect(css).toMatch(/\.wiki-whiteboard__canvas\s*\{[^}]*height:\s*62vh;[^}]*min-height:\s*24rem;/s);

@@ -309,4 +309,14 @@
     margin-block-end: var(--vr-space-1);
     font-weight: var(--vr-weight-medium);
   }
+
+  @media (max-width: 720px) {
+    .wiki-history {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .wiki-history__versions {
+      max-height: 30vh;
+    }
+  }
 }

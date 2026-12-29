@@ -256,4 +256,22 @@ describe("responsive promotion and bases drawer styles", () => {
     expect(ruleBody(work, ".work-issue__cap .vr-row__title")).toContain("overflow: visible");
     expect(ruleBody(work, ".work-issue__cap .vr-row__value input.vr-control")).toContain("width: 7.5rem");
   });
+
+  test("wiki sidebar stylesheet stays scoped to sidebar selectors and chat entries share canonical order", () => {
+    const sidebar = readFileSync(join(import.meta.dir, "../areas/wiki/styles/sidebar.css"), "utf8");
+    const nonSidebarClasses = [...sidebar.matchAll(/\.wiki-[a-z0-9_-]+/g)]
+      .map((m) => m[0])
+      .filter((name) => name !== ".wiki-side" && !name.startsWith(".wiki-side__"));
+    expect(nonSidebarClasses).toEqual([]);
+
+    for (const rel of [
+      "../areas/chat/module.ts",
+      "../areas/chat/Principal.tsx",
+      "../areas/decisions/Evidence.tsx",
+    ]) {
+      const source = readFileSync(join(import.meta.dir, rel), "utf8");
+      expect(source).toContain("styles/index.ts");
+      expect(source).not.toMatch(/styles\/(?!index\.ts)[a-z-]+\.css/);
+    }
+  });
 });

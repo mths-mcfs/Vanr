@@ -1,12 +1,4 @@
-import "./styles/layout.css";
-import "./styles/messages.css";
-import "./styles/code.css";
-import "./styles/rich.css";
-import "./styles/composer.css";
-import "./styles/thread.css";
-import "./styles/attachments.css";
-import "./styles/tool-cards.css";
-import "./styles/principal.css";
+import "./styles/index.ts";
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useApiMutation, useApiQuery, useRealtimeEvent, useVanrClient } from "@vanr/client/react";
 import { Button, EmptyState, Skeleton, Spinner } from "@vanr/ui";

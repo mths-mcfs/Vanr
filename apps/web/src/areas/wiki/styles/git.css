@@ -26,4 +26,10 @@
     padding-block: var(--vr-space-1);
     white-space: normal;
   }
+
+  @media (max-width: 720px) {
+    .wiki-git__pair {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
 }

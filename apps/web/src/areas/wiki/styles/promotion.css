@@ -269,4 +269,10 @@
     line-height: var(--vr-text-sm-lh);
     font-weight: var(--vr-weight-strong);
   }
+
+  @media (max-width: 720px) {
+    .wiki-props__row .vr-row__title {
+      flex-basis: 6rem;
+    }
+  }
 }

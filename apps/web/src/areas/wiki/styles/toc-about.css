@@ -468,4 +468,11 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+
+  @media (max-width: 720px) {
+    .wiki-doc__title {
+      font-size: var(--vr-text-xl);
+      line-height: var(--vr-text-xl-lh);
+    }
+  }
 }

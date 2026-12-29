@@ -325,31 +325,4 @@
     background-color: var(--vr-accent-wash);
     color: var(--vr-fg);
   }
-
-  @media (max-width: 720px) {
-    .wiki-doc__title {
-      font-size: var(--vr-text-xl);
-      line-height: var(--vr-text-xl-lh);
-    }
-
-    .wiki-page__bar {
-      padding-inline: var(--vr-space-4);
-    }
-
-    .wiki-props__row .vr-row__title {
-      flex-basis: 6rem;
-    }
-
-    .wiki-history {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .wiki-history__versions {
-      max-height: 30vh;
-    }
-
-    .wiki-git__pair {
-      grid-template-columns: minmax(0, 1fr);
-    }
-  }
 }

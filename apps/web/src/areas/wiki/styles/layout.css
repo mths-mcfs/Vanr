@@ -458,4 +458,10 @@
     color: var(--vr-decision);
     font-weight: var(--vr-weight-medium);
   }
+
+  @media (max-width: 720px) {
+    .wiki-page__bar {
+      padding-inline: var(--vr-space-4);
+    }
+  }
 }
