@@ -3,14 +3,14 @@ import type * as T from "@vanr/contract";
 import type { FaqCompilerPort, SectorBudgetPort } from "@vanr/contract";
 import {
   batchIdempotencyKey,
+  type CalendarLookupResult,
   type CalendarQuery,
-  type CalendarSlot,
+  type CatalogLookupResult,
   type CatalogQuery,
   type CompiledPrefix,
   compilePrefix,
   type DebounceClock,
   type DeskPorts,
-  type DeskRow,
   DeskToolset,
   type DeskTurnResult,
   type ReserveStep,
@@ -19,22 +19,18 @@ import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { DEFAULT_MODEL, utilityModelFor } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
-import { and, asc, eq, gt, gte, inArray, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { workspaceBudgetScope } from "../agents";
-import { BUSY_LIMIT, busyOf, expand } from "../calendar/calendar";
-import { googleBusyOf } from "../calendar/google";
-import { unreadOutside } from "../calendar/ics";
 import type { AppDeps } from "../context";
-import { captureDeskBaseGrants, searchDeskCatalogProjection } from "../desk/catalog-projection";
+import { checkDeskCalendarAvailability } from "../desk/calendar";
+import { searchDeskCatalog } from "../desk/catalog";
+import { captureDeskBaseGrants, DeskCatalogUnavailableError } from "../desk/catalog-projection";
 import {
   deskConfigBody,
   deskOutcomeReply,
   deskPersonaBody,
   freeSlots,
-  freeSlotsInWindows,
-  localBusinessWindows,
-  MAX_DESK_CALENDAR_SLOTS,
   MAX_DESK_DEBOUNCE_MS,
 } from "../desk/context";
 import { applyDeskOutcomePauseInTx } from "../desk/escalation";
@@ -46,6 +42,7 @@ import {
   spawnFollowUpTurnInTx,
 } from "../desk/turns";
 import { badRequest } from "../http";
+import { log } from "../logger";
 import { sectorBudget, sectorStopped } from "../sectors";
 import { faqCompiler } from "../wiki/official";
 import {
@@ -76,17 +73,14 @@ export {
 };
 
 const {
-  calendarEntries,
   deskTurns,
   externalBridges: bridges,
   externalConversations: convs,
   externalMessages: msgs,
   domainEvents,
-  members,
   outsideCalendars,
   pluginInstallations,
   processes,
-  sectorMembers,
   sectors,
   workspaces,
 } = schema;
@@ -441,99 +435,50 @@ export async function deskCatalogSearch(
   snap: Snapshot,
   query: CatalogQuery,
   signal: AbortSignal,
-): Promise<DeskRow[]> {
-  return deps.db.transaction(
-    async (tx) => {
-      const txDb = tx as unknown as Db;
-      const bridge = await liveBridge(txDb, snap);
-      return searchDeskCatalogProjection({ ...deps, db: txDb }, bridge, snap, query, signal);
-    },
-    { isolationLevel: "repeatable read", accessMode: "read only" },
-  );
+): Promise<CatalogLookupResult> {
+  try {
+    return await deps.db.transaction(
+      async (tx) => {
+        const txDb = tx as unknown as Db;
+        const bridge = await liveBridge(txDb, snap);
+        return searchDeskCatalog({ ...deps, db: txDb }, bridge, snap, query, signal);
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+  } catch (err) {
+    if (signal.aborted || (err instanceof Error && err.name === "AbortError")) throw err;
+    if (isGrantRevokedError(err)) return { status: "unavailable", items: [], reason: "grant_revoked" };
+    if (err instanceof DeskCatalogUnavailableError) {
+      return { status: "unavailable", items: [], reason: err.reason };
+    }
+    log.warn("desk.catalog_lookup_failed", {
+      workspaceId: snap.workspaceId,
+      bridgeId: snap.bridgeId,
+      errorName: err instanceof Error ? err.name : "unknown",
+    });
+    return { status: "unavailable", items: [], reason: "lookup_failed" };
+  }
 }
-
-const DEFAULT_SLOT_MINUTES = 30;
 
 export async function deskCalendarCheck(
   deps: AppDeps,
   snap: Snapshot,
   query: CalendarQuery,
   signal: AbortSignal,
-): Promise<CalendarSlot[]> {
-  const bridge = await liveBridge(deps.db, snap);
-  const ids = bridge.deskConfig.calendarAvailability?.calendarIds ?? [];
-  if (!ids.length) return [];
-  const cals = await deps.db
-    .select({ id: outsideCalendars.id, userId: outsideCalendars.userId })
-    .from(outsideCalendars)
-    .innerJoin(
-      members,
-      and(eq(members.workspaceId, outsideCalendars.workspaceId), eq(members.userId, outsideCalendars.userId)),
-    )
-    .innerJoin(
-      sectorMembers,
-      and(
-        eq(sectorMembers.workspaceId, outsideCalendars.workspaceId),
-        eq(sectorMembers.userId, outsideCalendars.userId),
-        eq(sectorMembers.sectorId, snap.sectorId),
-      ),
-    )
-    .where(and(eq(outsideCalendars.workspaceId, snap.workspaceId), inArray(outsideCalendars.id, ids)));
-  if (!cals.length) return [];
-  signal.throwIfAborted();
-  const [ws] = await deps.db
-    .select({ timezone: workspaces.timezone })
-    .from(workspaces)
-    .where(eq(workspaces.id, snap.workspaceId));
-  const { timezone, windows } = localBusinessWindows(
-    query.from,
-    query.to,
-    deps.now(),
-    bridge.deskConfig,
-    ws?.timezone,
-  );
-  const firstWindow = windows[0];
-  const lastWindow = windows.at(-1);
-  if (!firstWindow || !lastWindow) return [];
-  const from = firstWindow.start;
-  const to = lastWindow.end;
-  const owners = [...new Set(cals.map((c) => c.userId))];
-  if ((await unreadOutside(deps, snap.workspaceId, owners, to)).length) return [];
-  const outsideBusy = await busyOf(deps.db, snap.workspaceId, owners, from, to, BUSY_LIMIT + 1);
-  if (outsideBusy.length > BUSY_LIMIT) return [];
-  const googleBusy = await googleBusyOf(deps.db, snap.workspaceId, owners, from, to, BUSY_LIMIT + 1);
-  if (googleBusy.length > BUSY_LIMIT) return [];
-  const busy: { start: Date; end: Date }[] = [...outsideBusy, ...googleBusy];
-  for (const userId of owners) {
-    signal.throwIfAborted();
-    const person = JSON.stringify({ type: "person", id: userId });
-    const rows = await deps.db
-      .select()
-      .from(calendarEntries)
-      .where(
-        and(
-          eq(calendarEntries.workspaceId, snap.workspaceId),
-          or(
-            sql`${calendarEntries.createdBy} @> ${person}::jsonb`,
-            sql`${calendarEntries.participants} @> ${`[${person}]`}::jsonb`,
-            sql`not (${calendarEntries.participants} @> '[{"type":"person"}]'::jsonb)`,
-          ),
-          lt(calendarEntries.start, to),
-          or(sql`${calendarEntries.rule} is not null`, gte(calendarEntries.end, from)),
-        ),
-      )
-      .limit(501);
-    if (rows.length > 500) return [];
-    for (const row of rows)
-      for (const ev of expand(row, from, to)) busy.push({ start: new Date(ev.start), end: new Date(ev.end) });
+): Promise<CalendarLookupResult> {
+  try {
+    const bridge = await liveBridge(deps.db, snap);
+    return await checkDeskCalendarAvailability(deps, bridge, snap, query, signal);
+  } catch (err) {
+    if (signal.aborted || (err instanceof Error && err.name === "AbortError")) throw err;
+    if (isGrantRevokedError(err)) return { status: "unavailable", slots: [], reason: "grant_revoked" };
+    log.warn("desk.calendar_lookup_failed", {
+      workspaceId: snap.workspaceId,
+      bridgeId: snap.bridgeId,
+      errorName: err instanceof Error ? err.name : "unknown",
+    });
+    return { status: "unavailable", slots: [], reason: "lookup_failed" };
   }
-  return freeSlotsInWindows(
-    busy,
-    windows,
-    (query.durationMinutes ?? DEFAULT_SLOT_MINUTES) * 60_000,
-    MAX_DESK_CALENDAR_SLOTS,
-    timezone,
-  );
 }
 
 async function intakeProcess(db: Db, snap: Snapshot, processId: string | null) {

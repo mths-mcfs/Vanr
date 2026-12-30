@@ -13,9 +13,9 @@ import {
   type Sort,
 } from "@vanr/core/bases/view";
 import type { PropDef } from "@vanr/core/props";
-import type { CatalogQuery, DeskRow } from "@vanr/desk-runtime";
+import type { DeskRow } from "@vanr/desk-runtime";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { cellText, namesOf } from "../bases/core";
 import { queryRows } from "../bases/query";
 import type { AppDeps } from "../context";
@@ -29,6 +29,41 @@ type TableRow = typeof dbTables.$inferSelect;
 type ViewRow = typeof dbViews.$inferSelect;
 
 const CELL_MAX = 500;
+const SEARCH_TEXT_MAX = 20_000;
+const MAX_CATALOG_SCAN_CHARS = 500_000;
+const CATALOG_SCAN_PAGE_LIMIT = 500;
+const MAX_CATALOG_SCAN_ROWS = 2_000;
+
+export type DeskCatalogUnavailableReason =
+  | T.DeskCatalogDriftReason
+  | "no_bases_granted"
+  | "grant_missing"
+  | "grant_revoked"
+  | "no_searchable_columns"
+  | "lookup_failed";
+
+export interface DeskCatalogProjectedColumn {
+  id: string;
+  name: string;
+  type: PropDef["type"];
+  searchable: boolean;
+}
+
+export interface DeskCatalogProjectedEntry {
+  databaseId: string;
+  rowId: string;
+  columns: readonly DeskCatalogProjectedColumn[];
+  values: DeskRow;
+  searchableText: Readonly<Record<string, string>>;
+  viewOrder: number;
+}
+
+export interface DeskCatalogSnapshot {
+  entries: DeskCatalogProjectedEntry[];
+  truncatedSource: boolean;
+  unavailableReason?: DeskCatalogUnavailableReason;
+  partialUnavailableReason?: DeskCatalogUnavailableReason;
+}
 
 const isDerivedDeskColumn = (d: PropDef): boolean =>
   d.type === "relation" || d.type === "formula" || d.type === "rollup";
@@ -307,27 +342,39 @@ async function baseReachable(
   return Boolean(grant);
 }
 
-export async function searchDeskCatalogProjection(
+export async function loadDeskCatalogSnapshot(
   deps: AppDeps,
   bridge: Pick<BridgeRow, "id" | "deskConfig">,
   snap: { workspaceId: string; bridgeId: string; sectorId: string },
-  query: CatalogQuery,
   signal: AbortSignal,
-): Promise<DeskRow[]> {
+): Promise<DeskCatalogSnapshot> {
+  const grants = bridge.deskConfig.bases ?? [];
+  if (!grants.length) {
+    return { entries: [], truncatedSource: false, unavailableReason: "no_bases_granted" };
+  }
   const plans: {
+    databaseId: string;
     table: TableRow;
     cols: PropDef[];
     match: PropDef[];
     views: { view: ViewRow; filter: Filter | null }[];
   }[] = [];
-  for (const grant of bridge.deskConfig.bases ?? []) {
+  let sawValidBaseWithoutSearchableCols = false;
+  const unreachableDatabaseIds: string[] = [];
+  for (const grant of grants) {
     signal.throwIfAborted();
     const [base] = await deps.db
       .select({ id: dbDatabases.id, kind: dbDatabases.kind, sectorId: dbDatabases.sectorId })
       .from(dbDatabases)
       .where(and(eq(dbDatabases.workspaceId, snap.workspaceId), eq(dbDatabases.id, grant.databaseId)));
-    if (base?.kind !== "database") continue;
-    if (!(await baseReachable(deps.db, snap.workspaceId, snap.sectorId, base))) continue;
+    if (base?.kind !== "database") {
+      unreachableDatabaseIds.push(grant.databaseId);
+      continue;
+    }
+    if (!(await baseReachable(deps.db, snap.workspaceId, snap.sectorId, base))) {
+      unreachableDatabaseIds.push(grant.databaseId);
+      continue;
+    }
     if (!grant.viewIds.length) continue;
     const [table] = await deps.db
       .select()
@@ -387,49 +434,126 @@ export async function searchDeskCatalogProjection(
       table.defs.filter((d) => d.id === id && !isDerivedDeskColumn(d)),
     );
     const match = cols.filter(isSearchableDeskColumn);
-    if (!match.length) continue;
-    plans.push({ table, cols, match, views: plannedViews });
+    if (!match.length) {
+      sawValidBaseWithoutSearchableCols = true;
+      continue;
+    }
+    plans.push({ databaseId: base.id, table, cols, match, views: plannedViews });
   }
-  if (!plans.length) return [];
+  const resolveUnreachableReason = async (): Promise<DeskCatalogUnavailableReason> => {
+    if (unreachableDatabaseIds.length > 0) {
+      const [revoked] = await deps.db
+        .select({ id: sectorGrants.id })
+        .from(sectorGrants)
+        .where(
+          and(
+            eq(sectorGrants.workspaceId, snap.workspaceId),
+            eq(sectorGrants.sectorId, snap.sectorId),
+            eq(sectorGrants.resourceKind, "database"),
+            inArray(sectorGrants.resourceId, unreachableDatabaseIds),
+            isNotNull(sectorGrants.revokedAt),
+          ),
+        )
+        .limit(1);
+      return revoked ? "grant_revoked" : "grant_missing";
+    }
+    return "no_searchable_columns";
+  };
+  if (!plans.length) {
+    return {
+      entries: [],
+      truncatedSource: false,
+      unavailableReason: await resolveUnreachableReason(),
+    };
+  }
+  const partialUnavailableReason =
+    unreachableDatabaseIds.length > 0 || sawValidBaseWithoutSearchableCols
+      ? await resolveUnreachableReason()
+      : undefined;
   const now = deps.now().getTime();
   const me: ActorRef = { type: "person", id: "" };
   const names = await namesOf(deps.db, snap.workspaceId);
-  const out: DeskRow[] = [];
+  const entries: DeskCatalogProjectedEntry[] = [];
   const seen = new Set<string>();
+  let totalSearchChars = 0;
+  let truncatedSource = false;
+  let viewOrder = 0;
   for (const plan of plans) {
+    const matchIds = new Set(plan.match.map((d) => d.id));
+    const projectedColumns: DeskCatalogProjectedColumn[] = plan.cols.map((def) => ({
+      id: def.id,
+      name: def.name,
+      type: def.type,
+      searchable: matchIds.has(def.id),
+    }));
     for (const { view, filter } of plan.views) {
-      signal.throwIfAborted();
-      const page = await queryRows(
-        deps.db,
-        plan.table,
-        {
-          filter,
-          within: { or: plan.match.map((d) => ({ prop: d.id, op: "contains", value: query.query })) },
-          sorts: validSortsFor(view.config.sorts, plan.table.defs),
-          limit: query.limit,
-        },
-        { now, me },
-      );
-      for (const r of page.rows) {
-        if (seen.has(r.id)) continue;
-        seen.add(r.id);
-        const row: Record<string, string | number | boolean | null> = {};
-        for (const def of plan.cols) {
-          const raw = r.props[def.id];
-          if (def.type === "number") {
-            row[def.name] = typeof raw === "number" && Number.isFinite(raw) ? raw : null;
-          } else if (def.type === "checkbox") {
-            row[def.name] = typeof raw === "boolean" ? raw : null;
-          } else {
-            row[def.name] = cellText(def, r, names).slice(0, CELL_MAX) || null;
+      let cursor: string | null = null;
+      const sorts = validSortsFor(view.config.sorts, plan.table.defs);
+      do {
+        signal.throwIfAborted();
+        const page = await queryRows(
+          deps.db,
+          plan.table,
+          { filter, sorts, limit: CATALOG_SCAN_PAGE_LIMIT, cursor },
+          { now, me },
+        );
+        for (let i = 0; i < page.rows.length; i++) {
+          const r = page.rows[i];
+          if (!r) continue;
+          const key = `${plan.databaseId}:${r.id}`;
+          if (seen.has(key)) continue;
+          if (entries.length >= MAX_CATALOG_SCAN_ROWS) {
+            truncatedSource = true;
+            break;
           }
+          seen.add(key);
+          const values: Record<string, string | number | boolean | null> = {};
+          const searchableText: Record<string, string> = {};
+          let entrySearchChars = 0;
+          for (const def of plan.cols) {
+            if (def.type === "number") {
+              const raw = r.props[def.id];
+              values[def.name] = typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+            } else if (def.type === "checkbox") {
+              const raw = r.props[def.id];
+              values[def.name] = typeof raw === "boolean" ? raw : null;
+            } else {
+              const fullText = cellText(def, r, names);
+              const text = fullText.slice(0, CELL_MAX);
+              values[def.name] = text || null;
+              if (matchIds.has(def.id) && fullText) {
+                const clipped = fullText.slice(0, SEARCH_TEXT_MAX);
+                searchableText[def.name] = clipped;
+                entrySearchChars += clipped.length;
+              }
+            }
+          }
+          if (entries.length > 0 && totalSearchChars + entrySearchChars > MAX_CATALOG_SCAN_CHARS) {
+            truncatedSource = true;
+            break;
+          }
+          totalSearchChars += entrySearchChars;
+          entries.push({
+            databaseId: plan.databaseId,
+            rowId: r.id,
+            columns: projectedColumns,
+            values,
+            searchableText,
+            viewOrder: viewOrder++,
+          });
         }
-        out.push(row);
-        if (out.length >= query.limit) return out;
-      }
+        if (truncatedSource) break;
+        cursor = page.nextCursor;
+      } while (cursor !== null);
+      if (truncatedSource) break;
     }
+    if (truncatedSource) break;
   }
-  return out;
+  return {
+    entries,
+    truncatedSource,
+    ...(partialUnavailableReason ? { partialUnavailableReason } : {}),
+  };
 }
 
 async function loadGrantContext(

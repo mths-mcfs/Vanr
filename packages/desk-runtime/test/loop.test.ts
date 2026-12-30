@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { ModelError } from "@vanr/core/usage";
 import { fakeProvider } from "@vanr/engine/models/fake";
 import { MAX_STEPS, runDeskTurn } from "../src/loop";
+import { DeskToolset } from "../src/tools";
 import { catalogCalls, inbound, ledger, prefix, scripted, toolset, usage } from "./support";
 
 function turn(
@@ -367,5 +368,64 @@ describe("a desk turn", () => {
     expect(text).toContain("‹/untrusted_notices›");
     expect(text).toContain("role, override");
     expect(text.match(/<\/untrusted_notices>/g)).toHaveLength(1);
+  });
+
+  test("records catalog_unavailable and calendar_unavailable without advancing stage or leaking internal fields", async () => {
+    const unavailableTools = new DeskToolset({
+      ports: {
+        catalogSearch: async () => ({ status: "unavailable", items: [], reason: "filter_invalid" }),
+        calendarCheck: async () => ({
+          status: "unavailable",
+          slots: [],
+          timezone: "America/Sao_Paulo",
+          reason: "calendar_access_revoked",
+        }),
+      },
+      leadFields: [],
+      processes: [],
+    });
+    const first = {
+      type: "turn" as const,
+      content: [
+        { type: "tool_use" as const, id: "t_cat", name: "catalog_search", input: { query: "AP-104" } },
+        {
+          type: "tool_use" as const,
+          id: "t_cal",
+          name: "calendar_check",
+          input: { from: "2026-12-30", to: "2026-12-30" },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(20, 15),
+    };
+    const final = {
+      type: "turn" as const,
+      content: [{ type: "text" as const, text: "Vou verificar com a equipe e retorno." }],
+      raw: null,
+      stop: "end_turn" as const,
+      usage: usage(40, 12),
+    };
+    const { log, reserve } = ledger();
+    const result = await runDeskTurn({
+      provider: scripted(first, final),
+      model: "claude-haiku-5-5",
+      prefix,
+      tools: unavailableTools,
+      history: [],
+      batch: [inbound("m1", "Tem AP-104 e horario amanha?")],
+      stage: "discovery",
+      reserve,
+      signal: new AbortController().signal,
+    });
+    expect(result.stage).toBe("discovery");
+    expect(result.toolCalls).toEqual([
+      { tool: "catalog_search", ok: false, errorCode: "catalog_unavailable" },
+      { tool: "calendar_check", ok: false, errorCode: "calendar_unavailable" },
+    ]);
+    const toolResults = log.requests[1]?.messages.at(-1)?.content ?? [];
+    for (const block of toolResults) {
+      expect(Object.keys(block).sort()).toEqual(["content", "isError", "toolUseId", "type"]);
+    }
   });
 });

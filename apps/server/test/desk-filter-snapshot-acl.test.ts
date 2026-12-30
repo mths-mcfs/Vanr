@@ -4,7 +4,6 @@ import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { createDatabase } from "../src/bases/write";
-import { DeskCatalogUnavailableError } from "../src/desk/catalog-projection";
 import {
   createDeskDraft,
   createDeskMessage,
@@ -170,7 +169,12 @@ describe("Desk Base filter snapshot & drift (Emenda E4)", () => {
       });
       expect(forged.status).toBe(400);
 
-      expect(await f.search()).toEqual([{ Name: "Casa Jardim", Price: 500_000 }]);
+      expect(await f.search()).toEqual({
+        status: "matches",
+        items: [{ Name: "Casa Jardim", Price: 500_000 }],
+        totalMatches: 1,
+        normalizedQuery: "casa",
+      });
 
       const beforeList = await call(f.world.admin, "GET", `${f.world.w}/desk/bridges`);
       expect(beforeList.body.bridges[0]).toMatchObject({
@@ -192,7 +196,12 @@ describe("Desk Base filter snapshot & drift (Emenda E4)", () => {
         .set({ config: { filter: null } })
         .where(eq(dbViews.id, f.publicViewId));
 
-      expect(await f.search()).toEqual([{ Name: "Casa Jardim", Price: 500_000 }]);
+      expect(await f.search()).toEqual({
+        status: "matches",
+        items: [{ Name: "Casa Jardim", Price: 500_000 }],
+        totalMatches: 1,
+        normalizedQuery: "casa",
+      });
 
       const driftedList = await call(f.world.admin, "GET", `${f.world.w}/desk/bridges`);
       expect(driftedList.body.bridges[0]).toMatchObject({
@@ -241,7 +250,12 @@ describe("Desk Base filter snapshot & drift (Emenda E4)", () => {
           { query: "Casa", limit: 10 },
           signal(),
         ),
-      ).toEqual([{ Name: "Casa Jardim", Price: 500_000 }]);
+      ).toEqual({
+        status: "matches",
+        items: [{ Name: "Casa Jardim", Price: 500_000 }],
+        totalMatches: 1,
+        normalizedQuery: "casa",
+      });
 
       const refreshed = await f.world.patch({
         deskConfig: {
@@ -276,26 +290,33 @@ describe("Desk Base filter snapshot & drift (Emenda E4)", () => {
         .set({ config: { filter: { prop: "p_status", op: "eq", value: "opt_pub" } } })
         .where(eq(dbViews.id, f.publicViewId));
 
-      await expect(f.search()).rejects.toThrow(DeskCatalogUnavailableError);
-      try {
-        await f.search();
-      } catch (err) {
-        expect(err).toBeInstanceOf(DeskCatalogUnavailableError);
-        expect((err as DeskCatalogUnavailableError).status).toBe("unavailable");
-        expect((err as DeskCatalogUnavailableError).reason).toBe("filter_invalid");
-      }
-      expect(
-        await tools.lookup({ tool: "catalog_search", query: { query: "Casa", limit: 10 } }, signal()),
-      ).toEqual({
-        content: "The lookup failed. Try again later or hand off.",
-        isError: true,
+      expect(await f.search()).toEqual({
+        status: "unavailable",
+        items: [],
+        reason: "filter_invalid",
+      });
+      const lookedUnavailable = await tools.lookup(
+        { tool: "catalog_search", query: { query: "Casa", limit: 10 } },
+        signal(),
+      );
+      expect(lookedUnavailable.isError).toBe(true);
+      expect(lookedUnavailable.status).toBe("unavailable");
+      expect(lookedUnavailable.errorCode).toBe("catalog_unavailable");
+      expect(JSON.parse(lookedUnavailable.content)).toMatchObject({
+        status: "unavailable",
+        items: [],
+        reason: "filter_invalid",
       });
 
       const withoutOption = f.table.defs.map((d) =>
         d.id === "p_status" ? { ...d, options: [{ id: "opt_sold", name: "Sold" }] } : d,
       );
       await server.deps.db.update(dbTables).set({ defs: withoutOption }).where(eq(dbTables.id, f.table.id));
-      await expect(f.search()).rejects.toThrow(DeskCatalogUnavailableError);
+      expect(await f.search()).toEqual({
+        status: "unavailable",
+        items: [],
+        reason: "filter_invalid",
+      });
 
       await server.deps.db.update(dbTables).set({ defs: f.table.defs }).where(eq(dbTables.id, f.table.id));
       const corrupted = structuredClone(f.bridge.deskConfig);
@@ -305,14 +326,22 @@ describe("Desk Base filter snapshot & drift (Emenda E4)", () => {
         .update(externalBridges)
         .set({ deskConfig: corrupted })
         .where(eq(externalBridges.id, f.bridge.id));
-      await expect(f.search()).rejects.toThrow(DeskCatalogUnavailableError);
+      expect(await f.search()).toEqual({
+        status: "unavailable",
+        items: [],
+        reason: "snapshot_corrupted",
+      });
 
       await server.deps.db
         .update(externalBridges)
         .set({ deskConfig: f.bridge.deskConfig })
         .where(eq(externalBridges.id, f.bridge.id));
       await server.deps.db.delete(dbViews).where(eq(dbViews.id, f.publicViewId));
-      await expect(f.search()).rejects.toThrow(DeskCatalogUnavailableError);
+      expect(await f.search()).toEqual({
+        status: "unavailable",
+        items: [],
+        reason: "view_missing",
+      });
     },
     SERVER_TEST_MS,
   );
@@ -332,7 +361,12 @@ describe("Desk Base filter snapshot & drift (Emenda E4)", () => {
         })
         .where(eq(externalBridges.id, f.bridge.id));
 
-      expect(await f.search()).toEqual([{ Name: "Casa Jardim", Price: 500_000 }]);
+      expect(await f.search()).toEqual({
+        status: "matches",
+        items: [{ Name: "Casa Jardim", Price: 500_000 }],
+        totalMatches: 1,
+        normalizedQuery: "casa",
+      });
 
       const listed = await call(f.world.admin, "GET", `${f.world.w}/desk/bridges`);
       expect(listed.body.bridges[0].viewFilterDrifted).toBe(true);
@@ -350,10 +384,18 @@ describe("Desk Base filter snapshot & drift (Emenda E4)", () => {
         .update(dbViews)
         .set({ config: { filter: { prop: "p_deleted", op: "eq", value: "x" } } })
         .where(eq(dbViews.id, f.publicViewId));
-      await expect(f.search()).rejects.toThrow(DeskCatalogUnavailableError);
+      expect(await f.search()).toEqual({
+        status: "unavailable",
+        items: [],
+        reason: "filter_invalid",
+      });
 
       await server.deps.db.delete(dbViews).where(eq(dbViews.id, f.publicViewId));
-      await expect(f.search()).rejects.toThrow(DeskCatalogUnavailableError);
+      expect(await f.search()).toEqual({
+        status: "unavailable",
+        items: [],
+        reason: "view_missing",
+      });
     },
     SERVER_TEST_MS,
   );
@@ -371,7 +413,11 @@ describe("Desk Base filter snapshot & drift (Emenda E4)", () => {
           .update(externalBridges)
           .set({ deskConfig: corrupted })
           .where(eq(externalBridges.id, f.bridge.id));
-        await expect(f.search()).rejects.toMatchObject({ reason: "snapshot_corrupted" });
+        await expect(f.search()).resolves.toEqual({
+          status: "unavailable",
+          items: [],
+          reason: "snapshot_corrupted",
+        });
         const res = await call(
           f.world.admin,
           "GET",
@@ -455,16 +501,22 @@ describe("Desk Base filter snapshot & drift (Emenda E4)", () => {
         sectorId: world.sectorId,
         conversationId: "ecv_status",
       };
-      expect(await deskCatalogSearch(server.deps, snap, { query: "Casa", limit: 10 }, signal())).toEqual([
-        { Name: "Casa Aberta" },
-      ]);
+      expect(await deskCatalogSearch(server.deps, snap, { query: "Casa", limit: 10 }, signal())).toEqual({
+        status: "matches",
+        items: [{ Name: "Casa Aberta" }],
+        totalMatches: 1,
+        normalizedQuery: "casa",
+      });
       const widenedDefs = table.defs.map((d) =>
         d.id === "p_status" ? { ...d, groups: { todo: ["st_pub", "st_sold"], inProgress: [], done: [] } } : d,
       );
       await server.deps.db.update(dbTables).set({ defs: widenedDefs }).where(eq(dbTables.id, table.id));
-      expect(await deskCatalogSearch(server.deps, snap, { query: "Casa", limit: 10 }, signal())).toEqual([
-        { Name: "Casa Aberta" },
-      ]);
+      expect(await deskCatalogSearch(server.deps, snap, { query: "Casa", limit: 10 }, signal())).toEqual({
+        status: "matches",
+        items: [{ Name: "Casa Aberta" }],
+        totalMatches: 1,
+        normalizedQuery: "casa",
+      });
       const res = await call(world.admin, "GET", `${world.w}/desk/sectors/${world.sectorId}/resources`);
       expect(res.body.viewFilterDrifted).toBe(true);
       expect(res.body.driftedBridges).toEqual([
@@ -527,14 +579,19 @@ describe("Desk Base filter snapshot & drift (Emenda E4)", () => {
         sectorId: f.world.sectorId,
         conversationId: "ecv_multi",
       };
-      expect(await deskCatalogSearch(server.deps, snap, { query: "Casa", limit: 1 }, signal())).toEqual([
-        { Name: "Casa Jardim", Price: 500_000 },
-      ]);
+      expect(await deskCatalogSearch(server.deps, snap, { query: "Casa", limit: 1 }, signal())).toEqual({
+        status: "truncated",
+        items: [{ Name: "Casa Jardim", Price: 500_000 }],
+        totalMatches: 2,
+        normalizedQuery: "casa",
+      });
 
       await server.deps.db.delete(dbViews).where(eq(dbViews.id, view2Id));
-      await expect(
-        deskCatalogSearch(server.deps, snap, { query: "Casa", limit: 1 }, signal()),
-      ).rejects.toMatchObject({ reason: "view_missing" });
+      expect(await deskCatalogSearch(server.deps, snap, { query: "Casa", limit: 1 }, signal())).toEqual({
+        status: "unavailable",
+        items: [],
+        reason: "view_missing",
+      });
 
       await server.deps.db.insert(dbViews).values(view2Row);
       const corrupted = structuredClone(bridge.deskConfig);
@@ -545,9 +602,11 @@ describe("Desk Base filter snapshot & drift (Emenda E4)", () => {
         .update(externalBridges)
         .set({ deskConfig: corrupted })
         .where(eq(externalBridges.id, bridge.id));
-      await expect(
-        deskCatalogSearch(server.deps, snap, { query: "Casa", limit: 1 }, signal()),
-      ).rejects.toMatchObject({ reason: "snapshot_corrupted" });
+      expect(await deskCatalogSearch(server.deps, snap, { query: "Casa", limit: 1 }, signal())).toEqual({
+        status: "unavailable",
+        items: [],
+        reason: "snapshot_corrupted",
+      });
     },
     SERVER_TEST_MS,
   );
@@ -1150,7 +1209,12 @@ describe("Desk sector ACL guard & realtime isolation", () => {
           { query: "Casa", limit: 10 },
           signal(),
         ),
-      ).toEqual([{ Name: "Casa Jardim", Price: 500_000 }]);
+      ).toEqual({
+        status: "matches",
+        items: [{ Name: "Casa Jardim", Price: 500_000 }],
+        totalMatches: 1,
+        normalizedQuery: "casa",
+      });
       expect(txConfigs).toContainEqual({ isolationLevel: "repeatable read", accessMode: "read only" });
 
       const incompleteCfg = structuredClone(cat.bridge.deskConfig);
@@ -1163,7 +1227,11 @@ describe("Desk sector ACL guard & realtime isolation", () => {
         .set({ deskConfig: incompleteCfg })
         .where(eq(externalBridges.id, cat.bridge.id));
 
-      await expect(cat.search()).rejects.toMatchObject({ reason: "snapshot_corrupted" });
+      expect(await cat.search()).toEqual({
+        status: "unavailable",
+        items: [],
+        reason: "snapshot_corrupted",
+      });
       const listed = await call(cat.world.admin, "GET", `${cat.world.w}/desk/bridges`);
       expect(listed.status).toBe(200);
       expect(listed.body.bridges[0]).toMatchObject({

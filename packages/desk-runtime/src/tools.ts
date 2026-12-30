@@ -1,6 +1,3 @@
-// Only configured desk tools are exposed; unknown names or invalid inputs never run.
-// Lookups are read-only ports scoped by the caller to the bridge's grants; lead-field saves, handoffs,
-// and process triggers are returned to the caller and persisted only after batch fencing succeeds.
 import type { ToolSpec } from "@vanr/engine/models/types";
 import { z } from "zod";
 import { HANDOFF_REASONS, type HandoffReason } from "./types";
@@ -20,9 +17,67 @@ export interface CalendarSlot {
   end: string;
 }
 
+export const CATALOG_LOOKUP_STATUSES = [
+  "exact",
+  "matches",
+  "not_found",
+  "ambiguous",
+  "unavailable",
+  "truncated",
+] as const;
+export type CatalogLookupStatus = (typeof CATALOG_LOOKUP_STATUSES)[number];
+
+export interface CatalogLookupResult {
+  status: CatalogLookupStatus;
+  items: readonly DeskRow[];
+  totalMatches?: number;
+  normalizedQuery?: string;
+  reason?: string;
+}
+
+export const CALENDAR_LOOKUP_STATUSES = ["ok", "not_found", "unavailable", "truncated"] as const;
+export type CalendarLookupStatus = (typeof CALENDAR_LOOKUP_STATUSES)[number];
+
+export interface CalendarLookupResult {
+  status: CalendarLookupStatus;
+  slots: readonly CalendarSlot[];
+  timezone?: string;
+  reason?: string;
+}
+
+export interface DeskLookupResult {
+  content: string;
+  isError: boolean;
+  status: CatalogLookupStatus | CalendarLookupStatus;
+  errorCode?: string;
+}
+
+const CatalogFilters = z
+  .strictObject({
+    type: z.string().trim().min(1).max(80).optional(),
+    location: z.string().trim().min(1).max(120).optional(),
+    minPrice: z.number().finite().min(0).optional(),
+    maxPrice: z.number().finite().min(0).optional(),
+    minRooms: z.number().int().min(0).max(100).optional(),
+    maxRooms: z.number().int().min(0).max(100).optional(),
+    minArea: z.number().finite().min(0).optional(),
+    maxArea: z.number().finite().min(0).optional(),
+  })
+  .refine((f) => f.minPrice === undefined || f.maxPrice === undefined || f.minPrice <= f.maxPrice, {
+    message: "minPrice must not exceed maxPrice",
+  })
+  .refine((f) => f.minRooms === undefined || f.maxRooms === undefined || f.minRooms <= f.maxRooms, {
+    message: "minRooms must not exceed maxRooms",
+  })
+  .refine((f) => f.minArea === undefined || f.maxArea === undefined || f.minArea <= f.maxArea, {
+    message: "minArea must not exceed maxArea",
+  });
+export type CatalogFilters = z.output<typeof CatalogFilters>;
+
 const CatalogQuery = z.strictObject({
   query: z.string().trim().min(1).max(200),
   limit: z.number().int().min(1).max(10).default(5),
+  filters: CatalogFilters.optional(),
 });
 export type CatalogQuery = z.output<typeof CatalogQuery>;
 
@@ -39,17 +94,17 @@ const CalendarQuery = z
   });
 export type CalendarQuery = z.output<typeof CalendarQuery>;
 
-/** Read-only lookups already scoped by the caller to the bridge's grants. */
 export interface DeskPorts {
-  catalogSearch?(query: CatalogQuery, signal: AbortSignal): Promise<readonly DeskRow[]>;
-  calendarCheck?(query: CalendarQuery, signal: AbortSignal): Promise<readonly CalendarSlot[]>;
+  catalogSearch?(query: CatalogQuery, signal: AbortSignal): Promise<CatalogLookupResult | readonly DeskRow[]>;
+  calendarCheck?(
+    query: CalendarQuery,
+    signal: AbortSignal,
+  ): Promise<CalendarLookupResult | readonly CalendarSlot[]>;
 }
 
 export interface DeskToolConfig {
   ports: DeskPorts;
-  /** Lead field names the business allows this desk channel to collect. */
   leadFields: readonly string[];
-  /** Sector processes this channel is configured to trigger. */
   processes: readonly { key: string; description: string }[];
 }
 
@@ -63,6 +118,125 @@ export type DeskCall =
 
 const MAX_PROCESS_FIELDS = 20;
 const Summary = z.string().trim().min(1).max(500);
+const SAFE_REASON_RE = /^[a-z0-9_:-]{1,64}$/;
+const CATALOG_UNAVAILABLE_MESSAGE =
+  "Catalog lookup is currently unavailable. Do not claim the item does not exist; offer to check again later or hand off to a person.";
+const CALENDAR_UNAVAILABLE_MESSAGE =
+  "Calendar availability lookup is currently unavailable. Do not claim there are no open times; offer to check again later or hand off to a person.";
+
+const safeReason = (value: unknown): string | undefined =>
+  typeof value === "string" && SAFE_REASON_RE.test(value) ? value : undefined;
+
+const CATALOG_STATUS_SET = new Set<string>(CATALOG_LOOKUP_STATUSES);
+const CALENDAR_STATUS_SET = new Set<string>(CALENDAR_LOOKUP_STATUSES);
+
+function normalizeCatalogResult(raw: unknown): CatalogLookupResult {
+  if (Array.isArray(raw)) {
+    return { status: raw.length > 0 ? "matches" : "not_found", items: raw as readonly DeskRow[] };
+  }
+  if (typeof raw === "object" && raw !== null && "status" in raw && "items" in raw) {
+    const entry = raw as Record<string, unknown>;
+    if (
+      typeof entry.status === "string" &&
+      CATALOG_STATUS_SET.has(entry.status) &&
+      Array.isArray(entry.items)
+    ) {
+      const reason = safeReason(entry.reason);
+      return {
+        status: entry.status as CatalogLookupStatus,
+        items: entry.items as readonly DeskRow[],
+        ...(typeof entry.totalMatches === "number" && Number.isFinite(entry.totalMatches)
+          ? { totalMatches: Math.max(0, Math.trunc(entry.totalMatches)) }
+          : {}),
+        ...(typeof entry.normalizedQuery === "string" ? { normalizedQuery: entry.normalizedQuery } : {}),
+        ...(reason ? { reason } : {}),
+      };
+    }
+  }
+  return { status: "unavailable", items: [], reason: "invalid_result" };
+}
+
+function normalizeCalendarResult(raw: unknown): CalendarLookupResult {
+  if (Array.isArray(raw)) {
+    return { status: raw.length > 0 ? "ok" : "not_found", slots: raw as readonly CalendarSlot[] };
+  }
+  if (typeof raw === "object" && raw !== null && "status" in raw && "slots" in raw) {
+    const entry = raw as Record<string, unknown>;
+    if (
+      typeof entry.status === "string" &&
+      CALENDAR_STATUS_SET.has(entry.status) &&
+      Array.isArray(entry.slots)
+    ) {
+      const reason = safeReason(entry.reason);
+      return {
+        status: entry.status as CalendarLookupStatus,
+        slots: entry.slots as readonly CalendarSlot[],
+        ...(typeof entry.timezone === "string" && entry.timezone.trim().length > 0
+          ? { timezone: entry.timezone }
+          : {}),
+        ...(reason ? { reason } : {}),
+      };
+    }
+  }
+  return { status: "unavailable", slots: [], reason: "invalid_result" };
+}
+
+function formatCatalogLookup(result: CatalogLookupResult): DeskLookupResult {
+  if (result.status === "unavailable") {
+    const reason = safeReason(result.reason);
+    return {
+      status: "unavailable",
+      isError: true,
+      errorCode: "catalog_unavailable",
+      content: JSON.stringify({
+        status: "unavailable",
+        items: [],
+        ...(reason ? { reason } : {}),
+        message: CATALOG_UNAVAILABLE_MESSAGE,
+      }),
+    };
+  }
+  return {
+    status: result.status,
+    isError: false,
+    content: JSON.stringify({
+      status: result.status,
+      items: result.items,
+      ...(result.totalMatches !== undefined ? { totalMatches: result.totalMatches } : {}),
+      ...(result.normalizedQuery !== undefined ? { normalizedQuery: result.normalizedQuery } : {}),
+      ...(result.status === "truncated" ? { truncated: true } : {}),
+      ...(result.reason ? { reason: safeReason(result.reason) } : {}),
+    }),
+  };
+}
+
+function formatCalendarLookup(result: CalendarLookupResult): DeskLookupResult {
+  if (result.status === "unavailable") {
+    const reason = safeReason(result.reason);
+    return {
+      status: "unavailable",
+      isError: true,
+      errorCode: "calendar_unavailable",
+      content: JSON.stringify({
+        status: "unavailable",
+        slots: [],
+        ...(result.timezone ? { timezone: result.timezone } : {}),
+        ...(reason ? { reason } : {}),
+        message: CALENDAR_UNAVAILABLE_MESSAGE,
+      }),
+    };
+  }
+  return {
+    status: result.status,
+    isError: false,
+    content: JSON.stringify({
+      status: result.status,
+      slots: result.slots,
+      ...(result.timezone ? { timezone: result.timezone } : {}),
+      ...(result.status === "truncated" ? { truncated: true } : {}),
+    }),
+  };
+}
 
 function inputSchema(schema: z.ZodType): Record<string, unknown> {
   const { $schema: _, ...json } = z.toJSONSchema(schema, { io: "input" }) as Record<string, unknown>;
@@ -111,7 +285,7 @@ export class DeskToolset {
       enabled.push(
         tool(
           "catalog_search",
-          "Searches the business's catalog (products, services, prices). Read-only.",
+          "Searches the business's catalog (products, services, prices). Read-only. Optional filters (type, location, minPrice, maxPrice, minRooms, maxRooms, minArea, maxArea) work only when matching columns are granted.",
           CatalogQuery,
           (query) => ({ tool: "catalog_search", query }),
         ),
@@ -190,21 +364,28 @@ export class DeskToolset {
     return this.tools.get(name)?.parse(input) ?? { tool: null, error: `The tool ${name} is not available.` };
   }
 
-  /** Runs a read-only lookup; port failures return a model-visible error result, never a failed turn. */
   async lookup(
     call: Extract<DeskCall, { tool: "catalog_search" | "calendar_check" }>,
     signal: AbortSignal,
-  ): Promise<{ content: string; isError: boolean }> {
+  ): Promise<DeskLookupResult> {
     try {
-      const rows =
-        call.tool === "catalog_search"
-          ? await this.config.ports.catalogSearch?.(call.query, signal)
-          : await this.config.ports.calendarCheck?.(call.query, signal);
-      return { content: JSON.stringify(rows ?? []), isError: false };
+      if (call.tool === "catalog_search") {
+        if (!this.config.ports.catalogSearch) {
+          return formatCatalogLookup({ status: "unavailable", items: [], reason: "port_missing" });
+        }
+        const raw = await this.config.ports.catalogSearch(call.query, signal);
+        return formatCatalogLookup(normalizeCatalogResult(raw));
+      }
+      if (!this.config.ports.calendarCheck) {
+        return formatCalendarLookup({ status: "unavailable", slots: [], reason: "port_missing" });
+      }
+      const raw = await this.config.ports.calendarCheck(call.query, signal);
+      return formatCalendarLookup(normalizeCalendarResult(raw));
     } catch {
-      // The port's own error stays out of the prompt: it may carry internal details.
       signal.throwIfAborted();
-      return { content: "The lookup failed. Try again later or hand off.", isError: true };
+      return call.tool === "catalog_search"
+        ? formatCatalogLookup({ status: "unavailable", items: [], reason: "lookup_failed" })
+        : formatCalendarLookup({ status: "unavailable", slots: [], reason: "lookup_failed" });
     }
   }
 }

@@ -80,6 +80,168 @@ describe("the toolset", () => {
     if (call.tool !== "catalog_search") throw new Error("expected a catalog call");
     const result = await leaky.lookup(call, new AbortController().signal);
     expect(result.isError).toBe(true);
+    expect(result.status).toBe("unavailable");
+    expect(result.errorCode).toBe("catalog_unavailable");
     expect(result.content).not.toContain("hunter2");
+    expect(JSON.parse(result.content)).toMatchObject({
+      status: "unavailable",
+      items: [],
+      reason: "lookup_failed",
+    });
+  });
+
+  test("lookup preserves typed statuses and fails closed on malformed or unavailable port results", async () => {
+    const typed = new DeskToolset({
+      ports: {
+        catalogSearch: async (q) => {
+          if (q.query === "exact") return { status: "exact", items: [{ Name: "AP-104" }], totalMatches: 1 };
+          if (q.query === "none") return { status: "not_found", items: [], totalMatches: 0 };
+          if (q.query === "many") {
+            return {
+              status: "truncated",
+              items: [{ Name: "A" }],
+              totalMatches: 4,
+              normalizedQuery: "many",
+            };
+          }
+          if (q.query === "down") {
+            return { status: "unavailable", items: [], reason: "filter_invalid" };
+          }
+          return { unexpected: true } as unknown as readonly [];
+        },
+        calendarCheck: async (q) => {
+          if (q.from === "2026-12-01") {
+            return {
+              status: "unavailable",
+              slots: [],
+              timezone: "America/Sao_Paulo",
+              reason: "calendar_access_revoked",
+            };
+          }
+          if (q.from === "2026-12-02") {
+            return {
+              status: "truncated",
+              slots: [{ start: "2026-12-02T09:00:00-03:00", end: "2026-12-02T10:00:00-03:00" }],
+              timezone: "America/Sao_Paulo",
+            };
+          }
+          if (q.from === "2026-12-03") {
+            return { status: "not_found", slots: [], timezone: "America/Sao_Paulo" };
+          }
+          throw new Error("secret calendar token");
+        },
+      },
+      leadFields: [],
+      processes: [],
+    });
+    const signal = new AbortController().signal;
+
+    const exact = await typed.lookup({ tool: "catalog_search", query: { query: "exact", limit: 5 } }, signal);
+    expect(exact.isError).toBe(false);
+    expect(exact.status).toBe("exact");
+    expect(JSON.parse(exact.content)).toMatchObject({ status: "exact", items: [{ Name: "AP-104" }] });
+
+    const none = await typed.lookup({ tool: "catalog_search", query: { query: "none", limit: 5 } }, signal);
+    expect(none.isError).toBe(false);
+    expect(none.status).toBe("not_found");
+    expect(JSON.parse(none.content)).toMatchObject({ status: "not_found", items: [], totalMatches: 0 });
+
+    const many = await typed.lookup({ tool: "catalog_search", query: { query: "many", limit: 1 } }, signal);
+    expect(many.isError).toBe(false);
+    expect(many.status).toBe("truncated");
+    expect(JSON.parse(many.content)).toMatchObject({
+      status: "truncated",
+      totalMatches: 4,
+      truncated: true,
+    });
+
+    const down = await typed.lookup({ tool: "catalog_search", query: { query: "down", limit: 5 } }, signal);
+    expect(down.isError).toBe(true);
+    expect(down.status).toBe("unavailable");
+    expect(down.errorCode).toBe("catalog_unavailable");
+    expect(JSON.parse(down.content)).toMatchObject({
+      status: "unavailable",
+      items: [],
+      reason: "filter_invalid",
+    });
+
+    const badShape = await typed.lookup(
+      { tool: "catalog_search", query: { query: "bad", limit: 5 } },
+      signal,
+    );
+    expect(badShape.isError).toBe(true);
+    expect(badShape.errorCode).toBe("catalog_unavailable");
+    expect(JSON.parse(badShape.content)).toMatchObject({
+      status: "unavailable",
+      reason: "invalid_result",
+    });
+
+    const calDown = await typed.lookup(
+      { tool: "calendar_check", query: { from: "2026-12-01", to: "2026-12-01" } },
+      signal,
+    );
+    expect(calDown.isError).toBe(true);
+    expect(calDown.errorCode).toBe("calendar_unavailable");
+    expect(JSON.parse(calDown.content)).toMatchObject({
+      status: "unavailable",
+      slots: [],
+      timezone: "America/Sao_Paulo",
+      reason: "calendar_access_revoked",
+    });
+
+    const calTrunc = await typed.lookup(
+      { tool: "calendar_check", query: { from: "2026-12-02", to: "2026-12-02" } },
+      signal,
+    );
+    expect(calTrunc.isError).toBe(false);
+    expect(calTrunc.status).toBe("truncated");
+    expect(JSON.parse(calTrunc.content)).toMatchObject({
+      status: "truncated",
+      truncated: true,
+      timezone: "America/Sao_Paulo",
+    });
+
+    const calEmpty = await typed.lookup(
+      { tool: "calendar_check", query: { from: "2026-12-03", to: "2026-12-03" } },
+      signal,
+    );
+    expect(calEmpty.isError).toBe(false);
+    expect(calEmpty.status).toBe("not_found");
+
+    const calErr = await typed.lookup(
+      { tool: "calendar_check", query: { from: "2026-12-04", to: "2026-12-04" } },
+      signal,
+    );
+    expect(calErr.isError).toBe(true);
+    expect(calErr.errorCode).toBe("calendar_unavailable");
+    expect(calErr.content).not.toContain("secret calendar token");
+  });
+
+  test("validates optional structured catalog filters and rejects inverted ranges", () => {
+    expect(
+      full.parse("catalog_search", {
+        query: "apartamento",
+        filters: { location: "Pinheiros", maxPrice: 700_000, minRooms: 2 },
+      }),
+    ).toEqual({
+      tool: "catalog_search",
+      query: {
+        query: "apartamento",
+        limit: 5,
+        filters: { location: "Pinheiros", maxPrice: 700_000, minRooms: 2 },
+      },
+    });
+    expect(
+      full.parse("catalog_search", {
+        query: "apartamento",
+        filters: { minPrice: 800_000, maxPrice: 500_000 },
+      }).tool,
+    ).toBeNull();
+    expect(
+      full.parse("catalog_search", {
+        query: "apartamento",
+        filters: { unknown: "x" },
+      }).tool,
+    ).toBeNull();
   });
 });
