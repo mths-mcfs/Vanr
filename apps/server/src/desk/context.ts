@@ -15,7 +15,7 @@ import {
 import { type Db, schema } from "@vanr/engine/db";
 import { contextWindowOf, findModel } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, or } from "drizzle-orm";
 import { z } from "zod";
 import { deskOpenPolicyBody } from "../integrations/desk-audience";
 import { attachmentSummary } from "../integrations/desk-media";
@@ -591,6 +591,19 @@ export async function loadDeskReplyToMap(
         eq(schema.externalMessages.workspaceId, workspaceId),
         eq(schema.externalMessages.conversationId, conversationId),
         inArray(schema.externalMessages.id, targetIds),
+        or(
+          and(
+            eq(schema.externalMessages.direction, "inbound"),
+            or(
+              isNull(schema.externalMessages.admissionStatus),
+              eq(schema.externalMessages.admissionStatus, "eligible"),
+            ),
+          ),
+          and(
+            eq(schema.externalMessages.direction, "outbound"),
+            notInArray(schema.externalMessages.deliveryStatus, ["failed", "revoked"]),
+          ),
+        ),
       ),
     );
 

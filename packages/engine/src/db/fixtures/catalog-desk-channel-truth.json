@@ -1,0 +1,814 @@
+{
+  "tables": ["desk_delivery_parts", "desk_from_me_reconciliations", "desk_pending_status_events"],
+  "columns": [
+    {
+      "table": "desk_delivery_parts",
+      "name": "bridge_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "conversation_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "delivery_attempt",
+      "type": "integer",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "delivery_error",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "delivery_status",
+      "type": "text",
+      "notNull": true,
+      "default": "'sent'::text",
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "destination_epoch",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "message_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "part_index",
+      "type": "integer",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "provider_message_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "attachments_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "body",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "bridge_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "conversation_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "destination_epoch",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "external_message_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "matched_message_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "reconcile_after",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "reply_to_external_message_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "sender_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "sender_name",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'pending'::text",
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "was_sent_by_api",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "bridge_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "destination_epoch",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "error",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "expires_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "provider_message_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_conversations",
+      "name": "pause_expires_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_conversations",
+      "name": "pause_reason",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_conversations",
+      "name": "pause_sla_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_conversations",
+      "name": "pause_sla_notified_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_conversations",
+      "name": "paused_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_conversations",
+      "name": "paused_by_user_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_messages",
+      "name": "provider_message_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_messages",
+      "name": "reply_to_external_message_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_messages",
+      "name": "reply_to_message_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_attempt_chk",
+      "type": "c",
+      "definition": "CHECK (((delivery_attempt >= 1) AND (part_index >= 0)))"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_bridge_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL bridge_id"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_bridge_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, bridge_id) REFERENCES external_bridges(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_conv_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, conversation_id, bridge_id, destination_epoch) REFERENCES external_conversations(workspace_id, id, bridge_id, destination_epoch) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_conversation_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL conversation_id"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_delivery_attempt_not_null",
+      "type": "n",
+      "definition": "NOT NULL delivery_attempt"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_delivery_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL delivery_status"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_destination_epoch_not_null",
+      "type": "n",
+      "definition": "NOT NULL destination_epoch"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_message_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL message_id"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_msg_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, conversation_id, message_id) REFERENCES external_messages(workspace_id, conversation_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_part_index_not_null",
+      "type": "n",
+      "definition": "NOT NULL part_index"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_provider_message_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL provider_message_id"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_status_chk",
+      "type": "c",
+      "definition": "CHECK ((delivery_status = ANY (ARRAY['sent'::text, 'delivered'::text, 'read'::text, 'failed'::text])))"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_attachments_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL attachments_json"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_body_not_null",
+      "type": "n",
+      "definition": "NOT NULL body"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_bridge_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL bridge_id"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_bridge_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, bridge_id) REFERENCES external_bridges(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_conv_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, conversation_id, bridge_id, destination_epoch) REFERENCES external_conversations(workspace_id, id, bridge_id, destination_epoch) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_conversation_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL conversation_id"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_destination_epoch_not_null",
+      "type": "n",
+      "definition": "NOT NULL destination_epoch"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_external_message_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL external_message_id"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_matched_msg_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, conversation_id, matched_message_id) REFERENCES external_messages(workspace_id, conversation_id, id) ON DELETE SET NULL (matched_message_id)"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_reconcile_after_not_null",
+      "type": "n",
+      "definition": "NOT NULL reconcile_after"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'matched_echo'::text, 'promoted_human'::text, 'expired'::text])))"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_was_sent_by_api_not_null",
+      "type": "n",
+      "definition": "NOT NULL was_sent_by_api"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_bridge_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL bridge_id"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_bridge_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, bridge_id) REFERENCES external_bridges(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_destination_epoch_not_null",
+      "type": "n",
+      "definition": "NOT NULL destination_epoch"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_expires_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL expires_at"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_provider_message_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL provider_message_id"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['sent'::text, 'delivered'::text, 'read'::text, 'failed'::text])))"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "external_conversations",
+      "name": "external_conversations_pause_expiry_chk",
+      "type": "c",
+      "definition": "CHECK (((pause_expires_at IS NULL) OR ((pause_reason IS NOT NULL) AND (pause_reason = 'human_reply'::text))))"
+    },
+    {
+      "table": "external_conversations",
+      "name": "external_conversations_pause_reason_chk",
+      "type": "c",
+      "definition": "CHECK (((pause_reason IS NULL) OR (pause_reason = ANY (ARRAY['human_reply'::text, 'handoff'::text, 'takeover'::text, 'operator'::text]))))"
+    },
+    {
+      "table": "external_conversations",
+      "name": "external_conversations_paused_by_user_id_users_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (paused_by_user_id) REFERENCES users(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "external_messages",
+      "name": "external_messages_delivery_status_chk",
+      "type": "c",
+      "definition": "CHECK ((delivery_status = ANY (ARRAY['received'::text, 'pending'::text, 'sending'::text, 'sent'::text, 'delivered'::text, 'read'::text, 'failed'::text, 'ambiguous'::text, 'revoked'::text, 'internal'::text])))"
+    },
+    {
+      "table": "external_messages",
+      "name": "external_messages_reply_to_conv_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, conversation_id, reply_to_message_id) REFERENCES external_messages(workspace_id, conversation_id, id) ON DELETE SET NULL (reply_to_message_id)"
+    },
+    {
+      "table": "external_messages",
+      "name": "external_messages_reply_to_self_chk",
+      "type": "c",
+      "definition": "CHECK (((reply_to_message_id IS NULL) OR (reply_to_message_id <> id)))"
+    },
+    {
+      "table": "external_messages",
+      "name": "external_messages_workspace_conv_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, conversation_id, id)"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_msg_attempt_part_uq",
+      "definition": "CREATE UNIQUE INDEX desk_delivery_parts_msg_attempt_part_uq ON public.desk_delivery_parts USING btree (message_id, delivery_attempt, part_index)"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_pkey",
+      "definition": "CREATE UNIQUE INDEX desk_delivery_parts_pkey ON public.desk_delivery_parts USING btree (id)"
+    },
+    {
+      "table": "desk_delivery_parts",
+      "name": "desk_delivery_parts_provider_msg_idx",
+      "definition": "CREATE INDEX desk_delivery_parts_provider_msg_idx ON public.desk_delivery_parts USING btree (workspace_id, bridge_id, destination_epoch, provider_message_id)"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_bridge_epoch_ext_uq",
+      "definition": "CREATE UNIQUE INDEX desk_from_me_reconciliations_bridge_epoch_ext_uq ON public.desk_from_me_reconciliations USING btree (bridge_id, destination_epoch, external_message_id)"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_pending_conv_idx",
+      "definition": "CREATE INDEX desk_from_me_reconciliations_pending_conv_idx ON public.desk_from_me_reconciliations USING btree (conversation_id, reconcile_after) WHERE (status = 'pending'::text)"
+    },
+    {
+      "table": "desk_from_me_reconciliations",
+      "name": "desk_from_me_reconciliations_pkey",
+      "definition": "CREATE UNIQUE INDEX desk_from_me_reconciliations_pkey ON public.desk_from_me_reconciliations USING btree (id)"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_expires_idx",
+      "definition": "CREATE INDEX desk_pending_status_events_expires_idx ON public.desk_pending_status_events USING btree (expires_at)"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_pkey",
+      "definition": "CREATE UNIQUE INDEX desk_pending_status_events_pkey ON public.desk_pending_status_events USING btree (id)"
+    },
+    {
+      "table": "desk_pending_status_events",
+      "name": "desk_pending_status_events_scope_uq",
+      "definition": "CREATE UNIQUE INDEX desk_pending_status_events_scope_uq ON public.desk_pending_status_events USING btree (workspace_id, bridge_id, destination_epoch, provider_message_id, status)"
+    },
+    {
+      "table": "external_conversations",
+      "name": "external_conversations_pause_expiry_idx",
+      "definition": "CREATE INDEX external_conversations_pause_expiry_idx ON public.external_conversations USING btree (pause_expires_at) WHERE (pause_expires_at IS NOT NULL)"
+    },
+    {
+      "table": "external_conversations",
+      "name": "external_conversations_pause_sla_idx",
+      "definition": "CREATE INDEX external_conversations_pause_sla_idx ON public.external_conversations USING btree (pause_sla_at) WHERE ((pause_sla_at IS NOT NULL) AND (pause_sla_notified_at IS NULL))"
+    },
+    {
+      "table": "external_messages",
+      "name": "external_messages_provider_msg_idx",
+      "definition": "CREATE INDEX external_messages_provider_msg_idx ON public.external_messages USING btree (workspace_id, bridge_id, destination_epoch, provider_message_id) WHERE (provider_message_id IS NOT NULL)"
+    },
+    {
+      "table": "external_messages",
+      "name": "external_messages_workspace_conv_id_uq",
+      "definition": "CREATE UNIQUE INDEX external_messages_workspace_conv_id_uq ON public.external_messages USING btree (workspace_id, conversation_id, id)"
+    }
+  ]
+}

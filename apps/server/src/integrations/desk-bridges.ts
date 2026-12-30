@@ -32,12 +32,17 @@ import {
   fencedDeliveryLaunch,
   isAuthorizedClosingReply,
   recoverStaleSendingDeliveries,
+  releaseDeferredDeliveryClaim,
   requeueRetryableDelivery,
   selectDuePendingDeliveryIds,
   settleOutboundDelivery,
 } from "../desk/delivery";
 import { updateDeskConversationWithProvenance } from "../desk/escalation";
-import { handleChannelFromMeEvent, reconcilePendingFromMeForConversation } from "../desk/from-me";
+import {
+  dispatchChannelFromMeOrApiEvent,
+  hasPendingFromMeReconciliationInTx,
+  reconcilePendingFromMeForConversation,
+} from "../desk/from-me";
 import { notifyDeskDeliveryFailed } from "../desk/notify";
 import { nudgeDeskBridgeTurns, nudgeDeskTurnWorker } from "../desk/turn-worker";
 import { reconcileDeskTurnsOnBridgeUpdateInTx, registerDefaultDeskTurnHooks } from "../desk/turns";
@@ -1032,8 +1037,12 @@ export async function testDeskBridge(
       { method: "GET", headers, signal: AbortSignal.timeout(OUT_TIMEOUT) },
       opts,
     );
-    if (out.kind === "revoked") return { ok: false, status: null, message: out.reason };
-    if (out.kind === "ownership_lost") return { ok: false, status: null, message: "delivery_ownership_lost" };
+    if (out.kind !== "response")
+      return {
+        ok: false,
+        status: null,
+        message: out.kind === "ownership_lost" ? "delivery_ownership_lost" : out.reason,
+      };
     if (out.res.ok) {
       out.res.body?.cancel().catch(() => {});
       return { ok: true, status: out.res.status, message: "Connection verified" };
@@ -1167,6 +1176,7 @@ type SendRes = {
   retryable?: boolean;
   ambiguous?: boolean;
   revoked?: boolean;
+  deferred?: boolean;
   ownershipLost?: boolean;
   launched?: boolean;
   deleted?: boolean;
@@ -1293,6 +1303,10 @@ async function sendProviderMessage(
         return anySent
           ? failSend(out.reason, { ambiguous: true, deleted: out.deleted, launched: true, ...providerMeta() })
           : failSend(out.reason, { revoked: true, deleted: out.deleted, launched: false });
+      if (out.kind === "deferred")
+        return anySent
+          ? failSend(out.reason, { ambiguous: true, launched: true, ...providerMeta() })
+          : failSend(out.reason, { deferred: true, launched: false });
       if (out.res.ok) {
         const okBody = await readCapped(out.res).catch(() => "");
         const extractedId = extractProviderMessageId(provider, okBody);
@@ -1400,8 +1414,15 @@ async function evalLiveGate(
       return { ok: false as const, reason: "sector_paused", deleted: false };
     const c = await loadConv();
     if (!c) return { ok: false as const, reason: "conversation_deleted", deleted: true };
+    if (
+      p.expectedAutomationGeneration !== undefined &&
+      c.automationGeneration !== p.expectedAutomationGeneration
+    )
+      return { ok: false as const, reason: "automation_generation_stale", deleted: false };
     if (!autoReplyOn(b, c) && !(await isAuthorizedClosingReply(db, msg, b, c)))
       return { ok: false as const, reason: "auto_reply_disabled", deleted: false };
+    if (await hasPendingFromMeReconciliationInTx(db, c.id))
+      return { ok: false as const, reason: "from_me_reconciliation_pending", deleted: false, defer: true };
     const gate = evaluateAudienceGate(b, p.target, p.isGroup === true);
     if (!gate.ok) return { ok: false as const, reason: gate.reason, deleted: false };
     const revoked = await creatorRevoked(db, b, opts?.lock === true);
@@ -1470,6 +1491,10 @@ function scheduleOutbound(
             delayMs: 0,
             hooks: turnHooks(deps, opts),
           });
+          recoverPendingDeskDeliveries(deps, {
+            ...opts,
+            conversationId: claimed.conversationId,
+          }).catch(() => {});
         }
         if (!outcome.applied) return;
         await emitDeskConversationEvent(deps, claimed.workspaceId, {
@@ -1485,7 +1510,7 @@ function scheduleOutbound(
             messageId: claimed.id,
             attempt: ownership.attempt,
             status: outcome.status,
-            error,
+            error: outcome.error ?? error,
           }).catch((err) =>
             log.warn("desk.notify_failed", {
               kind: "desk_delivery_failed",
@@ -1510,7 +1535,14 @@ function scheduleOutbound(
           const abort = trackAbort(claimed.bridgeId);
           try {
             const pre = await evalLiveGate(deps.db, claimed, p);
-            if (!pre.ok) return await finish("revoked", attempts, pre.reason, { deleted: pre.deleted });
+            if (!pre.ok) {
+              if ("defer" in pre && pre.defer) {
+                await releaseDeferredDeliveryClaim(deps.db, ownership, attempts);
+                settled = true;
+                return;
+              }
+              return await finish("revoked", attempts, pre.reason, { deleted: pre.deleted });
+            }
             if (!hitRate(rates.o, pre.bridge.id, deps.now().getTime(), lim.outMax))
               return await finish("failed", attempts, "outbound_rate_limited");
             const prev = attempts;
@@ -1581,6 +1613,11 @@ function scheduleOutbound(
                 messageId: claimed.id,
                 attempt: ownership.attempt,
               });
+              return;
+            }
+            if (sent.deferred && !sent.launched) {
+              await releaseDeferredDeliveryClaim(deps.db, ownership, prev);
+              settled = true;
               return;
             }
             if (sent.revoked) {
@@ -1711,15 +1748,17 @@ async function dispatchOutbound(
 
 export async function recoverPendingDeskDeliveries(
   deps: AppDeps,
-  opts?: RuntimeOpts & { limit?: number; forceExpired?: boolean },
+  opts?: RuntimeOpts & { limit?: number; forceExpired?: boolean; conversationId?: string },
 ): Promise<number> {
   const limit = opts?.limit ?? 50;
-  const transitioned = await recoverStaleSendingDeliveries(deps.db, {
-    leaseMs: lim.outboundClaimLeaseMs,
-    limit,
-    forceExpired: opts?.forceExpired,
-    localClaims: claims,
-  });
+  const transitioned = opts?.conversationId
+    ? []
+    : await recoverStaleSendingDeliveries(deps.db, {
+        leaseMs: lim.outboundClaimLeaseMs,
+        limit,
+        forceExpired: opts?.forceExpired,
+        localClaims: claims,
+      });
   for (const r of transitioned) {
     await emitDeskConversationEvent(deps, r.wsId, {
       type: "desk.conversation_updated",
@@ -1740,6 +1779,7 @@ export async function recoverPendingDeskDeliveries(
     leaseMs: lim.outboundClaimLeaseMs,
     limit,
     forceExpired: opts?.forceExpired,
+    conversationId: opts?.conversationId,
   });
   let count = 0;
   for (const id of due) if (await dispatchOutbound(deps, id, opts, opts?.forceExpired)) count++;
@@ -1900,27 +1940,16 @@ export async function receiveDeskWebhook(
     let autoReplyQueued = false;
     for (const ev of parsed.events) {
       const externalKey = convKeyOf(bridge.provider, ev);
+      const rawSender = ev.fromMe === true ? ev.chatId || ev.senderId : ev.senderId;
       const norm =
         bridge.provider === "plugin_adapter"
           ? ev.senderId.trim()
           : bridge.provider === "instagram_meta" || bridge.provider === "messenger_meta"
             ? ev.senderId
-            : normAudienceSender(ev.chatId || ev.senderId) || ev.senderId;
-      if (ev.fromMe) {
+            : normAudienceSender(rawSender) || rawSender;
+      if (ev.fromMe === true || ev.wasSentByApi === true) {
         const fm = await enqueue(`desk-in:${bridge.id}:e${bridge.destinationEpoch}:${externalKey}`, () =>
-          handleChannelFromMeEvent(deps, bridge, {
-            externalMessageId: ev.externalMessageId,
-            externalKey,
-            contactHandle: norm,
-            senderId: ev.senderId,
-            senderName: ev.senderName,
-            body: ev.text,
-            attachments: ev.attachments ?? [],
-            wasSentByApi: ev.wasSentByApi === true,
-            replyToExternalMessageId: ev.replyToExternalMessageId,
-            automatedReason: ev.automatedReason ?? null,
-            accountRef: ev.accountRef,
-          }),
+          dispatchChannelFromMeOrApiEvent(deps, bridge, { ...ev, externalKey, contactHandle: norm }),
         );
         if (fm.kind === "paused") return rej(409 as const, "desk.bridge_paused", "This bridge is paused");
         if (fm.kind === "revoked")

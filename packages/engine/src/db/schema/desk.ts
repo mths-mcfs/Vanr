@@ -54,6 +54,8 @@ const DELIV = [
 ] as const;
 export const DESK_PAUSE_REASONS = ["human_reply", "handoff", "takeover", "operator"] as const;
 export type DeskPauseReason = (typeof DESK_PAUSE_REASONS)[number];
+export const DESK_CHANNEL_STATUSES = ["sent", "delivered", "read", "failed"] as const;
+export type DeskChannelStatus = (typeof DESK_CHANNEL_STATUSES)[number];
 export const DESK_FROM_ME_RECONCILIATION_STATUSES = [
   "pending",
   "matched_echo",
@@ -115,6 +117,7 @@ export interface DeskStoredAttachment extends T.DeskAttachment {
 
 export interface DeskPendingAdmissionContext {
   expectedAutomationGeneration: number;
+  autoReplyEligibleAtReceipt?: boolean;
   webhookSecretHash?: string | null;
   expectedManifestHash?: string | null;
   mailConnectionId?: string | null;
@@ -124,6 +127,7 @@ export interface DeskPendingAdmissionContext {
 
 export interface DeskDeliveryPayload {
   expectedVersion: number;
+  expectedAutomationGeneration?: number;
   target: string;
   isGroup?: boolean;
   isAutoReply?: boolean;
@@ -269,7 +273,7 @@ export const externalConversations = pgTable(
     ),
     check(
       "external_conversations_pause_expiry_chk",
-      sql`${t.pauseExpiresAt} is null or ${t.pauseReason} = 'human_reply'`,
+      sql`${t.pauseExpiresAt} is null or (${t.pauseReason} is not null and ${t.pauseReason} = 'human_reply')`,
     ),
     check("external_conversations_inbound_seq_chk", sql`${t.inboundSeq} >= 0`),
     check("external_conversations_binding_revision_chk", sql`${t.bindingRevision} >= 1`),
@@ -449,6 +453,94 @@ export const deskFromMeReconciliations = pgTable(
     index("desk_from_me_reconciliations_pending_conv_idx")
       .on(t.conversationId, t.reconcileAfter)
       .where(sql`${t.status} = 'pending'`),
+  ],
+);
+
+export const deskDeliveryParts = pgTable(
+  "desk_delivery_parts",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: wsCol(),
+    bridgeId: text("bridge_id").notNull(),
+    conversationId: text("conversation_id").notNull(),
+    messageId: text("message_id").notNull(),
+    destinationEpoch: integer("destination_epoch").notNull().default(1),
+    deliveryAttempt: integer("delivery_attempt").notNull(),
+    partIndex: integer("part_index").notNull().default(0),
+    providerMessageId: text("provider_message_id").notNull(),
+    deliveryStatus: text("delivery_status", { enum: DESK_CHANNEL_STATUSES }).notNull().default("sent"),
+    deliveryError: text("delivery_error"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    foreignKey({
+      name: "desk_delivery_parts_conv_tenant_fk",
+      columns: [t.workspaceId, t.conversationId, t.bridgeId, t.destinationEpoch],
+      foreignColumns: [
+        externalConversations.workspaceId,
+        externalConversations.id,
+        externalConversations.bridgeId,
+        externalConversations.destinationEpoch,
+      ],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "desk_delivery_parts_bridge_tenant_fk",
+      columns: [t.workspaceId, t.bridgeId],
+      foreignColumns: [externalBridges.workspaceId, externalBridges.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "desk_delivery_parts_msg_tenant_fk",
+      columns: [t.workspaceId, t.conversationId, t.messageId],
+      foreignColumns: [externalMessages.workspaceId, externalMessages.conversationId, externalMessages.id],
+    }).onDelete("cascade"),
+    check("desk_delivery_parts_attempt_chk", sql`${t.deliveryAttempt} >= 1 and ${t.partIndex} >= 0`),
+    check(
+      "desk_delivery_parts_status_chk",
+      sql`${t.deliveryStatus} in ('sent', 'delivered', 'read', 'failed')`,
+    ),
+    uniqueIndex("desk_delivery_parts_msg_attempt_part_uq").on(t.messageId, t.deliveryAttempt, t.partIndex),
+    index("desk_delivery_parts_provider_msg_idx").on(
+      t.workspaceId,
+      t.bridgeId,
+      t.destinationEpoch,
+      t.providerMessageId,
+    ),
+  ],
+);
+
+export const deskPendingStatusEvents = pgTable(
+  "desk_pending_status_events",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: wsCol(),
+    bridgeId: text("bridge_id").notNull(),
+    destinationEpoch: integer("destination_epoch").notNull().default(1),
+    providerMessageId: text("provider_message_id").notNull(),
+    status: text("status", { enum: DESK_CHANNEL_STATUSES }).notNull(),
+    error: text("error"),
+    expiresAt: ts("expires_at").notNull(),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    foreignKey({
+      name: "desk_pending_status_events_bridge_tenant_fk",
+      columns: [t.workspaceId, t.bridgeId],
+      foreignColumns: [externalBridges.workspaceId, externalBridges.id],
+    }).onDelete("cascade"),
+    check(
+      "desk_pending_status_events_status_chk",
+      sql`${t.status} in ('sent', 'delivered', 'read', 'failed')`,
+    ),
+    uniqueIndex("desk_pending_status_events_scope_uq").on(
+      t.workspaceId,
+      t.bridgeId,
+      t.destinationEpoch,
+      t.providerMessageId,
+      t.status,
+    ),
+    index("desk_pending_status_events_expires_idx").on(t.expiresAt),
   ],
 );
 

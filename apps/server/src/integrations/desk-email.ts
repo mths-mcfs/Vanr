@@ -8,6 +8,7 @@ import type { AppDeps } from "../context";
 import {
   finalizePendingAdmissionInTx,
   markPendingAdmissionTerminalInTx,
+  type PendingRateLimitAdmission,
   persistAndAdmitInboundMessage,
   withLockedBridgeShare,
 } from "../desk/admission";
@@ -55,6 +56,7 @@ export interface EmailSendResult {
   retryable?: boolean;
   ambiguous?: boolean;
   revoked?: boolean;
+  deferred?: boolean;
   ownershipLost?: boolean;
   launched?: boolean;
   deleted?: boolean;
@@ -1270,6 +1272,7 @@ export async function sendDeskEmailMessage(
     );
     if (out.kind === "ownership_lost")
       return failEmail("delivery_ownership_lost", { ownershipLost: true, launched: false });
+    if (out.kind === "deferred") return failEmail(out.reason, { deferred: true, launched: false });
     return out.kind === "revoked"
       ? failEmail(out.reason, { revoked: true, deleted: out.deleted, launched: false })
       : { ok: true, status: 250, launched: true, providerMessageId: rfcId };
@@ -1383,17 +1386,7 @@ async function ingestEmail(
           shouldAbortInFlight: boolean;
           nudgeExistingTurn?: boolean;
         }
-      | {
-          kind: "needs_rate_limit";
-          bridge: BridgeRow;
-          conv: ConvRow;
-          msg: MsgRow;
-          target: string;
-          isGroup: boolean;
-          senderAuthenticated: boolean;
-          expectedAutomationGeneration: number;
-          claimToken: string;
-        };
+      | (PendingRateLimitAdmission & { senderAuthenticated: boolean });
     const toCreated = (
       b: BridgeRow,
       f: Extract<Awaited<ReturnType<typeof persistAndAdmitInboundMessage>>, { kind: "created" }>,
@@ -1513,6 +1506,7 @@ async function ingestEmail(
           requireSenderAuth: true,
           senderAuthenticated: phase1.senderAuthenticated,
           expectedAutomationGeneration: phase1.expectedAutomationGeneration,
+          autoReplyEligibleAtReceipt: phase1.autoReplyEligibleAtReceipt,
           claimToken: phase1.claimToken,
           rateVerdict,
           now: deps.now(),

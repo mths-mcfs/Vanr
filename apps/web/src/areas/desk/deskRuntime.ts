@@ -57,6 +57,9 @@ export interface DeskRuntimeForm {
   handoffFallbackText: string | null;
   gapFallbackText: string | null;
   prefixTokenLimit: number | null;
+  humanReplyPauseTtlMinutes: number | null;
+  pauseSlaMinutes: number | null;
+  autoGreetingPatterns: string[] | null;
 }
 
 const isTool = (v: string): v is DeskTool => (DESK_TOOLS as readonly string[]).includes(v);
@@ -98,6 +101,9 @@ export function formOf(b: T.DeskBridge): DeskRuntimeForm {
     handoffFallbackText: cfg.handoffFallbackText ?? null,
     gapFallbackText: cfg.gapFallbackText ?? null,
     prefixTokenLimit: cfg.prefixTokenLimit ?? null,
+    humanReplyPauseTtlMinutes: cfg.humanReplyPauseTtlMinutes ?? null,
+    pauseSlaMinutes: cfg.pauseSlaMinutes ?? null,
+    autoGreetingPatterns: cfg.autoGreetingPatterns ? [...cfg.autoGreetingPatterns] : null,
   };
 }
 
@@ -142,6 +148,11 @@ export function configOf(f: DeskRuntimeForm, audienceMode: T.DeskAudienceMode = 
     ...(f.handoffFallbackText !== null && { handoffFallbackText: f.handoffFallbackText }),
     ...(f.gapFallbackText !== null && { gapFallbackText: f.gapFallbackText }),
     ...(f.prefixTokenLimit !== null && { prefixTokenLimit: f.prefixTokenLimit }),
+    ...(f.humanReplyPauseTtlMinutes !== null && {
+      humanReplyPauseTtlMinutes: f.humanReplyPauseTtlMinutes,
+    }),
+    ...(f.pauseSlaMinutes !== null && { pauseSlaMinutes: f.pauseSlaMinutes }),
+    ...(f.autoGreetingPatterns !== null && { autoGreetingPatterns: f.autoGreetingPatterns }),
   };
 }
 
@@ -291,6 +302,9 @@ export function rebaseFormWithConflicts(
       handoffFallbackText: pick("handoffFallbackText"),
       gapFallbackText: pick("gapFallbackText"),
       prefixTokenLimit: pick("prefixTokenLimit"),
+      humanReplyPauseTtlMinutes: pick("humanReplyPauseTtlMinutes"),
+      pauseSlaMinutes: pick("pauseSlaMinutes"),
+      autoGreetingPatterns: pick("autoGreetingPatterns"),
     },
     baseConflicts: bases.conflicts,
   };

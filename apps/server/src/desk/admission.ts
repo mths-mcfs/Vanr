@@ -56,6 +56,7 @@ export interface PendingRateLimitAdmission {
   target: string;
   isGroup: boolean;
   expectedAutomationGeneration: number;
+  autoReplyEligibleAtReceipt: boolean;
   claimToken: string;
 }
 
@@ -138,6 +139,7 @@ export async function evaluateInboundAdmissionInTx(
     senderAuthenticated?: boolean;
     precheckedRateLimit?: OpenRateLimitVerdict;
     expectedAutomationGeneration?: number | null;
+    autoReplyEligibleAtReceipt?: boolean;
   },
 ): Promise<DeskInboundAdmissionDecision> {
   const { bridge, conv, target, isGroup, hasMedia } = input;
@@ -163,7 +165,10 @@ export async function evaluateInboundAdmissionInTx(
     return { admissionStatus: "manual", mediaAllowed: false, reason: "turn_canceled" };
   }
 
-  const wantsAutoReply = bridgeAutoReplies(bridge) && autoReplyEnabledOn(bridge, conv);
+  const wantsAutoReply =
+    input.autoReplyEligibleAtReceipt !== false &&
+    bridgeAutoReplies(bridge) &&
+    autoReplyEnabledOn(bridge, conv);
   if (bridge.audienceMode === "open" && (wantsAutoReply || hasMedia)) {
     const rate =
       input.precheckedRateLimit ??
@@ -252,6 +257,7 @@ export async function finalizePendingAdmissionInTx(
     requireSenderAuth?: boolean;
     senderAuthenticated?: boolean;
     expectedAutomationGeneration: number;
+    autoReplyEligibleAtReceipt?: boolean;
     claimToken?: string;
     rateVerdict?: OpenRateLimitVerdict;
     now: Date;
@@ -265,7 +271,7 @@ export async function finalizePendingAdmissionInTx(
   const [pending] = await tx.select({ id: msgs.id }).from(msgs).where(pendingCond).for("update");
   if (!pending) return null;
 
-  const { conv: effectiveConv } = await maybeLazyResumeExpiredHumanReplyInTx(tx, input.conv);
+  const effectiveConv = input.conv;
   const decision = await evaluateInboundAdmissionInTx(tx, deps, {
     bridge: input.bridge,
     conv: effectiveConv,
@@ -277,6 +283,7 @@ export async function finalizePendingAdmissionInTx(
     senderAuthenticated: input.senderAuthenticated,
     precheckedRateLimit: input.rateVerdict,
     expectedAutomationGeneration: input.expectedAutomationGeneration,
+    autoReplyEligibleAtReceipt: input.autoReplyEligibleAtReceipt,
   });
   const [updatedMsg] = await tx
     .update(msgs)
@@ -407,6 +414,7 @@ export async function persistAndAdmitInboundMessage(
           isGroup: input.isGroup,
           pendingAdmission: {
             expectedAutomationGeneration: effectiveConv.automationGeneration,
+            autoReplyEligibleAtReceipt: wantsAutoReply,
             webhookSecretHash: input.expectedWebhookSecretHash ?? null,
             expectedManifestHash: input.expectedManifestHash ?? null,
             mailConnectionId: input.expectedMailConnectionId ?? null,
@@ -424,6 +432,7 @@ export async function persistAndAdmitInboundMessage(
       target: input.target,
       isGroup: input.isGroup,
       expectedAutomationGeneration: effectiveConv.automationGeneration,
+      autoReplyEligibleAtReceipt: wantsAutoReply,
       claimToken,
     };
   }
@@ -437,6 +446,7 @@ export async function persistAndAdmitInboundMessage(
     requireSenderAuth: input.requireSenderAuth,
     senderAuthenticated: input.senderAuthenticated,
     expectedAutomationGeneration: input.expectedAutomationGeneration ?? effectiveConv.automationGeneration,
+    autoReplyEligibleAtReceipt: wantsAutoReply,
     rateVerdict: input.precheckedRateLimit,
     now: input.now,
   });
@@ -601,6 +611,7 @@ export async function recoverPendingAdmissions(
             ? Boolean(ctx.senderAuthenticated)
             : !isEmail || !liveConv.externalKey.startsWith("email-unauth:"),
           expectedAutomationGeneration: ctx?.expectedAutomationGeneration ?? liveConv.automationGeneration,
+          autoReplyEligibleAtReceipt: ctx?.autoReplyEligibleAtReceipt,
           claimToken: row.claimToken,
           rateVerdict,
           now: deps.now(),
@@ -765,6 +776,7 @@ export async function admitWebhookInboundEvent(
         target: phase1.target,
         isGroup: phase1.isGroup,
         expectedAutomationGeneration: phase1.expectedAutomationGeneration,
+        autoReplyEligibleAtReceipt: phase1.autoReplyEligibleAtReceipt,
         claimToken: phase1.claimToken,
         rateVerdict,
         now: deps.now(),

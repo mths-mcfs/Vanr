@@ -356,6 +356,36 @@ describe("Desk open audience and multimodal attachments UI", () => {
     const untouchedToAllowlist = rebaseForm(openBridge, allowlistBridge, openForm);
     expect(untouchedToAllowlist.openPolicy.pauseOnHumanReply).toBeNull();
     expect(openPolicyOf(untouchedToAllowlist, "allowlist")).toBeUndefined();
+
+    const withPauseAndGreeting: T.DeskBridge = {
+      ...openBridge,
+      deskConfig: {
+        debounceMs: 1500,
+        humanReplyPauseTtlMinutes: 45,
+        pauseSlaMinutes: 20,
+        autoGreetingPatterns: ["Estamos ausentes", "Horario de atendimento"],
+      },
+    };
+    const editedWithPause = { ...formOf(withPauseAndGreeting), debounceMs: 3000 };
+    const serialized = configOf(editedWithPause, "open");
+    expect(serialized.humanReplyPauseTtlMinutes).toBe(45);
+    expect(serialized.pauseSlaMinutes).toBe(20);
+    expect(serialized.autoGreetingPatterns).toEqual(["Estamos ausentes", "Horario de atendimento"]);
+    const liveUpdatedPause: T.DeskBridge = {
+      ...withPauseAndGreeting,
+      version: withPauseAndGreeting.version + 1,
+      deskConfig: {
+        ...withPauseAndGreeting.deskConfig,
+        humanReplyPauseTtlMinutes: 90,
+        pauseSlaMinutes: 30,
+        autoGreetingPatterns: ["Fora do expediente"],
+      },
+    };
+    const rebased = rebaseForm(withPauseAndGreeting, liveUpdatedPause, editedWithPause);
+    expect(rebased.debounceMs).toBe(3000);
+    expect(rebased.humanReplyPauseTtlMinutes).toBe(90);
+    expect(rebased.pauseSlaMinutes).toBe(30);
+    expect(rebased.autoGreetingPatterns).toEqual(["Fora do expediente"]);
   });
 
   test("shows footer error when Advanced is collapsed and clears invalid limits on rebase to allowlist", async () => {

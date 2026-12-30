@@ -1,9 +1,7 @@
 import type * as T from "@vanr/contract";
 import {
   type ChannelStatusEvent,
-  detectAutomatedChannelReason,
-  extractWhatsAppReplyToId,
-  isTruthyChannelFlag,
+  parseWhatsAppGatewayMeta,
   parseWhatsAppStatusEvents,
 } from "../desk/channel-parse";
 import { badRequest, HttpError } from "../http";
@@ -546,49 +544,32 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
     if (statusEvents.length > 0) return { kind: "statuses", statuses: statusEvents };
     const m = rec(p.message) ?? rec(p.data) ?? p;
     const ev = str(p.EventType ?? p.event ?? p.type).toLowerCase();
-    if (
-      ev &&
-      ![
-        "messages",
-        "message",
-        "messages.upsert",
-        "message_received",
-        "received",
-        "message_sent",
-        "sent",
-      ].includes(ev)
-    ) {
-      return { kind: "ignore", reason: "unsupported_event" };
-    }
-    const fromMe = isTruthyChannelFlag(m.fromMe, m.from_me, p.fromMe, p.from_me, rec(m.key)?.fromMe);
-    const wasSentByApi = isTruthyChannelFlag(
-      m.wasSentByApi,
-      m.was_sent_by_api,
-      m.fromApi,
-      m.from_api,
-      p.wasSentByApi,
-      p.was_sent_by_api,
-      p.fromApi,
-      p.from_api,
-    );
-    const chatId = str(m.chatid ?? m.chatId ?? p.chatid ?? p.chatId ?? rec(m.key)?.remoteJid) || null;
-    const automatedReason = detectAutomatedChannelReason([m, p], chatId);
-    if (automatedReason && !wasSentByApi) return { kind: "ignore", reason: automatedReason };
+    const uazEvents = new Set([
+      "messages",
+      "message",
+      "messages.upsert",
+      "message_received",
+      "received",
+      "message_sent",
+      "sent",
+    ]);
+    if (ev && !uazEvents.has(ev)) return { kind: "ignore", reason: "unsupported_event" };
+    const meta = parseWhatsAppGatewayMeta("uazapi", m, p);
+    if (meta.automatedReason && !meta.wasSentByApi) return { kind: "ignore", reason: meta.automatedReason };
     const id = str(m.messageid ?? m.messageId ?? rec(m.key)?.id ?? m.id ?? p.id);
     if (!id) return { kind: "invalid", message: "Missing UAZAPI message id" };
     const media = collectMedia([m, p]);
     const text = (firstStr(m.text, m.content, m.body, p.text, p.body) || media.caption).slice(0, MAX_TEXT);
     if (!text && media.attachments.length === 0) return { kind: "ignore", reason: "empty_text" };
     const senderId = str(
-      fromMe
-        ? (chatId ?? m.recipient ?? m.phone ?? p.phone ?? m.sender ?? p.from)
-        : (m.sender ?? m.participant ?? m.phone ?? p.phone ?? p.from ?? chatId),
+      meta.fromMe === true
+        ? (meta.chatId ?? m.recipient ?? m.phone ?? p.phone ?? m.sender ?? p.from)
+        : (m.sender ?? m.participant ?? m.phone ?? p.phone ?? p.from ?? meta.chatId),
     );
     if (!senderId) return { kind: "invalid", message: "Missing UAZAPI sender" };
     const isGroup = Boolean(
-      m.isGroup || m.is_group || p.isGroup || /@g\.us$/i.test(chatId ?? "") || /@g\.us$/i.test(senderId),
+      m.isGroup || m.is_group || p.isGroup || /@g\.us$/i.test(meta.chatId ?? "") || /@g\.us$/i.test(senderId),
     );
-    const replyToExternalMessageId = extractWhatsAppReplyToId("uazapi", m, p);
     return {
       kind: "messages",
       events: [
@@ -596,15 +577,17 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
           externalMessageId: id,
           senderId,
           senderName: str(m.senderName ?? m.pushName ?? p.senderName) || null,
-          chatId,
+          chatId: meta.chatId,
           accountRef: str(p.instanceId ?? p.instance_id) || null,
           isGroup,
           text,
           ...(media.attachments.length ? { attachments: media.attachments } : {}),
-          ...(fromMe || wasSentByApi ? { fromMe: true } : {}),
-          ...(wasSentByApi ? { wasSentByApi: true } : {}),
-          ...(replyToExternalMessageId ? { replyToExternalMessageId } : {}),
-          ...(automatedReason ? { automatedReason } : {}),
+          ...(meta.fromMe !== undefined ? { fromMe: meta.fromMe } : {}),
+          ...(meta.wasSentByApi ? { wasSentByApi: true } : {}),
+          ...(meta.replyToExternalMessageId
+            ? { replyToExternalMessageId: meta.replyToExternalMessageId }
+            : {}),
+          ...(meta.automatedReason ? { automatedReason: meta.automatedReason } : {}),
         },
       ],
     };
@@ -616,24 +599,20 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
   const zType = str(p.type);
   if (zType && zType !== "ReceivedCallback" && zType !== "SentCallback")
     return { kind: "ignore", reason: "unsupported_event" };
-  const fromMe = isTruthyChannelFlag(p.fromMe, p.from_me) || zType === "SentCallback";
-  const wasSentByApi = isTruthyChannelFlag(p.fromApi, p.from_api, p.wasSentByApi, p.was_sent_by_api);
-  const chatId = str(p.chatId ?? p.phone ?? p.from) || null;
-  const automatedReason = detectAutomatedChannelReason([p], chatId);
-  if (automatedReason && !wasSentByApi) return { kind: "ignore", reason: automatedReason };
+  const zMeta = parseWhatsAppGatewayMeta("zapi", p, p, zType);
+  if (zMeta.automatedReason && !zMeta.wasSentByApi) return { kind: "ignore", reason: zMeta.automatedReason };
   const id = str(p.messageId ?? p.zaapId ?? p.id);
   if (!id) return { kind: "invalid", message: "Missing Z-API message id" };
   const media = collectMedia([p]);
   const text = (str(rec(p.text)?.message ?? p.text ?? p.body) || media.caption).slice(0, MAX_TEXT);
   if (!text && media.attachments.length === 0) return { kind: "ignore", reason: "empty_text" };
   const isGroup = Boolean(
-    p.isGroup || /(?:@g\.us|-group)$/i.test(chatId ?? "") || /(?:@g\.us|-group)$/i.test(str(p.phone)),
+    p.isGroup || /(?:@g\.us|-group)$/i.test(zMeta.chatId ?? "") || /(?:@g\.us|-group)$/i.test(str(p.phone)),
   );
   const senderId = str(
     isGroup ? (p.participantPhone ?? p.senderPhone ?? p.phone) : (p.phone ?? p.participantPhone ?? p.from),
   );
   if (!senderId) return { kind: "invalid", message: "Missing Z-API sender" };
-  const replyToExternalMessageId = extractWhatsAppReplyToId("zapi", p, p);
   return {
     kind: "messages",
     events: [
@@ -641,15 +620,17 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
         externalMessageId: id,
         senderId,
         senderName: str(p.senderName ?? p.chatName) || null,
-        chatId,
+        chatId: zMeta.chatId,
         accountRef: str(p.instanceId ?? p.instance_id) || null,
         isGroup,
         text,
         ...(media.attachments.length ? { attachments: media.attachments } : {}),
-        ...(fromMe || wasSentByApi ? { fromMe: true } : {}),
-        ...(wasSentByApi ? { wasSentByApi: true } : {}),
-        ...(replyToExternalMessageId ? { replyToExternalMessageId } : {}),
-        ...(automatedReason ? { automatedReason } : {}),
+        ...(zMeta.fromMe !== undefined ? { fromMe: zMeta.fromMe } : {}),
+        ...(zMeta.wasSentByApi ? { wasSentByApi: true } : {}),
+        ...(zMeta.replyToExternalMessageId
+          ? { replyToExternalMessageId: zMeta.replyToExternalMessageId }
+          : {}),
+        ...(zMeta.automatedReason ? { automatedReason: zMeta.automatedReason } : {}),
       },
     ],
   };

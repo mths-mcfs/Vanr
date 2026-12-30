@@ -342,6 +342,64 @@ const AUTOMATED_TYPE_TOKENS = new Set([
 export const isTruthyChannelFlag = (...values: unknown[]): boolean =>
   values.some((v) => v === true || v === 1 || v === "true" || v === "1");
 
+export function parseTriStateChannelFlag(...values: unknown[]): boolean | undefined {
+  for (const v of values) {
+    if (v === undefined || v === null) continue;
+    if (typeof v === "boolean") return v;
+    if (typeof v === "number") return v !== 0;
+    if (typeof v === "string") {
+      const s = v.trim().toLowerCase();
+      if (s === "true" || s === "1" || s === "yes") return true;
+      if (s === "false" || s === "0" || s === "no") return false;
+    }
+  }
+  return undefined;
+}
+
+export function parseWhatsAppGatewayMeta(
+  provider: "uazapi" | "zapi",
+  m: Record<string, unknown>,
+  p: Record<string, unknown>,
+  zType?: string,
+): {
+  fromMe?: boolean;
+  wasSentByApi: boolean;
+  chatId: string | null;
+  automatedReason: string | null;
+  replyToExternalMessageId?: string;
+} {
+  const fromMe =
+    provider === "uazapi"
+      ? parseTriStateChannelFlag(m.fromMe, m.from_me, p.fromMe, p.from_me, rec(m.key)?.fromMe)
+      : (parseTriStateChannelFlag(p.fromMe, p.from_me) ?? (zType === "SentCallback" ? true : undefined));
+  const wasSentByApi =
+    provider === "uazapi"
+      ? isTruthyChannelFlag(
+          m.wasSentByApi,
+          m.was_sent_by_api,
+          m.fromApi,
+          m.from_api,
+          p.wasSentByApi,
+          p.was_sent_by_api,
+          p.fromApi,
+          p.from_api,
+        )
+      : isTruthyChannelFlag(p.fromApi, p.from_api, p.wasSentByApi, p.was_sent_by_api);
+  const chatId =
+    provider === "uazapi"
+      ? str(m.chatid ?? m.chatId ?? p.chatid ?? p.chatId ?? rec(m.key)?.remoteJid) || null
+      : str(p.chatId ?? p.phone ?? p.from) || null;
+  const automatedReason = detectAutomatedChannelReason(provider === "uazapi" ? [m, p] : [p], chatId);
+  const replyToExternalMessageId = extractWhatsAppReplyToId(provider, m, p);
+  return {
+    ...(fromMe !== undefined ? { fromMe } : {}),
+    wasSentByApi,
+    chatId,
+    automatedReason,
+    ...(replyToExternalMessageId ? { replyToExternalMessageId } : {}),
+  };
+}
+
 export function detectAutomatedChannelReason(
   sources: readonly (Record<string, unknown> | null | undefined)[],
   chatId?: string | null,
@@ -395,41 +453,50 @@ export function extractWhatsAppReplyToId(
   m: Record<string, unknown>,
   p: Record<string, unknown>,
 ): string | undefined {
-  if (provider === "zapi") {
-    const quoted = rec(p.quotedMessage) ?? rec(p.quotedMsg);
-    return (
-      sanitizeProviderId(
-        p.referenceMessageId ?? p.reference_message_id ?? quoted?.messageId ?? quoted?.id ?? quoted?.stanzaId,
-      ) ?? undefined
-    );
+  const candidates: unknown[] =
+    provider === "zapi"
+      ? (() => {
+          const quoted = rec(p.quotedMessage) ?? rec(p.quotedMsg);
+          return [
+            p.referenceMessageId,
+            p.reference_message_id,
+            quoted?.messageId,
+            quoted?.id,
+            quoted?.stanzaId,
+          ];
+        })()
+      : (() => {
+          const quotedObj = rec(m.quoted);
+          const quotedMsg = rec(m.quotedMsg) ?? rec(m.quotedMessage) ?? rec(p.quotedMsg);
+          const ctx =
+            rec(m.contextInfo) ??
+            rec(rec(m.content)?.contextInfo) ??
+            rec(rec(m.message)?.contextInfo) ??
+            rec(p.contextInfo);
+          return [
+            quotedObj?.messageid,
+            quotedObj?.messageId,
+            quotedObj?.id,
+            quotedObj?.stanzaId,
+            typeof m.quoted === "string" ? m.quoted : undefined,
+            quotedMsg?.messageid,
+            quotedMsg?.messageId,
+            quotedMsg?.id,
+            quotedMsg?.stanzaId,
+            ctx?.stanzaId,
+            m.quotedMessageId,
+            m.quoted_message_id,
+            m.replyToMessageId,
+            m.reply_to_message_id,
+            p.quotedMessageId,
+            p.replyToMessageId,
+          ];
+        })();
+  for (const candidate of candidates) {
+    const id = sanitizeProviderId(candidate);
+    if (id) return id;
   }
-  const quotedObj = rec(m.quoted);
-  const quotedMsg = rec(m.quotedMsg) ?? rec(m.quotedMessage) ?? rec(p.quotedMsg);
-  const ctx =
-    rec(m.contextInfo) ??
-    rec(rec(m.content)?.contextInfo) ??
-    rec(rec(m.message)?.contextInfo) ??
-    rec(p.contextInfo);
-  return (
-    sanitizeProviderId(
-      quotedObj?.messageid ??
-        quotedObj?.messageId ??
-        quotedObj?.id ??
-        quotedObj?.stanzaId ??
-        (typeof m.quoted === "string" ? m.quoted : "") ??
-        quotedMsg?.messageid ??
-        quotedMsg?.messageId ??
-        quotedMsg?.id ??
-        quotedMsg?.stanzaId ??
-        ctx?.stanzaId ??
-        m.quotedMessageId ??
-        m.quoted_message_id ??
-        m.replyToMessageId ??
-        m.reply_to_message_id ??
-        p.quotedMessageId ??
-        p.replyToMessageId,
-    ) ?? undefined
-  );
+  return undefined;
 }
 
 function parseMetaMessagingAttachments(raw: unknown): DeskMediaAttachment[] {

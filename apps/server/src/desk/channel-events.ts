@@ -1,6 +1,7 @@
 import type * as T from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, desc, eq, or, sql } from "drizzle-orm";
+import { newId } from "@vanr/engine/ids";
+import { and, desc, eq, gt, inArray, lte, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
 import { emitDeskConversationEvent } from "./access";
@@ -33,11 +34,18 @@ export {
   sanitizeProviderId,
 };
 
-const { externalBridges: bridges, externalMessages: msgs } = schema;
+const {
+  deskDeliveryParts: deliveryParts,
+  deskPendingStatusEvents: pendingStatuses,
+  externalBridges: bridges,
+  externalMessages: msgs,
+} = schema;
 
 type BridgeRow = typeof bridges.$inferSelect;
 type MsgRow = typeof msgs.$inferSelect;
 type DeliveryAttemptRecord = MsgRow["deliveryAttemptsJson"][number];
+
+const PENDING_STATUS_TTL_MS = 15 * 60_000;
 
 const CONFIRMED_DELIVERY_RANK: Readonly<Partial<Record<T.DeskDeliveryStatus, number>>> = {
   pending: 0,
@@ -66,13 +74,30 @@ export function canTransitionChannelDeliveryStatus(
   return nextRank > curRank;
 }
 
+function aggregatePartsStatus(
+  parts: readonly { deliveryStatus: ChannelDeliveryStatus; deliveryError: string | null }[],
+): { status: ChannelDeliveryStatus; error: string | null } {
+  const failed = parts.find((p) => p.deliveryStatus === "failed");
+  if (failed) return { status: "failed", error: failed.deliveryError ?? "channel_delivery_failed" };
+  if (parts.length > 0 && parts.every((p) => p.deliveryStatus === "read")) {
+    return { status: "read", error: null };
+  }
+  if (
+    parts.length > 0 &&
+    parts.every((p) => p.deliveryStatus === "delivered" || p.deliveryStatus === "read")
+  ) {
+    return { status: "delivered", error: null };
+  }
+  return { status: "sent", error: null };
+}
+
 export async function resolveReplyToMessageIdInTx(
   tx: Db,
   input: { workspaceId: string; conversationId: string; replyToExternalMessageId?: string | null },
 ): Promise<string | null> {
   const ref = sanitizeProviderId(input.replyToExternalMessageId);
   if (!ref) return null;
-  const [found] = await tx
+  const [direct] = await tx
     .select({ id: msgs.id })
     .from(msgs)
     .where(
@@ -84,7 +109,20 @@ export async function resolveReplyToMessageIdInTx(
     )
     .orderBy(desc(msgs.createdAt), desc(msgs.id))
     .limit(1);
-  return found?.id ?? null;
+  if (direct) return direct.id;
+  const [byPart] = await tx
+    .select({ messageId: deliveryParts.messageId })
+    .from(deliveryParts)
+    .where(
+      and(
+        eq(deliveryParts.workspaceId, input.workspaceId),
+        eq(deliveryParts.conversationId, input.conversationId),
+        eq(deliveryParts.providerMessageId, ref),
+      ),
+    )
+    .orderBy(desc(deliveryParts.deliveryAttempt), desc(deliveryParts.createdAt))
+    .limit(1);
+  return byPart?.messageId ?? null;
 }
 
 export function appendChannelStatusRecord(
@@ -117,12 +155,173 @@ export function hasChannelStatusAccountMismatch(
   return statuses.some((s) => s.accountRef && bridge.accountRef && s.accountRef !== bridge.accountRef);
 }
 
+const STATUS_APPLY_ORDER: Readonly<Record<ChannelDeliveryStatus, number>> = {
+  sent: 1,
+  delivered: 2,
+  read: 3,
+  failed: 4,
+};
+
+export async function recordDeliveryPartsAndReconcilePendingInTx(
+  tx: Db,
+  input: {
+    workspaceId: string;
+    bridgeId: string;
+    conversationId: string;
+    messageId: string;
+    destinationEpoch: number;
+    deliveryAttempt: number;
+    providerMessageIds: readonly string[];
+    baseStatus: "sent" | "failed" | "ambiguous" | "revoked";
+    baseError: string | null;
+    attemptsJson: readonly DeliveryAttemptRecord[];
+    recordedAt: string;
+  },
+): Promise<{
+  status: T.DeskDeliveryStatus;
+  error: string | null;
+  attemptsJson: DeliveryAttemptRecord[];
+  reconciledPending: boolean;
+}> {
+  const cleanIds = input.providerMessageIds
+    .map((id) => sanitizeProviderId(id))
+    .filter((id): id is string => Boolean(id));
+  if (cleanIds.length === 0) {
+    return {
+      status: input.baseStatus,
+      error: input.baseError,
+      attemptsJson: [...input.attemptsJson],
+      reconciledPending: false,
+    };
+  }
+
+  const attemptNo = Math.max(1, input.deliveryAttempt);
+  for (const [partIndex, providerMessageId] of cleanIds.entries()) {
+    await tx
+      .insert(deliveryParts)
+      .values({
+        id: newId("ddp"),
+        workspaceId: input.workspaceId,
+        bridgeId: input.bridgeId,
+        conversationId: input.conversationId,
+        messageId: input.messageId,
+        destinationEpoch: input.destinationEpoch,
+        deliveryAttempt: attemptNo,
+        partIndex,
+        providerMessageId,
+        deliveryStatus: input.baseStatus === "failed" ? "failed" : "sent",
+        deliveryError: input.baseStatus === "failed" ? input.baseError : null,
+        createdAt: sql`clock_timestamp()`,
+        updatedAt: sql`clock_timestamp()`,
+      })
+      .onConflictDoNothing({
+        target: [deliveryParts.messageId, deliveryParts.deliveryAttempt, deliveryParts.partIndex],
+      });
+  }
+
+  const buffered = await tx
+    .delete(pendingStatuses)
+    .where(
+      and(
+        eq(pendingStatuses.workspaceId, input.workspaceId),
+        eq(pendingStatuses.bridgeId, input.bridgeId),
+        eq(pendingStatuses.destinationEpoch, input.destinationEpoch),
+        inArray(pendingStatuses.providerMessageId, cleanIds),
+        gt(pendingStatuses.expiresAt, sql`clock_timestamp()`),
+      ),
+    )
+    .returning();
+
+  if (buffered.length === 0) {
+    return {
+      status: input.baseStatus,
+      error: input.baseError,
+      attemptsJson: [...input.attemptsJson],
+      reconciledPending: false,
+    };
+  }
+
+  const parts = await tx
+    .select()
+    .from(deliveryParts)
+    .where(and(eq(deliveryParts.messageId, input.messageId), eq(deliveryParts.deliveryAttempt, attemptNo)))
+    .for("update");
+
+  const sortedBuffered = [...buffered].sort(
+    (a, b) => STATUS_APPLY_ORDER[a.status] - STATUS_APPLY_ORDER[b.status],
+  );
+  let nextAttempts = [...input.attemptsJson];
+  let anyChanged = false;
+
+  for (const ev of sortedBuffered) {
+    const matchingParts = parts.filter((p) => p.providerMessageId === ev.providerMessageId);
+    for (const part of matchingParts) {
+      if (!canTransitionChannelDeliveryStatus(part.deliveryStatus, ev.status)) continue;
+      const errText = ev.status === "failed" ? ev.error?.trim() || "channel_delivery_failed" : null;
+      part.deliveryStatus = ev.status;
+      part.deliveryError = errText;
+      await tx
+        .update(deliveryParts)
+        .set({
+          deliveryStatus: ev.status,
+          deliveryError: errText,
+          updatedAt: sql`clock_timestamp()`,
+        })
+        .where(eq(deliveryParts.id, part.id));
+      nextAttempts = appendChannelStatusRecord(nextAttempts, {
+        attempt: attemptNo,
+        claimToken: "channel:buffered",
+        outcome: ev.status,
+        status: null,
+        error: errText,
+        providerMessageId: ev.providerMessageId,
+        recordedAt: input.recordedAt,
+      });
+      anyChanged = true;
+    }
+  }
+
+  if (!anyChanged) {
+    return {
+      status: input.baseStatus,
+      error: input.baseError,
+      attemptsJson: nextAttempts,
+      reconciledPending: false,
+    };
+  }
+
+  const agg = aggregatePartsStatus(parts);
+  if (input.baseStatus === "ambiguous" && agg.status === "sent") {
+    return {
+      status: "ambiguous",
+      error: input.baseError,
+      attemptsJson: nextAttempts,
+      reconciledPending: true,
+    };
+  }
+  return {
+    status: agg.status,
+    error: agg.error,
+    attemptsJson: nextAttempts,
+    reconciledPending: true,
+  };
+}
+
+export async function pruneExpiredPendingStatusEvents(db: Db): Promise<number> {
+  const deleted = await db
+    .delete(pendingStatuses)
+    .where(lte(pendingStatuses.expiresAt, sql`clock_timestamp()`))
+    .returning({ id: pendingStatuses.id });
+  return deleted.length;
+}
+
 export async function applyChannelStatusEvents(
   deps: AppDeps,
   bridge: Pick<BridgeRow, "id" | "workspaceId" | "destinationEpoch" | "provider">,
   events: readonly ChannelStatusEvent[],
-): Promise<{ updated: number; failedNotified: number }> {
+): Promise<{ updated: number; buffered: number; failedNotified: number }> {
   let updated = 0;
+  let buffered = 0;
   let failedNotified = 0;
   const touchedConversations = new Set<string>();
   const failedNotifications: Array<{
@@ -138,30 +337,158 @@ export async function applyChannelStatusEvents(
 
     const result = await deps.db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
-      const [found] = await tx
+      const [matchedPart] = await tx
         .select()
-        .from(msgs)
+        .from(deliveryParts)
         .where(
           and(
-            eq(msgs.workspaceId, bridge.workspaceId),
-            eq(msgs.bridgeId, bridge.id),
-            eq(msgs.destinationEpoch, bridge.destinationEpoch),
-            eq(msgs.direction, "outbound"),
-            or(eq(msgs.providerMessageId, providerId), eq(msgs.externalMessageId, providerId)),
+            eq(deliveryParts.workspaceId, bridge.workspaceId),
+            eq(deliveryParts.bridgeId, bridge.id),
+            eq(deliveryParts.destinationEpoch, bridge.destinationEpoch),
+            eq(deliveryParts.providerMessageId, providerId),
           ),
         )
-        .orderBy(desc(msgs.updatedAt), desc(msgs.createdAt))
-        .limit(1)
-        .for("update");
-      if (!found) return null;
-      if (!canTransitionChannelDeliveryStatus(found.deliveryStatus, ev.status)) {
-        return { changed: false as const };
+        .orderBy(desc(deliveryParts.deliveryAttempt), desc(deliveryParts.createdAt))
+        .limit(1);
+
+      let found: MsgRow | undefined;
+      if (matchedPart) {
+        [found] = await tx.select().from(msgs).where(eq(msgs.id, matchedPart.messageId)).for("update");
+      } else {
+        [found] = await tx
+          .select()
+          .from(msgs)
+          .where(
+            and(
+              eq(msgs.workspaceId, bridge.workspaceId),
+              eq(msgs.bridgeId, bridge.id),
+              eq(msgs.destinationEpoch, bridge.destinationEpoch),
+              eq(msgs.direction, "outbound"),
+              or(eq(msgs.providerMessageId, providerId), eq(msgs.externalMessageId, providerId)),
+            ),
+          )
+          .orderBy(desc(msgs.updatedAt), desc(msgs.createdAt))
+          .limit(1)
+          .for("update");
       }
 
-      const attemptNo = Math.max(1, found.deliveryAttempt || found.deliveryAttempts || 1);
+      if (!found) {
+        const errText = ev.status === "failed" ? ev.error?.trim() || "channel_delivery_failed" : null;
+        await tx
+          .insert(pendingStatuses)
+          .values({
+            id: newId("dps"),
+            workspaceId: bridge.workspaceId,
+            bridgeId: bridge.id,
+            destinationEpoch: bridge.destinationEpoch,
+            providerMessageId: providerId,
+            status: ev.status,
+            error: errText,
+            expiresAt: sql`clock_timestamp() + ${PENDING_STATUS_TTL_MS} * interval '1 millisecond'`,
+            createdAt: sql`clock_timestamp()`,
+            updatedAt: sql`clock_timestamp()`,
+          })
+          .onConflictDoUpdate({
+            target: [
+              pendingStatuses.workspaceId,
+              pendingStatuses.bridgeId,
+              pendingStatuses.destinationEpoch,
+              pendingStatuses.providerMessageId,
+              pendingStatuses.status,
+            ],
+            set: {
+              error: errText,
+              expiresAt: sql`clock_timestamp() + ${PENDING_STATUS_TTL_MS} * interval '1 millisecond'`,
+              updatedAt: sql`clock_timestamp()`,
+            },
+          });
+        return { kind: "buffered" as const };
+      }
+
+      const activeAttempt = Math.max(1, found.deliveryAttempt || found.deliveryAttempts || 1);
+      if (matchedPart && matchedPart.deliveryAttempt !== activeAttempt) {
+        if (canTransitionChannelDeliveryStatus(matchedPart.deliveryStatus, ev.status)) {
+          await tx
+            .update(deliveryParts)
+            .set({
+              deliveryStatus: ev.status,
+              deliveryError: ev.status === "failed" ? ev.error?.trim() || "channel_delivery_failed" : null,
+              updatedAt: sql`clock_timestamp()`,
+            })
+            .where(eq(deliveryParts.id, matchedPart.id));
+        }
+        return { kind: "stale_attempt" as const };
+      }
+
+      if (matchedPart) {
+        const allParts = await tx
+          .select()
+          .from(deliveryParts)
+          .where(and(eq(deliveryParts.messageId, found.id), eq(deliveryParts.deliveryAttempt, activeAttempt)))
+          .for("update");
+        const targetPart = allParts.find((p) => p.id === matchedPart.id);
+        if (!targetPart || !canTransitionChannelDeliveryStatus(targetPart.deliveryStatus, ev.status)) {
+          return { kind: "noop" as const };
+        }
+        const errText = ev.status === "failed" ? ev.error?.trim() || "channel_delivery_failed" : null;
+        targetPart.deliveryStatus = ev.status;
+        targetPart.deliveryError = errText;
+        await tx
+          .update(deliveryParts)
+          .set({
+            deliveryStatus: ev.status,
+            deliveryError: errText,
+            updatedAt: sql`clock_timestamp()`,
+          })
+          .where(eq(deliveryParts.id, targetPart.id));
+
+        const agg = aggregatePartsStatus(allParts);
+        const nextAttempts = appendChannelStatusRecord(found.deliveryAttemptsJson, {
+          attempt: activeAttempt,
+          claimToken: `channel:${bridge.provider}`,
+          outcome: ev.status,
+          status: null,
+          error: errText,
+          providerMessageId: providerId,
+          recordedAt: deps.now().toISOString(),
+        });
+        const wasFailed = found.deliveryStatus === "failed";
+        const shouldUpdateMsg =
+          agg.status !== found.deliveryStatus ||
+          (agg.status === "failed" && agg.error !== found.deliveryError);
+        await tx
+          .update(msgs)
+          .set({
+            ...(shouldUpdateMsg
+              ? {
+                  deliveryStatus: agg.status,
+                  deliveryError: agg.status === "failed" ? agg.error : null,
+                  deliveryClaimToken: null,
+                  deliveryClaimedAt: null,
+                }
+              : {}),
+            deliveryAttemptsJson: nextAttempts,
+            updatedAt: sql`clock_timestamp()`,
+          })
+          .where(eq(msgs.id, found.id));
+
+        return {
+          kind: "changed" as const,
+          conversationId: found.conversationId,
+          messageId: found.id,
+          attempt: activeAttempt,
+          notifyFailed: agg.status === "failed" && !wasFailed,
+          error: agg.error ?? "channel_delivery_failed",
+        };
+      }
+
+      if (!canTransitionChannelDeliveryStatus(found.deliveryStatus, ev.status)) {
+        return { kind: "noop" as const };
+      }
+
       const errorText = ev.status === "failed" ? ev.error?.trim() || "channel_delivery_failed" : null;
       const nextAttempts = appendChannelStatusRecord(found.deliveryAttemptsJson, {
-        attempt: attemptNo,
+        attempt: activeAttempt,
         claimToken: `channel:${bridge.provider}`,
         outcome: ev.status,
         status: null,
@@ -185,16 +512,18 @@ export async function applyChannelStatusEvents(
         .where(eq(msgs.id, found.id));
 
       return {
-        changed: true as const,
+        kind: "changed" as const,
         conversationId: found.conversationId,
         messageId: found.id,
-        attempt: attemptNo,
+        attempt: activeAttempt,
         notifyFailed: ev.status === "failed" && !wasTerminalFailure,
         error: errorText ?? "channel_delivery_failed",
       };
     });
 
-    if (result?.changed) {
+    if (result.kind === "buffered") {
+      buffered++;
+    } else if (result.kind === "changed") {
       updated++;
       touchedConversations.add(result.conversationId);
       if (result.notifyFailed) {
@@ -236,5 +565,5 @@ export async function applyChannelStatusEvents(
     if (notified.length > 0) failedNotified++;
   }
 
-  return { updated, failedNotified };
+  return { updated, buffered, failedNotified };
 }

@@ -4,7 +4,7 @@ import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, notInArray
 import type { AppDeps, WorkspaceMember } from "../context";
 import { notFound } from "../http";
 import { log } from "../logger";
-import { lockBridgeSectorShare, requireDeskConversationAccess } from "./access";
+import { lockBridgeSectorShare, lockWorkspaceKeyShare, requireDeskConversationAccess } from "./access";
 import { DESK_HANDOFF_SLA_MS, notifyDeskHandoff } from "./notify";
 import { cancelConversationTurnsInTx } from "./turn-lifecycle";
 
@@ -146,6 +146,48 @@ export async function applyConversationPauseInTx(
 
   if (!updated) throw notFound("Conversation not found");
   return { applied: true, downgradedBlocked: false, conv: updated };
+}
+
+export async function applyDeskOutcomePauseInTx(
+  tx: Db,
+  input: {
+    workspaceId: string;
+    conversation: ConvRow;
+    bridge: Pick<typeof bridges.$inferSelect, "version" | "deskConfig">;
+    pausesAutoReply: boolean;
+    outcomeKind: string;
+    hasMessage: boolean;
+    now: Date;
+  },
+): Promise<void> {
+  if (input.pausesAutoReply) {
+    await applyConversationPauseInTx(tx, {
+      workspaceId: input.workspaceId,
+      conversation: input.conversation,
+      reason: "handoff",
+      pausedByUserId: null,
+      slaMs: resolvePauseSlaMs(input.bridge.deskConfig),
+      extraPatch: { status: "pending", bindingRevision: input.bridge.version },
+    });
+    return;
+  }
+  if (input.outcomeKind === "handoff" || input.outcomeKind === "configuration_error") {
+    await tx
+      .update(convs)
+      .set({
+        status: "pending",
+        bindingRevision: input.bridge.version,
+        updatedAt: input.now,
+      })
+      .where(eq(convs.id, input.conversation.id));
+    return;
+  }
+  if (!input.hasMessage && input.conversation.bindingRevision !== input.bridge.version) {
+    await tx
+      .update(convs)
+      .set({ bindingRevision: input.bridge.version })
+      .where(eq(convs.id, input.conversation.id));
+  }
 }
 
 export async function clearConversationPauseInTx(
@@ -375,16 +417,34 @@ export async function sweepDeskPauseLifecycle(
     .orderBy(asc(convs.pauseSlaAt), asc(convs.id))
     .limit(limit);
 
+  const unansweredSincePauseSql = sql`exists (
+    select 1 from ${msgs} m_in
+    where m_in.workspace_id = ${convs.workspaceId}
+      and m_in.conversation_id = ${convs.id}
+      and m_in.direction = 'inbound'
+      and m_in.sender_type = 'contact'
+      and (${convs.pausedAt} is null or m_in.created_at > ${convs.pausedAt})
+      and not exists (
+        select 1 from ${msgs} m_out
+        where m_out.workspace_id = ${convs.workspaceId}
+          and m_out.conversation_id = ${convs.id}
+          and m_out.direction = 'outbound'
+          and m_out.delivery_status not in ('failed', 'revoked')
+          and m_out.created_at >= m_in.created_at
+      )
+  )`;
+
   for (const cand of slaCandidates) {
     const task = await deps.db.transaction(async (rawTx): Promise<PendingNotificationTask | null> => {
       const tx = rawTx as unknown as Db;
-      await lockBridgeSectorShare(tx, cand.workspaceId, cand.bridgeId);
+      await lockWorkspaceKeyShare(tx, cand.workspaceId);
+      const lockedSectorId = await lockBridgeSectorShare(tx, cand.workspaceId, cand.bridgeId);
       const [bridge] = await tx
         .select({ id: bridges.id, sectorId: bridges.sectorId })
         .from(bridges)
         .where(and(eq(bridges.workspaceId, cand.workspaceId), eq(bridges.id, cand.bridgeId)))
         .for("share");
-      if (!bridge) return null;
+      if (!bridge || bridge.sectorId !== lockedSectorId) return null;
       const [locked] = await tx
         .select()
         .from(convs)
@@ -437,6 +497,7 @@ export async function sweepDeskPauseLifecycle(
         isNotNull(convs.pauseExpiresAt),
         lte(convs.pauseExpiresAt, sql`clock_timestamp()`),
         isNull(convs.pauseSlaNotifiedAt),
+        unansweredSincePauseSql,
       ),
     )
     .orderBy(asc(convs.pauseExpiresAt), asc(convs.id))
@@ -445,13 +506,14 @@ export async function sweepDeskPauseLifecycle(
   for (const cand of ttlCandidates) {
     const task = await deps.db.transaction(async (rawTx): Promise<PendingNotificationTask | null> => {
       const tx = rawTx as unknown as Db;
-      await lockBridgeSectorShare(tx, cand.workspaceId, cand.bridgeId);
+      await lockWorkspaceKeyShare(tx, cand.workspaceId);
+      const lockedSectorId = await lockBridgeSectorShare(tx, cand.workspaceId, cand.bridgeId);
       const [bridge] = await tx
         .select({ id: bridges.id, sectorId: bridges.sectorId })
         .from(bridges)
         .where(and(eq(bridges.workspaceId, cand.workspaceId), eq(bridges.id, cand.bridgeId)))
         .for("share");
-      if (!bridge) return null;
+      if (!bridge || bridge.sectorId !== lockedSectorId) return null;
       const [locked] = await tx
         .select()
         .from(convs)

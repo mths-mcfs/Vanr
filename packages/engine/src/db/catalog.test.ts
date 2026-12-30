@@ -17,6 +17,7 @@ import confinedLessons from "./fixtures/catalog-confined-lessons-and-free-channe
 import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
 import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
+import deskChannelTruth from "./fixtures/catalog-desk-channel-truth.json";
 import hotPollingPartialIndexes from "./fixtures/catalog-hot-polling-partial-indexes.json";
 import humanProjectManagement from "./fixtures/catalog-human-project-management.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
@@ -1911,429 +1912,6 @@ const deskTurnsDelta: MigrationDelta = {
   ],
 };
 
-const deskChannelTruthDelta: MigrationDelta = {
-  tables: ["desk_from_me_reconciliations"],
-  columns: [
-    {
-      table: "desk_from_me_reconciliations",
-      name: "attachments_json",
-      type: "jsonb",
-      notNull: true,
-      default: "'[]'::jsonb",
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "body",
-      type: "text",
-      notNull: true,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "bridge_id",
-      type: "text",
-      notNull: true,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "conversation_id",
-      type: "text",
-      notNull: true,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "created_at",
-      type: "timestamp with time zone",
-      notNull: true,
-      default: "now()",
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "destination_epoch",
-      type: "integer",
-      notNull: true,
-      default: "1",
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "external_message_id",
-      type: "text",
-      notNull: true,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "id",
-      type: "text",
-      notNull: true,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "matched_message_id",
-      type: "text",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "reconcile_after",
-      type: "timestamp with time zone",
-      notNull: true,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "reply_to_external_message_id",
-      type: "text",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "sender_id",
-      type: "text",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "sender_name",
-      type: "text",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "status",
-      type: "text",
-      notNull: true,
-      default: "'pending'::text",
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "updated_at",
-      type: "timestamp with time zone",
-      notNull: true,
-      default: "now()",
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "was_sent_by_api",
-      type: "boolean",
-      notNull: true,
-      default: "false",
-      collation: null,
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "workspace_id",
-      type: "text",
-      notNull: true,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "external_conversations",
-      name: "pause_expires_at",
-      type: "timestamp with time zone",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "external_conversations",
-      name: "pause_reason",
-      type: "text",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "external_conversations",
-      name: "pause_sla_at",
-      type: "timestamp with time zone",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "external_conversations",
-      name: "pause_sla_notified_at",
-      type: "timestamp with time zone",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "external_conversations",
-      name: "paused_at",
-      type: "timestamp with time zone",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "external_conversations",
-      name: "paused_by_user_id",
-      type: "text",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "external_messages",
-      name: "provider_message_id",
-      type: "text",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "external_messages",
-      name: "reply_to_external_message_id",
-      type: "text",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-    {
-      table: "external_messages",
-      name: "reply_to_message_id",
-      type: "text",
-      notNull: false,
-      default: null,
-      collation: null,
-    },
-  ],
-  constraints: [
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_attachments_json_not_null",
-      type: "n",
-      definition: "NOT NULL attachments_json",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_body_not_null",
-      type: "n",
-      definition: "NOT NULL body",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_bridge_id_not_null",
-      type: "n",
-      definition: "NOT NULL bridge_id",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_bridge_tenant_fk",
-      type: "f",
-      definition:
-        "FOREIGN KEY (workspace_id, bridge_id) REFERENCES external_bridges(workspace_id, id) ON DELETE CASCADE",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_conv_tenant_fk",
-      type: "f",
-      definition:
-        "FOREIGN KEY (workspace_id, conversation_id, bridge_id, destination_epoch) REFERENCES external_conversations(workspace_id, id, bridge_id, destination_epoch) ON DELETE CASCADE",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_conversation_id_not_null",
-      type: "n",
-      definition: "NOT NULL conversation_id",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_created_at_not_null",
-      type: "n",
-      definition: "NOT NULL created_at",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_destination_epoch_not_null",
-      type: "n",
-      definition: "NOT NULL destination_epoch",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_external_message_id_not_null",
-      type: "n",
-      definition: "NOT NULL external_message_id",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_id_not_null",
-      type: "n",
-      definition: "NOT NULL id",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_matched_msg_fk",
-      type: "f",
-      definition:
-        "FOREIGN KEY (workspace_id, conversation_id, matched_message_id) REFERENCES external_messages(workspace_id, conversation_id, id) ON DELETE SET NULL (matched_message_id)",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_pkey",
-      type: "p",
-      definition: "PRIMARY KEY (id)",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_reconcile_after_not_null",
-      type: "n",
-      definition: "NOT NULL reconcile_after",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_status_chk",
-      type: "c",
-      definition:
-        "CHECK ((status = ANY (ARRAY['pending'::text, 'matched_echo'::text, 'promoted_human'::text, 'expired'::text])))",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_status_not_null",
-      type: "n",
-      definition: "NOT NULL status",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_updated_at_not_null",
-      type: "n",
-      definition: "NOT NULL updated_at",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_was_sent_by_api_not_null",
-      type: "n",
-      definition: "NOT NULL was_sent_by_api",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_workspace_id_not_null",
-      type: "n",
-      definition: "NOT NULL workspace_id",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_workspace_id_workspaces_id_fk",
-      type: "f",
-      definition: "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE",
-    },
-    {
-      table: "external_conversations",
-      name: "external_conversations_pause_expiry_chk",
-      type: "c",
-      definition: "CHECK (((pause_expires_at IS NULL) OR (pause_reason = 'human_reply'::text)))",
-    },
-    {
-      table: "external_conversations",
-      name: "external_conversations_pause_reason_chk",
-      type: "c",
-      definition:
-        "CHECK (((pause_reason IS NULL) OR (pause_reason = ANY (ARRAY['human_reply'::text, 'handoff'::text, 'takeover'::text, 'operator'::text]))))",
-    },
-    {
-      table: "external_conversations",
-      name: "external_conversations_paused_by_user_id_users_id_fk",
-      type: "f",
-      definition: "FOREIGN KEY (paused_by_user_id) REFERENCES users(id) ON DELETE SET NULL",
-    },
-    {
-      table: "external_messages",
-      name: "external_messages_delivery_status_chk",
-      type: "c",
-      definition:
-        "CHECK ((delivery_status = ANY (ARRAY['received'::text, 'pending'::text, 'sending'::text, 'sent'::text, 'delivered'::text, 'read'::text, 'failed'::text, 'ambiguous'::text, 'revoked'::text, 'internal'::text])))",
-    },
-    {
-      table: "external_messages",
-      name: "external_messages_reply_to_conv_fk",
-      type: "f",
-      definition:
-        "FOREIGN KEY (workspace_id, conversation_id, reply_to_message_id) REFERENCES external_messages(workspace_id, conversation_id, id) ON DELETE SET NULL (reply_to_message_id)",
-    },
-    {
-      table: "external_messages",
-      name: "external_messages_reply_to_self_chk",
-      type: "c",
-      definition: "CHECK (((reply_to_message_id IS NULL) OR (reply_to_message_id <> id)))",
-    },
-    {
-      table: "external_messages",
-      name: "external_messages_workspace_conv_id_uq",
-      type: "u",
-      definition: "UNIQUE (workspace_id, conversation_id, id)",
-    },
-  ],
-  indexes: [
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_bridge_epoch_ext_uq",
-      definition:
-        "CREATE UNIQUE INDEX desk_from_me_reconciliations_bridge_epoch_ext_uq ON public.desk_from_me_reconciliations USING btree (bridge_id, destination_epoch, external_message_id)",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_pending_conv_idx",
-      definition:
-        "CREATE INDEX desk_from_me_reconciliations_pending_conv_idx ON public.desk_from_me_reconciliations USING btree (conversation_id, reconcile_after) WHERE (status = 'pending'::text)",
-    },
-    {
-      table: "desk_from_me_reconciliations",
-      name: "desk_from_me_reconciliations_pkey",
-      definition:
-        "CREATE UNIQUE INDEX desk_from_me_reconciliations_pkey ON public.desk_from_me_reconciliations USING btree (id)",
-    },
-    {
-      table: "external_conversations",
-      name: "external_conversations_pause_expiry_idx",
-      definition:
-        "CREATE INDEX external_conversations_pause_expiry_idx ON public.external_conversations USING btree (pause_expires_at) WHERE (pause_expires_at IS NOT NULL)",
-    },
-    {
-      table: "external_conversations",
-      name: "external_conversations_pause_sla_idx",
-      definition:
-        "CREATE INDEX external_conversations_pause_sla_idx ON public.external_conversations USING btree (pause_sla_at) WHERE ((pause_sla_at IS NOT NULL) AND (pause_sla_notified_at IS NULL))",
-    },
-    {
-      table: "external_messages",
-      name: "external_messages_provider_msg_idx",
-      definition:
-        "CREATE INDEX external_messages_provider_msg_idx ON public.external_messages USING btree (workspace_id, bridge_id, destination_epoch, provider_message_id) WHERE (provider_message_id IS NOT NULL)",
-    },
-    {
-      table: "external_messages",
-      name: "external_messages_workspace_conv_id_uq",
-      definition:
-        "CREATE UNIQUE INDEX external_messages_workspace_conv_id_uq ON public.external_messages USING btree (workspace_id, conversation_id, id)",
-    },
-  ],
-};
-
 const additions: MigrationDelta[] = [
   basesRelations,
   wikiAnnotations,
@@ -2369,7 +1947,7 @@ const additions: MigrationDelta[] = [
   deskOpenAudience,
   deskDeliveryOwnership,
   deskTurnsDelta,
-  deskChannelTruthDelta,
+  deskChannelTruth,
 ];
 
 const sections = [
@@ -4451,6 +4029,10 @@ describe("the migrations", () => {
       for (const [bad, code] of [
         ["update external_conversations set pause_reason = 'bogus' where id = 'ec_1'", "23514"],
         [
+          "update external_conversations set pause_reason = null, pause_expires_at = now() + interval '1 hour' where id = 'ec_1'",
+          "23514",
+        ],
+        [
           "update external_conversations set pause_reason = 'operator', pause_expires_at = now() + interval '1 hour' where id = 'ec_1'",
           "23514",
         ],
@@ -4465,6 +4047,14 @@ describe("the migrations", () => {
           "23505",
         ],
         ["update desk_from_me_reconciliations set status = 'bogus' where id = 'dfr_1'", "23514"],
+        [
+          "insert into desk_delivery_parts (id, workspace_id, bridge_id, conversation_id, message_id, destination_epoch, delivery_attempt, part_index, provider_message_id, delivery_status) values ('ddp_bad', 'w1', 'eb_1', 'ec_1', 'em_1', 1, 0, 0, 'p1', 'sent')",
+          "23514",
+        ],
+        [
+          "insert into desk_pending_status_events (id, workspace_id, bridge_id, destination_epoch, provider_message_id, status, expires_at) values ('dps_bad', 'w1', 'eb_1', 1, 'p1', 'bogus', now())",
+          "23514",
+        ],
       ] as const) {
         await expect(pg.exec(bad)).rejects.toMatchObject({ code });
       }

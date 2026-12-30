@@ -6,9 +6,17 @@ import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { assertDeskConversationAccess, lockBridgeSectorShare, lockWorkspaceKeyShare } from "./access";
-import { deliveryStatusRank, resolveReplyToMessageIdInTx } from "./channel-events";
+import { deliveryStatusRank, recordDeliveryPartsAndReconcilePendingInTx } from "./channel-events";
+import {
+  InboundDuplicateRollbackError,
+  lookupDuplicateInbound,
+  persistInboundConversationMessage,
+} from "./inbound-persist";
+
+export { InboundDuplicateRollbackError, lookupDuplicateInbound, persistInboundConversationMessage };
 
 const {
+  deskFromMeReconciliations,
   domainEvents,
   externalBridges: bridges,
   externalConversations: convs,
@@ -30,21 +38,19 @@ export interface DeliveryOwnership {
 export type FencedDeliveryResult<R = Response> =
   | { kind: "response"; res: R }
   | { kind: "revoked"; reason: string; deleted: boolean }
+  | { kind: "deferred"; reason: string }
   | { kind: "ownership_lost" };
 
-export type DeliveryGateResult = { ok: true } | { ok: false; reason: string; deleted: boolean };
+export type DeliveryGateResult =
+  | { ok: true }
+  | { ok: false; reason: string; deleted: boolean; defer?: boolean };
 
 export type DeliverySettlementOutcome = {
   applied: boolean;
   promotedFromAmbiguous: boolean;
   status: T.DeskDeliveryStatus | null;
+  error?: string | null;
 };
-
-export class InboundDuplicateRollbackError extends Error {
-  constructor() {
-    super("Inbound duplicate rollback");
-  }
-}
 
 export const deliveryLeaseExpired = (leaseMs: number, force?: boolean) =>
   force
@@ -144,7 +150,12 @@ export async function fencedDeliveryLaunch<R>(input: {
   if (signal.aborted) return rev(input.abortReason(null, signal));
   const stepA = await input.db.transaction(async (tx) => {
     const gate = await input.checkGate(tx as unknown as Db);
-    if (!gate.ok) return { kind: "revoked" as const, reason: gate.reason, deleted: gate.deleted };
+    if (!gate.ok) {
+      if (gate.defer && !input.alreadySending) {
+        return { kind: "deferred" as const, reason: gate.reason };
+      }
+      return { kind: "revoked" as const, reason: gate.reason, deleted: gate.deleted };
+    }
     const expectedStatus = input.alreadySending ? "sending" : "pending";
     const [locked] = await tx
       .select({ id: msgs.id })
@@ -172,11 +183,15 @@ export async function fencedDeliveryLaunch<R>(input: {
   let stepB:
     | { kind: "launched" }
     | { kind: "revoked"; reason: string; deleted: boolean }
+    | { kind: "deferred"; reason: string }
     | { kind: "ownership_lost" };
   try {
     stepB = await input.db.transaction(async (tx) => {
       const gate = await input.checkGate(tx as unknown as Db);
-      if (!gate.ok) return rev(gate.reason, gate.deleted);
+      if (!gate.ok) {
+        if (gate.defer && !input.alreadySending) return { kind: "deferred" as const, reason: gate.reason };
+        return rev(gate.reason, gate.deleted);
+      }
       const [locked] = await tx
         .select({ id: msgs.id })
         .from(msgs)
@@ -268,6 +283,10 @@ export async function settleOutboundDelivery(
     const [cur] = await tx
       .select({
         id: msgs.id,
+        workspaceId: msgs.workspaceId,
+        bridgeId: msgs.bridgeId,
+        conversationId: msgs.conversationId,
+        destinationEpoch: msgs.destinationEpoch,
         deliveryStatus: msgs.deliveryStatus,
         deliveryAttempts: msgs.deliveryAttempts,
         deliveryAttempt: msgs.deliveryAttempt,
@@ -293,8 +312,16 @@ export async function settleOutboundDelivery(
       cur.deliveryAttempt === ownership.attempt &&
       (cur.deliveryStatus === "pending" || cur.deliveryStatus === "sending");
     const stillOwned = tokenAndAttemptMatch && leaseLive;
-    const resolvedProviderId = input.providerMessageId?.trim() || null;
-    const nextProviderId = cur.providerMessageId ?? resolvedProviderId;
+    const allProviderIds = (
+      input.providerMessageIds?.length
+        ? input.providerMessageIds
+        : input.providerMessageId
+          ? [input.providerMessageId]
+          : []
+    )
+      .map((id) => id.trim())
+      .filter(Boolean);
+    const resolvedProviderId = allProviderIds[0] ?? null;
 
     const record: DeliveryAttemptRecord = {
       attempt: ownership.attempt,
@@ -303,32 +330,62 @@ export async function settleOutboundDelivery(
       status: input.httpStatus,
       error: input.error,
       ...(resolvedProviderId ? { providerMessageId: resolvedProviderId } : {}),
-      ...(input.providerMessageIds?.length ? { providerMessageIds: input.providerMessageIds } : {}),
+      ...(allProviderIds.length ? { providerMessageIds: allProviderIds } : {}),
       ...(input.status === "sent" && input.launched && !stillOwned ? { lateConfirmation: true } : {}),
       recordedAt: input.recordedAt,
     };
     const nextAttempts = appendAttemptRecord(cur.deliveryAttemptsJson, record);
 
     if (stillOwned) {
+      const reconciled =
+        input.launched && allProviderIds.length > 0
+          ? await recordDeliveryPartsAndReconcilePendingInTx(tx as unknown as Db, {
+              workspaceId: cur.workspaceId,
+              bridgeId: cur.bridgeId,
+              conversationId: cur.conversationId,
+              messageId: cur.id,
+              destinationEpoch: cur.destinationEpoch,
+              deliveryAttempt: ownership.attempt,
+              providerMessageIds: allProviderIds,
+              baseStatus: input.status,
+              baseError: input.error,
+              attemptsJson: nextAttempts,
+              recordedAt: input.recordedAt,
+            })
+          : {
+              status: input.status,
+              error: input.error,
+              attemptsJson: nextAttempts,
+              reconciledPending: false,
+            };
       await tx
         .update(msgs)
         .set({
-          deliveryStatus: input.status,
+          deliveryStatus: reconciled.status,
           deliveryAttempts: input.attempts,
-          deliveryError: input.error,
+          deliveryError: reconciled.error,
           deliveryClaimToken: null,
           deliveryClaimedAt: null,
-          providerMessageId: nextProviderId,
-          deliveryAttemptsJson: nextAttempts,
+          providerMessageId: resolvedProviderId ?? cur.providerMessageId,
+          deliveryAttemptsJson: reconciled.attemptsJson,
           updatedAt: sql`clock_timestamp()`,
         })
         .where(ownedMsgWhere(ownership));
-      return { applied: true, promotedFromAmbiguous: false, status: input.status };
+      return {
+        applied: true,
+        promotedFromAmbiguous: false,
+        status: reconciled.status,
+        ...(reconciled.error ? { error: reconciled.error } : {}),
+      };
     }
 
     if (input.status === "sent" && input.launched) {
+      const isCurrentAttempt = cur.deliveryAttempt === ownership.attempt;
       const alreadyConfirmedHigher =
-        cur.deliveryStatus === "sent" || cur.deliveryStatus === "delivered" || cur.deliveryStatus === "read";
+        isCurrentAttempt &&
+        (cur.deliveryStatus === "sent" ||
+          cur.deliveryStatus === "delivered" ||
+          cur.deliveryStatus === "read");
       if (alreadyConfirmedHigher && deliveryStatusRank(cur.deliveryStatus) >= deliveryStatusRank("sent")) {
         await tx
           .update(msgs)
@@ -336,7 +393,7 @@ export async function settleOutboundDelivery(
             deliveryAttempts: Math.max(cur.deliveryAttempts, input.attempts),
             deliveryClaimToken: null,
             deliveryClaimedAt: null,
-            providerMessageId: nextProviderId,
+            providerMessageId: cur.providerMessageId ?? resolvedProviderId,
             deliveryAttemptsJson: nextAttempts,
             updatedAt: sql`clock_timestamp()`,
           })
@@ -344,31 +401,49 @@ export async function settleOutboundDelivery(
         return { applied: false, promotedFromAmbiguous: false, status: cur.deliveryStatus };
       }
       const canPromote =
-        cur.deliveryStatus === "ambiguous" || (tokenAndAttemptMatch && cur.deliveryStatus === "sending");
+        isCurrentAttempt &&
+        (cur.deliveryStatus === "ambiguous" || (tokenAndAttemptMatch && cur.deliveryStatus === "sending"));
       if (canPromote) {
+        const reconciled =
+          allProviderIds.length > 0
+            ? await recordDeliveryPartsAndReconcilePendingInTx(tx as unknown as Db, {
+                workspaceId: cur.workspaceId,
+                bridgeId: cur.bridgeId,
+                conversationId: cur.conversationId,
+                messageId: cur.id,
+                destinationEpoch: cur.destinationEpoch,
+                deliveryAttempt: ownership.attempt,
+                providerMessageIds: allProviderIds,
+                baseStatus: "sent",
+                baseError: null,
+                attemptsJson: nextAttempts,
+                recordedAt: input.recordedAt,
+              })
+            : { status: "sent" as const, error: null, attemptsJson: nextAttempts, reconciledPending: false };
         await tx
           .update(msgs)
           .set({
-            deliveryStatus: "sent",
+            deliveryStatus: reconciled.status,
             deliveryAttempts: Math.max(cur.deliveryAttempts, input.attempts),
-            deliveryError: null,
+            deliveryError: reconciled.error,
             deliveryClaimToken: null,
             deliveryClaimedAt: null,
-            providerMessageId: nextProviderId,
-            deliveryAttemptsJson: nextAttempts,
+            providerMessageId: resolvedProviderId ?? cur.providerMessageId,
+            deliveryAttemptsJson: reconciled.attemptsJson,
             updatedAt: sql`clock_timestamp()`,
           })
           .where(eq(msgs.id, ownership.messageId));
         return {
           applied: true,
           promotedFromAmbiguous: cur.deliveryStatus === "ambiguous",
-          status: "sent",
+          status: reconciled.status,
+          ...(reconciled.error ? { error: reconciled.error } : {}),
         };
       }
       await tx
         .update(msgs)
         .set({
-          providerMessageId: nextProviderId,
+          ...(isCurrentAttempt ? { providerMessageId: cur.providerMessageId ?? resolvedProviderId } : {}),
           deliveryAttemptsJson: nextAttempts,
           updatedAt: sql`clock_timestamp()`,
         })
@@ -377,10 +452,11 @@ export async function settleOutboundDelivery(
     }
 
     if (input.launched) {
+      const isCurrentAttempt = cur.deliveryAttempt === ownership.attempt;
       await tx
         .update(msgs)
         .set({
-          providerMessageId: nextProviderId,
+          ...(isCurrentAttempt ? { providerMessageId: cur.providerMessageId ?? resolvedProviderId } : {}),
           deliveryAttemptsJson: nextAttempts,
           updatedAt: sql`clock_timestamp()`,
         })
@@ -388,6 +464,47 @@ export async function settleOutboundDelivery(
     }
     return { applied: false, promotedFromAmbiguous: false, status: cur.deliveryStatus };
   });
+}
+
+export async function releaseDeferredDeliveryClaim(
+  db: Db,
+  ownership: DeliveryOwnership,
+  prevAttempts: number,
+): Promise<boolean> {
+  return db
+    .transaction(async (tx) => {
+      const [cur] = await tx
+        .select({
+          id: msgs.id,
+          deliveryStatus: msgs.deliveryStatus,
+          deliveryClaimToken: msgs.deliveryClaimToken,
+          deliveryAttempt: msgs.deliveryAttempt,
+        })
+        .from(msgs)
+        .where(eq(msgs.id, ownership.messageId))
+        .for("update");
+      if (
+        !cur ||
+        cur.deliveryClaimToken !== ownership.claimToken ||
+        cur.deliveryAttempt !== ownership.attempt ||
+        (cur.deliveryStatus !== "pending" && cur.deliveryStatus !== "sending")
+      ) {
+        return false;
+      }
+      const [updated] = await tx
+        .update(msgs)
+        .set({
+          deliveryStatus: "pending",
+          deliveryAttempts: prevAttempts,
+          deliveryClaimToken: null,
+          deliveryClaimedAt: null,
+          updatedAt: sql`clock_timestamp()`,
+        })
+        .where(ownedMsgWhere(ownership))
+        .returning({ id: msgs.id });
+      return Boolean(updated);
+    })
+    .catch(() => false);
 }
 
 export async function cleanupAbandonedDelivery(
@@ -470,9 +587,14 @@ export async function recoverStaleSendingDeliveries(
 
 export async function selectDuePendingDeliveryIds(
   db: Db,
-  opts: { leaseMs: number; limit: number; forceExpired?: boolean },
+  opts: { leaseMs: number; limit: number; forceExpired?: boolean; conversationId?: string },
 ): Promise<string[]> {
   const lease = deliveryLeaseExpired(opts.leaseMs, opts.forceExpired);
+  const noAutoReplyHold = sql`(coalesce((${msgs.deliveryPayloadJson}->>'isAutoReply')::boolean, false) = false or not exists (
+    select 1 from ${deskFromMeReconciliations} r
+    where r.conversation_id = ${msgs.conversationId}
+      and r.status = 'pending'
+  ))`;
   const due = await db
     .select({ id: msgs.id })
     .from(msgs)
@@ -481,6 +603,8 @@ export async function selectDuePendingDeliveryIds(
         eq(msgs.direction, "outbound"),
         eq(msgs.deliveryStatus, "pending"),
         isNotNull(msgs.deliveryPayloadJson),
+        opts.conversationId ? eq(msgs.conversationId, opts.conversationId) : undefined,
+        noAutoReplyHold,
         lease,
       ),
     )
@@ -555,6 +679,7 @@ export async function authorizeManualRetry(
         deliveryError: null,
         deliveryClaimToken: null,
         deliveryClaimedAt: null,
+        providerMessageId: null,
         authorizedByUserId: me.userId,
         deliveryPayloadJson: payload,
         updatedAt: sql`clock_timestamp()`,
@@ -572,150 +697,6 @@ export async function authorizeManualRetry(
     });
     return { reset, bridge, conv };
   });
-}
-
-export async function persistInboundConversationMessage(
-  tx: Db,
-  input: {
-    bridge: Pick<BridgeRow, "id" | "workspaceId" | "platform" | "destinationEpoch"> & { version?: number };
-    externalMessageId: string;
-    existingConversationId?: string | null;
-    externalKey: string;
-    contactHandle: string;
-    contactName: string | null;
-    subject?: string | null;
-    body: string;
-    preview: string;
-    attachments: T.DeskAttachment[];
-    meta: T.DeskUntrustedMeta;
-    admissionStatus?: MsgRow["admissionStatus"];
-    replyToExternalMessageId?: string | null;
-    now: Date;
-  },
-): Promise<
-  { kind: "created"; conv: ConvRow; msg: MsgRow } | { kind: "duplicate"; cid: string; mid?: string }
-> {
-  const { bridge, now } = input;
-  const dup = await lookupDuplicateInbound(tx, bridge.id, bridge.destinationEpoch, input.externalMessageId);
-  if (dup.cid && dup.mid) return { kind: "duplicate", cid: dup.cid, mid: dup.mid };
-
-  let conv: ConvRow | undefined;
-  let createdConv = false;
-  if (input.existingConversationId) {
-    [conv] = await tx
-      .select()
-      .from(convs)
-      .where(
-        and(
-          eq(convs.id, input.existingConversationId),
-          eq(convs.workspaceId, bridge.workspaceId),
-          eq(convs.bridgeId, bridge.id),
-          eq(convs.destinationEpoch, bridge.destinationEpoch),
-        ),
-      )
-      .for("no key update");
-  }
-  if (!conv) {
-    const [insertedConv] = await tx
-      .insert(convs)
-      .values({
-        id: newId("ecv"),
-        workspaceId: bridge.workspaceId,
-        bridgeId: bridge.id,
-        platform: bridge.platform,
-        destinationEpoch: bridge.destinationEpoch,
-        bindingRevision: Math.max(1, bridge.version ?? 1),
-        externalKey: input.externalKey,
-        contactName: input.contactName,
-        contactHandle: input.contactHandle,
-        ...(input.subject ? { subject: input.subject } : {}),
-        unreadCount: 0,
-        inboundSeq: 0,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoNothing({
-        target: [convs.bridgeId, convs.destinationEpoch, convs.externalKey],
-      })
-      .returning({ id: convs.id });
-    createdConv = Boolean(insertedConv);
-    [conv] = await tx
-      .select()
-      .from(convs)
-      .where(
-        and(
-          eq(convs.bridgeId, bridge.id),
-          eq(convs.destinationEpoch, bridge.destinationEpoch),
-          eq(convs.externalKey, input.externalKey),
-        ),
-      )
-      .for("no key update");
-  }
-  if (!conv) throw new Error("Failed to upsert conversation");
-
-  const nextInboundSeq = conv.inboundSeq + 1;
-  const replyToExternalMessageId = input.replyToExternalMessageId?.trim() || null;
-  const replyToMessageId = replyToExternalMessageId
-    ? await resolveReplyToMessageIdInTx(tx, {
-        workspaceId: bridge.workspaceId,
-        conversationId: conv.id,
-        replyToExternalMessageId,
-      })
-    : null;
-  const [msg] = await tx
-    .insert(msgs)
-    .values({
-      id: newId("ems"),
-      workspaceId: bridge.workspaceId,
-      conversationId: conv.id,
-      bridgeId: bridge.id,
-      destinationEpoch: bridge.destinationEpoch,
-      direction: "inbound",
-      senderType: "contact",
-      senderId: input.contactHandle,
-      senderName: input.contactName,
-      body: input.body,
-      attachmentsJson: input.attachments,
-      externalMessageId: input.externalMessageId,
-      replyToExternalMessageId,
-      replyToMessageId,
-      inboundSeq: nextInboundSeq,
-      admissionStatus: input.admissionStatus ?? null,
-      untrustedMetaJson: input.meta,
-      deliveryStatus: "received",
-      createdAt: now,
-      updatedAt: now,
-    })
-    .onConflictDoNothing()
-    .returning();
-
-  if (!msg) {
-    if (createdConv) throw new InboundDuplicateRollbackError();
-    const existing = await lookupDuplicateInbound(
-      tx,
-      bridge.id,
-      bridge.destinationEpoch,
-      input.externalMessageId,
-    );
-    return { kind: "duplicate", cid: existing.cid ?? conv.id, mid: existing.mid };
-  }
-
-  const [updatedConv] = await tx
-    .update(convs)
-    .set({
-      ...(input.contactName ? { contactName: input.contactName } : {}),
-      ...(input.subject ? { subject: sql`coalesce(${convs.subject}, ${input.subject})` } : {}),
-      status: sql`case when ${convs.status} = 'resolved' then 'open' else ${convs.status} end`,
-      unreadCount: sql`${convs.unreadCount} + 1`,
-      inboundSeq: nextInboundSeq,
-      lastMessageAt: now,
-      lastMessagePreview: input.preview,
-      updatedAt: now,
-    })
-    .where(eq(convs.id, conv.id))
-    .returning();
-  if (!updatedConv) throw new Error("Failed to update conversation after inbound insert");
-  return { kind: "created", conv: updatedConv, msg };
 }
 
 export async function isAuthorizedClosingReply(
@@ -753,23 +734,4 @@ export async function isAuthorizedClosingReply(
     )
     .limit(1);
   return Boolean(ev);
-}
-
-export async function lookupDuplicateInbound(
-  db: Db,
-  bridgeId: string,
-  destinationEpoch: number,
-  externalMessageId: string,
-): Promise<{ cid?: string; mid?: string }> {
-  const [dup] = await db
-    .select({ id: msgs.id, cid: msgs.conversationId })
-    .from(msgs)
-    .where(
-      and(
-        eq(msgs.bridgeId, bridgeId),
-        eq(msgs.destinationEpoch, destinationEpoch),
-        eq(msgs.externalMessageId, externalMessageId),
-      ),
-    );
-  return { cid: dup?.cid, mid: dup?.id };
 }

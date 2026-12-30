@@ -37,7 +37,7 @@ import {
   MAX_DESK_CALENDAR_SLOTS,
   MAX_DESK_DEBOUNCE_MS,
 } from "../desk/context";
-import { applyConversationPauseInTx, resolvePauseSlaMs } from "../desk/escalation";
+import { applyDeskOutcomePauseInTx } from "../desk/escalation";
 import { hasPendingFromMeReconciliationInTx } from "../desk/from-me";
 import {
   getDeskWorkerLifecycle,
@@ -824,6 +824,7 @@ export async function saveDeskOutcome(
               target: out.target,
               isGroup: out.isGroup,
               isAutoReply: true,
+              expectedAutomationGeneration: c.automationGeneration,
               ...(pausesAutoReply ? { isClosingReply: true, closingBatchKey: key } : {}),
               ...(last.senderId ? { senderId: last.senderId } : {}),
             },
@@ -844,27 +845,15 @@ export async function saveDeskOutcome(
             })
             .where(eq(convs.id, c.id));
       }
-      if (pausesAutoReply) {
-        await applyConversationPauseInTx(txDb, {
-          workspaceId: snap.workspaceId,
-          conversation: c,
-          reason: "handoff",
-          pausedByUserId: null,
-          slaMs: resolvePauseSlaMs(b.deskConfig),
-          extraPatch: { status: "pending", bindingRevision: b.version },
-        });
-      } else if (o.kind === "handoff" || o.kind === "configuration_error") {
-        await tx
-          .update(convs)
-          .set({
-            status: "pending",
-            bindingRevision: b.version,
-            updatedAt: now,
-          })
-          .where(eq(convs.id, c.id));
-      } else if (!messageId && c.bindingRevision !== b.version) {
-        await tx.update(convs).set({ bindingRevision: b.version }).where(eq(convs.id, c.id));
-      }
+      await applyDeskOutcomePauseInTx(txDb, {
+        workspaceId: snap.workspaceId,
+        conversation: c,
+        bridge: b,
+        pausesAutoReply,
+        outcomeKind: o.kind,
+        hasMessage: Boolean(messageId),
+        now,
+      });
 
       let followUpTurnId: string | undefined;
       if (input.turn && lockedTurnRow) {
