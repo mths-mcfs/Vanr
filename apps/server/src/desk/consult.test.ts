@@ -310,7 +310,7 @@ describe("PR 8b: consult_team, audited no_reply, and publishable policies in pre
         type: firstEv.type,
         subjectKind: firstEv.subjectKind,
         subjectId: firstEv.subjectId,
-        payload: { ...firstEv.payload, question: "SPOOFED QUESTION" },
+        payload: { ...firstEv.payload, question: "SPOOFED ACTOR" },
         actor: { type: "person", id: t.admin.user.id },
         untrusted: true,
         source: firstEv.source,
@@ -318,7 +318,83 @@ describe("PR 8b: consult_team, audited no_reply, and publishable policies in pre
         attempt: 1,
         occurredAt: new Date().toISOString(),
       });
+      await consultSub.handle({
+        id: newId("evt"),
+        workspaceId: firstEv.workspaceId,
+        sectorId: firstEv.sectorId,
+        type: firstEv.type,
+        subjectKind: firstEv.subjectKind,
+        subjectId: firstEv.subjectId,
+        payload: { ...firstEv.payload, question: "SPOOFED SOURCE" },
+        actor: null,
+        untrusted: true,
+        source: "desk:other_bridge",
+        dedupeKey: null,
+        attempt: 1,
+        occurredAt: new Date().toISOString(),
+      });
+      await consultSub.handle({
+        id: newId("evt"),
+        workspaceId: newId("ws"),
+        sectorId: firstEv.sectorId,
+        type: firstEv.type,
+        subjectKind: firstEv.subjectKind,
+        subjectId: firstEv.subjectId,
+        payload: { ...firstEv.payload, question: "SPOOFED WORKSPACE" },
+        actor: null,
+        untrusted: true,
+        source: firstEv.source,
+        dedupeKey: null,
+        attempt: 1,
+        occurredAt: new Date().toISOString(),
+      });
       expect(await t.decisionsOf(cid)).toHaveLength(1);
+
+      await Promise.all([
+        consultSub.handle({
+          id: newId("evt"),
+          workspaceId: firstEv.workspaceId,
+          sectorId: firstEv.sectorId,
+          type: firstEv.type,
+          subjectKind: firstEv.subjectKind,
+          subjectId: firstEv.subjectId,
+          payload: { ...firstEv.payload, question: "Tem   vaga coberta?" },
+          actor: null,
+          untrusted: true,
+          source: firstEv.source,
+          dedupeKey: null,
+          attempt: 1,
+          occurredAt: new Date().toISOString(),
+        }),
+        consultSub.handle({
+          id: newId("evt"),
+          workspaceId: firstEv.workspaceId,
+          sectorId: firstEv.sectorId,
+          type: firstEv.type,
+          subjectKind: firstEv.subjectKind,
+          subjectId: firstEv.subjectId,
+          payload: { ...firstEv.payload, question: "tem vaga cobérta?!" },
+          actor: null,
+          untrusted: true,
+          source: firstEv.source,
+          dedupeKey: null,
+          attempt: 1,
+          occurredAt: new Date().toISOString(),
+        }),
+      ]);
+      const withConcurrent = await t.decisionsOf(cid);
+      expect(withConcurrent).toHaveLength(2);
+      const concurrentId = withConcurrent.find((d) => d.id !== decisions1[0]?.id)?.id;
+      if (concurrentId) {
+        await resolveDecision(
+          server.deps,
+          { wiki: wikiTxWriter(server.deps), memory: memoryTxWriter(server.deps) },
+          t.adminMember,
+          concurrentId,
+          { outcome: "dismissed", choice: "dismiss", note: "cleanup" },
+        );
+      }
+      expect((await t.decisionsOf(cid)).filter((d) => d.status === "pending")).toHaveLength(1);
 
       activePlan = (_req, step) => {
         if (step === 0) {
@@ -357,10 +433,10 @@ describe("PR 8b: consult_team, audited no_reply, and publishable policies in pre
       expect(conv2?.pauseReason).toBeNull();
       expect(conv2?.autoReplyOverride).toBe("inherit");
       expect((await t.msgsOf(cid)).filter((m) => m.direction === "outbound")).toHaveLength(2);
-      expect(await t.decisionsOf(cid)).toHaveLength(1);
+      expect((await t.decisionsOf(cid)).filter((d) => d.status === "pending")).toHaveLength(1);
       const notifsAfterDup = await t.notificationsOf(cid);
       expect(notifsAfterDup).toHaveLength(1);
-      expect(notifsAfterDup[0]?.count).toBe(1);
+      expect(notifsAfterDup[0]?.count).toBe(2);
 
       const decId = decisions1[0]?.id;
       if (!decId) throw new Error("missing decision id");
@@ -372,17 +448,35 @@ describe("PR 8b: consult_team, audited no_reply, and publishable policies in pre
         { outcome: "resolved", choice: "approve", note: "Sim, tem laje", desk: { knowledgeAction: "none" } },
       );
 
+      await consultSub.handle({
+        id: firstEv.id,
+        workspaceId: firstEv.workspaceId,
+        sectorId: firstEv.sectorId,
+        type: firstEv.type,
+        subjectKind: firstEv.subjectKind,
+        subjectId: firstEv.subjectId,
+        payload: firstEv.payload,
+        actor: firstEv.actor,
+        untrusted: firstEv.untrusted,
+        source: firstEv.source,
+        dedupeKey: firstEv.dedupeKey,
+        attempt: 2,
+        occurredAt: firstEv.occurredAt.toISOString(),
+      });
+      expect((await t.decisionsOf(cid)).filter((d) => d.status === "pending")).toHaveLength(0);
+      expect((await t.notificationsOf(cid))[0]?.count).toBe(2);
+
       await postHook(t.hook, uazInbound("c8b-3", phone, "E sobre a laje?"));
       await settle(server);
       await waitFor(
-        async () => (await t.decisionsOf(cid)).length === 2 && (await t.notificationsOf(cid))[0]?.count === 2,
+        async () => (await t.decisionsOf(cid)).length === 3 && (await t.notificationsOf(cid))[0]?.count === 3,
       );
       const decisionsAfterResolve = await t.decisionsOf(cid);
-      expect(decisionsAfterResolve).toHaveLength(2);
+      expect(decisionsAfterResolve).toHaveLength(3);
       expect(decisionsAfterResolve.filter((d) => d.status === "pending")).toHaveLength(1);
       const notifsAfterResolve = await t.notificationsOf(cid);
       expect(notifsAfterResolve).toHaveLength(1);
-      expect(notifsAfterResolve[0]?.count).toBe(2);
+      expect(notifsAfterResolve[0]?.count).toBe(3);
     },
     SERVER_TEST_MS,
   );
@@ -721,6 +815,15 @@ describe("PR 8b: consult_team, audited no_reply, and publishable policies in pre
           policySpec: { publishable: true },
         });
       });
+      const compiledAfterPolicy = await compileDeskPrefix(server.deps, {
+        workspaceId: t.workspaceId,
+        sector,
+        persona: null,
+        limit: 1_000,
+      });
+      expect(compiledAfterPolicy.system).not.toBe(compiled1.system);
+      expect(compiledAfterPolicy.system).toContain("Pushed Over Limit:");
+
       const bridgePatch = await call(t.admin, "PATCH", `${t.w}/desk/bridges/${t.bridgeId}`, {
         deskConfig: { debounceMs: 0, prefixTokenLimit: 500 },
       });
@@ -746,8 +849,9 @@ describe("PR 8b: consult_team, audited no_reply, and publishable policies in pre
       expect(turnOver1?.lastErrorCode).toBe("prefix_too_large");
       expect((await t.msgsOf(cidOver1)).filter((m) => m.direction === "outbound")).toHaveLength(0);
       expect(await t.eventsOf(cidOver1, "desk.configuration_error")).toHaveLength(1);
-      await waitFor(async () => (await t.notificationsOf(cidOver1)).length === 1);
-      expect(await t.notificationsOf(cidOver1)).toHaveLength(1);
+      await waitFor(async () => (await t.notificationsOf(cidOver1)).length === 2);
+      const firstAlertRows = await t.notificationsOf(cidOver1);
+      expect(firstAlertRows.map((n) => n.userId).sort()).toEqual([t.admin.user.id, t.lead.user.id].sort());
 
       const rOver2 = await postHook(t.hook, uazInbound("ov-2", "5511988880021", "Oi de novo"));
       const { conversationId: cidOver2 } = (await rOver2.json()) as { conversationId: string };
@@ -768,7 +872,42 @@ describe("PR 8b: consult_team, audited no_reply, and publishable policies in pre
             sql`${schema.notifications.source}->>'bridgeId' = ${t.bridgeId}`,
           ),
         );
-      expect(allConfigNotifs).toHaveLength(1);
+      expect(allConfigNotifs).toHaveLength(2);
+      expect(allConfigNotifs.every((n) => n.count === 1)).toBe(true);
+
+      await server.deps.db
+        .update(schema.notifications)
+        .set({ doneAt: new Date() })
+        .where(
+          and(
+            eq(schema.notifications.workspaceId, t.workspaceId),
+            eq(schema.notifications.kind, "desk_handoff"),
+            sql`${schema.notifications.source}->>'bridgeId' = ${t.bridgeId}`,
+          ),
+        );
+      const rOver3 = await postHook(t.hook, uazInbound("ov-3", "5511988880022", "Nova queda"));
+      const { conversationId: cidOver3 } = (await rOver3.json()) as { conversationId: string };
+      await settle(server);
+      await waitFor(async () => {
+        const rows = await t.eventsOf(cidOver3, "desk.configuration_error");
+        return rows.length === 1 && rows[0]?.status === "delivered";
+      });
+      await waitFor(async () => {
+        const rows = await server.deps.db
+          .select()
+          .from(schema.notifications)
+          .where(
+            and(
+              eq(schema.notifications.workspaceId, t.workspaceId),
+              eq(schema.notifications.kind, "desk_handoff"),
+              sql`${schema.notifications.source}->>'bridgeId' = ${t.bridgeId}`,
+            ),
+          );
+        return (
+          rows.length === 2 &&
+          rows.every((n) => n.doneAt === null && n.count === 1 && n.source.conversationId === cidOver3)
+        );
+      });
     },
     SERVER_TEST_MS,
   );

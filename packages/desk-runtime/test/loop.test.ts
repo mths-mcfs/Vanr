@@ -654,4 +654,121 @@ describe("a desk turn", () => {
       process: "quote",
     });
   });
+
+  test("text sent alongside consult_team is preserved on empty end_turn and guarded against accidental no_reply (H1)", async () => {
+    const textAndConsult = {
+      type: "turn" as const,
+      content: [
+        { type: "text" as const, text: "Temos 2 vagas; vou confirmar a laje." },
+        {
+          type: "tool_use" as const,
+          id: "c1",
+          name: "consult_team",
+          input: { question: "Tem laje?", summary: "Concrete slab" },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(20, 15),
+    };
+    const emptyEnd = {
+      type: "turn" as const,
+      content: [],
+      raw: null,
+      stop: "end_turn" as const,
+      usage: usage(10, 0),
+    };
+    const preserved = await turn("Tem laje?", { provider: scripted(textAndConsult, emptyEnd) }).result;
+    expect(preserved.outcome).toEqual({
+      kind: "replied",
+      text: "Temos 2 vagas; vou confirmar a laje.",
+    });
+    expect(preserved.consult).toEqual({ question: "Tem laje?", summary: "Concrete slab" });
+
+    const nr = {
+      type: "turn" as const,
+      content: [
+        {
+          type: "tool_use" as const,
+          id: "nr1",
+          name: "no_reply",
+          input: { reason: "duplicate_followup", summary: "Already answered" },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(10, 10),
+    };
+    const guarded = turn("Tem laje?", { provider: scripted(textAndConsult, nr, emptyEnd) });
+    const guardedRes = await guarded.result;
+    expect(guardedRes.outcome).toEqual({
+      kind: "replied",
+      text: "Temos 2 vagas; vou confirmar a laje.",
+    });
+    expect(guardedRes.toolCalls).toContainEqual({
+      tool: "no_reply",
+      ok: false,
+      errorCode: "pending_reply_not_sent",
+    });
+
+    const deliberate = await turn("Tem laje?", { provider: scripted(textAndConsult, nr, nr) }).result;
+    expect(deliberate.outcome).toMatchObject({ kind: "no_reply", reason: "duplicate_followup", text: null });
+
+    const fillerAndCatalog = {
+      type: "turn" as const,
+      content: [
+        { type: "text" as const, text: "Checking catalog..." },
+        { type: "tool_use" as const, id: "cat1", name: "catalog_search", input: { query: "bread" } },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(20, 10),
+    };
+    const fillerRes = await turn("bread?", { provider: scripted(fillerAndCatalog, emptyEnd) }).result;
+    expect(fillerRes.outcome).toMatchObject({ kind: "handoff", reason: "empty_reply", text: null });
+  });
+
+  test("invalid handoff_human in the same step blocks no_reply from silently closing the turn (M2)", async () => {
+    const invalidHandoffAndNoReply = {
+      type: "turn" as const,
+      content: [
+        {
+          type: "tool_use" as const,
+          id: "h_bad",
+          name: "handoff_human",
+          input: { reason: "wants_human", summary: "Invalid enum reason" },
+        },
+        {
+          type: "tool_use" as const,
+          id: "nr1",
+          name: "no_reply",
+          input: { reason: "spam_or_noise", summary: "Skip" },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(15, 10),
+    };
+    const retryReply = {
+      type: "turn" as const,
+      content: [
+        {
+          type: "tool_use" as const,
+          id: "h_ok",
+          name: "handoff_human",
+          input: { reason: "customer_request", summary: "Customer wants a person" },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(15, 10),
+    };
+    const r = await turn("quero humano", { provider: scripted(invalidHandoffAndNoReply, retryReply) }).result;
+    expect(r.outcome).toMatchObject({ kind: "handoff", reason: "customer_request" });
+    expect(r.toolCalls).toEqual([
+      { tool: "unknown", ok: false, errorCode: "invalid_tool_call" },
+      { tool: "no_reply", ok: false, errorCode: "blocked_by_invalid_tool_call" },
+      { tool: "handoff_human", ok: true },
+    ]);
+  });
 });

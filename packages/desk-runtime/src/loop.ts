@@ -238,8 +238,14 @@ const CONSULT_QUEUED_CONTENT = JSON.stringify({
   consultLimitPerTurn: 1,
   automationPaused: false,
   message:
-    "Team consultation queued without pausing automation. Continue replying to the customer about anything you already know.",
+    "Team consultation queued without pausing automation. Continue replying to the customer about anything you already know; text sent alongside this tool call is only delivered when your turn finishes.",
 });
+
+const NO_REPLY_INVALID_CALL_CONTENT =
+  "no_reply was not applied because another tool call in this step was invalid. Fix or retry the failed tool call before ending the turn.";
+
+const NO_REPLY_PENDING_DRAFT_CONTENT =
+  "no_reply was not applied because an earlier step contained draft reply text that has NOT been sent yet. Send your reply as plain text now, or call no_reply again only if you intend to discard that draft and send nothing.";
 
 const CONSULT_LIMIT_CONTENT = JSON.stringify({
   status: "limit_reached",
@@ -291,6 +297,8 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
   let maxTokensRetried = false;
   let lastStopReason: string | null = null;
   let consultRequest: DeskConsultRequest | null = null;
+  let pendingReplyText: string | null = null;
+  let noReplyPendingWarned = false;
   const toolCalls: DeskToolCallSummary[] = [];
   const finish = (outcome: DeskTurnOutcome): DeskTurnResult => ({
     outcome,
@@ -382,12 +390,14 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
       const calls = turn.content.flatMap((c) =>
         c.type === "tool_use" ? [{ id: c.id, call: input.tools.parse(c.name, c.input) }] : [],
       );
-      if (!calls.length)
+      if (!calls.length) {
+        const finalText = text ?? pendingReplyText;
         return finish(
-          text
-            ? { kind: "replied", text }
+          finalText
+            ? { kind: "replied", text: finalText }
             : runtimeHandoff("empty_reply", "The model ended without a reply.", null),
         );
+      }
 
       for (const { call } of calls)
         if (call.tool === "save_lead_field") {
@@ -395,10 +405,17 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
           stage = advance(stage, "lead_field");
         }
       const parsed = calls.map((c) => c.call);
+      const hasInvalidCall = parsed.some((c) => c.tool === null);
+      const candidateNoReply = parsed.find((c): c is Terminal => c.tool === "no_reply");
+      const blockNoReplyForDraft =
+        !hasInvalidCall &&
+        candidateNoReply !== undefined &&
+        pendingReplyText !== null &&
+        !noReplyPendingWarned;
       const terminal =
         parsed.find((c): c is Terminal => c.tool === "handoff_human") ??
         parsed.find((c): c is Terminal => c.tool === "trigger_sector_process") ??
-        parsed.find((c): c is Terminal => c.tool === "no_reply");
+        (!hasInvalidCall && !blockNoReplyForDraft ? candidateNoReply : undefined);
       if (terminal) {
         for (const { call } of calls) {
           if (call.tool === "save_lead_field") toolCalls.push({ tool: call.tool, ok: true });
@@ -407,12 +424,22 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
         toolCalls.push({ tool: terminal.tool, ok: true });
         return finish(outcomeOf(terminal, text));
       }
+      if (blockNoReplyForDraft) noReplyPendingWarned = true;
+      const onlyNonLookupCalls = parsed.every(
+        (c) => c.tool === "consult_team" || c.tool === "save_lead_field",
+      );
+      if (text && onlyNonLookupCalls) pendingReplyText = text;
 
       const results: ModelContent[] = [];
       for (const { id, call } of calls) {
         if (call.tool === null) {
           toolCalls.push({ tool: "unknown", ok: false, errorCode: "invalid_tool_call" });
           results.push({ type: "tool_result", toolUseId: id, content: call.error, isError: true });
+        } else if (call.tool === "no_reply") {
+          const errorCode = hasInvalidCall ? "blocked_by_invalid_tool_call" : "pending_reply_not_sent";
+          const content = hasInvalidCall ? NO_REPLY_INVALID_CALL_CONTENT : NO_REPLY_PENDING_DRAFT_CONTENT;
+          toolCalls.push({ tool: call.tool, ok: false, errorCode });
+          results.push({ type: "tool_result", toolUseId: id, content, isError: true });
         } else if (call.tool === "save_lead_field") {
           toolCalls.push({ tool: call.tool, ok: true });
           results.push({ type: "tool_result", toolUseId: id, content: "Saved.", isError: false });

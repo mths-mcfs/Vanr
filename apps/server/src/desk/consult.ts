@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type * as T from "@vanr/contract";
 import type { DeskTurnOutcome, DeskTurnResult } from "@vanr/desk-runtime";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { fromKnowledgeGap } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
@@ -10,9 +10,9 @@ import type { BusEvent, Subscriber } from "../events/bus";
 import { log } from "../logger";
 import { notify } from "../notify/notifications";
 import { decisionChanged } from "../realtime/signals";
-import { DESK_HANDOFF_SLA_MS, notifyDeskGap, resolveDeskNotificationRecipients } from "./notify";
+import { DESK_HANDOFF_SLA_MS, notifyDeskGap, resolveDeskProviderAlertTargets } from "./notify";
 
-const { decisionItems, externalConversations: convs } = schema;
+const { decisionItems, externalConversations: convs, notifications } = schema;
 
 export const DESK_TEAM_CONSULT_REQUESTED = "desk.team_consult_requested";
 export const DESK_NO_REPLY = "desk.no_reply";
@@ -129,6 +129,22 @@ export async function handleDeskTeamConsultRequested(deps: AppDeps, event: BusEv
     await tx.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${`desk-consult:${event.workspaceId}:${conv.id}`}, 0))`,
     );
+    const [byEvent] = await tx
+      .select({ id: decisionItems.id, status: decisionItems.status })
+      .from(decisionItems)
+      .where(
+        and(
+          eq(decisionItems.workspaceId, event.workspaceId),
+          eq(decisionItems.kind, "knowledge_gap"),
+          eq(decisionItems.subjectKind, "desk_conversation"),
+          eq(decisionItems.subjectId, conv.id),
+          sql`${decisionItems.payload}->>'eventId' = ${event.id}`,
+        ),
+      )
+      .limit(1);
+    if (byEvent) {
+      return { decisionId: byEvent.id, queued: false, shouldNotify: byEvent.status === "pending" };
+    }
     const pending = await tx
       .select({ id: decisionItems.id, title: decisionItems.title, payload: decisionItems.payload })
       .from(decisionItems)
@@ -213,22 +229,40 @@ async function handleDeskConfigurationError(deps: AppDeps, event: BusEvent): Pro
   const summary =
     nonEmpty(event.payload.summary) ??
     "The sector's external FAQ and publishable policies exceed the desk prefix limit.";
-  const target = await resolveDeskNotificationRecipients(deps.db, event.workspaceId, conv.id);
-  if (!target || target.userIds.length === 0) return;
+  const targets = await resolveDeskProviderAlertTargets(deps.db, event.workspaceId, {
+    credentialKey: "",
+    sectorId: event.sectorId,
+  });
+  if (targets.length === 0) return;
   const groupKey = `desk_config_error:${conv.bridgeId}:${event.sectorId}:${code}`;
+  const dedupeToken = `${groupKey}:${event.id}`;
   const remindAt = new Date(deps.now().getTime() + DESK_HANDOFF_SLA_MS);
   const text = summary.length > 180 ? `${summary.slice(0, 179)}…` : summary;
-  for (const userId of target.userIds) {
+  for (const target of targets) {
+    const [open] = await deps.db
+      .select({ id: notifications.id })
+      .from(notifications)
+      .where(
+        and(
+          eq(notifications.workspaceId, event.workspaceId),
+          eq(notifications.userId, target.userId),
+          eq(notifications.groupKey, groupKey),
+          isNull(notifications.doneAt),
+        ),
+      )
+      .limit(1);
+    if (open) continue;
     await notify(deps, {
       workspaceId: event.workspaceId,
-      userId,
+      userId: target.userId,
       kind: "desk_handoff",
       reason: "desk_handoff",
       priority: "action_needed",
       groupKey,
-      dedupeToken: groupKey,
+      dedupeToken,
       remindAt,
       autoReminder: true,
+      replaceSource: true,
       source: {
         conversationId: conv.id,
         bridgeId: conv.bridgeId,
