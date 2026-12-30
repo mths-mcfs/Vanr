@@ -60,6 +60,8 @@ export interface DeskTurnInput {
   reserve: ReserveStep;
   signal: AbortSignal;
   rewriteTimeoutMs?: number;
+  rewriteDeadlineAtMs?: number;
+  rewriteReserveMs?: number;
   maxSteps?: number;
   maxTokens?: number;
   supportsVision?: boolean;
@@ -368,6 +370,26 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
       input.signal.throwIfAborted();
       const isRewrite = pendingRewrite;
       pendingRewrite = false;
+      const rawReserveMs = input.rewriteReserveMs ?? 250;
+      const rewriteReserveMs = Number.isFinite(rawReserveMs) ? Math.max(0, Math.trunc(rawReserveMs)) : 250;
+      const maxRewriteTimeoutMs =
+        typeof input.rewriteTimeoutMs === "number" &&
+        Number.isFinite(input.rewriteTimeoutMs) &&
+        input.rewriteTimeoutMs > 0
+          ? Math.max(1, Math.trunc(input.rewriteTimeoutMs))
+          : undefined;
+      let effectiveRewriteTimeoutMs = maxRewriteTimeoutMs;
+      if (
+        isRewrite &&
+        typeof input.rewriteDeadlineAtMs === "number" &&
+        Number.isFinite(input.rewriteDeadlineAtMs)
+      ) {
+        const remainingForRewrite = Math.trunc(input.rewriteDeadlineAtMs - Date.now() - rewriteReserveMs);
+        if (remainingForRewrite < 50 && fallbackReplyText !== null) {
+          return finish({ kind: "replied", text: fallbackReplyText });
+        }
+        effectiveRewriteTimeoutMs = Math.min(remainingForRewrite, maxRewriteTimeoutMs ?? 15_000);
+      }
       const req: ModelRequest = {
         model: input.model,
         system: input.prefix.system,
@@ -386,21 +408,32 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
         await hold.release();
         input.signal.throwIfAborted();
       }
+      if (
+        isRewrite &&
+        typeof input.rewriteDeadlineAtMs === "number" &&
+        Number.isFinite(input.rewriteDeadlineAtMs)
+      ) {
+        const remainingAfterReserve = Math.trunc(input.rewriteDeadlineAtMs - Date.now() - rewriteReserveMs);
+        if (remainingAfterReserve < 50 && fallbackReplyText !== null) {
+          await hold.release();
+          return finish({ kind: "replied", text: fallbackReplyText });
+        }
+        effectiveRewriteTimeoutMs = Math.min(
+          effectiveRewriteTimeoutMs ?? remainingAfterReserve,
+          Math.max(1, remainingAfterReserve),
+        );
+      }
       if (isRewrite) {
         repetitionRetried = true;
         if (repeatedQuestionInfo) repeatedQuestionInfo = { ...repeatedQuestionInfo, retried: true };
       }
-      const rewriteTimeoutMs = input.rewriteTimeoutMs;
       const reqForCall =
-        isRewrite &&
-        typeof rewriteTimeoutMs === "number" &&
-        Number.isFinite(rewriteTimeoutMs) &&
-        rewriteTimeoutMs > 0
+        isRewrite && effectiveRewriteTimeoutMs !== undefined && effectiveRewriteTimeoutMs > 0
           ? {
               ...req,
               signal: AbortSignal.any([
                 input.signal,
-                AbortSignal.timeout(Math.max(1, Math.trunc(rewriteTimeoutMs))),
+                AbortSignal.timeout(Math.max(1, Math.trunc(effectiveRewriteTimeoutMs))),
               ]),
             }
           : req;

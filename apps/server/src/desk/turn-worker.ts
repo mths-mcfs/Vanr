@@ -372,7 +372,9 @@ export async function executeClaimedDeskTurn(
   const elapsedMs = () => Math.max(0, Date.now() - startedAt);
   const heartbeatEvery = Math.max(500, Math.floor(leaseMs / 3));
   const localSignal = opts?.signal ?? new AbortController().signal;
-  const timeoutSignal = AbortSignal.timeout(Math.max(10, Math.trunc(limits.turnTimeoutMs)));
+  const turnTimeoutMs = Math.max(10, Math.trunc(limits.turnTimeoutMs));
+  const turnDeadlineAtMs = startedAt + turnTimeoutMs;
+  const timeoutSignal = AbortSignal.timeout(turnTimeoutMs);
   const turnSignal = AbortSignal.any([localSignal, timeoutSignal]);
   const stopHeartbeat = () => clearInterval(heartbeat);
   const heartbeat = setInterval(() => {
@@ -553,6 +555,7 @@ export async function executeClaimedDeskTurn(
         localSignal,
         timeoutSignal,
         turnSignal,
+        turnDeadlineAtMs,
         onCandidate: (model, candidateCredentialId) => {
           resolvedModel = model;
           credentialId = candidateCredentialId;

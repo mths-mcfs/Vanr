@@ -183,6 +183,7 @@ export interface DeskTurnExecutionInput {
   localSignal: AbortSignal;
   timeoutSignal: AbortSignal;
   turnSignal: AbortSignal;
+  turnDeadlineAtMs?: number;
   onCandidate?: (model: DeskModel | null, credentialId: string | null) => void;
 }
 
@@ -294,6 +295,7 @@ async function runCandidate(
     return { result: { outcome, leadFields: {} } as DeskRunResult, providerAnswered: false };
   }
   const turnTimeoutMs = Math.max(10, Math.trunc(getDeskTurnLimits().turnTimeoutMs));
+  const rewriteReserveMs = Math.min(2_000, Math.max(150, Math.floor(turnTimeoutMs * 0.25)));
   const result = await runDeskTurn({
     ...run,
     provider: model.provider,
@@ -302,6 +304,8 @@ async function runCandidate(
     reserve: deskReserveStep(deps, snap, model),
     supportsVision: modelSupportsVision(model.model, model.provider.kind),
     rewriteTimeoutMs: Math.min(15_000, Math.max(1, Math.floor(turnTimeoutMs / 4))),
+    rewriteDeadlineAtMs: input.turnDeadlineAtMs,
+    rewriteReserveMs,
     maxSteps,
   });
   return { result, providerAnswered: result.steps > 0 };

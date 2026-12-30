@@ -1,7 +1,7 @@
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { DESK_HISTORY_EXCLUDED_DELIVERY_STATUSES } from "./context";
+import { DESK_HISTORY_EXCLUDED_DELIVERY_STATUSES, deskHistoryOutboundVisibleSql } from "./context";
 import {
   type DeskConversationFacts,
   extractAskedQuestions,
@@ -221,6 +221,7 @@ export async function loadConversationDeskFacts(
   const preferences: DeskConversationFacts["preferences"] = [];
   const constraints: DeskConversationFacts["constraints"] = [];
   const askedQuestions: DeskConversationFacts["askedQuestions"] = [];
+  const excludedAskedRows: DeskFactRow[] = [];
 
   for (const { fact: row, sourceDeliveryStatus } of factRows) {
     if (row.kind === "lead_field" && row.status === "active") {
@@ -245,12 +246,15 @@ export async function loadConversationDeskFacts(
         row.sourceMessageId !== null &&
         sourceDeliveryStatus !== null &&
         excludedStatuses.has(sourceDeliveryStatus);
-      if (undelivered && row.askedCount <= 1) continue;
+      if (undelivered) {
+        excludedAskedRows.push(row);
+        continue;
+      }
       askedQuestions.push({
         key: row.factKey,
         question: row.valueText,
         status: row.status === "answered" ? "answered" : "active",
-        askedCount: undelivered ? row.askedCount - 1 : row.askedCount,
+        askedCount: row.askedCount,
         sourceMessageId: row.sourceMessageId,
         sourceTurnId: row.sourceTurnId,
         updatedAt: row.updatedAt,
@@ -258,8 +262,67 @@ export async function loadConversationDeskFacts(
     }
   }
 
+  const leadFields = { ...legacyLeadFields, ...factLeadFields };
+
+  if (excludedAskedRows.length > 0) {
+    const visibleOutbound = await db
+      .select({
+        id: externalMessages.id,
+        body: externalMessages.body,
+        createdAt: externalMessages.createdAt,
+      })
+      .from(externalMessages)
+      .where(
+        and(
+          eq(externalMessages.workspaceId, workspaceId),
+          eq(externalMessages.conversationId, conversationId),
+          deskHistoryOutboundVisibleSql(),
+        ),
+      )
+      .orderBy(asc(externalMessages.createdAt), asc(externalMessages.id));
+
+    const knownKeys = [
+      ...new Set([
+        ...Object.keys(leadFields),
+        ...preferences.map((p) => p.key),
+        ...constraints.map((c) => c.key),
+        ...excludedAskedRows.map((r) => r.factKey).filter((k) => !k.startsWith("q:")),
+      ]),
+    ];
+
+    const visibleByKey = new Map<
+      string,
+      { question: string; askedCount: number; sourceMessageId: string; updatedAt: Date }
+    >();
+    for (const msg of visibleOutbound) {
+      for (const q of extractAskedQuestions(msg.body, knownKeys)) {
+        const prev = visibleByKey.get(q.factKey);
+        visibleByKey.set(q.factKey, {
+          question: q.valueText,
+          askedCount: (prev?.askedCount ?? 0) + 1,
+          sourceMessageId: msg.id,
+          updatedAt: msg.createdAt,
+        });
+      }
+    }
+
+    for (const row of excludedAskedRows) {
+      const visible = visibleByKey.get(row.factKey);
+      if (!visible) continue;
+      askedQuestions.push({
+        key: row.factKey,
+        question: visible.question,
+        status: row.status === "answered" ? "answered" : "active",
+        askedCount: visible.askedCount,
+        sourceMessageId: visible.sourceMessageId,
+        sourceTurnId: null,
+        updatedAt: visible.updatedAt,
+      });
+    }
+  }
+
   return {
-    leadFields: { ...legacyLeadFields, ...factLeadFields },
+    leadFields,
     preferences,
     constraints,
     askedQuestions,

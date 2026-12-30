@@ -238,8 +238,26 @@ const REQUEST_TRIGGER_RE = new RegExp(
 const DELIVERY_OFFER_RE =
   /\b(?:posso|podemos|quer\s+que\s+eu|deseja\s+que\s+eu|can\s+i|could\s+i|may\s+i|should\s+i|would\s+you\s+like\s+me\s+to|want\s+me\s+to)\s+(?:te\s+|lhe\s+|you\s+)?(?:enviar|mandar|encaminhar|passar|fazer|preparar|send|forward|share)\b/i;
 
-const DELIVERY_CHANNEL_PHRASE_RE =
-  /\b(?:por|pelo|pela|via|no|na|by|over|through)\s+(?:o\s+|a\s+)?(?:e[\s-]?mail|email|whatsapp|zap|telefone|phone|celular)(?:\s+(?:ou|or)\s+(?:e[\s-]?mail|email|whatsapp|zap|telefone|phone|celular))*\b/gi;
+const DELIVERY_CHANNEL_ATOM =
+  "(?:(?:o|a)\\s+)?(?:(?:seu|sua|your)\\s+)?(?:e[\\s-]?mail|email|whatsapp|zap|telefone|phone|celular)(?:\\s+(?:number|numero))?";
+
+const TRANSPORT_CHANNEL_PHRASE_RE = new RegExp(
+  `\\b(?:por|pelo|pela|via|by|over|through)\\s+${DELIVERY_CHANNEL_ATOM}(?:\\s+(?:ou|or)\\s+${DELIVERY_CHANNEL_ATOM})*\\b`,
+  "gi",
+);
+
+const DESTINATION_CHANNEL_PHRASE_RE = new RegExp(
+  `\\b(?:no|na|pro|pra|para\\s+(?:o|a)|to|on|at)\\s+${DELIVERY_CHANNEL_ATOM}(?:\\s+(?:ou|or)\\s+${DELIVERY_CHANNEL_ATOM})*\\b`,
+  "gi",
+);
+
+const SEND_VERB_RE = /\b(?:enviar|envie|envia|mandar|mande|manda|encaminhar|encaminhe|send|forward)\b/i;
+
+const NON_PHONE_NUMBER_PREFIX_RE =
+  /\b(?:numero|number)\s+(?:de|do|da|dos|das|of)\b(?=\s+(?!(?:telefone|celular|whatsapp|zap|contato|fone|phone|cell|mobile)\b)[a-z0-9_]+\b)/g;
+
+const NON_PHONE_NOUN_NUMBER_RE =
+  /(?<=\b(?:order|tracking|invoice|protocol|reference|account|apartment|house|street|room|ticket|case|serial|id|card|document|cpf|cnpj|rg|cep|pedido|protocolo|nota|contrato|matricula|apartamento|casa|quarto))\s+(?:numero|number)\b/g;
 
 const QUOTE_SENDING_PHRASE_RE =
   /\b(?:enviar|mandar|encaminhar|passar|preparar|fazer|receber|envie|mande)\s+(?:(?:te|lhe)\s+)?(?:o\s+|um\s+|esse\s+|este\s+|seu\s+|sua\s+)?orcamento\b/gi;
@@ -341,7 +359,7 @@ function isCourtesyQuestion(normalizedClause: string): boolean {
   return false;
 }
 
-function sanitizeForFieldMatch(normalized: string, stripDeliveryChannels: boolean): string {
+function sanitizeForFieldMatch(normalized: string, stripDestinationChannels: boolean): string {
   const base = normalized
     .replace(QUOTE_SENDING_PHRASE_RE, " ")
     .replace(/\b(?:meu|nosso|my|our)\s+(?:nome|name)\b/g, " ")
@@ -351,8 +369,13 @@ function sanitizeForFieldMatch(normalized: string, stripDeliveryChannels: boolea
       /\b(?:horario\s+de\s+(?:funcionamento|atendimento)|nossos?\s+horarios?|business\s+hours|office\s+hours)\b/g,
       " ",
     )
-    .replace(/\bnome\s+da\s+empresa\b|\bcompany\s+name\b|\bbusiness\s+name\b/g, " empresa ");
-  return stripDeliveryChannels ? base.replace(DELIVERY_CHANNEL_PHRASE_RE, " ") : base;
+    .replace(/\bnome\s+da\s+empresa\b|\bcompany\s+name\b|\bbusiness\s+name\b/g, " empresa ")
+    .replace(TRANSPORT_CHANNEL_PHRASE_RE, " ");
+  return stripDestinationChannels ? base.replace(DESTINATION_CHANNEL_PHRASE_RE, " ") : base;
+}
+
+function sanitizeForPhoneMatch(sanitized: string): string {
+  return sanitized.replace(NON_PHONE_NUMBER_PREFIX_RE, " ").replace(NON_PHONE_NOUN_NUMBER_RE, " ");
 }
 
 function matchesExtraKey(sanitized: string, key: string): boolean {
@@ -400,10 +423,14 @@ export function extractAskedQuestions(body: string, extraKeys?: readonly string[
 
     const isDeliveryOffer = DELIVERY_OFFER_RE.test(normalized);
     const focus = trigger ? normalized.slice(trigger.index) : normalized;
-    const sanitized = sanitizeForFieldMatch(focus, !trigger || isDeliveryOffer);
+    const sanitized = sanitizeForFieldMatch(
+      focus,
+      !trigger || isDeliveryOffer || SEND_VERB_RE.test(normalized),
+    );
+    const phoneSanitized = sanitizeForPhoneMatch(sanitized);
     const matchedFields: string[] = [];
     for (const [key, pattern] of TOPIC_PATTERNS) {
-      if (pattern.test(sanitized)) matchedFields.push(key);
+      if (pattern.test(key === "phone" ? phoneSanitized : sanitized)) matchedFields.push(key);
     }
     for (const extraKey of extras) {
       if (matchesExtraKey(sanitized, extraKey)) matchedFields.push(extraKey);
