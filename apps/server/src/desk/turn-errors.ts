@@ -18,6 +18,7 @@ import {
   type DeskTurnRow,
   escalateClaimedDeskTurn,
   getDeskTurnLimits,
+  PROVIDER_BLOCKED_STOP_REASON,
   type RecordDeskTurnAttemptInput,
   recordDeskTurnAttempt,
   requeueDeskTurn,
@@ -243,6 +244,32 @@ export async function settleEscalationResult(
   }
 }
 
+type ExecutionModel = Parameters<typeof usageCostUsd>[0];
+
+function executionMetrics(
+  deps: AppDeps,
+  model: ExecutionModel | null,
+  err: unknown,
+  fallback?: { usage?: Usage; toolCalls?: readonly DeskToolCallSummary[]; costUsd?: number },
+) {
+  const telemetry = deskTurnErrorTelemetry(err);
+  const billed = fallback?.usage ?? telemetry?.usage ?? billedUsage(err);
+  return {
+    model: model?.model ?? null,
+    inputTokens: billed?.inputTokens ?? 0,
+    outputTokens: billed?.outputTokens ?? 0,
+    cacheReadTokens: billed?.cachedTokens ?? 0,
+    cacheWriteTokens: billed?.cacheWriteTokens ?? 0,
+    costUsd:
+      fallback?.costUsd !== undefined
+        ? fallback.costUsd
+        : model && billed
+          ? usageCostUsd(model, billed, deps.now())
+          : 0,
+    toolCalls: fallback?.toolCalls ?? telemetry?.toolCalls ?? [],
+  };
+}
+
 export async function handleDeskTurnExecutionError(
   deps: AppDeps,
   input: {
@@ -252,11 +279,7 @@ export async function handleDeskTurnExecutionError(
     claimedSeq: number;
     quietMs: number;
     hooks: DeskTurnHooks;
-    model: {
-      model: string;
-      test: boolean;
-      provider: { priceBook?: typeof PRICES; keySource?: "platform" | "workspace" | "plan" };
-    } | null;
+    model: ExecutionModel | null;
     credentialId: string | null;
     inboundIds: readonly string[];
     latencyMs: number;
@@ -264,7 +287,7 @@ export async function handleDeskTurnExecutionError(
     timeoutSignal: AbortSignal;
     expectedBridgeVersion?: number;
     expectedAutomationGeneration?: number;
-    fallbackTelemetry?: { usage?: Usage; toolCalls?: readonly DeskToolCallSummary[] };
+    fallbackTelemetry?: { usage?: Usage; toolCalls?: readonly DeskToolCallSummary[]; costUsd?: number };
     isShuttingDown?: () => boolean;
     scheduleWake?: (conversationId: string, delayMs: number, track?: boolean) => void;
   },
@@ -272,19 +295,10 @@ export async function handleDeskTurnExecutionError(
   const { err, turn, claimToken, claimedSeq, quietMs, hooks, model, credentialId, inboundIds } = input;
   const limits = getDeskTurnLimits();
   const modelName = model?.model ?? null;
-  const errTelemetry = deskTurnErrorTelemetry(err);
-  const billed = input.fallbackTelemetry?.usage ?? errTelemetry?.usage ?? billedUsage(err);
-  const toolCalls = input.fallbackTelemetry?.toolCalls ?? errTelemetry?.toolCalls ?? [];
   const baseMetrics = {
-    model: modelName,
+    ...executionMetrics(deps, model, err, input.fallbackTelemetry),
     credentialId,
-    inputTokens: billed?.inputTokens ?? 0,
-    outputTokens: billed?.outputTokens ?? 0,
-    cacheReadTokens: billed?.cachedTokens ?? 0,
-    cacheWriteTokens: billed?.cacheWriteTokens ?? 0,
-    costUsd: model && billed ? usageCostUsd(model, billed, deps.now()) : 0,
     latencyMs: input.latencyMs,
-    toolCalls,
     messageIds: inboundIds,
   };
 
@@ -377,17 +391,18 @@ export async function handleDeskTurnExecutionError(
   };
 
   if (errorCode === "auth") {
-    if (await canRetryTurnBeforeDeadline(deps, turn.id, limits.providerRetryDelayMs)) {
+    if (await canRetryTurnBeforeDeadline(deps, turn.id, 0)) {
       await requeueDeskTurn(deps.db, {
         turnId: turn.id,
         claimToken,
         status: "waiting_provider",
         delayMs: limits.providerRetryDelayMs,
+        capAtDeadline: true,
         lastErrorCode: errorCode,
         attempt: { status: "retryable_error", ...attemptMetrics },
       });
     } else {
-      await escalateWith("provider_error", `Provider authentication failed (${errorCode}).`);
+      await escalateExpiredDeskTurn(deps, turn, claimToken, inboundIds, input.latencyMs);
     }
     return;
   }
@@ -502,6 +517,7 @@ export async function settleFencedDeskTurn(
       reason: "auto_reply_deadline",
       summary: "Auto-reply deadline elapsed before this turn could be answered.",
       errorCode: "auto_reply_deadline_exceeded",
+      outcomeKind: "deadline_expired",
       messageIds: input.inboundIds,
       attempt,
     });
@@ -552,6 +568,7 @@ export async function escalateExpiredDeskTurn(
   claimToken: string,
   messageIds: readonly string[],
   latencyMs: number,
+  telemetry?: Partial<Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">>,
 ): Promise<void> {
   const res = await escalateClaimedDeskTurn(deps.db, {
     turn,
@@ -559,9 +576,16 @@ export async function escalateExpiredDeskTurn(
     reason: "auto_reply_deadline",
     summary: "Auto-reply deadline elapsed before this turn could be answered.",
     errorCode: "auto_reply_deadline_exceeded",
+    outcomeKind: "deadline_expired",
     messageIds,
     expectedAutomationGeneration: turn.automationGeneration,
-    attempt: { status: "fatal_error", errorCode: "auto_reply_deadline_exceeded", latencyMs, messageIds },
+    attempt: {
+      ...telemetry,
+      status: "fatal_error",
+      errorCode: "auto_reply_deadline_exceeded",
+      latencyMs,
+      messageIds,
+    },
   });
   if (res.kind === "escalated") {
     await emitDeskConversationEvent(deps, turn.workspaceId, {
@@ -579,6 +603,7 @@ export async function closeDuplicateDeskTurn(
     claimToken: string;
     claimedSeq: number;
     quietMs: number;
+    deadlineMs?: number;
     outcomeKind: string;
     configErrorCode: string | null;
     attemptPayload: Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">;
@@ -620,7 +645,15 @@ export async function closeDuplicateDeskTurn(
       });
       if (finalStatus === "done" && closed.wantedSeq > input.claimedSeq) {
         followUpId =
-          (await spawnFollowUpTurnInTx(tx as unknown as typeof deps.db, closed, input.quietMs))?.id ?? null;
+          (
+            await spawnFollowUpTurnInTx(
+              tx as unknown as typeof deps.db,
+              closed,
+              input.quietMs,
+              undefined,
+              input.deadlineMs,
+            )
+          )?.id ?? null;
       }
     }
   });
@@ -698,4 +731,62 @@ export async function settleUnavailableModel(
     attempt,
     scheduleWake: input.scheduleWake,
   });
+}
+
+export async function settleProviderBlockedTurn(
+  deps: AppDeps,
+  input: {
+    turn: DeskTurnRow;
+    claimToken: string;
+    errorCode: string;
+    retryAfterMs: number;
+    credentialId: string | null;
+    model: ExecutionModel | null;
+    err: unknown;
+    blockedKeys?: readonly string[];
+    usage?: Usage;
+    toolCalls?: readonly DeskToolCallSummary[];
+    costUsd?: number;
+    inboundIds: readonly string[];
+    latencyMs: number;
+    scheduleWake?: (conversationId: string, delayMs: number, track?: boolean) => void;
+  },
+): Promise<void> {
+  const { turn, claimToken, errorCode, inboundIds, latencyMs } = input;
+  const fallbackTelemetry =
+    input.usage !== undefined || input.toolCalls !== undefined || input.costUsd !== undefined
+      ? { usage: input.usage, toolCalls: input.toolCalls, costUsd: input.costUsd }
+      : undefined;
+  const metrics = {
+    ...executionMetrics(deps, input.model, input.err, fallbackTelemetry),
+    credentialId: input.credentialId,
+  };
+  if (!(await canRetryTurnBeforeDeadline(deps, turn.id, 0))) {
+    await escalateExpiredDeskTurn(deps, turn, claimToken, inboundIds, latencyMs, metrics);
+    return;
+  }
+  const attempt = {
+    ...metrics,
+    status: "retryable_error" as const,
+    stopReason: PROVIDER_BLOCKED_STOP_REASON,
+    errorCode,
+    latencyMs,
+    messageIds: inboundIds,
+  };
+  let recovered = false;
+  await requeueDeskTurn(deps.db, {
+    turnId: turn.id,
+    claimToken,
+    status: "waiting_provider",
+    delayMs: Math.max(50, input.retryAfterMs),
+    capAtDeadline: true,
+    lastErrorCode: errorCode,
+    workspaceId: turn.workspaceId,
+    blockedCredentialKeys: input.blockedKeys,
+    onRecovered: () => {
+      recovered = true;
+    },
+    attempt,
+  });
+  if (recovered) input.scheduleWake?.(turn.conversationId, 0, true);
 }

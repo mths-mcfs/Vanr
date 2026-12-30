@@ -35,7 +35,8 @@ export const turnMaxTokensFor = (w: number) =>
   w <= MAX_TOKENS * 2 ? Math.min(MAX_TOKENS, Math.max(512, Math.floor(w * 0.25))) : MAX_TOKENS;
 
 export type ProviderLookup = (
-  agent: Pick<AgentRow, "workspaceId" | "credentialId"> & Partial<Pick<AgentRow, "model">>,
+  agent: Pick<AgentRow, "workspaceId" | "credentialId"> &
+    Partial<Pick<AgentRow, "model">> & { expectNoWorkspacePrimary?: boolean },
 ) => Promise<ModelProvider | ProviderUnavailable>;
 
 export type CallPayer = { agent: AgentRow } | { agent: null; workspaceId: string; model: string };
@@ -44,7 +45,7 @@ export const workspaceOf = (p: CallPayer) => (p.agent ? p.agent.workspaceId : p.
 export const modelOf = (p: CallPayer & { model?: string }) =>
   p.model ?? (p.agent ? p.agent.model : DEFAULT_MODEL);
 
-export type ProviderUnavailable = { error: "no_credential" | "unsupported_provider" };
+export type ProviderUnavailable = { error: "no_credential" | "unsupported_provider" | "credential_changed" };
 
 export interface RuntimeOptions {
   providerFor: ProviderLookup;

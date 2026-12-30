@@ -295,6 +295,7 @@ export type {
   DeskMessageDirection,
   DeskMessagePage,
   DeskMessagesQuery,
+  DeskModelFallback,
   DeskOpenPolicy,
   DeskOutboundPersona,
   DeskPauseReason,

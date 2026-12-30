@@ -29,7 +29,7 @@ import {
   workspaceOf,
 } from "./state";
 
-const { agents, channels, runs } = schema;
+const { agents, channels, runs, workspaces } = schema;
 const CONSULT_TIMEOUT_MS = 15 * 60_000;
 const IMAGE_PROMPT_TOKENS = 5000;
 
@@ -441,20 +441,48 @@ export async function providerForSector(
   workspaceId: string,
   sectorId: string,
   model: string | null,
+  credentialIdOverride?: string | null,
+  expectedWorkspacePrimaryId?: string | null,
 ): Promise<ModelProvider | { error: string }> {
   const sector = await sectorIn(host.deps.db, workspaceId, sectorId);
   if (!sector || sector.archivedAt) return { error: "This sector is gone or archived" };
-  return sectorProvider(host, sector, model);
+  return sectorProvider(host, sector, model, credentialIdOverride, expectedWorkspacePrimaryId);
 }
 
 async function sectorProvider(
   host: RuntimeHost,
   sector: NonNullable<Awaited<ReturnType<typeof sectorIn>>>,
   model: string | null,
+  credentialIdOverride?: string | null,
+  expectedWorkspacePrimaryId?: string | null,
 ): Promise<ModelProvider | { error: string }> {
-  const credentialId = sector.executionProfile.credentialId ?? null;
+  const credentialId =
+    credentialIdOverride !== undefined && credentialIdOverride !== null
+      ? credentialIdOverride
+      : (sector.executionProfile.credentialId ?? null);
   if (credentialId !== null && !(await sectorUses(host.deps.db, sector, "credential", credentialId)))
     return { error: `${sector.name} is not granted the credential its execution profile names` };
+  if (credentialId === null && expectedWorkspacePrimaryId !== undefined) {
+    const [ws] = await host.deps.db
+      .select({ primaryCredentialId: workspaces.primaryCredentialId })
+      .from(workspaces)
+      .where(eq(workspaces.id, sector.workspaceId));
+    const livePrimary = ws?.primaryCredentialId ?? null;
+    if (livePrimary !== expectedWorkspacePrimaryId) return { error: "credential_changed" };
+    if (livePrimary !== null) {
+      return host.opts.providerFor({
+        workspaceId: sector.workspaceId,
+        credentialId: livePrimary,
+        ...(model === null ? {} : { model }),
+      });
+    }
+    return host.opts.providerFor({
+      workspaceId: sector.workspaceId,
+      credentialId: null,
+      expectNoWorkspacePrimary: true,
+      ...(model === null ? {} : { model }),
+    });
+  }
   return host.opts.providerFor({
     workspaceId: sector.workspaceId,
     credentialId,

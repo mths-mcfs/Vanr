@@ -9,6 +9,11 @@ type NotificationRow = typeof notifications.$inferSelect;
 
 export const DESK_NOTIFICATION_KINDS = ["desk_handoff", "desk_gap", "desk_delivery_failed"] as const;
 const DESK_KIND_SET: ReadonlySet<string> = new Set(DESK_NOTIFICATION_KINDS);
+export const DESK_PROVIDER_NOTIFICATION_KINDS = [
+  "desk_provider_incident",
+  "desk_provider_recovered",
+] as const;
+const DESK_PROVIDER_KIND_SET: ReadonlySet<string> = new Set(DESK_PROVIDER_NOTIFICATION_KINDS);
 
 export function isDeskNotificationKind(kind: string): boolean {
   return DESK_KIND_SET.has(kind);
@@ -22,6 +27,7 @@ export function accessibleSourceSql(workspaceId: string, userId: string): SQL {
   const issueId = sql`case when jsonb_typeof(${notifications.source} -> 'issueId') = 'string' then ${notifications.source} ->> 'issueId' else null end`;
   const hasConversationRef = sql`(${notifications.source} ? 'conversationId' and jsonb_typeof(${notifications.source} -> 'conversationId') <> 'null')`;
   const isDeskKind = sql`${notifications.kind} in ('desk_handoff', 'desk_gap', 'desk_delivery_failed')`;
+  const isProviderKind = sql`${notifications.kind} in ('desk_provider_incident', 'desk_provider_recovered')`;
   const validConversationSql = sql`(
     jsonb_typeof(${notifications.source} -> 'conversationId') = 'string'
     and btrim(${notifications.source} ->> 'conversationId') <> ''
@@ -31,6 +37,29 @@ export function accessibleSourceSql(workspaceId: string, userId: string): SQL {
         and ${visibleDeskConversationsSql({ workspaceId, userId })}
     )
   )`;
+  const validProviderAccessSql = sql`(
+    exists (
+      select 1 from ${members}
+      where ${members.workspaceId} = ${workspaceId}
+        and ${members.userId} = ${userId}
+        and ${members.role} in ('owner', 'admin')
+    )
+    or (
+      jsonb_typeof(${notifications.source} -> 'sectorId') = 'string'
+      and btrim(${notifications.source} ->> 'sectorId') = ${notifications.source} ->> 'sectorId'
+      and ${notifications.source} ->> 'sectorId' <> ''
+      and exists (
+        select 1 from ${sectorMembers}
+        inner join ${members}
+          on ${members.workspaceId} = ${sectorMembers.workspaceId}
+         and ${members.userId} = ${sectorMembers.userId}
+        where ${sectorMembers.workspaceId} = ${workspaceId}
+          and ${sectorMembers.userId} = ${userId}
+          and ${sectorMembers.sectorId} = ${notifications.source} ->> 'sectorId'
+          and ${sectorMembers.role} = 'lead'
+      )
+    )
+  )`;
   return sql`(${issueId} is null or exists (
     select 1 from ${issues}
     where ${issues.id} = ${issueId}
@@ -38,6 +67,9 @@ export function accessibleSourceSql(workspaceId: string, userId: string): SQL {
   )) and (
     (not ${isDeskKind} and not ${hasConversationRef})
     or ${validConversationSql}
+  ) and (
+    not ${isProviderKind}
+    or ${validProviderAccessSql}
   )`;
 }
 
@@ -67,6 +99,35 @@ export async function seesNotificationSource(
       !(await canAccessDeskConversationById(db, row.workspaceId, row.userId, conversationId))
     ) {
       return { ok: false, reason: "desk_access" };
+    }
+  }
+  if (DESK_PROVIDER_KIND_SET.has(row.kind)) {
+    const [m] = await db
+      .select({ role: members.role })
+      .from(members)
+      .where(and(eq(members.workspaceId, row.workspaceId), eq(members.userId, row.userId)))
+      .limit(1);
+    if (!m) return { ok: false, reason: "desk_access" };
+    if (!can(m.role, "configure")) {
+      const rawSectorId = row.source.sectorId;
+      const sectorId =
+        typeof rawSectorId === "string" && rawSectorId.length > 0 && rawSectorId === rawSectorId.trim()
+          ? rawSectorId
+          : "";
+      if (!sectorId) return { ok: false, reason: "desk_access" };
+      const [lead] = await db
+        .select({ userId: sectorMembers.userId })
+        .from(sectorMembers)
+        .where(
+          and(
+            eq(sectorMembers.workspaceId, row.workspaceId),
+            eq(sectorMembers.userId, row.userId),
+            eq(sectorMembers.sectorId, sectorId),
+            eq(sectorMembers.role, "lead"),
+          ),
+        )
+        .limit(1);
+      if (!lead) return { ok: false, reason: "desk_access" };
     }
   }
   return { ok: true };

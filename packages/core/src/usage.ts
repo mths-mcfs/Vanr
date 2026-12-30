@@ -32,6 +32,7 @@ export class ModelError extends Error {
     message: string,
     readonly usage?: Usage,
     readonly truncated?: boolean,
+    readonly status?: number,
   ) {
     super(message);
     this.name = "ModelError";

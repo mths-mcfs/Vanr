@@ -1253,6 +1253,8 @@ describe("desk runtime form", () => {
         handoffFallbackText: "Encaminhando para a equipe.",
         gapFallbackText: "Vou confirmar com a equipe.",
         prefixTokenLimit: 4_000,
+        fallbackModels: [{ credentialId: "crd_fb_1", model: "claude-haiku-5-5" }],
+        autoReplyDeadlineMinutes: 15,
       },
       destinationEpoch: 1,
       version: 1,
@@ -1278,6 +1280,8 @@ describe("desk runtime form", () => {
       handoffFallbackText: "Encaminhando para a equipe.",
       gapFallbackText: "Vou confirmar com a equipe.",
       prefixTokenLimit: 4_000,
+      fallbackModels: [{ credentialId: "crd_fb_1", model: "claude-haiku-5-5" }],
+      autoReplyDeadlineMinutes: 15,
     });
     const live = {
       ...opened,
@@ -1292,6 +1296,8 @@ describe("desk runtime form", () => {
       handoffFallbackText: "Encaminhando para a equipe.",
       gapFallbackText: "Vou confirmar com a equipe.",
       prefixTokenLimit: 6_000,
+      fallbackModels: [{ credentialId: "crd_fb_1", model: "claude-haiku-5-5" }],
+      autoReplyDeadlineMinutes: 15,
     });
     expect(rebased.businessHours).toEqual(opened.deskConfig?.businessHours ?? null);
   });

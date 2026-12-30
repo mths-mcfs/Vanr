@@ -317,7 +317,11 @@ export async function updateDeskConversationWithProvenance(
         tx,
         me.workspaceId,
         paused.conv.id,
-        requestedReason === "takeover" ? "takeover" : "auto_reply_disabled",
+        input.status === "resolved"
+          ? "conversation_resolved"
+          : requestedReason === "takeover"
+            ? "takeover"
+            : "auto_reply_disabled",
       );
       return { row: paused.conv, canceledTurns: true };
     }
@@ -331,6 +335,10 @@ export async function updateDeskConversationWithProvenance(
         basePatch,
       );
       if (!cleared) throw notFound("Conversation not found");
+      if (input.status === "resolved") {
+        await cancelConversationTurnsInTx(tx, me.workspaceId, existing.id, "conversation_resolved");
+        return { row: cleared, canceledTurns: true };
+      }
       return { row: cleared, canceledTurns: false };
     }
 
@@ -343,6 +351,10 @@ export async function updateDeskConversationWithProvenance(
       .where(and(eq(convs.id, existing.id), eq(convs.workspaceId, me.workspaceId)))
       .returning();
     if (!row) throw notFound("Conversation not found");
+    if (input.status === "resolved") {
+      await cancelConversationTurnsInTx(tx, me.workspaceId, existing.id, "conversation_resolved");
+      return { row, canceledTurns: true };
+    }
     return { row, canceledTurns: false };
   });
 }

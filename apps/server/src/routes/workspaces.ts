@@ -2,7 +2,7 @@ import type { UsageReport, Workspace, WorkspaceOverview, WorkspaceSettings } fro
 import { can } from "@vanr/contract";
 import { ROLES } from "@vanr/core/roles";
 import { HANDLE_RE } from "@vanr/core/text";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { randomId } from "@vanr/engine/ids";
 import { and, count, eq, isNull } from "drizzle-orm";
 import type { Hono } from "hono";
@@ -22,6 +22,13 @@ import { type AppEnv, type Ctx, requireUser } from "../context";
 import { approvalsWaitingFor } from "../control";
 import { isUniqueViolation } from "../db-errors";
 import { releaseSeats } from "../debates";
+import {
+  clearWorkspacePrimaryRevokedInTx,
+  emitCredentialRecoveredAlert,
+  WORKSPACE_PRIMARY_CREDENTIAL_KEY,
+  WORKSPACE_PRIMARY_LABEL,
+} from "../desk/health";
+import { nudgeDeskBridgeTurns } from "../desk/turn-worker";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { decodeImage, imageResponse } from "../images";
 import {
@@ -128,9 +135,28 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
         approvalReviewer: z.boolean().optional(),
       }),
     );
-    const { db } = c.get("deps");
+    const deps = c.get("deps");
+    const { db } = deps;
     await requireCredential(db, workspaceId, input.primaryCredentialId);
-    if (hasChanges(input)) await db.update(workspaces).set(input).where(eq(workspaces.id, workspaceId));
+    if (hasChanges(input)) {
+      const recoveredPrimary = await db.transaction(async (tx) => {
+        await tx.update(workspaces).set(input).where(eq(workspaces.id, workspaceId));
+        if (input.primaryCredentialId !== undefined) {
+          return clearWorkspacePrimaryRevokedInTx(tx as unknown as Db, workspaceId);
+        }
+        return null;
+      });
+      if (recoveredPrimary) {
+        await emitCredentialRecoveredAlert(deps, {
+          workspaceId,
+          credentialKey: WORKSPACE_PRIMARY_CREDENTIAL_KEY,
+          credentialId: null,
+          incidentId: recoveredPrimary.incidentId,
+          label: WORKSPACE_PRIMARY_LABEL,
+        });
+        nudgeDeskBridgeTurns(deps);
+      }
+    }
     return c.json(toSettings(await loadWorkspace(c), seesSpend(me)), 200, { "cache-control": "no-store" });
   });
 

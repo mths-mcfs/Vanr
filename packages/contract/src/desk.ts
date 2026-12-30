@@ -154,11 +154,18 @@ export interface DeskOpenPolicy {
   pauseOnHumanReply?: boolean;
 }
 
+export interface DeskModelFallback {
+  credentialId?: string | null;
+  model: string;
+}
+
 export interface DeskConfigInput {
   bases?: DeskBaseGrantInput[];
   calendarAvailability?: { calendarIds: string[] } | null;
   debounceMs?: number;
   model?: string;
+  fallbackModels?: DeskModelFallback[];
+  autoReplyDeadlineMinutes?: number;
   tools?: string[];
   openPolicy?: DeskOpenPolicy;
   timezone?: string;
@@ -177,6 +184,8 @@ export interface DeskConfig {
   calendarAvailability?: { calendarIds: string[] } | null;
   debounceMs?: number;
   model?: string;
+  fallbackModels?: DeskModelFallback[];
+  autoReplyDeadlineMinutes?: number;
   tools?: string[];
   openPolicy?: DeskOpenPolicy;
   timezone?: string;

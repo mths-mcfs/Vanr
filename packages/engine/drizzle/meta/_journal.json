@@ -253,6 +253,13 @@
       "when": 1798595685950,
       "tag": "0035_desk_channel_truth",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1798600686519,
+      "tag": "0036_desk_credential_health",
+      "breakpoints": true
     }
   ]
 }

@@ -1,16 +1,29 @@
 import { can, type NotificationPriority } from "@vanr/contract";
 import { storableText } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
-import { notify } from "../notify/notifications";
+import { notify, publishNotifications } from "../notify/notifications";
 import { canAccessDeskConversation } from "./access";
 
-const { externalBridges: bridges, externalConversations: convs, members, sectorMembers } = schema;
+const {
+  deskCredentialHealth,
+  externalBridges: bridges,
+  externalConversations: convs,
+  members,
+  notifications,
+  sectorMembers,
+  sectors,
+  workspaces,
+} = schema;
+
+export const DESK_PROVIDER_INCIDENT = "desk.provider_incident";
+export const DESK_PROVIDER_RECOVERED = "desk.provider_recovered";
 
 export const DESK_HANDOFF_SLA_MS = 15 * 60_000;
 export const DESK_GAP_SLA_MS = 30 * 60_000;
 export const DESK_DELIVERY_FAILED_SLA_MS = 10 * 60_000;
+export const DESK_PROVIDER_INCIDENT_SLA_MS = 15 * 60_000;
 
 const URGENT_HANDOFF_REASONS = new Set(["sensitive", "customer_request", "budget"]);
 const EXCERPT_LIMIT = 180;
@@ -260,5 +273,245 @@ export function notifyDeskDeliveryFailed(
     dedupeToken: `desk_delivery:${input.messageId}:a${input.attempt}:${input.status}`,
     slaMs: DESK_DELIVERY_FAILED_SLA_MS,
     text: input.error?.trim() || input.status,
+  });
+}
+
+export interface DeskProviderAlertTarget {
+  userId: string;
+  sectorId?: string;
+}
+
+export async function resolveDeskProviderAlertTargets(
+  db: Db,
+  workspaceId: string,
+  input: { credentialKey: string; credentialId?: string | null; sectorId?: string | null },
+): Promise<DeskProviderAlertTarget[]> {
+  const credId =
+    input.credentialId ?? (input.credentialKey.startsWith("cred:") ? input.credentialKey.slice(5) : null);
+  let isWorkspaceWide =
+    input.credentialKey.startsWith("platform:") || input.credentialKey === "workspace:primary";
+  if (!isWorkspaceWide && credId) {
+    const [ws] = await db
+      .select({ primaryCredentialId: workspaces.primaryCredentialId })
+      .from(workspaces)
+      .where(eq(workspaces.id, workspaceId));
+    isWorkspaceWide = ws?.primaryCredentialId === credId;
+  }
+
+  const affectedSectorIds = new Set<string>();
+  if (input.sectorId) affectedSectorIds.add(input.sectorId);
+
+  if (credId) {
+    const boundSectors = await db
+      .select({ id: sectors.id })
+      .from(sectors)
+      .where(
+        and(
+          eq(sectors.workspaceId, workspaceId),
+          isNull(sectors.archivedAt),
+          sql`${sectors.executionProfile}->>'credentialId' = ${credId}`,
+        ),
+      );
+    for (const s of boundSectors) affectedSectorIds.add(s.id);
+
+    const fallbackBridges = await db
+      .select({ sectorId: bridges.sectorId })
+      .from(bridges)
+      .where(
+        and(
+          eq(bridges.workspaceId, workspaceId),
+          sql`${bridges.sectorId} is not null`,
+          sql`jsonb_typeof(${bridges.deskConfig}->'fallbackModels') = 'array'`,
+          sql`exists (
+            select 1 from jsonb_array_elements(${bridges.deskConfig}->'fallbackModels') fb
+            where fb->>'credentialId' = ${credId}
+          )`,
+        ),
+      );
+    for (const b of fallbackBridges) if (b.sectorId) affectedSectorIds.add(b.sectorId);
+  }
+
+  if (isWorkspaceWide) {
+    const wsSectors = await db
+      .select({ id: sectors.id })
+      .from(bridges)
+      .innerJoin(sectors, and(eq(sectors.workspaceId, bridges.workspaceId), eq(sectors.id, bridges.sectorId)))
+      .where(
+        and(
+          eq(bridges.workspaceId, workspaceId),
+          eq(bridges.enabled, true),
+          isNull(sectors.archivedAt),
+          sql`${sectors.executionProfile}->>'credentialId' is null`,
+        ),
+      );
+    for (const s of wsSectors) affectedSectorIds.add(s.id);
+  }
+
+  const wsMembers = await db
+    .select({ userId: members.userId, role: members.role })
+    .from(members)
+    .where(eq(members.workspaceId, workspaceId));
+  const adminIds = [
+    ...new Set(wsMembers.filter((m) => can(m.role, "configure")).map((m) => m.userId)),
+  ].sort();
+  const adminSet = new Set(adminIds);
+  const targets: DeskProviderAlertTarget[] = adminIds.map((userId) => ({
+    userId,
+    ...(input.sectorId ? { sectorId: input.sectorId } : {}),
+  }));
+
+  if (affectedSectorIds.size > 0) {
+    const leads = await db
+      .select({ userId: sectorMembers.userId, sectorId: sectorMembers.sectorId })
+      .from(sectorMembers)
+      .innerJoin(
+        members,
+        and(eq(members.workspaceId, sectorMembers.workspaceId), eq(members.userId, sectorMembers.userId)),
+      )
+      .where(
+        and(
+          eq(sectorMembers.workspaceId, workspaceId),
+          inArray(sectorMembers.sectorId, [...affectedSectorIds]),
+          eq(sectorMembers.role, "lead"),
+        ),
+      )
+      .orderBy(asc(sectorMembers.userId), asc(sectorMembers.sectorId));
+    const seen = new Set(adminSet);
+    for (const lead of leads) {
+      if (seen.has(lead.userId)) continue;
+      seen.add(lead.userId);
+      targets.push({ userId: lead.userId, sectorId: lead.sectorId });
+    }
+  }
+  return targets;
+}
+
+export async function resolveDeskProviderAlertRecipients(
+  db: Db,
+  workspaceId: string,
+  sectorId?: string | null,
+): Promise<string[]> {
+  const targets = await resolveDeskProviderAlertTargets(db, workspaceId, {
+    credentialKey: "",
+    sectorId,
+  });
+  return targets.map((t) => t.userId).sort();
+}
+
+export async function closeDeskProviderIncidentNotifications(
+  deps: AppDeps,
+  workspaceId: string,
+  credentialKey: string,
+  incidentId: string,
+): Promise<void> {
+  const at = deps.now();
+  const rows = await deps.db
+    .update(notifications)
+    .set({
+      doneAt: sql`coalesce(${notifications.doneAt}, ${at.toISOString()}::timestamptz)`,
+      waiting: false,
+      critical: false,
+      remindAt: null,
+      updatedAt: at,
+    })
+    .where(
+      and(
+        eq(notifications.workspaceId, workspaceId),
+        eq(notifications.groupKey, `desk_provider_incident:${credentialKey}:${incidentId}`),
+        sql`${notifications.source}->>'incidentId' = ${incidentId}`,
+        or(isNull(notifications.doneAt), eq(notifications.waiting, true)),
+      ),
+    )
+    .returning();
+  await publishNotifications(deps, rows);
+}
+
+interface DeskProviderAlertInput {
+  workspaceId: string;
+  credentialKey: string;
+  credentialId?: string | null;
+  incidentId: string;
+  label: string;
+  sectorId?: string | null;
+  summary?: string | null;
+}
+
+async function emitDeskProviderAlert(
+  deps: AppDeps,
+  input: DeskProviderAlertInput,
+  alert: {
+    kind: "desk_provider_incident" | "desk_provider_recovered";
+    priority: NotificationPriority;
+    text: string;
+    slaMs?: number;
+  },
+): Promise<string[]> {
+  const targets = await resolveDeskProviderAlertTargets(deps.db, input.workspaceId, input);
+  const groupKey = `${alert.kind}:${input.credentialKey}:${input.incidentId}`;
+  for (const target of targets) {
+    await notify(deps, {
+      workspaceId: input.workspaceId,
+      userId: target.userId,
+      kind: alert.kind,
+      reason: alert.kind,
+      priority: alert.priority,
+      groupKey,
+      dedupeToken: groupKey,
+      ...(alert.slaMs !== undefined
+        ? { remindAt: new Date(deps.now().getTime() + alert.slaMs), autoReminder: true }
+        : {}),
+      replaceSource: true,
+      source: {
+        credentialKey: input.credentialKey,
+        incidentId: input.incidentId,
+        ...(input.credentialId ? { credentialId: input.credentialId } : {}),
+        ...(target.sectorId ? { sectorId: target.sectorId } : {}),
+        label: input.label,
+      },
+      latest: { title: input.label, text: excerpt(alert.text) },
+    });
+  }
+  return targets.map((t) => t.userId);
+}
+
+export async function notifyDeskProviderIncident(
+  deps: AppDeps,
+  input: DeskProviderAlertInput & { errorCode?: string | null; errorStatus?: number | null },
+): Promise<string[]> {
+  const [live] = await deps.db
+    .select({ state: deskCredentialHealth.state, incidentId: deskCredentialHealth.incidentId })
+    .from(deskCredentialHealth)
+    .where(
+      and(
+        eq(deskCredentialHealth.workspaceId, input.workspaceId),
+        eq(deskCredentialHealth.credentialKey, input.credentialKey),
+      ),
+    );
+  if (!live || live.state === "healthy" || live.incidentId !== input.incidentId) return [];
+  const cause = [input.errorCode, input.errorStatus ? `(${input.errorStatus})` : null]
+    .filter(Boolean)
+    .join(" ");
+  return emitDeskProviderAlert(deps, input, {
+    kind: "desk_provider_incident",
+    priority: "critical",
+    text: input.summary?.trim() || cause || input.label,
+    slaMs: DESK_PROVIDER_INCIDENT_SLA_MS,
+  });
+}
+
+export async function notifyDeskProviderRecovered(
+  deps: AppDeps,
+  input: DeskProviderAlertInput,
+): Promise<string[]> {
+  await closeDeskProviderIncidentNotifications(
+    deps,
+    input.workspaceId,
+    input.credentialKey,
+    input.incidentId,
+  );
+  return emitDeskProviderAlert(deps, input, {
+    kind: "desk_provider_recovered",
+    priority: "fyi",
+    text: input.summary?.trim() || input.label,
   });
 }

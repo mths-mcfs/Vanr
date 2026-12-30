@@ -2,6 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
+import { ModelError } from "@vanr/engine/models/types";
 import { and, eq, sql } from "drizzle-orm";
 import postgres from "postgres";
 import { persistAndAdmitInboundMessage } from "../src/desk/admission";
@@ -14,10 +15,20 @@ import {
   recoverStaleSendingDeliveries,
   settleOutboundDelivery,
 } from "../src/desk/delivery";
+import {
+  acquireCredentialExecution,
+  computeCredentialFingerprint,
+  recordCredentialFailure,
+} from "../src/desk/health";
 import { processDueDeskTurns } from "../src/desk/turn-worker";
 import { claimNextDeskTurn } from "../src/desk/turns";
 import { recoverPendingDeskDeliveries } from "../src/integrations/desk-bridges";
-import { bindDeskRuntime, resetDeskRuntimeForTest, saveDeskOutcome } from "../src/integrations/desk-compiler";
+import {
+  bindDeskRuntime,
+  type DeskModelPort,
+  resetDeskRuntimeForTest,
+  saveDeskOutcome,
+} from "../src/integrations/desk-compiler";
 import type { RunningServer } from "../src/server";
 import { type ScriptedDesk, scriptedDesk } from "./desk-kit";
 import {
@@ -30,6 +41,7 @@ import {
 import { SERVER_TEST_MS, settle, startTestServer } from "./harness";
 import { forcedPair, instrumented, outcome, wrapQuery } from "./lock-double";
 import { NO_POSTGRES, TEST_POSTGRES_URL, testDatabaseUrl } from "./postgres";
+import { call } from "./route-calls";
 
 const sent: string[] = [];
 const okFetch: typeof fetch = Object.assign(
@@ -835,6 +847,244 @@ describe.skipIf(!TEST_POSTGRES_URL)(
           "PG frozen 1",
           "PG followup 2",
         ]);
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "forced: two workers contending for an expired open credential grant exactly one half_open probe on Postgres",
+      async () => {
+        const world = await deskWorld(server, model, { debounceMs: 0 });
+        const created = await call(world.admin, "POST", `${world.w}/credentials`, {
+          label: `PG Probe ${world.tag}`,
+          provider: "anthropic",
+          apiKey: `sk-ant-pg-probe-${world.tag}`,
+        });
+        expect(created.status).toBe(201);
+        const credId = created.body.id as string;
+        const [credRow] = await server.deps.db
+          .select()
+          .from(schema.credentials)
+          .where(eq(schema.credentials.id, credId));
+        if (!credRow) throw new Error("credential missing");
+        const credentialKey = `cred:${credId}`;
+        const identity = {
+          workspaceId: world.workspaceId,
+          credentialKey,
+          credentialId: credId,
+          credentialFingerprint: computeCredentialFingerprint({ kind: "credential", row: credRow }),
+        };
+        const opened = await recordCredentialFailure(server.deps.db, {
+          ...identity,
+          errorCode: "auth",
+          errorStatus: 401,
+          immediateOpen: true,
+          probeToken: null,
+        });
+        expect(opened.opened).toBe(true);
+        await server.deps.db
+          .update(schema.deskCredentialHealth)
+          .set({ cooldownUntil: sql`clock_timestamp() - interval '1 second'` })
+          .where(
+            and(
+              eq(schema.deskCredentialHealth.workspaceId, world.workspaceId),
+              eq(schema.deskCredentialHealth.credentialKey, credentialKey),
+            ),
+          );
+
+        const run = await forcedPair(
+          admin,
+          "desk-health-probe",
+          "select",
+          (_side, hooks) => acquireCredentialExecution(instrumented(server.deps.db, hooks), identity),
+          { match: "desk_credential_health" },
+        );
+        const results = [run.a, run.b];
+        const probes = results.filter((r) => r.kind === "proceed" && r.mode === "half_open_probe");
+        const blocked = results.filter((r) => r.kind === "blocked" && r.state === "half_open");
+        const tokensValid = probes.every((r) => r.kind === "proceed" && Boolean(r.probeToken));
+        outcome(
+          "desk-health-probe",
+          {
+            probes: probes.length,
+            blocked: blocked.length,
+            tokensValid,
+          },
+          {
+            probes: 1,
+            blocked: 1,
+            tokensValid: true,
+          },
+        );
+      },
+      SERVER_TEST_MS,
+    );
+
+    test(
+      "credential rotation resets open health, wakes waiting_provider turns, and expired deadlines escalate without zombie replies on Postgres",
+      async () => {
+        const world = await deskWorld(server, model, { debounceMs: 0 });
+        expect((await world.patch({ audienceMode: "open" })).status).toBe(200);
+        const created = await call(world.admin, "POST", `${world.w}/credentials`, {
+          label: "PG Desk Cred",
+          provider: "anthropic",
+          apiKey: "sk-ant-pg-old-0001",
+        });
+        expect(created.status).toBe(201);
+        const credId = created.body.id as string;
+        await server.deps.db.insert(schema.sectorGrants).values({
+          id: newId("sgr"),
+          workspaceId: world.workspaceId,
+          sectorId: world.sectorId,
+          resourceKind: "credential",
+          resourceId: credId,
+          mode: "use",
+        });
+        const [sec] = await server.deps.db
+          .select()
+          .from(schema.sectors)
+          .where(eq(schema.sectors.id, world.sectorId));
+        if (!sec) throw new Error("sector missing");
+        await server.deps.db
+          .update(schema.sectors)
+          .set({ executionProfile: { ...sec.executionProfile, credentialId: credId } })
+          .where(eq(schema.sectors.id, world.sectorId));
+        const [credBefore] = await server.deps.db
+          .select()
+          .from(schema.credentials)
+          .where(eq(schema.credentials.id, credId));
+        if (!credBefore) throw new Error("cred missing");
+        const beforeFp = computeCredentialFingerprint({ kind: "credential", row: credBefore });
+        const bridge = await world.bridgeRow();
+        if (!bridge) throw new Error("bridge missing");
+
+        let failAuth = true;
+        const port: DeskModelPort = {
+          resolve: async () => ({
+            provider: {
+              kind: "anthropic",
+              keySource: "workspace",
+              async *stream() {
+                if (failAuth) {
+                  throw new ModelError("auth", "401 PG Outage", undefined, undefined, 401);
+                }
+                yield {
+                  type: "turn",
+                  content: [{ type: "text", text: "PG recovered after rotation" }],
+                  raw: null,
+                  stop: "end_turn",
+                  usage: {
+                    inputTokens: 10,
+                    cachedTokens: 0,
+                    cacheWriteTokens: 0,
+                    cacheWrite1hTokens: 0,
+                    outputTokens: 5,
+                  },
+                };
+              },
+            },
+            model: "claude-haiku-5-5",
+            test: true,
+          }),
+        };
+        bindDeskRuntime(server.deps, { model: port });
+        try {
+          const freshIn = await server.deps.db.transaction((tx) =>
+            persistAndAdmitInboundMessage(tx as unknown as Db, server.deps, {
+              bridge,
+              externalMessageId: `pg-rot-fresh-${world.tag}`,
+              externalKey: "chat:5511955000001",
+              contactHandle: "5511955000001",
+              contactName: "Fresh PG",
+              body: "Fresh during outage",
+              preview: "Fresh during outage",
+              attachments: [],
+              meta: { source: `external:uazapi:${bridge.id}:5511955000001` },
+              target: "5511955000001",
+              isGroup: false,
+              now: server.deps.now(),
+            }),
+          );
+          const staleIn = await server.deps.db.transaction((tx) =>
+            persistAndAdmitInboundMessage(tx as unknown as Db, server.deps, {
+              bridge,
+              externalMessageId: `pg-rot-stale-${world.tag}`,
+              externalKey: "chat:5511955000002",
+              contactHandle: "5511955000002",
+              contactName: "Stale PG",
+              body: "Expired during outage",
+              preview: "Expired during outage",
+              attachments: [],
+              meta: { source: `external:uazapi:${bridge.id}:5511955000002` },
+              target: "5511955000002",
+              isGroup: false,
+              now: server.deps.now(),
+            }),
+          );
+          if (freshIn.kind !== "created" || !freshIn.turn || staleIn.kind !== "created" || !staleIn.turn) {
+            throw new Error("expected created turns");
+          }
+          await server.deps.db
+            .update(schema.deskTurns)
+            .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+            .where(eq(schema.deskTurns.id, freshIn.turn.id));
+          await processDueDeskTurns(server.deps, { conversationId: freshIn.conv.id });
+          await settle(server);
+
+          const [healthBefore] = await server.deps.db
+            .select()
+            .from(schema.deskCredentialHealth)
+            .where(
+              and(
+                eq(schema.deskCredentialHealth.workspaceId, world.workspaceId),
+                eq(schema.deskCredentialHealth.credentialKey, `cred:${credId}`),
+              ),
+            );
+          expect(healthBefore?.state).toBe("open");
+
+          await server.deps.db
+            .update(schema.deskTurns)
+            .set({
+              status: "waiting_provider",
+              autoReplyDeadlineAt: sql`clock_timestamp() - interval '1 second'`,
+              availableAt: sql`clock_timestamp() + interval '10 minutes'`,
+            })
+            .where(eq(schema.deskTurns.id, staleIn.turn.id));
+
+          failAuth = false;
+          const rotated = await call(world.admin, "POST", `${world.w}/credentials/${credId}/rotate`, {
+            apiKey: "sk-ant-pg-new-0002",
+          });
+          expect(rotated.status).toBe(200);
+          await settle(server);
+          await processDueDeskTurns(server.deps, { conversationId: staleIn.conv.id });
+          await settle(server);
+
+          const [healthAfter] = await server.deps.db
+            .select()
+            .from(schema.deskCredentialHealth)
+            .where(
+              and(
+                eq(schema.deskCredentialHealth.workspaceId, world.workspaceId),
+                eq(schema.deskCredentialHealth.credentialKey, `cred:${credId}`),
+              ),
+            );
+          expect(healthAfter?.state).toBe("healthy");
+          expect(healthAfter?.credentialFingerprint).not.toBe(beforeFp);
+          expect((await world.outbound(freshIn.conv.id)).map((m) => m.body)).toEqual([
+            "PG recovered after rotation",
+          ]);
+          expect(await world.outbound(staleIn.conv.id)).toHaveLength(0);
+          const [staleTurn] = await server.deps.db
+            .select()
+            .from(schema.deskTurns)
+            .where(eq(schema.deskTurns.id, staleIn.turn.id));
+          expect(staleTurn?.status).toBe("escalated");
+          expect(staleTurn?.outcomeKind).toBe("deadline_expired");
+          expect(staleTurn?.lastErrorCode).toBe("auto_reply_deadline_exceeded");
+        } finally {
+          bindDeskRuntime(server.deps, { model: model.port });
+        }
       },
       SERVER_TEST_MS,
     );

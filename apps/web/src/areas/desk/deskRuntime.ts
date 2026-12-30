@@ -50,6 +50,8 @@ export interface DeskRuntimeForm {
   debounceMs: number | null;
   tools: DeskTool[];
   model: string | null;
+  fallbackModels: T.DeskModelFallback[] | null;
+  autoReplyDeadlineMinutes: number | null;
   openPolicy: DeskOpenPolicyForm;
   timezone: string | null;
   businessHours: T.DeskBusinessHours | null;
@@ -83,6 +85,8 @@ export function formOf(b: T.DeskBridge): DeskRuntimeForm {
     debounceMs: cfg.debounceMs ?? null,
     tools: (cfg.tools ?? []).filter(isTool),
     model: cfg.model ?? null,
+    fallbackModels: cfg.fallbackModels ? cfg.fallbackModels.map((fb) => ({ ...fb })) : null,
+    autoReplyDeadlineMinutes: cfg.autoReplyDeadlineMinutes ?? null,
     openPolicy: {
       maxMessagesPerContactPerMin: cfg.openPolicy?.maxMessagesPerContactPerMin ?? null,
       maxNewContactsPerDay: cfg.openPolicy?.maxNewContactsPerDay ?? null,
@@ -141,6 +145,8 @@ export function configOf(f: DeskRuntimeForm, audienceMode: T.DeskAudienceMode = 
     ...(f.debounceMs !== null && { debounceMs: f.debounceMs }),
     tools: DESK_TOOLS.filter((tool) => f.tools.includes(tool)),
     ...(f.model !== null && { model: f.model }),
+    ...(f.fallbackModels !== null && { fallbackModels: f.fallbackModels }),
+    ...(f.autoReplyDeadlineMinutes !== null && { autoReplyDeadlineMinutes: f.autoReplyDeadlineMinutes }),
     ...(openPolicy ? { openPolicy } : {}),
     ...(f.timezone !== null && { timezone: f.timezone }),
     ...(f.businessHours !== null && { businessHours: f.businessHours }),
@@ -295,6 +301,8 @@ export function rebaseFormWithConflicts(
       debounceMs: pick("debounceMs"),
       tools: rebaseSet(was.tools, f.tools, now.tools),
       model: pick("model"),
+      fallbackModels: pick("fallbackModels"),
+      autoReplyDeadlineMinutes: pick("autoReplyDeadlineMinutes"),
       openPolicy,
       timezone: pick("timezone"),
       businessHours: pick("businessHours"),

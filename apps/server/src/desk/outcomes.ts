@@ -15,11 +15,20 @@ import { log } from "../logger";
 import { decisionChanged } from "../realtime/signals";
 import { externalFaqPages } from "../wiki/official";
 import { sectorDeskFilterDrift } from "./catalog-projection";
-import { notifyDeskGap, notifyDeskHandoff } from "./notify";
+import {
+  closeDeskProviderIncidentNotifications,
+  DESK_PROVIDER_INCIDENT,
+  DESK_PROVIDER_RECOVERED,
+  notifyDeskGap,
+  notifyDeskHandoff,
+  notifyDeskProviderIncident,
+  notifyDeskProviderRecovered,
+} from "./notify";
 
 const {
   dbDatabases,
   decisionItems,
+  deskCredentialHealth,
   domainEvents,
   externalBridges: bridges,
   externalConversations: convs,
@@ -33,6 +42,7 @@ const {
   users,
 } = schema;
 
+export { DESK_PROVIDER_INCIDENT, DESK_PROVIDER_RECOVERED };
 export const DESK_HANDOFF_REQUESTED = "desk.handoff_requested";
 export const DESK_PROCESS_REQUESTED = "desk.process_requested";
 export const DESK_KNOWLEDGE_GAP = "desk.knowledge_gap";
@@ -43,9 +53,19 @@ const obj = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? v
 export function deskOutcomes(deps: AppDeps, launcher: ProcessLaunchPort): Subscriber {
   return {
     name: "desk.outcomes",
-    types: [DESK_HANDOFF_REQUESTED, DESK_KNOWLEDGE_GAP, DESK_PROCESS_REQUESTED],
+    types: [
+      DESK_HANDOFF_REQUESTED,
+      DESK_KNOWLEDGE_GAP,
+      DESK_PROCESS_REQUESTED,
+      DESK_PROVIDER_INCIDENT,
+      DESK_PROVIDER_RECOVERED,
+    ],
     untrusted: true,
     async handle(event) {
+      if (event.type === DESK_PROVIDER_INCIDENT || event.type === DESK_PROVIDER_RECOVERED) {
+        await handleProviderHealthEvent(deps, event);
+        return;
+      }
       const conv = await runtimeConversation(deps.db, event);
       if (!conv) return;
       if (event.type === DESK_HANDOFF_REQUESTED) await queueHandoff(deps, event, conv);
@@ -53,6 +73,47 @@ export function deskOutcomes(deps: AppDeps, launcher: ProcessLaunchPort): Subscr
       else await startIntake(deps, launcher, event, conv);
     },
   };
+}
+
+async function handleProviderHealthEvent(deps: AppDeps, event: BusEvent): Promise<void> {
+  if (event.subjectKind !== "desk_credential" || event.source !== "desk:health" || event.actor !== null) {
+    return;
+  }
+  const credentialKey = str(event.payload.credentialKey);
+  const incidentId = str(event.payload.incidentId);
+  const label = str(event.payload.label);
+  if (!credentialKey || !incidentId || !label) return;
+  const base = {
+    workspaceId: event.workspaceId,
+    credentialKey,
+    credentialId: str(event.payload.credentialId),
+    incidentId,
+    label,
+    sectorId: str(event.payload.sectorId),
+    summary: str(event.payload.summary),
+  };
+  if (event.type === DESK_PROVIDER_INCIDENT) {
+    const errorStatus = typeof event.payload.errorStatus === "number" ? event.payload.errorStatus : null;
+    await notifyDeskProviderIncident(deps, {
+      ...base,
+      errorCode: str(event.payload.errorCode),
+      errorStatus,
+    });
+    const [live] = await deps.db
+      .select({ state: deskCredentialHealth.state, incidentId: deskCredentialHealth.incidentId })
+      .from(deskCredentialHealth)
+      .where(
+        and(
+          eq(deskCredentialHealth.workspaceId, event.workspaceId),
+          eq(deskCredentialHealth.credentialKey, credentialKey),
+        ),
+      );
+    if (!live || live.state === "healthy" || live.incidentId !== incidentId) {
+      await closeDeskProviderIncidentNotifications(deps, event.workspaceId, credentialKey, incidentId);
+    }
+    return;
+  }
+  await notifyDeskProviderRecovered(deps, base);
 }
 
 type Conv = Pick<typeof convs.$inferSelect, "id" | "bridgeId" | "contactName" | "contactHandle">;

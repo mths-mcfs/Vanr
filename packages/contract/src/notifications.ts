@@ -15,6 +15,8 @@ export type NotificationKind =
   | "desk_delivery_failed"
   | "desk_gap"
   | "desk_handoff"
+  | "desk_provider_incident"
+  | "desk_provider_recovered"
   | "dm"
   | "issue_discussion"
   | "issue_ownership"
@@ -51,6 +53,8 @@ export type NotificationReason =
   | "desk_delivery_failed"
   | "desk_gap"
   | "desk_handoff"
+  | "desk_provider_incident"
+  | "desk_provider_recovered"
   | "dm"
   | "event_changed"
   | "event_proposed"
@@ -170,9 +174,12 @@ export interface AppNotification {
     calendarProposalId?: string;
     channelId?: string;
     conversationId?: string;
+    credentialId?: string;
+    credentialKey?: string;
     debateId?: string;
     decisionId?: string;
     dmId?: string;
+    incidentId?: string;
     interventionId?: string;
     issueId?: string;
     issueSeq?: number;

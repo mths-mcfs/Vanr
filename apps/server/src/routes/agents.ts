@@ -59,6 +59,7 @@ import { readableChannel } from "../channels";
 import { type AppDeps, type AppEnv, requireUser, type WorkspaceMember } from "../context";
 import { archiveAgent, waitingForMe } from "../control";
 import { isUniqueViolation, pgConstraint } from "../db-errors";
+import { markWorkspacePrimaryRevokedInTx } from "../desk/health";
 import { importInstructions, parseGithubUrl } from "../github";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { BUILTIN_SCOPES } from "../integrations/catalog";
@@ -712,7 +713,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     return c.json(toAgent(await withPlanOwner(db, row), me.userId, false, testModel(row)), 201);
   });
 
-  // Before `/agents/:agentId`: `principal` is not an agent id.
   app.get(`${WORKSPACE}/agents/principal`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
@@ -1216,16 +1216,18 @@ export function registerAgents(app: Hono<AppEnv>) {
       .where(and(eq(credentials.id, id), eq(credentials.workspaceId, me.workspaceId)));
     if (!row) throw notFound("Credential not found");
     await db.transaction(async (tx) => {
-      // After an agent save that holds the keys, before any that comes later (`withKeysHeld`).
       await holdWorkspaceKeys(tx, me.workspaceId, "no key update");
       await tx
         .update(agents)
         .set({ credentialId: null })
         .where(and(eq(agents.workspaceId, me.workspaceId), eq(agents.credentialId, id)));
-      await tx
+      const clearedWs = await tx
         .update(workspaces)
         .set({ primaryCredentialId: null })
-        .where(and(eq(workspaces.id, me.workspaceId), eq(workspaces.primaryCredentialId, id)));
+        .where(and(eq(workspaces.id, me.workspaceId), eq(workspaces.primaryCredentialId, id)))
+        .returning({ id: workspaces.id });
+      if (clearedWs.length > 0)
+        await markWorkspacePrimaryRevokedInTx(tx as unknown as Db, me.workspaceId, id, c.get("deps").config);
       if (purge === "true") await tx.delete(credentials).where(eq(credentials.id, id));
       else await tx.update(credentials).set({ revokedAt: now() }).where(eq(credentials.id, id));
     });
@@ -1290,7 +1292,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     return c.body(null, 204);
   });
 
-  // Returns only the count of other users' private drafts, never IDs, owners, or content.
   const othersDrafts = async (c: Context<AppEnv>) => {
     const me = requireMember(c);
     const { db, runtime } = c.get("deps");
@@ -1422,7 +1423,6 @@ export function registerAgents(app: Hono<AppEnv>) {
     const { db, now } = c.get("deps");
     const row = await agentInWorkspace(db, me.workspaceId, param(c, "agentId"));
     const { limit } = readQuery(c, z.object({ limit: z.coerce.number().int().min(1).max(50).default(10) }));
-    // Scoped to readable runs so private channels the user left stay hidden.
     const mine = await db
       .select({ run: runs })
       .from(runs)

@@ -16,6 +16,7 @@ import { createPostgresLeaderElector, createSingleLeaderElector, type LeaderRole
 import type { Config } from "./config";
 import type { AppDeps, RuntimePort } from "./context";
 import { registerDebateWorkflow } from "./debates";
+import { onCredentialRotatedOrRevoked } from "./desk/health";
 import { purgeTrash } from "./drive/drive";
 import { extractPending } from "./drive/extract";
 import { bindDurableDeps } from "./durable";
@@ -501,7 +502,10 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     forceFake: opts.forceFakeModels,
     baseUrls: opts.modelBaseUrls,
   });
-  deps.evictCredential = lookup.evict;
+  deps.evictCredential = (credentialId) => {
+    lookup.evict(credentialId);
+    deps.runtime.track(onCredentialRotatedOrRevoked(deps, credentialId), "desk.credential_health");
+  };
   const injected = opts.modelProvider;
   const providerFor: ProviderLookup = injected ? async () => injected : lookup;
   await revalidateBrowsers(deps);

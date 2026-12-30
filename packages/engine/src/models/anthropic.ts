@@ -451,19 +451,20 @@ class StreamAssembler {
 
 function mapError(err: unknown, usage?: Usage): unknown {
   if (err instanceof ModelError)
-    return usage ? new ModelError(err.code, err.message, usage, err.truncated) : err;
+    return usage ? new ModelError(err.code, err.message, usage, err.truncated, err.status) : err;
   if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
-    return new ModelError("auth", err.message, usage);
+    return new ModelError("auth", err.message, usage, undefined, err.status);
   }
-  if (err instanceof Anthropic.RateLimitError) return new ModelError("rate_limit", err.message, usage);
-  if (err instanceof Anthropic.BadRequestError) return new ModelError("bad_request", err.message, usage);
+  if (err instanceof Anthropic.RateLimitError)
+    return new ModelError("rate_limit", err.message, usage, undefined, err.status);
+  if (err instanceof Anthropic.BadRequestError)
+    return new ModelError("bad_request", err.message, usage, undefined, err.status);
   if (err instanceof Anthropic.APIConnectionError) return new ModelError("network", err.message, usage);
   if (err instanceof Anthropic.APIError) {
     return err.status === 529
-      ? new ModelError("overloaded", err.message, usage)
-      : new ModelError("network", err.message, usage);
+      ? new ModelError("overloaded", err.message, usage, undefined, err.status)
+      : new ModelError("network", err.message, usage, undefined, err.status);
   }
-  // An abort the SDK did not wrap: still a failure that cost something.
   return usage ? new ModelError("network", err instanceof Error ? err.message : String(err), usage) : err;
 }
 
