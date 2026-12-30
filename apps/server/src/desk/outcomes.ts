@@ -53,7 +53,11 @@ export const PROCESS_RUN_CANCELED = "process.run_canceled";
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() !== "" ? v : null);
 
-export function deskOutcomes(deps: AppDeps, launcher: ProcessLaunchPort): Subscriber {
+export function deskOutcomes(
+  deps: AppDeps,
+  launcher: ProcessLaunchPort,
+  opts?: { dispatch?: (deps: AppDeps, messageId: string) => Promise<boolean> },
+): Subscriber {
   return {
     name: "desk.outcomes",
     types: [
@@ -77,7 +81,7 @@ export function deskOutcomes(deps: AppDeps, launcher: ProcessLaunchPort): Subscr
         event.type === PROCESS_RUN_FAILED ||
         event.type === PROCESS_RUN_CANCELED
       ) {
-        await handleDeskProcessRunTerminal(deps, event);
+        await handleDeskProcessRunTerminal(deps, event, opts);
         return;
       }
       const conv = await runtimeConversation(deps.db, event);

@@ -371,6 +371,8 @@ async function emitDeskDecisionResolved(
       baseRecord: item.status === "resolved" ? (desk?.baseRecord ?? null) : null,
       resumeAi: item.status === "resolved" ? desk?.resumeAi === true : false,
       overrideOperatorPause: item.status === "resolved" ? desk?.overrideOperatorPause === true : false,
+      ...(typeof item.payload.tool === "string" ? { tool: item.payload.tool } : {}),
+      ...(typeof item.payload.payloadHash === "string" ? { payloadHash: item.payload.payloadHash } : {}),
     },
     dedupeKey: `desk_decision_resolved:${item.id}`,
   });
@@ -506,6 +508,15 @@ export async function resolveDecision(
         ? ["approve", "reject"]
         : [];
   const choice = input.choice.trim();
+  if (
+    deskItem &&
+    row.payload.tool === "desk.send_message" &&
+    typeof row.payload.payloadHash === "string" &&
+    input.outcome === "resolved" &&
+    choice === "approve" &&
+    input.payloadHash !== row.payload.payloadHash
+  )
+    throw conflict("approval.changed", "What would run is not what you saw; reload and decide again");
   if (
     input.outcome === "resolved" &&
     options.length > 0 &&

@@ -567,3 +567,59 @@ export async function notifyDeskProviderRecovered(
     text: input.summary?.trim() || input.label,
   });
 }
+
+export function notifyDeskEffectApproval(
+  deps: AppDeps,
+  input: {
+    workspaceId: string;
+    conversationId: string;
+    bridgeId: string;
+    sectorId?: string | null;
+    decisionId: string;
+    effectKey: string;
+    reason: string;
+    summary?: string | null;
+    contactLabel?: string | null;
+  },
+): Promise<string[]> {
+  return emitDeskNotification(deps, {
+    workspaceId: input.workspaceId,
+    conversationId: input.conversationId,
+    kind: "desk_handoff",
+    priority: "critical",
+    dedupeToken: `desk_effect_approval:${input.decisionId}`,
+    slaMs: DESK_HANDOFF_SLA_MS,
+    sectorId: input.sectorId,
+    decisionId: input.decisionId,
+    contactLabel: input.contactLabel,
+    title: "Approval needed to send message",
+    text: input.summary?.trim() || input.reason,
+  });
+}
+
+export function notifyDeskEffectBlocked(
+  deps: AppDeps,
+  input: {
+    workspaceId: string;
+    conversationId: string;
+    bridgeId: string;
+    sectorId?: string | null;
+    effectKey: string;
+    reason: string;
+    summary?: string | null;
+    contactLabel?: string | null;
+  },
+): Promise<string[]> {
+  return emitDeskNotification(deps, {
+    workspaceId: input.workspaceId,
+    conversationId: input.conversationId,
+    kind: "desk_handoff",
+    priority: "critical",
+    dedupeToken: `desk_effect_blocked:${input.conversationId}:${input.effectKey}`,
+    slaMs: DESK_HANDOFF_SLA_MS,
+    sectorId: input.sectorId,
+    contactLabel: input.contactLabel,
+    title: "Outbound message blocked",
+    text: input.summary?.trim() || input.reason,
+  });
+}

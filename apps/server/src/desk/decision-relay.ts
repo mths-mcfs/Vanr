@@ -19,6 +19,7 @@ import {
   lockBridgeSectorShare,
   lockWorkspaceKeyShare,
 } from "./access";
+import { approveDeskSendEffect, DESK_SEND_MESSAGE_TOOL } from "./effects";
 import {
   applyConversationPauseInTx,
   clearConversationPauseInTx,
@@ -66,6 +67,9 @@ function parseRelayEvent(event: BusEvent): {
   replyText: string;
   resumeAi: boolean;
   overrideOperatorPause: boolean;
+  tool: string | null;
+  choice: string | null;
+  payloadHash: string | null;
 } | null {
   if (
     event.actor?.type !== "person" ||
@@ -104,6 +108,9 @@ function parseRelayEvent(event: BusEvent): {
     replyText: readReplyText(event.payload.replyCustomer),
     resumeAi: event.payload.resumeAi === true,
     overrideOperatorPause: event.payload.overrideOperatorPause === true,
+    tool: nonEmptyString(event.payload.tool),
+    choice: nonEmptyString(event.payload.choice),
+    payloadHash: nonEmptyString(event.payload.payloadHash),
   };
 }
 
@@ -118,6 +125,21 @@ export function deskDecisionRelay(
     async handle(event) {
       const input = parseRelayEvent(event);
       if (!input) return;
+      if (input.tool === DESK_SEND_MESSAGE_TOOL) {
+        if (input.choice === "approve" && input.payloadHash !== null) {
+          await approveDeskSendEffect(
+            deps,
+            {
+              workspaceId: event.workspaceId,
+              decisionId: input.decisionId,
+              approverUserId: input.resolvedByUserId,
+              approvedHash: input.payloadHash,
+            },
+            { dispatch: opts?.dispatch },
+          );
+        }
+        return;
+      }
       if (!input.replyText && !input.resumeAi) return;
 
       const result: RelayResult = await deps.db.transaction(async (rawTx) => {

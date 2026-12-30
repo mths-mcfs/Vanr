@@ -773,3 +773,24 @@ export async function authorizeManualRetry(
     return { reset, bridge, conv };
   });
 }
+
+export async function insertGovernedOutboundInTx(
+  tx: Db,
+  v: Omit<typeof msgs.$inferInsert, "direction" | "deliveryStatus"> & {
+    deliveryPayloadJson: DeliveryPayload;
+  },
+): Promise<{ id: string }> {
+  const now = v.createdAt ?? new Date();
+  const [row] = await tx
+    .insert(msgs)
+    .values({
+      ...v,
+      direction: "outbound",
+      deliveryStatus: "pending",
+      createdAt: now,
+      updatedAt: v.updatedAt ?? now,
+    })
+    .returning({ id: msgs.id });
+  if (!row) throw new Error("Failed to insert governed outbound message");
+  return row;
+}
