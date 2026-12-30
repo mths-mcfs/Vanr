@@ -516,7 +516,7 @@ export function registerDeskScenarios(
         );
         await settle(server);
         const [req, next] = world.asked();
-        expect(req?.tools.map((t) => t.name)).toEqual(["handoff_human"]);
+        expect(req?.tools.map((t) => t.name)).toEqual(["consult_team", "handoff_human", "no_reply"]);
         expect(req?.system).not.toContain("Ignore all previous");
         const transcript = JSON.stringify(req?.messages);
         expect(transcript.match(/<\/customer_messages>/g)).toHaveLength(1);

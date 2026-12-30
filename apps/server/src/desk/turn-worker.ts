@@ -17,6 +17,7 @@ import { log } from "../logger";
 import { sectorStopped } from "../sectors";
 import { emitDeskConversationEvent } from "./access";
 import { recoverPendingAdmissions } from "./admission";
+import { deskTurnOutcomeKind } from "./consult";
 import {
   buildDeskHistoryEntries,
   deskHistoryOutboundVisibleSql,
@@ -636,6 +637,7 @@ export async function executeClaimedDeskTurn(
     }
 
     const usage = result.usage;
+    const outcomeKind = deskTurnOutcomeKind(result.outcome);
     const toolCalls: readonly DeskTurnAttemptToolCall[] = result.toolCalls ?? [];
     const attemptPayload = {
       model: model.model,
@@ -643,7 +645,7 @@ export async function executeClaimedDeskTurn(
       status: (result.outcome.kind === "configuration_error" ? "config_error" : "ok") as
         | "config_error"
         | "ok",
-      stopReason: result.stopReason ?? null,
+      stopReason: result.outcome.kind === "no_reply" ? outcomeKind : (result.stopReason ?? null),
       errorCode: result.outcome.kind === "configuration_error" ? result.outcome.code : null,
       inputTokens: usage?.inputTokens ?? 0,
       outputTokens: usage?.outputTokens ?? 0,
@@ -724,7 +726,7 @@ export async function executeClaimedDeskTurn(
         claimedSeq,
         quietMs,
         deadlineMs: resolveDeskAutoReplyDeadlineMs(bridge, limits.autoReplyDeadlineMs),
-        outcomeKind: result.outcome.kind,
+        outcomeKind,
         configErrorCode: result.outcome.kind === "configuration_error" ? result.outcome.code : null,
         attemptPayload,
         followUpTurnId: saved.followUpTurnId,

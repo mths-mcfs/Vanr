@@ -1,12 +1,14 @@
 import type { ToolSpec } from "@vanr/engine/models/types";
 import { z } from "zod";
-import { HANDOFF_REASONS, type HandoffReason } from "./types";
+import { HANDOFF_REASONS, type HandoffReason, NO_REPLY_REASONS, type NoReplyReason } from "./types";
 
 export const DESK_TOOL_NAMES = [
   "catalog_search",
   "calendar_check",
   "save_lead_field",
+  "consult_team",
   "handoff_human",
+  "no_reply",
   "trigger_sector_process",
 ] as const;
 export type DeskToolName = (typeof DESK_TOOL_NAMES)[number];
@@ -112,7 +114,9 @@ export type DeskCall =
   | { tool: "catalog_search"; query: CatalogQuery }
   | { tool: "calendar_check"; query: CalendarQuery }
   | { tool: "save_lead_field"; field: string; value: string }
+  | { tool: "consult_team"; question: string; summary: string }
   | { tool: "handoff_human"; reason: HandoffReason; summary: string; question: string | null }
+  | { tool: "no_reply"; reason: NoReplyReason; summary: string }
   | { tool: "trigger_sector_process"; process: string; summary: string; fields: Record<string, string> }
   | { tool: null; error: string };
 
@@ -310,6 +314,21 @@ export class DeskToolset {
       );
     enabled.push(
       tool(
+        "consult_team",
+        "Consults the team asynchronously about one open question without pausing automation or ending the turn. Use at most once per turn; continue replying to the customer about anything you already know.",
+        z.strictObject({
+          question: z.string().trim().min(1).max(500),
+          summary: Summary,
+        }),
+        ({ question, summary }) => ({
+          tool: "consult_team",
+          question,
+          summary,
+        }),
+      ),
+    );
+    enabled.push(
+      tool(
         "handoff_human",
         "Hands the conversation to a person. Use knowledge_gap when you lack the answer, out_of_scope when the request is not about this business.",
         z.strictObject({
@@ -322,6 +341,21 @@ export class DeskToolset {
           reason,
           summary,
           question: question ?? null,
+        }),
+      ),
+    );
+    enabled.push(
+      tool(
+        "no_reply",
+        "Explicitly ends the turn without sending any message to the customer. Only use for acknowledgment_only, conversation_closed, duplicate_followup, waiting_customer_info, or spam_or_noise.",
+        z.strictObject({
+          reason: z.enum(NO_REPLY_REASONS),
+          summary: Summary,
+        }),
+        ({ reason, summary }) => ({
+          tool: "no_reply",
+          reason,
+          summary,
         }),
       ),
     );

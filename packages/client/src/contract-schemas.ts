@@ -263,7 +263,7 @@ export const DeskBaseGrantInput: Schema<C.DeskBaseGrantInput> = s.object({ colum
 export const DeskBaseGrant: Schema<C.DeskBaseGrant> = s.object({ columns: s.array(s.string), databaseId: s.string, viewIds: s.array(s.string), viewFilterSnapshots: s.optional(s.record(s.lazy(() => DeskViewFilterSnapshot))), viewFilterDrifted: s.optional(s.boolean), driftedViewIds: s.optional(s.array(s.string)) });
 export const DeskWeekday: Schema<C.DeskWeekday> = s.literal("MO", "TU", "WE", "TH", "FR", "SA", "SU");
 export const DeskDataClassification: Schema<C.DeskDataClassification> = s.literal("published", "private");
-export const DeskPublishedSourceKind: Schema<C.DeskPublishedSourceKind> = s.literal("faq_external_official", "base_external_projection", "calendar_availability");
+export const DeskPublishedSourceKind: Schema<C.DeskPublishedSourceKind> = s.literal("faq_external_official", "policy_official_publishable", "base_external_projection", "calendar_availability");
 export const DeskPrivateSourceKind: Schema<C.DeskPrivateSourceKind> = s.literal("wiki_internal", "base_internal", "internal_note", "conversation_history", "workspace_secret", "unknown");
 export const DeskDataSourceKind: Schema<C.DeskDataSourceKind> = s.union(s.lazy(() => DeskPublishedSourceKind), s.lazy(() => DeskPrivateSourceKind));
 export const DeskSourceProvenance: Schema<C.DeskSourceProvenance> = s.union(s.object({ kind: s.lazy(() => DeskPublishedSourceKind), classification: s.literal("published"), raisesFlagB: s.literal(false), resourceId: s.optional(s.string) }), s.object({ kind: s.lazy(() => DeskDataSourceKind), classification: s.literal("private"), raisesFlagB: s.literal(true), resourceId: s.optional(s.string) }));

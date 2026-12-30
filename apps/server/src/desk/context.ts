@@ -499,7 +499,7 @@ export function deskOutcomeReply(
 ): string | null {
   if (outcome.kind === "triggered_process")
     return config.processReplyTemplate?.trim() || DEFAULT_DESK_PROCESS_REPLY;
-  if (outcome.kind === "configuration_error") return null;
+  if (outcome.kind === "configuration_error" || outcome.kind === "no_reply") return null;
   if (outcome.kind === "handoff") {
     if (outcome.reason === "budget") return outcome.text?.trim() || null;
     return outcome.text?.trim() || config.handoffFallbackText?.trim() || DEFAULT_DESK_HANDOFF_REPLY;
@@ -535,7 +535,7 @@ export function prefixTooLargeOutcome(
     kind: "configuration_error",
     state: "waiting_config",
     code: "prefix_too_large",
-    summary: `The sector's external FAQ (${err.tokens} tokens) exceeds the desk prefix limit (${err.limit} tokens). Shorten the FAQ before resuming auto-reply.`,
+    summary: `The sector's external FAQ and publishable policies (${err.tokens} tokens) exceed the desk prefix limit (${err.limit} tokens). Shorten them before resuming auto-reply.`,
     tokens: err.tokens,
     limit: err.limit,
     text: null,
@@ -547,6 +547,14 @@ export type DeskSourceInput =
       kind: "faq_external_official";
       official?: boolean;
       docKind?: T.WikiDocKind | string;
+      restrictedAccess?: boolean;
+      resourceId?: string;
+    }
+  | {
+      kind: "policy_official_publishable";
+      official?: boolean;
+      docKind?: T.WikiDocKind | string;
+      publishable?: boolean;
       restrictedAccess?: boolean;
       resourceId?: string;
     }
@@ -564,7 +572,10 @@ export type DeskSourceInput =
   | {
       kind: Exclude<
         T.DeskDataSourceKind,
-        "faq_external_official" | "base_external_projection" | "calendar_availability"
+        | "faq_external_official"
+        | "policy_official_publishable"
+        | "base_external_projection"
+        | "calendar_availability"
       >;
       resourceId?: string;
     };
@@ -576,6 +587,15 @@ export function classifyDeskSource(source: DeskSourceInput | null | undefined): 
     source.kind === "faq_external_official" &&
     source.official === true &&
     source.docKind === "faq_external" &&
+    source.restrictedAccess === false
+  ) {
+    return { kind: source.kind, classification: "published", raisesFlagB: false, ...resource };
+  }
+  if (
+    source.kind === "policy_official_publishable" &&
+    source.official === true &&
+    source.docKind === "policy" &&
+    source.publishable === true &&
     source.restrictedAccess === false
   ) {
     return { kind: source.kind, classification: "published", raisesFlagB: false, ...resource };

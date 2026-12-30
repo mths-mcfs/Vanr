@@ -14,6 +14,7 @@ import { advance, type FunnelEvent, stageGuidance } from "./funnel";
 import { type CompiledPrefix, neutralize } from "./prompt-cache";
 import type { DeskCall, DeskToolset } from "./tools";
 import {
+  type DeskConsultRequest,
   type DeskHistoryEntry,
   type DeskInbound,
   type DeskInboundAttachment,
@@ -205,9 +206,12 @@ const runtimeHandoff = (
   text,
 });
 
-type Terminal = Extract<DeskCall, { tool: "handoff_human" | "trigger_sector_process" }>;
+type Terminal = Extract<DeskCall, { tool: "handoff_human" | "trigger_sector_process" | "no_reply" }>;
 
 function outcomeOf(call: Terminal, text: string | null): DeskTurnOutcome {
+  if (call.tool === "no_reply") {
+    return { kind: "no_reply", reason: call.reason, summary: call.summary, text: null };
+  }
   if (call.tool === "trigger_sector_process")
     return {
       kind: "triggered_process",
@@ -221,13 +225,35 @@ function outcomeOf(call: Terminal, text: string | null): DeskTurnOutcome {
   return { kind: "handoff", reason: call.reason, summary: call.summary, text };
 }
 
-const EVENT_OF: Record<DeskTurnOutcome["kind"], FunnelEvent> = {
+const EVENT_OF: Record<Exclude<DeskTurnOutcome["kind"], "no_reply">, FunnelEvent> = {
   replied: "reply",
   handoff: "handoff",
   gap: "handoff",
   triggered_process: "process",
   configuration_error: "handoff",
 };
+
+const CONSULT_QUEUED_CONTENT = JSON.stringify({
+  status: "queued",
+  consultLimitPerTurn: 1,
+  automationPaused: false,
+  message:
+    "Team consultation queued without pausing automation. Continue replying to the customer about anything you already know; text sent alongside this tool call is only delivered when your turn finishes.",
+});
+
+const NO_REPLY_INVALID_CALL_CONTENT =
+  "no_reply was not applied because another tool call in this step was invalid. Fix or retry the failed tool call before ending the turn.";
+
+const NO_REPLY_PENDING_DRAFT_CONTENT =
+  "no_reply was not applied because an earlier step contained draft reply text that has NOT been sent yet. Send your reply as plain text now, or call no_reply again only if you intend to discard that draft and send nothing.";
+
+const CONSULT_LIMIT_CONTENT = JSON.stringify({
+  status: "limit_reached",
+  errorCode: "consult_limit_reached",
+  consultLimitPerTurn: 1,
+  message:
+    "Only one consult_team call is allowed per turn. The first consultation is already queued; do not create duplicates. Finish replying to the customer about what you already know.",
+});
 
 const MAX_TOKENS_RETRY_PROMPT =
   "Your previous draft was cut off at the token limit. Answer the customer concisely in one short message without cutting off.";
@@ -270,16 +296,29 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
   let steps = 0;
   let maxTokensRetried = false;
   let lastStopReason: string | null = null;
+  let consultRequest: DeskConsultRequest | null = null;
+  let pendingReplyText: string | null = null;
+  let noReplyPendingWarned = false;
   const toolCalls: DeskToolCallSummary[] = [];
   const finish = (outcome: DeskTurnOutcome): DeskTurnResult => ({
     outcome,
     leadFields,
-    stage: advance(stage, EVENT_OF[outcome.kind]),
+    stage: outcome.kind === "no_reply" ? stage : advance(stage, EVENT_OF[outcome.kind]),
     steps,
     usage,
     stopReason: lastStopReason,
     toolCalls,
+    ...(consultRequest ? { consult: consultRequest } : {}),
   });
+  const recordConsult = (call: Extract<DeskCall, { tool: "consult_team" }>) => {
+    if (consultRequest === null) {
+      consultRequest = { question: call.question, summary: call.summary };
+      toolCalls.push({ tool: call.tool, ok: true });
+      return { content: CONSULT_QUEUED_CONTENT, isError: false };
+    }
+    toolCalls.push({ tool: call.tool, ok: false, errorCode: "consult_limit_reached" });
+    return { content: CONSULT_LIMIT_CONTENT, isError: true };
+  };
   const handleMaxTokens = (): DeskTurnResult | null => {
     if (maxTokensRetried || steps >= MAX_STEPS)
       return finish(
@@ -351,12 +390,14 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
       const calls = turn.content.flatMap((c) =>
         c.type === "tool_use" ? [{ id: c.id, call: input.tools.parse(c.name, c.input) }] : [],
       );
-      if (!calls.length)
+      if (!calls.length) {
+        const finalText = text ?? pendingReplyText;
         return finish(
-          text
-            ? { kind: "replied", text }
+          finalText
+            ? { kind: "replied", text: finalText }
             : runtimeHandoff("empty_reply", "The model ended without a reply.", null),
         );
+      }
 
       for (const { call } of calls)
         if (call.tool === "save_lead_field") {
@@ -364,25 +405,52 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
           stage = advance(stage, "lead_field");
         }
       const parsed = calls.map((c) => c.call);
+      const hasInvalidCall = parsed.some((c) => c.tool === null);
+      const candidateNoReply = parsed.find((c): c is Terminal => c.tool === "no_reply");
+      const blockNoReplyForDraft =
+        !hasInvalidCall &&
+        candidateNoReply !== undefined &&
+        pendingReplyText !== null &&
+        !noReplyPendingWarned;
       const terminal =
         parsed.find((c): c is Terminal => c.tool === "handoff_human") ??
-        parsed.find((c): c is Terminal => c.tool === "trigger_sector_process");
+        parsed.find((c): c is Terminal => c.tool === "trigger_sector_process") ??
+        (!hasInvalidCall && !blockNoReplyForDraft ? candidateNoReply : undefined);
       if (terminal) {
         for (const { call } of calls) {
           if (call.tool === "save_lead_field") toolCalls.push({ tool: call.tool, ok: true });
+          else if (call.tool === "consult_team") recordConsult(call);
         }
         toolCalls.push({ tool: terminal.tool, ok: true });
         return finish(outcomeOf(terminal, text));
       }
+      if (blockNoReplyForDraft) noReplyPendingWarned = true;
+      const onlyNonLookupCalls = parsed.every(
+        (c) => c.tool === "consult_team" || c.tool === "save_lead_field",
+      );
+      if (text && onlyNonLookupCalls) pendingReplyText = text;
 
       const results: ModelContent[] = [];
       for (const { id, call } of calls) {
         if (call.tool === null) {
           toolCalls.push({ tool: "unknown", ok: false, errorCode: "invalid_tool_call" });
           results.push({ type: "tool_result", toolUseId: id, content: call.error, isError: true });
+        } else if (call.tool === "no_reply") {
+          const errorCode = hasInvalidCall ? "blocked_by_invalid_tool_call" : "pending_reply_not_sent";
+          const content = hasInvalidCall ? NO_REPLY_INVALID_CALL_CONTENT : NO_REPLY_PENDING_DRAFT_CONTENT;
+          toolCalls.push({ tool: call.tool, ok: false, errorCode });
+          results.push({ type: "tool_result", toolUseId: id, content, isError: true });
         } else if (call.tool === "save_lead_field") {
           toolCalls.push({ tool: call.tool, ok: true });
           results.push({ type: "tool_result", toolUseId: id, content: "Saved.", isError: false });
+        } else if (call.tool === "consult_team") {
+          const consultResult = recordConsult(call);
+          results.push({
+            type: "tool_result",
+            toolUseId: id,
+            content: consultResult.content,
+            isError: consultResult.isError,
+          });
         } else if (call.tool === "catalog_search" || call.tool === "calendar_check") {
           const result = await input.tools.lookup(call, input.signal);
           toolCalls.push({

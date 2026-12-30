@@ -19,12 +19,29 @@ const { credentials, externalBridges, knowledgePages, pageRevisions, sectorGrant
 
 export const FAQ_BUDGET_WARN_RATIO = 0.85;
 
+export function isPublishablePolicySpec(spec: unknown): boolean {
+  return (
+    typeof spec === "object" &&
+    spec !== null &&
+    !Array.isArray(spec) &&
+    (spec as Record<string, unknown>).publishable === true
+  );
+}
+
+export function formatPolicyEntry(page: { title: string; body: string }): string {
+  const title = page.title.trim();
+  const body = page.body.trim();
+  if (!title) return body;
+  return body ? `${title}: ${body}` : title;
+}
+
 export interface ExternalFaqBudgetPage {
   id: string;
   slug: string;
   title: string;
   body: string;
   sectorId: string | null;
+  docKind?: T.WikiDocKind;
 }
 
 export interface ExternalFaqBudgetSector {
@@ -78,10 +95,14 @@ function measureCompiledFaqTokens(
   pages: readonly ExternalFaqBudgetPage[],
   opts: { business: string; persona: string; limit: number },
 ): number {
-  const text = pages.map((p) => `## ${p.title}\n\n${p.body.trim()}`).join("\n\n");
+  const faqText = pages
+    .filter((p) => (p.docKind ?? "faq_external") === "faq_external")
+    .map((p) => `## ${p.title}\n\n${p.body.trim()}`)
+    .join("\n\n");
+  const policies = pages.filter((p) => p.docKind === "policy").map(formatPolicyEntry);
   try {
     return compilePrefix(
-      { business: opts.business, persona: opts.persona, faq: faqEntries(text), policies: [] },
+      { business: opts.business, persona: opts.persona, faq: faqEntries(faqText), policies },
       opts.limit,
     ).tokens;
   } catch (err) {
@@ -186,10 +207,13 @@ export async function checkExternalFaqBudgetForPage(
   db: Pick<Db, "select">,
   page: Pick<WikiRow, "id" | "workspaceId" | "slug" | "title" | "body" | "sectorId" | "docKind"> & {
     access?: WikiRow["access"];
+    policySpec?: WikiRow["policySpec"];
   },
   limit?: number,
 ): Promise<ExternalFaqBudgetStatus | null> {
-  if (page.docKind !== "faq_external" || (page.access !== undefined && page.access !== null)) return null;
+  const isFaq = page.docKind === "faq_external";
+  const isPublishablePolicy = page.docKind === "policy" && isPublishablePolicySpec(page.policySpec);
+  if ((!isFaq && !isPublishablePolicy) || (page.access !== undefined && page.access !== null)) return null;
   const officialRev = alias(pageRevisions, "official_rev");
   const officialVer = sql<number>`coalesce(${knowledgePages.officialVersion}, ${knowledgePages.version})`;
   const officialJoin = and(eq(officialRev.pageId, knowledgePages.id), eq(officialRev.version, officialVer));
@@ -207,6 +231,7 @@ export async function checkExternalFaqBudgetForPage(
   const effSectorId = sql<
     string | null
   >`case when ${officialRev.docKind} is not null then ${officialRev.sectorId} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.sectorId} else null end`;
+  const effPolicySpec = sql<T.WikiPolicySpec | null>`case when ${officialRev.docKind} is not null then ${officialRev.policySpec} when ${knowledgePages.docStatus} = 'official' then ${knowledgePages.policySpec} else null end`;
 
   const [rows, wsRows, sectorRows, bridgeRows] = await Promise.all([
     db
@@ -216,6 +241,7 @@ export async function checkExternalFaqBudgetForPage(
         title: effTitle,
         body: effBody,
         sectorId: effSectorId,
+        docKind: effDocKind,
       })
       .from(knowledgePages)
       .leftJoin(officialRev, officialJoin)
@@ -225,7 +251,10 @@ export async function checkExternalFaqBudgetForPage(
           isNull(knowledgePages.deletedAt),
           isNull(knowledgePages.access),
           activeOfficial,
-          eq(effDocKind, "faq_external"),
+          or(
+            eq(effDocKind, "faq_external"),
+            and(eq(effDocKind, "policy"), sql`${effPolicySpec}->'publishable' = 'true'::jsonb`),
+          ),
         ),
       ),
     db
@@ -365,6 +394,7 @@ export async function enforceExternalFaqBudget(
   db: Pick<Db, "select">,
   page: Pick<WikiRow, "id" | "workspaceId" | "slug" | "title" | "body" | "sectorId" | "docKind"> & {
     access?: WikiRow["access"];
+    policySpec?: WikiRow["policySpec"];
   },
   limit?: number,
 ): Promise<ExternalFaqBudgetStatus | null> {
@@ -373,7 +403,7 @@ export async function enforceExternalFaqBudget(
     throw new HttpError(
       400,
       "wiki.faq_external.over_budget",
-      `The external FAQ package (${budget.tokens} tokens) exceeds the desk prefix limit (${budget.limit} tokens)`,
+      `The external FAQ and publishable policies package (${budget.tokens} tokens) exceeds the desk prefix limit (${budget.limit} tokens)`,
       { tokens: budget.tokens, limit: budget.limit, overflowSectorIds: budget.overflowSectorIds },
     );
   }
@@ -395,7 +425,7 @@ export async function enforceEffectiveOfficialFaqBudget(
     | "sectorId"
     | "version"
     | "officialVersion"
-  >,
+  > & { policySpec?: WikiRow["policySpec"] },
   limit?: number,
 ): Promise<ExternalFaqBudgetStatus | null> {
   const activeOfficial =
@@ -409,6 +439,7 @@ export async function enforceEffectiveOfficialFaqBudget(
     body: page.body,
     docKind: page.docKind,
     sectorId: page.sectorId,
+    policySpec: page.policySpec ?? null,
     access: null as WikiRow["access"],
   };
   if (
@@ -422,6 +453,7 @@ export async function enforceEffectiveOfficialFaqBudget(
         body: pageRevisions.body,
         docKind: pageRevisions.docKind,
         sectorId: pageRevisions.sectorId,
+        policySpec: pageRevisions.policySpec,
       })
       .from(pageRevisions)
       .where(and(eq(pageRevisions.pageId, page.id), eq(pageRevisions.version, page.officialVersion)));
@@ -432,8 +464,13 @@ export async function enforceEffectiveOfficialFaqBudget(
       body: rev.body,
       docKind: rev.docKind,
       sectorId: rev.sectorId,
+      policySpec: rev.policySpec,
     };
   }
-  if (candidate.docKind !== "faq_external") return null;
+  if (
+    candidate.docKind !== "faq_external" &&
+    !(candidate.docKind === "policy" && isPublishablePolicySpec(candidate.policySpec))
+  )
+    return null;
   return enforceExternalFaqBudget(tx, candidate, limit);
 }
