@@ -134,4 +134,5 @@ export interface DeskTurnResult {
   toolCalls?: readonly DeskToolCallSummary[];
   consult?: DeskConsultRequest | null;
   repeatedQuestion?: DeskTurnRepeatedQuestionInfo;
+  rewriteError?: unknown;
 }

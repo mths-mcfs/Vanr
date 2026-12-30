@@ -223,7 +223,7 @@
       "table": "desk_facts",
       "name": "desk_facts_source_turn_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, source_turn_id) REFERENCES desk_turns(workspace_id, id) ON DELETE SET NULL (source_turn_id)"
+      "definition": "FOREIGN KEY (workspace_id, conversation_id, source_turn_id) REFERENCES desk_turns(workspace_id, conversation_id, id) ON DELETE SET NULL (source_turn_id)"
     },
     {
       "table": "desk_facts",
@@ -272,6 +272,12 @@
       "name": "desk_turn_attempts_meta_json_not_null",
       "type": "n",
       "definition": "NOT NULL meta_json"
+    },
+    {
+      "table": "desk_turns",
+      "name": "desk_turns_workspace_conv_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, conversation_id, id)"
     }
   ],
   "indexes": [
@@ -289,6 +295,11 @@
       "table": "desk_facts",
       "name": "desk_facts_pkey",
       "definition": "CREATE UNIQUE INDEX desk_facts_pkey ON public.desk_facts USING btree (id)"
+    },
+    {
+      "table": "desk_turns",
+      "name": "desk_turns_workspace_conv_id_uq",
+      "definition": "CREATE UNIQUE INDEX desk_turns_workspace_conv_id_uq ON public.desk_turns USING btree (workspace_id, conversation_id, id)"
     }
   ]
 }

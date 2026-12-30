@@ -592,6 +592,7 @@ export const deskTurns = pgTable(
   },
   (t) => [
     unique("desk_turns_workspace_id_id_uq").on(t.workspaceId, t.id),
+    unique("desk_turns_workspace_conv_id_uq").on(t.workspaceId, t.conversationId, t.id),
     foreignKey({
       name: "desk_turns_conversation_tenant_fk",
       columns: [t.workspaceId, t.conversationId, t.bridgeId, t.destinationEpoch],

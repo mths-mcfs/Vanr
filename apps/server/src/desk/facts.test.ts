@@ -3,7 +3,14 @@ import type * as T from "@vanr/contract";
 import { DeskToolset, MAX_STEPS, runDeskTurn } from "@vanr/desk-runtime";
 import { type Db, openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import type { ModelContent, ModelEvent, ModelProvider, ModelRequest, Usage } from "@vanr/engine/models/types";
+import {
+  type ModelContent,
+  ModelError,
+  type ModelEvent,
+  type ModelProvider,
+  type ModelRequest,
+  type Usage,
+} from "@vanr/engine/models/types";
 import { and, asc, eq } from "drizzle-orm";
 import { seedDeskSector } from "../../test/desk-kit";
 import { SERVER_TEST_MS, settle, signedIn, startTestServer } from "../../test/harness";
@@ -26,8 +33,15 @@ import {
   upsertDeskFactInTx,
 } from "./facts";
 
-const { deskFacts, deskTurnAttempts, deskTurns, domainEvents, externalConversations, externalMessages } =
-  schema;
+const {
+  deskCredentialHealth,
+  deskFacts,
+  deskTurnAttempts,
+  deskTurns,
+  domainEvents,
+  externalConversations,
+  externalMessages,
+} = schema;
 
 type TurnEvent = Extract<ModelEvent, { type: "turn" }>;
 type TurnPlan = (req: ModelRequest, step: number) => TurnEvent;
@@ -134,6 +148,9 @@ describe("desk facts: normalization, extraction and repetition", () => {
       expect({ raw, key: normalizeDeskFactKey(raw) }).toEqual({ raw, key });
     expect(normalizeDeskFactKey("  Vaga Coberta!  ")).toBe("vaga_coberta");
     expect(normalizeDeskFactKey(" ?! ")).toBe("");
+    expect(normalizeDeskFactKey("constructor")).toBe("constructor");
+    expect(normalizeDeskFactKey("__proto__")).toBe("proto");
+    expect(normalizeDeskFactKey("toString")).toBe("tostring");
   });
 
   test("extractAskedQuestions finds canonical fields and normalized open questions", () => {
@@ -145,6 +162,12 @@ describe("desk facts: normalization, extraction and repetition", () => {
     expect(keys("Qual é o seu nome completo e e-mail?").sort()).toEqual(["email", "name"]);
     expect(keys("What is your phone number?")).toEqual(["phone"]);
     expect(keys("Por favor, me informe o seu telefone.")).toEqual(["phone"]);
+    expect(keys("Como você se chama?")).toEqual(["name"]);
+    expect(keys("Qual o seu número?")).toEqual(["phone"]);
+    expect(keys("Can I send the quote by email?")).not.toContain("email");
+    expect(keys("Posso mandar o orçamento por WhatsApp?")).not.toContain("phone");
+    expect(keys("Posso mandar o orçamento por WhatsApp?")).not.toContain("budget");
+    expect(keys("Qual é o seu orçamento?")).toEqual(["budget"]);
     expect(keys("Você aceita animais de estimação?")).toEqual(["q:voce_aceita_animais_de_estimacao"]);
     expect(keys("Você aceita ANIMAIS de estimacao ?!")).toEqual(["q:voce_aceita_animais_de_estimacao"]);
     expect(keys("Você prefere com varanda?", ["varanda"])).toEqual(["varanda"]);
@@ -258,30 +281,56 @@ describe("desk facts: normalization, extraction and repetition", () => {
     });
   });
 
-  const runWith = async (plan: TurnPlan, grantedCalls: number) => {
+  const runWith = async (
+    plan: (req: ModelRequest, step: number) => TurnEvent | Promise<TurnEvent>,
+    grantedCalls: number,
+    opts?: {
+      rewriteTimeoutMs?: number;
+      signal?: AbortSignal;
+      processes?: readonly { key: string; name: string; description: string }[];
+    },
+  ) => {
     let calls = 0;
+    const requests: ModelRequest[] = [];
+    const settled: Usage[] = [];
+    let released = 0;
     const result = await runDeskTurn({
       provider: {
         kind: "anthropic",
         keySource: "workspace",
         async *stream(req: ModelRequest): AsyncIterable<ModelEvent> {
-          yield plan(req, calls++);
+          requests.push(req);
+          yield await plan(req, calls++);
         },
       },
       model: "claude-haiku-5-5",
       prefix: { system: "Prefix", tokens: 1, cacheTtl: "1h" },
-      tools: new DeskToolset({ ports: {}, leadFields: ["name"], processes: [] }),
+      tools: new DeskToolset({
+        ports: {},
+        leadFields: ["name"],
+        processes: opts?.processes ? [...opts.processes] : [],
+      }),
       history: [],
       batch: [{ id: "em_1", text: "Oi", at: new Date() }],
       stage: "greeting",
       checkReply: (replyText) =>
         detectRepeatedQuestion({ replyText, facts: factsOf({ leadFields: { email: "maria@example.com" } }) }),
       reserve: async (_req, step) =>
-        step < grantedCalls ? { settle: async () => {}, release: async () => {} } : null,
-      signal: new AbortController().signal,
+        step < grantedCalls
+          ? {
+              settle: async (u) => {
+                settled.push(u);
+              },
+              release: async () => {
+                released++;
+              },
+            }
+          : null,
+      signal: opts?.signal ?? new AbortController().signal,
+      rewriteTimeoutMs: opts?.rewriteTimeoutMs,
       maxSteps: MAX_STEPS,
     });
-    return { calls, result };
+    return { calls, requests, settled, released, result };
   };
 
   test("a repeated reply survives when the step ceiling leaves no room to retry", async () => {
@@ -306,8 +355,155 @@ describe("desk facts: normalization, extraction and repetition", () => {
     expect(result.outcome).toEqual({ kind: "replied", text: "Qual é o seu e-mail?" });
     expect(result.repeatedQuestion).toMatchObject({
       detected: true,
+      retried: false,
       resolved: false,
       matchedKeys: ["email"],
+    });
+  });
+
+  test("rewrite is text-only and rejects terminal and non-terminal tool calls without mutations", async () => {
+    const toolCases: TurnEvent[] = [
+      {
+        type: "turn",
+        content: [
+          {
+            type: "tool_use",
+            id: "nr_1",
+            name: "no_reply",
+            input: { reason: "duplicate_followup", summary: "Skip" },
+          },
+        ],
+        raw: null,
+        stop: "tool_use",
+        usage: defaultUsage,
+      },
+      {
+        type: "turn",
+        content: [
+          {
+            type: "tool_use",
+            id: "pr_1",
+            name: "trigger_sector_process",
+            input: { process: "quote", summary: "Quote" },
+          },
+        ],
+        raw: null,
+        stop: "tool_use",
+        usage: defaultUsage,
+      },
+      savesLead("sl_1", "name", "Override"),
+    ];
+    for (const toolReply of toolCases) {
+      const { calls, requests, result } = await runWith(
+        (_req, step) => (step === 0 ? says("Qual é o seu e-mail?") : toolReply),
+        Number.POSITIVE_INFINITY,
+        { processes: [{ key: "quote", name: "Quote", description: "Create quote" }] },
+      );
+      expect(calls).toBe(2);
+      expect(requests[1]?.tools).toEqual([]);
+      expect(result.outcome).toEqual({ kind: "replied", text: "Qual é o seu e-mail?" });
+      expect(result.leadFields).toEqual({});
+      expect(result.toolCalls).toEqual([]);
+      expect(result.repeatedQuestion).toMatchObject({
+        detected: true,
+        retried: true,
+        resolved: false,
+        matchedKeys: ["email"],
+      });
+    }
+  });
+
+  test("rewrite preserves draft on provider error and local timeout, settles usage, and honors outer abort", async () => {
+    const errRun = await runWith((_req, step) => {
+      if (step === 0) return says("Qual é o seu e-mail?");
+      throw new Error("Service unavailable");
+    }, Number.POSITIVE_INFINITY);
+    expect(errRun.calls).toBe(2);
+    expect(errRun.result.outcome).toEqual({ kind: "replied", text: "Qual é o seu e-mail?" });
+    expect(errRun.result.rewriteError).toBeInstanceOf(Error);
+    expect(errRun.result.usage).toEqual({
+      inputTokens: 80,
+      cachedTokens: 0,
+      cacheWriteTokens: 20,
+      outputTokens: 20,
+    });
+    expect(errRun.settled).toEqual([defaultUsage]);
+    expect(errRun.released).toBe(1);
+    expect(errRun.result.repeatedQuestion).toMatchObject({
+      detected: true,
+      retried: true,
+      resolved: false,
+    });
+
+    const timeoutRun = await runWith(
+      (req, step) => {
+        if (step === 0) return says("Qual é o seu e-mail?");
+        return new Promise<TurnEvent>((_resolve, reject) => {
+          req.signal.addEventListener("abort", () => reject(req.signal.reason), { once: true });
+        });
+      },
+      Number.POSITIVE_INFINITY,
+      { rewriteTimeoutMs: 20 },
+    );
+    expect(timeoutRun.calls).toBe(2);
+    expect(timeoutRun.result.outcome).toEqual({ kind: "replied", text: "Qual é o seu e-mail?" });
+    expect(timeoutRun.result.rewriteError).toBeDefined();
+    expect(timeoutRun.released).toBe(1);
+    expect(timeoutRun.result.repeatedQuestion).toMatchObject({
+      detected: true,
+      retried: true,
+      resolved: false,
+    });
+
+    const controller = new AbortController();
+    await expect(
+      runWith(
+        (req, step) => {
+          if (step === 0) return says("Qual é o seu e-mail?");
+          controller.abort(new Error("superseded"));
+          throw req.signal.reason ?? new Error("superseded");
+        },
+        Number.POSITIVE_INFINITY,
+        { signal: controller.signal },
+      ),
+    ).rejects.toThrow("superseded");
+  });
+
+  test("truncated rewrite returns saved draft immediately with only two calls", async () => {
+    const maxTokensRun = await runWith(
+      (_req, step) =>
+        step === 0
+          ? says("Qual é o seu e-mail?")
+          : {
+              type: "turn",
+              content: [{ type: "text", text: "Cut off" }],
+              raw: null,
+              stop: "max_tokens",
+              usage: defaultUsage,
+            },
+      Number.POSITIVE_INFINITY,
+    );
+    expect(maxTokensRun.calls).toBe(2);
+    expect(maxTokensRun.result.outcome).toEqual({ kind: "replied", text: "Qual é o seu e-mail?" });
+    expect(maxTokensRun.result.rewriteError).toBeUndefined();
+    expect(maxTokensRun.result.repeatedQuestion).toMatchObject({
+      detected: true,
+      retried: true,
+      resolved: false,
+    });
+
+    const truncatedErrRun = await runWith((_req, step) => {
+      if (step === 0) return says("Qual é o seu e-mail?");
+      throw new ModelError("invalid_tool_input", "cut at max_tokens", defaultUsage, true);
+    }, Number.POSITIVE_INFINITY);
+    expect(truncatedErrRun.calls).toBe(2);
+    expect(truncatedErrRun.result.outcome).toEqual({ kind: "replied", text: "Qual é o seu e-mail?" });
+    expect(truncatedErrRun.result.rewriteError).toBeUndefined();
+    expect(truncatedErrRun.settled).toEqual([defaultUsage, defaultUsage]);
+    expect(truncatedErrRun.result.repeatedQuestion).toMatchObject({
+      detected: true,
+      retried: true,
+      resolved: false,
     });
   });
 });
@@ -661,10 +857,22 @@ describe("desk facts: real turns", () => {
   );
 
   test(
-    "a person's reply records the question it asked",
+    "a person's reply records the question it asked and clears stale AI turn attribution",
     async () => {
       const t = await setupDesk();
-      const cid = await t.inbound("Oi", () => says("Olá! Estou por aqui."));
+      const cid = await t.inbound("Oi", () => says("Qual é o seu telefone?"));
+      const aiMsg = (await t.msgsOf(cid, "outbound"))[0];
+      const aiTurn = (await t.lastTurn(cid)).turn;
+      expect(await factRows(server.deps.db, cid)).toMatchObject([
+        {
+          kind: "asked_question",
+          factKey: "phone",
+          status: "active",
+          askedCount: 1,
+          sourceMessageId: aiMsg?.id ?? "missing",
+          sourceTurnId: aiTurn.id,
+        },
+      ]);
       const body = "Qual é o seu telefone para contato?";
       const sent = await call(t.admin, "POST", `${t.w}/desk/conversations/${cid}/messages`, {
         direction: "outbound",
@@ -679,11 +887,146 @@ describe("desk facts: real turns", () => {
           factKey: "phone",
           valueText: body,
           status: "active",
-          askedCount: 1,
+          askedCount: 2,
           sourceMessageId: msg?.id ?? "missing",
           sourceTurnId: null,
         },
       ]);
+      const scope = await t.scopeOf(cid);
+      await inTx(server.deps.db, (tx) =>
+        upsertDeskFactInTx(tx, {
+          ...scope,
+          kind: "asked_question",
+          factKey: "phone",
+          valueText: body,
+          sourceMessageId: null,
+          sourceTurnId: null,
+        }),
+      );
+      expect(await factRows(server.deps.db, cid)).toMatchObject([
+        { sourceMessageId: msg?.id ?? "missing", sourceTurnId: null },
+      ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "undelivered asked questions are excluded when asked once while detached and previously delivered ones remain",
+    async () => {
+      const t = await setupDesk();
+      const cid = await t.inbound("Oi", () => says("Olá! Estou por aqui."));
+      const scope = await t.scopeOf(cid);
+      const insertOutbound = async (status: "failed" | "revoked" | "ambiguous", suffix: string) => {
+        const id = newId("em");
+        await server.deps.db.insert(externalMessages).values({
+          id,
+          workspaceId: scope.workspaceId,
+          conversationId: scope.conversationId,
+          bridgeId: scope.bridgeId,
+          destinationEpoch: scope.destinationEpoch,
+          direction: "outbound",
+          senderType: "agent",
+          body: `Undelivered ${suffix}`,
+          deliveryStatus: status,
+        });
+        return id;
+      };
+      const [failedId, revokedId, ambiguousId, failedRepeatId] = await Promise.all([
+        insertOutbound("failed", "email"),
+        insertOutbound("revoked", "phone"),
+        insertOutbound("ambiguous", "city"),
+        insertOutbound("failed", "budget"),
+      ]);
+      await inTx(server.deps.db, async (tx) => {
+        await upsertDeskFactInTx(tx, {
+          ...scope,
+          kind: "asked_question",
+          factKey: "email",
+          valueText: "Qual é o seu e-mail?",
+          askedCount: 1,
+          sourceMessageId: failedId,
+        });
+        await upsertDeskFactInTx(tx, {
+          ...scope,
+          kind: "asked_question",
+          factKey: "phone",
+          valueText: "Qual é o seu telefone?",
+          askedCount: 1,
+          sourceMessageId: revokedId,
+        });
+        await upsertDeskFactInTx(tx, {
+          ...scope,
+          kind: "asked_question",
+          factKey: "city",
+          valueText: "Qual é a sua cidade?",
+          askedCount: 1,
+          sourceMessageId: ambiguousId,
+        });
+        await upsertDeskFactInTx(tx, {
+          ...scope,
+          kind: "asked_question",
+          factKey: "budget",
+          valueText: "Qual é o seu orçamento?",
+          askedCount: 2,
+          sourceMessageId: failedRepeatId,
+        });
+        await upsertDeskFactInTx(tx, {
+          ...scope,
+          kind: "asked_question",
+          factKey: "company",
+          valueText: "Qual é a sua empresa?",
+          askedCount: 1,
+          sourceMessageId: null,
+        });
+      });
+
+      const facts = await loadConversationDeskFacts(server.deps.db, t.workspaceId, cid);
+      expect(facts.askedQuestions.map((q) => [q.key, q.askedCount]).sort()).toEqual([
+        ["budget", 1],
+        ["company", 1],
+      ]);
+      expect(detectRepeatedQuestion({ replyText: "Qual é o seu e-mail?", facts }).repeated).toBe(false);
+      expect(detectRepeatedQuestion({ replyText: "Qual é o seu telefone?", facts }).repeated).toBe(false);
+      expect(detectRepeatedQuestion({ replyText: "Qual é a sua cidade?", facts }).repeated).toBe(false);
+      expect(detectRepeatedQuestion({ replyText: "Qual é o seu orçamento?", facts }).repeated).toBe(true);
+      expect(detectRepeatedQuestion({ replyText: "Qual é a sua empresa?", facts }).repeated).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "rewrite provider error keeps original draft, preserves billed usage, and records credential health",
+    async () => {
+      const t = await setupDesk();
+      const cid = await t.inbound("Oi", () => says("Olá! Estou por aqui."));
+      const scope = await t.scopeOf(cid);
+      await inTx(server.deps.db, (tx) =>
+        recordLeadFieldsAsFactsInTx(tx, { ...scope, fields: { email: "maria@example.com" } }),
+      );
+      await t.inbound("Quero orçamento", (_req, step) => {
+        if (step === 0) return says("Qual é o seu e-mail?");
+        throw new ModelError("overloaded", "503 Service unavailable", defaultUsage);
+      });
+      const reply = (await t.msgsOf(cid, "outbound")).at(-1);
+      expect(reply?.body).toBe("Qual é o seu e-mail?");
+      expect(reply?.deliveryStatus).toBe("sent");
+      const { turn, attempts } = await t.lastTurn(cid);
+      expect(turn.outcomeKind).toBe("replied");
+      expect(attempts[0]?.inputTokens).toBe(defaultUsage.inputTokens * 2);
+      expect(attempts[0]?.metaJson.repeatedQuestion).toMatchObject({
+        detected: true,
+        retried: true,
+        resolved: false,
+        matchedKeys: ["email"],
+      });
+      const healthRows = await server.deps.db
+        .select()
+        .from(deskCredentialHealth)
+        .where(eq(deskCredentialHealth.workspaceId, t.workspaceId));
+      expect(healthRows[0]).toMatchObject({
+        consecutiveFailures: 1,
+        lastErrorCode: "overloaded",
+      });
     },
     SERVER_TEST_MS,
   );

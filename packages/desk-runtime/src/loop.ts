@@ -59,6 +59,7 @@ export interface DeskTurnInput {
   turnContext?: DeskTurnContext;
   reserve: ReserveStep;
   signal: AbortSignal;
+  rewriteTimeoutMs?: number;
   maxSteps?: number;
   maxTokens?: number;
   supportsVision?: boolean;
@@ -311,7 +312,9 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
   let usage = emptyUsage();
   let steps = 0;
   let maxTokensRetried = false;
+  let pendingRewrite = false;
   let repetitionRetried = false;
+  let rewriteError: unknown;
   let repeatedQuestionInfo: DeskTurnRepeatedQuestionInfo | undefined;
   let fallbackReplyText: string | null = null;
   let lastStopReason: string | null = null;
@@ -329,13 +332,10 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     toolCalls,
     ...(consultRequest ? { consult: consultRequest } : {}),
     ...(repeatedQuestionInfo ? { repeatedQuestion: repeatedQuestionInfo } : {}),
+    ...(rewriteError !== undefined ? { rewriteError } : {}),
   });
   const fallbackOr = (outcome: DeskTurnOutcome): DeskTurnResult =>
-    finish(
-      repetitionRetried && fallbackReplyText !== null
-        ? { kind: "replied", text: fallbackReplyText }
-        : outcome,
-    );
+    finish(fallbackReplyText !== null ? { kind: "replied", text: fallbackReplyText } : outcome);
   const recordConsult = (call: Extract<DeskCall, { tool: "consult_team" }>) => {
     if (consultRequest === null) {
       consultRequest = { question: call.question, summary: call.summary };
@@ -345,7 +345,10 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     toolCalls.push({ tool: call.tool, ok: false, errorCode: "consult_limit_reached" });
     return { content: CONSULT_LIMIT_CONTENT, isError: true };
   };
-  const handleMaxTokens = (): DeskTurnResult | null => {
+  const handleMaxTokens = (isRewrite: boolean): DeskTurnResult | null => {
+    if (isRewrite && fallbackReplyText !== null) {
+      return finish({ kind: "replied", text: fallbackReplyText });
+    }
     if (maxTokensRetried || steps >= MAX_STEPS)
       return fallbackOr(
         runtimeHandoff(
@@ -363,11 +366,13 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
   try {
     while (steps < maxSteps) {
       input.signal.throwIfAborted();
+      const isRewrite = pendingRewrite;
+      pendingRewrite = false;
       const req: ModelRequest = {
         model: input.model,
         system: input.prefix.system,
         messages: [...messages],
-        tools: input.tools.specs,
+        tools: isRewrite ? [] : input.tools.specs,
         maxTokens: input.maxTokens ?? DEFAULT_MAX_TOKENS,
         signal: input.signal,
         cacheTtl: input.prefix.cacheTtl,
@@ -381,18 +386,44 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
         await hold.release();
         input.signal.throwIfAborted();
       }
+      if (isRewrite) {
+        repetitionRetried = true;
+        if (repeatedQuestionInfo) repeatedQuestionInfo = { ...repeatedQuestionInfo, retried: true };
+      }
+      const rewriteTimeoutMs = input.rewriteTimeoutMs;
+      const reqForCall =
+        isRewrite &&
+        typeof rewriteTimeoutMs === "number" &&
+        Number.isFinite(rewriteTimeoutMs) &&
+        rewriteTimeoutMs > 0
+          ? {
+              ...req,
+              signal: AbortSignal.any([
+                input.signal,
+                AbortSignal.timeout(Math.max(1, Math.trunc(rewriteTimeoutMs))),
+              ]),
+            }
+          : req;
       steps++;
       let turn: Awaited<ReturnType<typeof complete>>;
       try {
-        turn = await complete(input.provider, req);
+        turn = await complete(input.provider, reqForCall);
       } catch (err) {
         const billed = billedUsage(err);
         if (billed) {
           usage = addUsage(usage, billed);
           await hold.settle(billed);
         } else await hold.release();
+        if (isRewrite && fallbackReplyText !== null) {
+          if (input.signal.aborted) throw err;
+          if (err instanceof ModelError && err.truncated) {
+            return finish({ kind: "replied", text: fallbackReplyText });
+          }
+          rewriteError = err;
+          return finish({ kind: "replied", text: fallbackReplyText });
+        }
         if (err instanceof ModelError && err.truncated) {
-          const done = handleMaxTokens();
+          const done = handleMaxTokens(isRewrite);
           if (done) return done;
           continue;
         }
@@ -410,7 +441,7 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
       if (turn.stop === "refusal")
         return fallbackOr(runtimeHandoff("refusal", "The model declined to answer.", text));
       if (turn.stop === "max_tokens") {
-        const done = handleMaxTokens();
+        const done = handleMaxTokens(isRewrite);
         if (done) return done;
         continue;
       }
@@ -418,17 +449,20 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
       const calls = turn.content.flatMap((c) =>
         c.type === "tool_use" ? [{ id: c.id, call: input.tools.parse(c.name, c.input) }] : [],
       );
+      if (isRewrite && calls.length > 0 && fallbackReplyText !== null) {
+        return finish({ kind: "replied", text: fallbackReplyText });
+      }
       if (!calls.length) {
-        const finalText = text ?? pendingReplyText;
+        const finalText = isRewrite ? text : (text ?? pendingReplyText);
         if (finalText && input.checkReply) {
           const check = input.checkReply(finalText, { newlySavedLeadFields: leadFields });
           if (!repetitionRetried && check?.repeated) {
             if (steps < MAX_STEPS) {
-              repetitionRetried = true;
+              pendingRewrite = true;
               fallbackReplyText = finalText;
               repeatedQuestionInfo = {
                 detected: true,
-                retried: true,
+                retried: false,
                 resolved: false,
                 matchedKeys: [...check.matchedKeys],
                 reasons: [...check.reasons],

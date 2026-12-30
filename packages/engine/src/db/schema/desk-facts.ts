@@ -53,8 +53,8 @@ export const deskFacts = pgTable(
     }).onDelete("set null"),
     foreignKey({
       name: "desk_facts_source_turn_tenant_fk",
-      columns: [t.workspaceId, t.sourceTurnId],
-      foreignColumns: [deskTurns.workspaceId, deskTurns.id],
+      columns: [t.workspaceId, t.conversationId, t.sourceTurnId],
+      foreignColumns: [deskTurns.workspaceId, deskTurns.conversationId, deskTurns.id],
     }).onDelete("set null"),
     check(
       "desk_facts_kind_chk",

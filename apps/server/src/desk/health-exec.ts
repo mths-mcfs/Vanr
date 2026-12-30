@@ -50,7 +50,7 @@ import { loadActiveDeskIntentProcessIds, loadConversationDeskIntents } from "./i
 import { usageCostUsd } from "./turn-errors";
 import { raceWithTimeout } from "./turn-lifecycle";
 import { nudgeDeskBridgeTurns } from "./turn-worker";
-import { computeTransientBackoffMs } from "./turns";
+import { computeTransientBackoffMs, getDeskTurnLimits } from "./turns";
 
 const { credentials, deskCredentialHealth, workspaces } = schema;
 
@@ -167,7 +167,7 @@ type BatchReplies = Parameters<typeof buildDeskTurnBatch>[3];
 
 export type DeskRunResult = Pick<
   DeskTurnResult,
-  "outcome" | "leadFields" | "stopReason" | "toolCalls" | "consult" | "repeatedQuestion"
+  "outcome" | "leadFields" | "stopReason" | "toolCalls" | "consult" | "repeatedQuestion" | "rewriteError"
 > & {
   usage?: DeskTurnResult["usage"];
 };
@@ -293,6 +293,7 @@ async function runCandidate(
     });
     return { result: { outcome, leadFields: {} } as DeskRunResult, providerAnswered: false };
   }
+  const turnTimeoutMs = Math.max(10, Math.trunc(getDeskTurnLimits().turnTimeoutMs));
   const result = await runDeskTurn({
     ...run,
     provider: model.provider,
@@ -300,6 +301,7 @@ async function runCandidate(
     prefix,
     reserve: deskReserveStep(deps, snap, model),
     supportsVision: modelSupportsVision(model.model, model.provider.kind),
+    rewriteTimeoutMs: Math.min(15_000, Math.max(1, Math.floor(turnTimeoutMs / 4))),
     maxSteps,
   });
   return { result, providerAnswered: result.steps > 0 };
@@ -505,8 +507,7 @@ export async function executeDeskTurnWithHealthAndFallback(
       continue;
     }
 
-    if (!ran.providerAnswered) await releaseProbe();
-    else {
+    const recordSuccess = async () => {
       const success = await recordCredentialSuccess(deps.db, {
         ...activeIdentity,
         probeToken,
@@ -520,7 +521,15 @@ export async function executeDeskTurnWithHealthAndFallback(
           await emitCredentialRecoveredAlert(deps, { ...activeIdentity, incidentId: success.incidentId });
         nudgeDeskBridgeTurns(deps);
       }
-    }
+    };
+    if (ran.result.rewriteError !== undefined) {
+      const classified = classifyCredentialHealthError(ran.result.rewriteError, false);
+      if (classified.affectsHealth) {
+        const { affectsHealth: _, ...failure } = classified;
+        await recordFailure(failure).catch(warn);
+      } else await recordSuccess();
+    } else if (!ran.providerAnswered) await releaseProbe();
+    else await recordSuccess();
     recordTelemetry(model, ran.result.usage, ran.result.toolCalls);
     return {
       kind: "ok",

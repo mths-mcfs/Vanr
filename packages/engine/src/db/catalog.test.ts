@@ -4545,6 +4545,12 @@ describe("the migrations", () => {
         },
       ]);
 
+      await pg.exec(`
+        insert into external_conversations (id, workspace_id, bridge_id, platform, destination_epoch, external_key, contact_handle)
+          values ('ec_1b', 'w1', 'eb_1', 'whatsapp', 1, 'k1b', 'h1b');
+        insert into desk_turns (id, workspace_id, sector_id, bridge_id, conversation_id, destination_epoch, first_inbound_seq, last_inbound_seq, wanted_seq, status, available_at, max_wait_at, auto_reply_deadline_at)
+          values ('dtn_1b', 'w1', 'sec_1', 'eb_1', 'ec_1b', 1, 1, 1, 1, 'pending', now(), now(), now());
+      `);
       for (const [code, constraint, change] of [
         ["23514", "desk_facts_kind_chk", "kind = 'bogus'"],
         ["23514", "desk_facts_status_chk", "status = 'bogus'"],
@@ -4561,6 +4567,7 @@ describe("the migrations", () => {
         ["23503", "desk_facts_source_msg_tenant_fk", "source_message_id = 'em_1_other'"],
         ["23503", "desk_facts_source_msg_tenant_fk", "source_message_id = 'em_missing'"],
         ["23503", "desk_facts_source_turn_tenant_fk", "source_turn_id = 'dtn_2'"],
+        ["23503", "desk_facts_source_turn_tenant_fk", "source_turn_id = 'dtn_1b'"],
         ["23503", "desk_facts_source_turn_tenant_fk", "source_turn_id = 'dtn_missing'"],
       ] as const) {
         const statement = `update desk_facts set ${change} where id = 'df_1'`;
