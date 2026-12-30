@@ -141,11 +141,17 @@ const FILLER_QUERY_WORDS = new Set([
 const TRACKER_QUERY_KEYS = new Set([
   "fbclid",
   "gclid",
+  "gbraid",
+  "wbraid",
+  "srsltid",
+  "igsh",
+  "igshid",
+  "_gl",
+  "_ga",
   "msclkid",
   "dclid",
   "yclid",
   "ttclid",
-  "igshid",
   "mc_cid",
   "mc_eid",
   "ref_src",
@@ -157,6 +163,11 @@ const TRACKER_QUERY_KEYS = new Set([
   "channel",
   "share",
 ]);
+
+const URL_CODE_KEY_RE = /^(?:p|ref|sku|code|cod(?:igo)?|imovel|item|produto|(?:.*_)?id(?:_.*)?)$/;
+
+const isTrackerQueryKey = (key: string): boolean =>
+  key.startsWith("utm_") || key.startsWith("gad_") || TRACKER_QUERY_KEYS.has(key);
 
 const FULL_URL_RE = /https?:\/\/[^\s<>"{}|\\^`]+/gi;
 const BARE_URL_RE = /(?:^|[\s,(])([a-z0-9-]+(?:\.[a-z0-9-]+)+)(\/[^\s<>"{}|\\^`]*)/gi;
@@ -170,7 +181,7 @@ const UNIT_SUFFIX_RE = /^\d+(?:q|qt|qts|d|m|m2|v|k|h|hs|x|gb|tb|mb|ml|l|kg|g|mg|
 export const STANDALONE_NUMERIC_RE = /^\d{1,12}$/;
 
 const BARE_PRICE_TAIL_RE =
-  /^(?=$|[\s,.;!?]*(?:$|e\b|ou\b|com\b|sem\b|em\b|no\b|na\b|nos\b|nas\b|de\b|do\b|da\b|para\b|por\b|ate\b|min(?:imo)?\b|max(?:imo)?\b|bairro\b|regiao\b|cidade\b|tipo\b))/i;
+  /^(?=$|[\s,.;!?]*(?:$|reais\b|e\b|ou\b|com\b|sem\b|em\b|no\b|na\b|nos\b|nas\b|de\b|do\b|da\b|para\b|por\b|ate\b|min(?:imo)?\b|max(?:imo)?\b|bairro\b|regiao\b|cidade\b|tipo\b))/i;
 const MAX_PRICE_RE =
   /(?:^|[\s,])(?:ate|no\s+max(?:imo)?|max(?:imo)?|abaixo\s+de|under|below)\s*(?:(r\$|brl|\$|usd|eur)\s*)?(\d+(?:[.,]\d+)*)(?![.,]?\d)\s*(milhoes|milhao|mi|mil|k)?(?=$|[\s,.;!?])/i;
 const MIN_PRICE_RE =
@@ -268,7 +279,7 @@ function normalizeHashRoute(rawHash: string): string {
     const params = new URLSearchParams(rawQuery);
     for (const [k, v] of params.entries()) {
       const key = stripDiacritics(k).toLowerCase();
-      if (key.startsWith("utm_") || TRACKER_QUERY_KEYS.has(key)) continue;
+      if (!key || isTrackerQueryKey(key)) continue;
       const val = stripDiacritics(v).toLowerCase().trim();
       if (key === "ref" && !/\d/.test(val)) continue;
       if (val) queryParts.push([key, val]);
@@ -288,12 +299,12 @@ function collectCanonicalParams(
 ): void {
   for (const [k, v] of entries) {
     const key = stripDiacritics(k).toLowerCase();
-    if (!key || key.startsWith("utm_") || TRACKER_QUERY_KEYS.has(key)) continue;
+    if (!key || isTrackerQueryKey(key)) continue;
     const compact = compactCatalogCode(v);
     if (!compact) continue;
     if (key === "ref" && !/\d/.test(compact)) continue;
     keptParams.push([key, stripDiacritics(v).toLowerCase().trim()]);
-    if (/\d/.test(compact)) queryCodes.push(compact);
+    if (URL_CODE_KEY_RE.test(key) && /\d/.test(compact)) queryCodes.push(compact);
   }
 }
 

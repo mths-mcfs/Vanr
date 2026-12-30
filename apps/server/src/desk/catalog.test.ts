@@ -737,6 +737,89 @@ describe("searchCatalogSnapshot", () => {
     const perfumeRes = searchCatalogSnapshot(unitsSnap, { query: "perfume 100ml", limit: 5 });
     expect(perfumeRes.status).toBe("matches");
     expect(perfumeRes.items.map((i) => i.Name)).toEqual(["Shampoo 100ml"]);
+
+    const trackerSnap: DeskCatalogSnapshot = {
+      truncatedSource: false,
+      entries: [
+        entry(
+          "t1",
+          {
+            code: "1",
+            title: "Produto Um",
+            url: "https://x.com/p/um",
+            type: "Outro",
+            neighborhood: "Centro",
+            price: 10,
+            rooms: 1,
+            area: 10,
+          },
+          0,
+        ),
+        entry(
+          "t2",
+          {
+            code: "AP-104",
+            title: "Casa Jardins",
+            url: "https://x.com/imovel/casa-jardins",
+            type: "Casa",
+            neighborhood: "Jardins",
+            price: 900_000,
+            rooms: 3,
+            area: 120,
+          },
+          1,
+        ),
+        entry(
+          "t3",
+          {
+            code: "AP-205",
+            title: "Apartamento Moema",
+            url: "https://x.com/imovel/ap-205",
+            type: "Apartamento",
+            neighborhood: "Moema",
+            price: 480_000,
+            rooms: 2,
+            area: 72,
+          },
+          2,
+        ),
+      ],
+    };
+    for (const q of [
+      "https://x.com/imovel/casa-jardins?gad_source=1&gclid=abc",
+      "https://x.com/imovel/casa-jardins?gbraid=abc",
+      "https://x.com/imovel/casa-jardins?wbraid=abc",
+      "https://x.com/imovel/casa-jardins?srsltid=abc",
+      "https://x.com/imovel/casa-jardins?igsh=abc",
+      "https://x.com/imovel/casa-jardins?_gl=abc",
+      "https://x.com/imovel/casa-jardins?_ga=123",
+    ]) {
+      expect(searchCatalogSnapshot(trackerSnap, { query: q, limit: 5 })).toMatchObject({
+        status: "exact",
+        items: [{ Código: "AP-104" }],
+      });
+    }
+    expect(
+      searchCatalogSnapshot(trackerSnap, { query: "https://x.com/imovel/ap-205?gad_source=1", limit: 5 }),
+    ).toMatchObject({ status: "exact", items: [{ Código: "AP-205" }] });
+    expect(
+      searchCatalogSnapshot(trackerSnap, { query: "https://x.com/imovel/ap-999?gad_source=1", limit: 5 }),
+    ).toMatchObject({ status: "not_found", items: [] });
+    expect(
+      searchCatalogSnapshot(trackerSnap, { query: "https://x.com/imovel/casa-jardins?page=1", limit: 5 }),
+    ).toMatchObject({ status: "not_found", items: [] });
+
+    const reaisSnap = realEstateSnapshot();
+    expect(
+      searchCatalogSnapshot(reaisSnap, { query: "apartamento ate 500000 reais", limit: 5 }).items.map(
+        (i) => i.Código,
+      ),
+    ).toEqual(["AP-205"]);
+    expect(
+      searchCatalogSnapshot(reaisSnap, { query: "apartamento a partir de 600000 reais", limit: 5 }).items.map(
+        (i) => i.Código,
+      ),
+    ).toEqual(["AP-104"]);
   });
 });
 
