@@ -36,6 +36,7 @@ import {
 } from "../desk/context";
 import { applyDeskOutcomePauseInTx } from "../desk/escalation";
 import { hasPendingFromMeReconciliationInTx } from "../desk/from-me";
+import { createDeskIntentInTx } from "../desk/intents";
 import {
   getDeskTurnLimits,
   getDeskWorkerLifecycle,
@@ -527,6 +528,7 @@ export async function deskToolsetFor(
   deps: AppDeps,
   bridge: Pick<BridgeRow, "deskConfig" | "intakeProcessId">,
   snap: Snapshot,
+  opts?: { activeProcessIds?: ReadonlySet<string> },
 ): Promise<{ toolset: DeskToolset; processIds: ReadonlyMap<string, string> }> {
   const allowed = new Set(bridge.deskConfig.tools ?? []);
   const ports: DeskPorts = {};
@@ -534,9 +536,10 @@ export async function deskToolsetFor(
     ports.catalogSearch = (q, signal) => deskCatalogSearch(deps, snap, q, signal);
   if (allowed.has("calendar_check") && (bridge.deskConfig.calendarAvailability?.calendarIds.length ?? 0) > 0)
     ports.calendarCheck = (q, signal) => deskCalendarCheck(deps, snap, q, signal);
-  const process = allowed.has("trigger_sector_process")
+  const loadedProcess = allowed.has("trigger_sector_process")
     ? await intakeProcess(deps.db, snap, bridge.intakeProcessId)
     : null;
+  const process = loadedProcess && !opts?.activeProcessIds?.has(loadedProcess.id) ? loadedProcess : null;
   const toolset = new DeskToolset({
     ports,
     leadFields: allowed.has("save_lead_field") ? DESK_LEAD_FIELDS : [],
@@ -777,6 +780,7 @@ export async function saveDeskOutcome(
         batchIds: eventBatchIds,
         result,
         processIds: input.processIds,
+        turnId: lockedTurnRow?.id ?? null,
       });
       const pausesAutoReply = (o.kind === "handoff" && o.reason !== "budget") || o.kind === "gap";
       const now = deps.now();
@@ -892,6 +896,7 @@ async function insertOutcomeEvents(
     batchIds: string[];
     result: Pick<DeskTurnResult, "outcome" | "leadFields">;
     processIds: ReadonlyMap<string, string>;
+    turnId?: string | null;
     signal?: AbortSignal;
   },
 ): Promise<string[]> {
@@ -930,14 +935,30 @@ async function insertOutcomeEvents(
     });
   else if (o.kind === "triggered_process") {
     const processId = input.processIds.get(o.process);
-    if (processId)
+    if (processId) {
+      const turnId = input.turnId ?? null;
+      const intent = await createDeskIntentInTx(tx as unknown as Db, {
+        workspaceId: snap.workspaceId,
+        sectorId: snap.sectorId,
+        bridgeId: snap.bridgeId,
+        conversationId: snap.conversationId,
+        turnId,
+        processId,
+        destinationEpoch: snap.epoch,
+        bindingRevision: snap.version,
+        summary: o.summary,
+        fields: o.fields,
+      });
       events.push({
         ...base,
         type: "desk.process_requested",
         dedupeKey: `${key}:process`,
         payload: {
           ...meta,
+          intentId: intent.id,
+          turnId,
           destinationEpoch: snap.epoch,
+          bindingRevision: snap.version,
           bridgeVersion: snap.version,
           processId,
           summary: o.summary,
@@ -945,6 +966,7 @@ async function insertOutcomeEvents(
           leadFields,
         },
       });
+    }
   } else if (o.kind === "configuration_error") {
     events.push({
       ...base,

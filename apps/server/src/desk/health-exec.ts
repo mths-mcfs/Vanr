@@ -25,7 +25,12 @@ import {
 } from "../integrations/desk-compiler";
 import { buildDeskTurnBatch, modelSupportsVision } from "../integrations/desk-inbound-media";
 import { log } from "../logger";
-import { buildDeskTurnContext, prefixTooLargeOutcome, resolveDeskPrefixLimit } from "./context";
+import {
+  buildDeskTurnContext,
+  prefixTooLargeOutcome,
+  resolveDeskPrefixLimit,
+  withDeskIntentsInKnown,
+} from "./context";
 import {
   acquireCredentialExecution,
   type CredentialHealthClassification,
@@ -41,6 +46,7 @@ import {
   WORKSPACE_PRIMARY_CREDENTIAL_KEY,
   WORKSPACE_PRIMARY_LABEL,
 } from "./health";
+import { loadActiveDeskIntentProcessIds, loadConversationDeskIntents } from "./intents";
 import { usageCostUsd } from "./turn-errors";
 import { raceWithTimeout } from "./turn-lifecycle";
 import { nudgeDeskBridgeTurns } from "./turn-worker";
@@ -218,13 +224,17 @@ async function loadRunInputs(deps: AppDeps, input: DeskTurnExecutionInput) {
     .select({ timezone: workspaces.timezone })
     .from(workspaces)
     .where(eq(workspaces.id, snap.workspaceId));
-  const tools = await deskToolsetFor(deps, bridge, snap);
+  const [recentIntents, activeProcessIds] = await Promise.all([
+    loadConversationDeskIntents(deps.db, snap.workspaceId, snap.conversationId, 5, snap.sectorId),
+    loadActiveDeskIntentProcessIds(deps.db, snap.workspaceId, snap.conversationId, snap.sectorId),
+  ]);
+  const tools = await deskToolsetFor(deps, bridge, snap, { activeProcessIds });
   const run: Pick<RunInput, "tools" | "history" | "batch" | "stage" | "known" | "turnContext" | "signal"> = {
     tools: tools.toolset,
     history: input.history,
     batch: await buildDeskTurnBatch(deps, snap.workspaceId, input.batch, input.replyToByMessage),
     stage: input.stage,
-    known: await deskKnownLeadFields(deps.db, snap),
+    known: withDeskIntentsInKnown(await deskKnownLeadFields(deps.db, snap), recentIntents),
     turnContext: buildDeskTurnContext(deps.now(), bridge.deskConfig, ws?.timezone),
     signal: input.turnSignal,
   };

@@ -17,7 +17,12 @@ import { log } from "../logger";
 import { sectorStopped } from "../sectors";
 import { emitDeskConversationEvent } from "./access";
 import { recoverPendingAdmissions } from "./admission";
-import { buildDeskHistoryEntries, loadDeskReplyToMap, resolveDeskAutoReplyDeadlineMs } from "./context";
+import {
+  buildDeskHistoryEntries,
+  deskHistoryOutboundVisibleSql,
+  loadDeskReplyToMap,
+  resolveDeskAutoReplyDeadlineMs,
+} from "./context";
 import { type DeskRunResult, deskFallbackTelemetry, executeDeskTurnWithHealthAndFallback } from "./health";
 import {
   closeDuplicateDeskTurn,
@@ -517,7 +522,7 @@ export async function executeClaimedDeskTurn(
                         and(isNull(msgs.inboundSeq), lt(msgs.createdAt, last.createdAt)),
                       ),
                     ),
-                    eq(msgs.direction, "outbound"),
+                    deskHistoryOutboundVisibleSql(),
                   ),
                 ),
               )

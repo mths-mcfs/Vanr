@@ -19,6 +19,7 @@ import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
 import deskChannelTruth from "./fixtures/catalog-desk-channel-truth.json";
 import deskCredentialHealth from "./fixtures/catalog-desk-credential-health.json";
+import deskIntents from "./fixtures/catalog-desk-intents.json";
 import hotPollingPartialIndexes from "./fixtures/catalog-hot-polling-partial-indexes.json";
 import humanProjectManagement from "./fixtures/catalog-human-project-management.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
@@ -1950,6 +1951,7 @@ const additions: MigrationDelta[] = [
   deskTurnsDelta,
   deskChannelTruth,
   deskCredentialHealth,
+  deskIntents,
 ];
 
 const sections = [
@@ -4184,6 +4186,256 @@ describe("the migrations", () => {
       ).toEqual([{ id: "dch_1", credential_id: null }]);
       await pg.exec("delete from workspaces where id = 'w1'");
       expect((await pg.query("select id from desk_credential_health where id = 'dch_1'")).rows).toEqual([]);
+    } finally {
+      await pg.close();
+    }
+  }, 30_000);
+
+  test("0037 upgrades 0036 cleanly, adds desk_intents and enforces lifecycle, tenancy, run uniqueness and history on delete", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const journal = (await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json()) as {
+        entries: { tag: string }[];
+      };
+      const tags = journal.entries.map((e) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const target = tags.find((t) => t.startsWith("0037_")) ?? "";
+      expect(target).toBe("0037_desk_intents");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      for (const n of [1, 2])
+        await pg.exec(`
+          insert into workspaces (id, name) values ('w${n}', 'W${n}');
+          insert into sectors (id, workspace_id, name, slug) values ('sec_${n}', 'w${n}', 'Sales', 'sales');
+          insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, sector_id)
+            values ('eb_${n}', 'w${n}', 'whatsapp', 'uazapi', 'Main', 's', 'h${n}', 'sec_${n}');
+          insert into external_conversations (id, workspace_id, bridge_id, platform, destination_epoch, external_key, contact_handle)
+            values ('ec_${n}', 'w${n}', 'eb_${n}', 'whatsapp', 1, 'k1', 'h1');
+          insert into desk_turns (id, workspace_id, sector_id, bridge_id, conversation_id, destination_epoch, first_inbound_seq, last_inbound_seq, wanted_seq, status, available_at, max_wait_at, auto_reply_deadline_at)
+            values ('dtn_${n}', 'w${n}', 'sec_${n}', 'eb_${n}', 'ec_${n}', 1, 1, 1, 1, 'pending', now(), now(), now());
+          insert into processes (id, workspace_id, sector_id, name) values ('proc_${n}', 'w${n}', 'sec_${n}', 'Quote');
+          insert into process_versions (id, workspace_id, process_id, n, spec_json, spec_hash, author)
+            values ('pv_${n}', 'w${n}', 'proc_${n}', 1, '{}', 'h', '{"type":"person","id":"u1"}');
+          insert into process_runs (id, workspace_id, sector_id, process_id, version, trigger) values
+            ('pr_${n}', 'w${n}', 'sec_${n}', 'proc_${n}', 1, 'desk'),
+            ('pr_${n}_failed', 'w${n}', 'sec_${n}', 'proc_${n}', 1, 'desk');
+        `);
+      await run(target);
+      await pg.exec(`
+        insert into desk_intents (id, workspace_id, sector_id, bridge_id, conversation_id, turn_id, process_id) values
+          ('din_ok', 'w1', 'sec_1', 'eb_1', 'ec_1', 'dtn_1', 'proc_1'),
+          ('din_rejected', 'w1', 'sec_1', 'eb_1', 'ec_1', 'dtn_1', 'proc_1'),
+          ('din_failed', 'w1', 'sec_1', 'eb_1', 'ec_1', 'dtn_1', 'proc_1'),
+          ('din_open', 'w1', 'sec_1', 'eb_1', 'ec_1', 'dtn_1', 'proc_1'),
+          ('din_w2', 'w2', 'sec_2', 'eb_2', 'ec_2', 'dtn_2', 'proc_2');
+      `);
+      expect(
+        (
+          await pg.query(
+            "select destination_epoch, binding_revision, status, summary, fields_json, process_run_id, rejection_reason, error_code, notified_at, completed_at from desk_intents where id = 'din_ok'",
+          )
+        ).rows,
+      ).toEqual([
+        {
+          destination_epoch: 1,
+          binding_revision: 1,
+          status: "requested",
+          summary: "",
+          fields_json: {},
+          process_run_id: null,
+          rejection_reason: null,
+          error_code: null,
+          notified_at: null,
+          completed_at: null,
+        },
+      ]);
+      expect(
+        (await pg.query("select id from desk_intents where workspace_id = 'w1' and process_run_id is null"))
+          .rows,
+      ).toHaveLength(4);
+      await pg.exec(`
+        update desk_intents set status = 'started', process_run_id = 'pr_1' where id = 'din_ok';
+        update desk_intents set status = 'started', process_run_id = 'pr_1_failed' where id = 'din_failed';
+        update desk_intents set status = 'started', process_run_id = 'pr_2' where id = 'din_w2';
+      `);
+      expect(
+        (
+          await pg.query(
+            "select id, status, process_run_id, completed_at from desk_intents where status = 'started' order by id",
+          )
+        ).rows,
+      ).toEqual([
+        { id: "din_failed", status: "started", process_run_id: "pr_1_failed", completed_at: null },
+        { id: "din_ok", status: "started", process_run_id: "pr_1", completed_at: null },
+        { id: "din_w2", status: "started", process_run_id: "pr_2", completed_at: null },
+      ]);
+      await pg.exec(`
+        update desk_intents set status = 'completed', completed_at = now() where id = 'din_ok';
+        update desk_intents set status = 'rejected', rejection_reason = 'process_paused', completed_at = now() where id = 'din_rejected';
+        update desk_intents set status = 'failed', error_code = 'step_failed', completed_at = now() where id = 'din_failed';
+      `);
+      const settled =
+        "select id, status, process_run_id, rejection_reason, error_code, completed_at is not null as done from desk_intents where workspace_id = 'w1' order by id";
+      expect((await pg.query(settled)).rows).toEqual([
+        {
+          id: "din_failed",
+          status: "failed",
+          process_run_id: "pr_1_failed",
+          rejection_reason: null,
+          error_code: "step_failed",
+          done: true,
+        },
+        {
+          id: "din_ok",
+          status: "completed",
+          process_run_id: "pr_1",
+          rejection_reason: null,
+          error_code: null,
+          done: true,
+        },
+        {
+          id: "din_open",
+          status: "requested",
+          process_run_id: null,
+          rejection_reason: null,
+          error_code: null,
+          done: false,
+        },
+        {
+          id: "din_rejected",
+          status: "rejected",
+          process_run_id: null,
+          rejection_reason: "process_paused",
+          error_code: null,
+          done: true,
+        },
+      ]);
+      await pg.exec(`
+        insert into process_runs (id, workspace_id, sector_id, process_id, version, trigger)
+          values ('pr_1_free', 'w1', 'sec_1', 'proc_1', 1, 'desk');
+      `);
+      for (const [code, constraint, change] of [
+        ["23514", "desk_intents_status_chk", "status = 'bogus'"],
+        ["23514", "desk_intents_revisions_chk", "destination_epoch = 0"],
+        ["23514", "desk_intents_revisions_chk", "binding_revision = 0"],
+        ["23514", "desk_intents_fields_chk", "fields_json = '[]'"],
+        ["23514", "desk_intents_fields_chk", "fields_json = '\"text\"'"],
+        ["23514", "desk_intents_requested_clean_chk", "process_run_id = 'pr_1_free'"],
+        ["23514", "desk_intents_requested_clean_chk", "rejection_reason = 'r'"],
+        ["23514", "desk_intents_requested_clean_chk", "error_code = 'e'"],
+        ["23514", "desk_intents_terminal_chk", "completed_at = now()"],
+        ["23514", "desk_intents_started_clean_chk", "status = 'started', rejection_reason = 'r'"],
+        ["23514", "desk_intents_started_clean_chk", "status = 'started', error_code = 'e'"],
+        ["23514", "desk_intents_terminal_chk", "status = 'started', completed_at = now()"],
+        ["23514", "desk_intents_terminal_chk", "status = 'rejected', completed_at = now()"],
+        ["23514", "desk_intents_terminal_chk", "status = 'rejected', rejection_reason = 'r'"],
+        [
+          "23514",
+          "desk_intents_terminal_chk",
+          "status = 'rejected', rejection_reason = 'r', completed_at = now(), process_run_id = 'pr_1_free'",
+        ],
+        [
+          "23514",
+          "desk_intents_terminal_chk",
+          "status = 'completed', error_code = 'e', completed_at = now()",
+        ],
+        ["23514", "desk_intents_terminal_chk", "status = 'completed'"],
+        [
+          "23514",
+          "desk_intents_terminal_chk",
+          "status = 'failed', rejection_reason = 'r', completed_at = now()",
+        ],
+        ["23514", "desk_intents_terminal_chk", "status = 'failed', error_code = 'e'"],
+        ["23514", "desk_intents_claim_chk", "claim_token = 'dic_1'"],
+        ["23514", "desk_intents_claim_chk", "lease_until = now() + interval '1 minute'"],
+        [
+          "23514",
+          "desk_intents_claim_chk",
+          "status = 'started', process_run_id = 'pr_1_free', claim_token = 'dic_1', lease_until = now() + interval '1 minute'",
+        ],
+        ["23505", "desk_intents_process_run_uq", "status = 'started', process_run_id = 'pr_1'"],
+        ["23503", "desk_intents_workspace_id_workspaces_id_fk", "workspace_id = 'w_missing'"],
+        ["23503", "desk_intents_conversation_tenant_fk", "bridge_id = 'eb_2'"],
+        ["23503", "desk_intents_conversation_tenant_fk", "conversation_id = 'ec_2'"],
+        ["23503", "desk_intents_conversation_tenant_fk", "conversation_id = 'ec_missing'"],
+        ["23503", "desk_intents_conversation_tenant_fk", "destination_epoch = 2"],
+        ["23503", "desk_intents_sector_tenant_fk", "sector_id = 'sec_2'"],
+        ["23503", "desk_intents_turn_tenant_fk", "turn_id = 'dtn_2'"],
+        ["23503", "desk_intents_process_tenant_fk", "process_id = 'proc_2'"],
+        ["23503", "desk_intents_process_run_tenant_fk", "status = 'started', process_run_id = 'pr_2_failed'"],
+        ["23503", "desk_intents_process_run_tenant_fk", "status = 'started', process_run_id = 'pr_missing'"],
+      ] as const) {
+        const err = await pg.exec(`update desk_intents set ${change} where id = 'din_open'`).then(
+          () => null,
+          (e: { code?: string; constraint?: string }) => e,
+        );
+        expect({ change, code: err?.code, constraint: err?.constraint }).toEqual({
+          change,
+          code,
+          constraint,
+        });
+      }
+      const links =
+        "select id, status, turn_id, process_run_id, process_id, sector_id from desk_intents where id = 'din_ok'";
+      const row = {
+        id: "din_ok",
+        status: "completed",
+        turn_id: "dtn_1",
+        process_run_id: "pr_1",
+        process_id: "proc_1",
+        sector_id: "sec_1",
+      };
+      expect((await pg.query(links)).rows).toEqual([row]);
+      await pg.exec(
+        "update desk_intents set status = 'started', process_run_id = 'pr_1_free' where id = 'din_open'",
+      );
+      await pg.exec("delete from desk_turns where id = 'dtn_1'");
+      expect((await pg.query(links)).rows).toEqual([{ ...row, turn_id: null }]);
+      await pg.exec("delete from process_runs where workspace_id = 'w1'");
+      expect((await pg.query(links)).rows).toEqual([{ ...row, turn_id: null, process_run_id: null }]);
+      await pg.exec("delete from processes where id = 'proc_1'");
+      expect((await pg.query(links)).rows).toEqual([
+        { ...row, turn_id: null, process_run_id: null, process_id: null },
+      ]);
+      await pg.exec("delete from sectors where id = 'sec_1'");
+      expect(
+        (
+          await pg.query(
+            "select id, status, turn_id, process_run_id, process_id, sector_id from desk_intents where workspace_id = 'w1' order by id",
+          )
+        ).rows,
+      ).toEqual(
+        [
+          ["din_failed", "failed"],
+          ["din_ok", "completed"],
+          ["din_open", "started"],
+          ["din_rejected", "rejected"],
+        ].map(([id, status]) => ({
+          id,
+          status,
+          turn_id: null,
+          process_run_id: null,
+          process_id: null,
+          sector_id: null,
+        })),
+      );
+      await pg.exec("delete from workspaces where id = 'w2'");
+      expect((await pg.query("select distinct workspace_id from desk_intents")).rows).toEqual([
+        { workspace_id: "w1" },
+      ]);
+      await pg.exec("delete from workspaces where id = 'w1'");
+      expect((await pg.query("select id from desk_intents")).rows).toEqual([]);
     } finally {
       await pg.close();
     }

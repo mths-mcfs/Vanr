@@ -15,6 +15,7 @@ import { log } from "../logger";
 import { decisionChanged } from "../realtime/signals";
 import { externalFaqPages } from "../wiki/official";
 import { sectorDeskFilterDrift } from "./catalog-projection";
+import { handleDeskProcessRequested, handleDeskProcessRunTerminal } from "./intents";
 import {
   closeDeskProviderIncidentNotifications,
   DESK_PROVIDER_INCIDENT,
@@ -46,9 +47,11 @@ export { DESK_PROVIDER_INCIDENT, DESK_PROVIDER_RECOVERED };
 export const DESK_HANDOFF_REQUESTED = "desk.handoff_requested";
 export const DESK_PROCESS_REQUESTED = "desk.process_requested";
 export const DESK_KNOWLEDGE_GAP = "desk.knowledge_gap";
+export const PROCESS_RUN_COMPLETED = "process.run_completed";
+export const PROCESS_RUN_FAILED = "process.run_failed";
+export const PROCESS_RUN_CANCELED = "process.run_canceled";
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() !== "" ? v : null);
-const obj = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
 
 export function deskOutcomes(deps: AppDeps, launcher: ProcessLaunchPort): Subscriber {
   return {
@@ -59,11 +62,22 @@ export function deskOutcomes(deps: AppDeps, launcher: ProcessLaunchPort): Subscr
       DESK_PROCESS_REQUESTED,
       DESK_PROVIDER_INCIDENT,
       DESK_PROVIDER_RECOVERED,
+      PROCESS_RUN_COMPLETED,
+      PROCESS_RUN_FAILED,
+      PROCESS_RUN_CANCELED,
     ],
     untrusted: true,
     async handle(event) {
       if (event.type === DESK_PROVIDER_INCIDENT || event.type === DESK_PROVIDER_RECOVERED) {
         await handleProviderHealthEvent(deps, event);
+        return;
+      }
+      if (
+        event.type === PROCESS_RUN_COMPLETED ||
+        event.type === PROCESS_RUN_FAILED ||
+        event.type === PROCESS_RUN_CANCELED
+      ) {
+        await handleDeskProcessRunTerminal(deps, event);
         return;
       }
       const conv = await runtimeConversation(deps.db, event);
@@ -118,7 +132,7 @@ async function handleProviderHealthEvent(deps: AppDeps, event: BusEvent): Promis
 
 type Conv = Pick<
   typeof convs.$inferSelect,
-  "id" | "bridgeId" | "destinationEpoch" | "contactName" | "contactHandle"
+  "id" | "bridgeId" | "destinationEpoch" | "bindingRevision" | "contactName" | "contactHandle"
 >;
 
 async function runtimeConversation(db: Db, event: BusEvent): Promise<Conv | null> {
@@ -137,6 +151,7 @@ async function runtimeConversation(db: Db, event: BusEvent): Promise<Conv | null
       id: convs.id,
       bridgeId: convs.bridgeId,
       destinationEpoch: convs.destinationEpoch,
+      bindingRevision: convs.bindingRevision,
       contactName: convs.contactName,
       contactHandle: convs.contactHandle,
     })
@@ -260,47 +275,7 @@ async function queueGap(deps: AppDeps, event: BusEvent, conv: Conv) {
 }
 
 async function startIntake(deps: AppDeps, launcher: ProcessLaunchPort, event: BusEvent, conv: Conv) {
-  const p = event.payload;
-  const processId = str(p.processId);
-  if (!processId) return;
-  const [bridge] = await deps.db
-    .select({
-      sectorId: bridges.sectorId,
-      intakeProcessId: bridges.intakeProcessId,
-      enabled: bridges.enabled,
-      deskConfig: bridges.deskConfig,
-    })
-    .from(bridges)
-    .where(and(eq(bridges.workspaceId, event.workspaceId), eq(bridges.id, conv.bridgeId)));
-  const skip =
-    bridge?.sectorId !== event.sectorId || bridge.intakeProcessId !== processId
-      ? "rebound"
-      : !bridge.enabled
-        ? "bridge_paused"
-        : !(bridge.deskConfig.tools ?? []).includes("trigger_sector_process")
-          ? "tool_withdrawn"
-          : null;
-  if (skip) {
-    log.info("desk.intake_skipped", { eventId: event.id, reason: skip });
-    return;
-  }
-  const out = await launcher.launch({
-    workspaceId: event.workspaceId,
-    processId,
-    trigger: "desk",
-    untrusted: true,
-    sourceEventId: event.id,
-    dedupeKey: `desk:${event.id}`,
-    startedBy: null,
-    input: {
-      conversationId: conv.id,
-      bridgeId: conv.bridgeId,
-      summary: str(p.summary) ?? "",
-      fields: obj(p.fields),
-      leadFields: obj(p.leadFields),
-    },
-  });
-  if (!out.ok) log.info("desk.intake_skipped", { eventId: event.id, reason: out.reason });
+  await handleDeskProcessRequested(deps, launcher, event, conv);
 }
 
 async function seenSectors(db: Db, me: WorkspaceMember): Promise<string[] | null> {

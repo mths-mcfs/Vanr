@@ -1,0 +1,348 @@
+{
+  "tables": ["desk_intents"],
+  "columns": [
+    {
+      "table": "desk_intents",
+      "name": "binding_revision",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "bridge_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "claim_token",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "completed_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "conversation_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "destination_epoch",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "error_code",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "fields_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "lease_until",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "notified_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "process_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "process_run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "rejection_reason",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'requested'::text",
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "summary",
+      "type": "text",
+      "notNull": true,
+      "default": "''::text",
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "turn_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_binding_revision_not_null",
+      "type": "n",
+      "definition": "NOT NULL binding_revision"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_bridge_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL bridge_id"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_bridge_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, bridge_id) REFERENCES external_bridges(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_claim_chk",
+      "type": "c",
+      "definition": "CHECK ((((claim_token IS NULL) AND (lease_until IS NULL)) OR ((status = 'requested'::text) AND (claim_token IS NOT NULL) AND (lease_until IS NOT NULL))))"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_conversation_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL conversation_id"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_conversation_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, conversation_id, bridge_id, destination_epoch) REFERENCES external_conversations(workspace_id, id, bridge_id, destination_epoch) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_destination_epoch_not_null",
+      "type": "n",
+      "definition": "NOT NULL destination_epoch"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_fields_chk",
+      "type": "c",
+      "definition": "CHECK ((jsonb_typeof(fields_json) = 'object'::text))"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_fields_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL fields_json"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_process_run_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, process_run_id) REFERENCES process_runs(workspace_id, id) ON DELETE SET NULL (process_run_id)"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_process_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, process_id) REFERENCES processes(workspace_id, id) ON DELETE SET NULL (process_id)"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_requested_clean_chk",
+      "type": "c",
+      "definition": "CHECK (((status <> 'requested'::text) OR ((process_run_id IS NULL) AND (rejection_reason IS NULL) AND (error_code IS NULL))))"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_revisions_chk",
+      "type": "c",
+      "definition": "CHECK (((destination_epoch >= 1) AND (binding_revision >= 1)))"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_started_clean_chk",
+      "type": "c",
+      "definition": "CHECK (((status <> 'started'::text) OR ((rejection_reason IS NULL) AND (error_code IS NULL))))"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['requested'::text, 'started'::text, 'rejected'::text, 'completed'::text, 'failed'::text])))"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_summary_not_null",
+      "type": "n",
+      "definition": "NOT NULL summary"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_terminal_chk",
+      "type": "c",
+      "definition": "CHECK ((((status = ANY (ARRAY['requested'::text, 'started'::text])) AND (completed_at IS NULL)) OR ((status = 'rejected'::text) AND (process_run_id IS NULL) AND (rejection_reason IS NOT NULL) AND (completed_at IS NOT NULL)) OR ((status = 'completed'::text) AND (rejection_reason IS NULL) AND (error_code IS NULL) AND (completed_at IS NOT NULL)) OR ((status = 'failed'::text) AND (rejection_reason IS NULL) AND (completed_at IS NOT NULL))))"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_turn_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, turn_id) REFERENCES desk_turns(workspace_id, id) ON DELETE SET NULL (turn_id)"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_conv_created_idx",
+      "definition": "CREATE INDEX desk_intents_conv_created_idx ON public.desk_intents USING btree (workspace_id, conversation_id, created_at)"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_pkey",
+      "definition": "CREATE UNIQUE INDEX desk_intents_pkey ON public.desk_intents USING btree (id)"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_process_run_uq",
+      "definition": "CREATE UNIQUE INDEX desk_intents_process_run_uq ON public.desk_intents USING btree (workspace_id, process_run_id) WHERE (process_run_id IS NOT NULL)"
+    }
+  ]
+}
