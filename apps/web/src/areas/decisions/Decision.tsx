@@ -1,6 +1,6 @@
 import { isApiError } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
-import type { DecisionItem } from "@vanr/contract";
+import type { DecisionItem, DecisionResolution } from "@vanr/contract";
 import { Button, ErrorState, Group, IdentityRow, Row, Screen, Skeleton, Tile } from "@vanr/ui";
 import { Scale } from "lucide-react";
 import type { ReactNode } from "react";
@@ -135,8 +135,45 @@ function Outcome({
       )}
       {resolution?.precedentId != null && <p className="decision-note">{t("outcome.precedent")}</p>}
       {resolution?.wikiPageId != null && <p className="decision-note">{t("outcome.wiki")}</p>}
+      {resolution !== null && <DeskOutcome resolution={resolution} />}
       {result}
     </Group>
+  );
+}
+
+function DeskOutcome({ resolution }: { resolution: DecisionResolution }) {
+  const t = useMessages("decisions");
+  const actions = resolution.deskActions;
+  if (actions == null) return null;
+  const reply = actions.replyCustomer?.text;
+  const knowledge =
+    actions.knowledgeAction === "faq_external"
+      ? t(`outcome.desk.faq.${resolution.wikiPromotion ?? "draft"}`)
+      : actions.knowledgeAction === "base_record"
+        ? actions.baseRecord?.summary || t("outcome.desk.base")
+        : actions.knowledgeAction === "policy"
+          ? t("outcome.desk.policy")
+          : null;
+  const facts = [
+    { title: t("outcome.desk.reply"), value: reply },
+    {
+      title:
+        actions.knowledgeAction === "base_record" ? t("outcome.desk.baseTitle") : t("outcome.desk.knowledge"),
+      value: knowledge,
+    },
+    { title: t("outcome.desk.resume"), value: actions.resumeAi === true ? t("outcome.desk.resumed") : null },
+  ];
+  return facts.map(
+    ({ title, value }) =>
+      value && (
+        <Row
+          key={title}
+          kind="property"
+          className="decision-fact"
+          title={title}
+          value={<span className="decision-fact__value">{value}</span>}
+        />
+      ),
   );
 }
 

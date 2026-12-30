@@ -5,7 +5,7 @@ import type { ReactElement, ReactNode } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useLookup, useMessages } from "../../i18n/react.tsx";
 import { gateReasons } from "./Approval.tsx";
-import type { KindView } from "./payload.ts";
+import { isDeskDecisionItem, type KindView } from "./payload.ts";
 import { type Processes, type Sectors, sectorTone } from "./shared.tsx";
 
 export const PRESETS = {
@@ -31,8 +31,8 @@ export const presetsOf = (item: Pick<DecisionItem, "kind" | "subjectKind">): rea
 export const presetAction = (preset: Preset) =>
   preset === "approve" ? "act.approve_step" : preset === "reject" ? "act.refuse" : (`act.${preset}` as const);
 
-export const capturesKnowledge = (kind: DecisionItem["kind"]) =>
-  kind !== "action_approval" && kind !== "desk_handoff";
+export const capturesKnowledge = (item: Pick<DecisionItem, "kind" | "subjectKind">) =>
+  isDeskDecisionItem(item) || (item.kind !== "action_approval" && item.kind !== "desk_handoff");
 
 function Fact({ title, value, link }: { title: string; value?: ReactNode; link?: ReactElement | undefined }) {
   const shown = value !== undefined && value !== null && value !== "";
@@ -82,6 +82,13 @@ export function KindFacts({
     !onPage || item.processRunId === null ? null : (
       <Fact title={t("fact.process")} value={processes.nameOf(item)} link={processLink(workspaceId, item)} />
     );
+  const desk =
+    onPage && item.subjectKind === "desk_conversation" && item.subjectId !== null ? (
+      <Fact
+        title={t("link.desk")}
+        link={<AppLink route="deskConversation" params={{ workspaceId, conversationId: item.subjectId }} />}
+      />
+    ) : null;
   switch (view.kind) {
     case "action_approval": {
       const recipients = approval?.preview?.recipients ?? [];
@@ -112,6 +119,7 @@ export function KindFacts({
               link={<AppLink route="channel" params={{ workspaceId, channelId: view.channelId }} />}
             />
           )}
+          {desk}
           {process}
         </>
       );
@@ -180,14 +188,7 @@ export function KindFacts({
             value={item.summary === "" ? t("handoff.body") : item.summary}
             link={page}
           />
-          {onPage && item.subjectKind === "desk_conversation" && item.subjectId !== null && (
-            <Fact
-              title={t("link.desk")}
-              link={
-                <AppLink route="deskConversation" params={{ workspaceId, conversationId: item.subjectId }} />
-              }
-            />
-          )}
+          {desk}
         </>
       );
   }

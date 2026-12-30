@@ -310,11 +310,20 @@ export interface DeskConversation {
 
 export type DeskAutoReplyStop = "no_sector" | "sector_paused" | "sector_archived";
 
+export interface DeskConversationDecisionLink {
+  id: string;
+  kind: "desk_handoff" | "knowledge_gap";
+  status: "canceled" | "dismissed" | "expired" | "pending" | "resolved";
+  title: string;
+}
+
 export interface DeskConversationRuntime {
   sectorId: string | null;
   sectorName: string | null;
   autoReplyStop: DeskAutoReplyStop | null;
   handoffDecisionId: string | null;
+  gapDecisionId?: string | null;
+  decisions?: DeskConversationDecisionLink[];
   processRun: { id: string; processId: string; processName: string; status: ProcessRunStatus } | null;
 }
 

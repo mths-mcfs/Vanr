@@ -260,7 +260,11 @@ export type {
   DecisionKind,
   DecisionResolution,
   DecisionStatus,
+  DeskBaseRecordRef,
+  DeskDecisionActions,
+  DeskKnowledgeAction,
   KnowledgeCoverage,
+  WikiPromotionOutcome,
 } from "./decisions.ts";
 export type {
   CreateDeskBridgeInput,
@@ -284,6 +288,7 @@ export type {
   DeskConfig,
   DeskConfigInput,
   DeskConversation,
+  DeskConversationDecisionLink,
   DeskConversationRuntime,
   DeskConversationStatus,
   DeskDataClassification,

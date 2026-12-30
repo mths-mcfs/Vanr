@@ -227,13 +227,15 @@ describe("an item's page, by kind", () => {
     expect(screen.getByRole("switch", { name: /Save a precedent/ }).getAttribute("data-disabled")).toBe("");
   });
 
-  test("a desk handoff links to the conversation and writes nothing down", async () => {
+  test("a desk handoff links to the conversation and offers the three acts", async () => {
     await openItem("dec_handoff");
     expect(screen.getByText("Asked for a person twice.")).toBeDefined();
     expect(screen.getByRole("link", { name: "Desk conversation" }).getAttribute("href")).toBe(
       `/workspace/${WORKSPACE}/desk/dconv_1`,
     );
     expect(screen.getByRole("button", { name: "I'm handling it" })).toBeDefined();
+    for (const name of ["Reply to the customer", "Update knowledge", "AI automation"])
+      expect(screen.getByRole("group", { name })).toBeDefined();
     expect(screen.queryByRole("group", { name: "Write it down" }) === null).toBe(true);
   });
 });

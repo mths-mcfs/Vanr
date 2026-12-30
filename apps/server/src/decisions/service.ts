@@ -1,14 +1,16 @@
-// Unified decision queue; resolution writes wiki, precedent, status, and wake intent in one tx under row lock.
 import {
   type ActorRef,
   can,
   type DecisionItem,
   type DecisionKind,
   type DecisionResolution,
+  type DeskDecisionActions,
+  type DeskKnowledgeAction,
   type MemoryKind,
   type MemoryTxWriterPort,
   type SectorMemberRole,
   type WikiDocKind,
+  type WikiPromotionOutcome,
   type WikiTxWriterPort,
 } from "@vanr/contract";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
@@ -30,6 +32,7 @@ import { badRequest, conflict, forbidden, notFound } from "../http";
 import { log } from "../logger";
 import { actorName } from "../messages";
 import { readablePagesSql } from "../wiki/access";
+import { promotePage } from "../wiki/official";
 import { governs } from "../wiki/wiki";
 import { approvalStatus, type DecisionInput, type DecisionRow, toDecisionItem } from "./projectors";
 
@@ -53,6 +56,12 @@ export interface DecisionPorts {
 }
 
 export const DECISION_RESOLVED = "process.decision_resolved";
+export const DESK_DECISION_RESOLVED = "desk.decision_resolved";
+
+export const isDeskDecision = (row: Pick<DecisionRow, "kind" | "subjectKind" | "subjectId">): boolean =>
+  (row.kind === "desk_handoff" || row.kind === "knowledge_gap") &&
+  row.subjectKind === "desk_conversation" &&
+  row.subjectId !== null;
 
 const alreadyResolved = () => conflict("decision.already_resolved", "Already decided");
 
@@ -296,8 +305,83 @@ export async function getDecision(db: Db, me: WorkspaceMember, id: string): Prom
   return item;
 }
 
+function normalizeDeskActions(
+  desk: DeskDecisionActions | undefined,
+  wiki: ResolveInput["wiki"] | undefined,
+): DeskDecisionActions {
+  const replyText = desk?.replyCustomer?.text?.trim() ?? "";
+  const replyCustomer = replyText ? { text: replyText } : null;
+  const inferredAction: DeskKnowledgeAction =
+    desk?.knowledgeAction ??
+    (wiki?.docKind === "faq_external" ? "faq_external" : wiki?.docKind === "policy" ? "policy" : "none");
+  const baseRecord =
+    inferredAction === "base_record" && desk?.baseRecord
+      ? {
+          databaseId: desk.baseRecord.databaseId?.trim() || null,
+          rowId: desk.baseRecord.rowId?.trim() || null,
+          summary: desk.baseRecord.summary?.trim() || null,
+        }
+      : null;
+  return {
+    replyCustomer,
+    knowledgeAction: inferredAction,
+    ...(baseRecord ? { baseRecord } : {}),
+    resumeAi: desk?.resumeAi === true,
+    ...(desk?.overrideOperatorPause === true ? { overrideOperatorPause: true } : {}),
+  };
+}
+
+async function emitDeskDecisionResolved(
+  tx: Tx,
+  item: DecisionRow,
+  actor: ActorRef | null,
+): Promise<string | null> {
+  if (!isDeskDecision(item) || !item.subjectId) return null;
+  const desk = item.status === "resolved" ? item.resolution?.deskActions : null;
+  const knowledgeAction: DeskKnowledgeAction =
+    item.status === "resolved" ? (desk?.knowledgeAction ?? "none") : "none";
+  const bridgeId =
+    typeof item.payload.bridgeId === "string" && item.payload.bridgeId.trim() !== ""
+      ? item.payload.bridgeId
+      : null;
+  const destinationEpoch =
+    typeof item.payload.destinationEpoch === "number" && Number.isInteger(item.payload.destinationEpoch)
+      ? item.payload.destinationEpoch
+      : null;
+  return insertDomainEvent(tx, {
+    workspaceId: item.workspaceId,
+    sectorId: item.sectorId,
+    type: DESK_DECISION_RESOLVED,
+    subjectKind: "decision_item",
+    subjectId: item.id,
+    actor,
+    source: "decisions",
+    payload: {
+      decisionId: item.id,
+      kind: item.kind,
+      outcome: item.status,
+      choice: item.status === "resolved" ? (item.resolution?.choice ?? null) : null,
+      resolvedByUserId: item.resolvedBy,
+      conversationId: item.subjectId,
+      bridgeId,
+      destinationEpoch,
+      replyCustomer: item.status === "resolved" ? (desk?.replyCustomer ?? null) : null,
+      knowledgeAction,
+      wikiPageId: item.status === "resolved" ? (item.resolution?.wikiPageId ?? null) : null,
+      baseRecord: item.status === "resolved" ? (desk?.baseRecord ?? null) : null,
+      resumeAi: item.status === "resolved" ? desk?.resumeAi === true : false,
+      overrideOperatorPause: item.status === "resolved" ? desk?.overrideOperatorPause === true : false,
+    },
+    dedupeKey: `desk_decision_resolved:${item.id}`,
+  });
+}
+
 async function wakeIntent(tx: Tx, item: DecisionRow, actor: ActorRef | null): Promise<string | null> {
-  if (!item.processRunId) return null;
+  let emitted: string | null = null;
+  if (isDeskDecision(item)) {
+    emitted = await emitDeskDecisionResolved(tx, item, actor);
+  }
+  if (!item.processRunId) return emitted;
   const [run] = await tx
     .select({ workflowId: processRuns.workflowId })
     .from(processRuns)
@@ -381,6 +465,7 @@ export interface ResolveInput {
     supersedes?: string | null;
     scope: "process" | "sector";
   };
+  desk?: DeskDecisionActions;
 }
 
 export async function resolveDecision(
@@ -395,13 +480,25 @@ export async function resolveDecision(
   if (row.kind === "action_approval") return resolveApprovalItem(deps, me, row, input);
   if (!mayResolve(me, await sectorRoles(db, me), row))
     throw forbidden("Only the sector's leads and workspace admins decide this");
-  if (input.outcome === "dismissed" && (input.wiki || input.precedent))
+  const deskItem = isDeskDecision(row);
+  if (input.desk && !deskItem)
+    throw badRequest("Desk actions apply only to desk decisions", { field: "desk" });
+  if (input.outcome === "dismissed" && (input.wiki || input.precedent || input.desk))
     throw badRequest("A dismissed item writes nothing");
   if (input.precedent && !row.sectorId)
     throw badRequest("A precedent needs the item's sector", { field: "precedent" });
   if (input.precedent?.scope === "process" && !row.processRunId)
     throw badRequest("Only an item of a process run keeps a process precedent", { field: "precedent" });
-  // Free text allowed only when configured; step checks accept approve or reject.
+  if (input.desk?.knowledgeAction === "none" && input.wiki)
+    throw badRequest("Wiki draft is not allowed when knowledgeAction is none", { field: "wiki" });
+  if (input.desk?.knowledgeAction === "base_record" && input.wiki)
+    throw badRequest("Wiki draft is not allowed when knowledgeAction is base_record", { field: "wiki" });
+  if (input.desk?.knowledgeAction === "faq_external" && input.wiki?.docKind !== "faq_external")
+    throw badRequest("faq_external knowledgeAction requires a faq_external wiki draft", { field: "wiki" });
+  if (input.desk?.knowledgeAction === "policy" && input.wiki?.docKind !== "policy")
+    throw badRequest("policy knowledgeAction requires a policy wiki draft", { field: "wiki" });
+  const deskActions =
+    deskItem && input.outcome === "resolved" ? normalizeDeskActions(input.desk, input.wiki) : null;
   const options =
     row.kind === "process_ask" && Array.isArray(row.payload.options)
       ? row.payload.options
@@ -416,10 +513,15 @@ export async function resolveDecision(
     !options.includes(choice)
   )
     throw badRequest("Pick one of the question's options", { field: "choice" });
+  const shouldPromoteFaqExternal =
+    input.outcome === "resolved" &&
+    choice !== "reject" &&
+    input.wiki?.docKind === "faq_external" &&
+    (row.kind === "knowledge_gap" ||
+      (row.kind === "desk_handoff" && deskActions?.knowledgeAction === "faq_external"));
   const at = deps.now();
   const actor: ActorRef = { type: "person", id: me.userId };
   const { next, after } = await db.transaction(async (tx) => {
-    // Lock workspaces FOR NO KEY UPDATE before members/writers to match members.ts lock order.
     if (input.wiki || input.precedent)
       await tx
         .select({ id: workspaces.id })
@@ -435,11 +537,14 @@ export async function resolveDecision(
     if (!locked) throw notFound("Decision not found");
     if (locked.status !== "pending") throw alreadyResolved();
     const after: (() => Promise<void>)[] = [];
-    const resolution: DecisionResolution = { choice, note: input.note };
+    const resolution: DecisionResolution = {
+      choice,
+      note: input.note,
+      ...(deskActions ? { deskActions } : {}),
+    };
     if (input.wiki) {
-      // New policies answering a step gap promote as official; non-governor edits save a draft revision.
       let keepOfficial = false;
-      if (input.wiki.pageId !== null && choice === "approve") {
+      if (input.wiki.pageId !== null && choice === "approve" && !shouldPromoteFaqExternal) {
         const [existing] = await tx
           .select({ docStatus: knowledgePages.docStatus, sectorId: knowledgePages.sectorId })
           .from(knowledgePages)
@@ -510,7 +615,50 @@ export async function resolveDecision(
       log.error("decision.after_commit_failed", { decisionId: next.id, err });
     }
   }
-  const [out] = await withoutUnreadPages(db, me, [{ row: next, approval: null, seesWork: true }]);
+  let finalRow = next;
+  if (shouldPromoteFaqExternal && next.resolution?.wikiPageId) {
+    const [written] = await db
+      .select()
+      .from(knowledgePages)
+      .where(
+        and(
+          eq(knowledgePages.id, next.resolution.wikiPageId),
+          eq(knowledgePages.workspaceId, me.workspaceId),
+          isNull(knowledgePages.deletedAt),
+        ),
+      );
+    if (written && written.docKind === "faq_external" && written.docStatus === "draft") {
+      let wikiPromotion: WikiPromotionOutcome | null = null;
+      try {
+        const promoted = await promotePage(deps, {
+          row: written,
+          me,
+          parentVersion: written.version,
+        });
+        if (promoted.outcome === "promoted") {
+          wikiPromotion = "promoted";
+        } else if (promoted.outcome === "conflicts") {
+          wikiPromotion = promoted.report.faqBudget?.overBudget ? "over_budget" : "conflicts";
+        }
+      } catch (err) {
+        log.warn("decision.faq_promotion_failed", {
+          decisionId: next.id,
+          pageId: written.id,
+          err,
+        });
+      }
+      if (wikiPromotion !== null) {
+        const nextResolution: DecisionResolution = { ...next.resolution, wikiPromotion };
+        const [updated] = await db
+          .update(decisionItems)
+          .set({ resolution: nextResolution, updatedAt: deps.now() })
+          .where(and(eq(decisionItems.id, next.id), eq(decisionItems.workspaceId, me.workspaceId)))
+          .returning();
+        if (updated) finalRow = updated;
+      }
+    }
+  }
+  const [out] = await withoutUnreadPages(db, me, [{ row: finalRow, approval: null, seesWork: true }]);
   if (!out) throw notFound("Decision not found");
   return out;
 }

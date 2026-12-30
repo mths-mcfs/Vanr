@@ -7,14 +7,14 @@ import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import type { ResolveBody } from "./payload.ts";
 
+type StaleItem = Pick<DecisionItem, "id" | "approvalId"> &
+  Partial<Pick<DecisionItem, "subjectKind" | "subjectId">>;
+
 /**
  * What a conflict's Reload reads again: everything a resolution makes stale, and the wiki pages an edit was
  * drafted over, so the next attempt sends the effect's current hash and the page's current version.
  */
-export function reloadAfterConflict(
-  workspaceId: string,
-  item: Pick<DecisionItem, "id" | "approvalId">,
-): KeyPrefix[] {
+export function reloadAfterConflict(workspaceId: string, item: StaleItem): KeyPrefix[] {
   return [
     ...staleAfter(workspaceId, item),
     { method: "getWikiPage", args: { workspaceId } },
@@ -23,7 +23,7 @@ export function reloadAfterConflict(
 }
 
 /** The reads a resolution makes stale: the item, the queue, the coverage and, for an approval, its card. */
-export function staleAfter(workspaceId: string, item: Pick<DecisionItem, "id" | "approvalId">): KeyPrefix[] {
+export function staleAfter(workspaceId: string, item: StaleItem): KeyPrefix[] {
   return [
     { method: "getDecision", args: { workspaceId, decisionId: item.id } },
     { method: "listDecisions", args: { workspaceId } },
@@ -34,10 +34,17 @@ export function staleAfter(workspaceId: string, item: Pick<DecisionItem, "id" | 
           { method: "getApproval" as const, args: { workspaceId, approvalId: item.approvalId } },
           { method: "listApprovals" as const, args: { workspaceId } },
         ]),
+    ...(item.subjectKind === "desk_conversation" && item.subjectId != null
+      ? [
+          { method: "getDeskConversation" as const, args: { workspaceId, conversationId: item.subjectId } },
+          { method: "listDeskConversations" as const, args: { workspaceId } },
+          { method: "listDeskMessages" as const, args: { workspaceId, conversationId: item.subjectId } },
+        ]
+      : []),
   ];
 }
 
-export function useDecide(workspaceId: string, item: Pick<DecisionItem, "id" | "approvalId">) {
+export function useDecide(workspaceId: string, item: StaleItem) {
   const t = useMessages("decisions");
   const toast = useToast();
   const describe = useErrorMessage("decisions");

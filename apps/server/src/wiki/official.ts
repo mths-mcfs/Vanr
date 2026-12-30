@@ -12,7 +12,7 @@ import { can } from "@vanr/contract";
 import { applyEdits, editFailureMessage } from "@vanr/core/wiki-edit";
 import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { type DecisionRow, fromWikiPromoteConflict } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
@@ -732,6 +732,44 @@ export async function externalFaqPages(
         hasActiveOfficialSql(),
         officialDocKindIs("faq_external"),
         input.sectorId ? officialSectorScope(input.sectorId) : officialSectorIsNull(),
+      ),
+    );
+  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  return rows
+    .sort((a, b) => Number(!!a.sectorId) - Number(!!b.sectorId) || cmp(a.slug, b.slug) || cmp(a.id, b.id))
+    .map((p) => ({ id: p.id, title: p.title, body: p.body.trim() }));
+}
+
+export async function publishablePolicyPages(
+  deps: AppDeps,
+  input: { workspaceId: string; sectorId: string | null },
+): Promise<{ id: string; title: string; body: string }[]> {
+  if (input.sectorId) {
+    const [sector] = await deps.db
+      .select({ id: sectors.id })
+      .from(sectors)
+      .where(and(eq(sectors.workspaceId, input.workspaceId), eq(sectors.id, input.sectorId)));
+    if (!sector) throw notFound("Sector not found");
+  }
+  const rows = await deps.db
+    .select({
+      id: knowledgePages.id,
+      slug: knowledgePages.slug,
+      title: officialColumns.title,
+      body: officialColumns.body,
+      sectorId: officialColumns.sectorId,
+    })
+    .from(knowledgePages)
+    .leftJoin(officialRev, officialRevisionJoinOn())
+    .where(
+      and(
+        eq(knowledgePages.workspaceId, input.workspaceId),
+        isNull(knowledgePages.deletedAt),
+        isNull(knowledgePages.access),
+        hasActiveOfficialSql(),
+        officialDocKindIs("policy"),
+        input.sectorId ? officialSectorScope(input.sectorId) : officialSectorIsNull(),
+        sql`(${officialColumns.policySpec}->>'publishable' = 'true' or ${officialColumns.policySpec}->>'audience' = 'external')`,
       ),
     );
   const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);

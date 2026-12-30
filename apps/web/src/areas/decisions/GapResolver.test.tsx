@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, renderApp } from "../../../test/app.tsx";
+import { item } from "./fixtures.ts";
 import { decisionsServer, WORKSPACE } from "./testing.test.ts";
 
 async function openGap() {
@@ -357,5 +358,179 @@ describe("the gap resolver", () => {
     expect(capture().queryByRole("textbox", { name: "Text" }) === null).toBe(true);
     await app.user.click(screen.getByRole("button", { name: "Decide" }));
     expect(state.resolved.length).toBe(0);
+  });
+});
+
+async function openDesk(kind: "knowledge_gap" | "desk_handoff" = "knowledge_gap") {
+  const fake = decisionsServer();
+  const title = "Do you deliver on Sundays?";
+  fake.state.items.push(
+    item("dec_desk", kind, {
+      title,
+      subjectKind: "desk_conversation",
+      subjectId: "conv_wa_1",
+      payload: { bridgeId: "br_1" },
+    }),
+  );
+  const app = await renderApp({
+    path: `/workspace/${WORKSPACE}/decisions/dec_desk`,
+    signedInAs: "usr_ana",
+    server: fake.server,
+  });
+  await screen.findByRole("heading", { level: 1, name: title });
+  if (kind === "knowledge_gap")
+    await app.user.type(await screen.findByRole("textbox", { name: "Decision" }), "No");
+  const act = (name: string) => within(screen.getByRole("group", { name }));
+  const decide = () =>
+    app.user.click(
+      screen.getByRole("button", { name: kind === "knowledge_gap" ? "Decide" : "I'm handling it" }),
+    );
+  const sent = async () => {
+    await waitFor(() => expect(fake.state.resolved.length).toBe(1));
+    return fake.state.resolved[0]?.body;
+  };
+  const reply = async (text: string) => {
+    await app.user.click(act("Reply to the customer").getByRole("switch", { name: "Send a message now" }));
+    if (text !== "")
+      await app.user.type(screen.getByRole("textbox", { name: "Message to the customer" }), text);
+  };
+  const resume = () =>
+    app.user.click(act("AI automation").getByRole("switch", { name: "Resume AI replies" }));
+  const record = (name: string) => app.user.click(act("Update knowledge").getByRole("radio", { name }));
+  return { app, ...fake, act, decide, sent, reply, resume, record };
+}
+
+const NO_ACTS = { replyCustomer: null, knowledgeAction: "none", baseRecord: null, resumeAi: false };
+
+describe("the three acts of a desk decision", () => {
+  for (const kind of ["knowledge_gap", "desk_handoff"] as const) {
+    const choice = kind === "knowledge_gap" ? "No" : "taken";
+
+    test(`${kind}: every act starts off, and deciding alone does none of them`, async () => {
+      const desk = await openDesk(kind);
+      await desk.decide();
+      expect(await desk.sent()).toEqual({ choice, desk: NO_ACTS });
+    });
+
+    test(`${kind}: a reply alone records nothing and leaves the AI paused`, async () => {
+      const desk = await openDesk(kind);
+      await desk.reply("  Not on Sundays.  ");
+      await desk.decide();
+      expect(await desk.sent()).toEqual({
+        choice,
+        desk: { ...NO_ACTS, replyCustomer: { text: "Not on Sundays." } },
+      });
+      const outcome = within(await screen.findByRole("group", { name: "Outcome" }));
+      expect(outcome.getByText("Not on Sundays.")).toBeDefined();
+      expect(outcome.queryByText("Resumed after the handoff") === null).toBe(true);
+    });
+
+    test(`${kind}: resuming the AI alone sends no reply and records nothing`, async () => {
+      const desk = await openDesk(kind);
+      await desk.resume();
+      await desk.decide();
+      expect(await desk.sent()).toEqual({ choice, desk: { ...NO_ACTS, resumeAi: true } });
+      expect(await screen.findByText("Resumed after the handoff")).toBeDefined();
+    });
+  }
+
+  test("the customer FAQ alone goes as faq_external and leaves the AI paused", async () => {
+    const desk = await openDesk();
+    await desk.record("Official customer FAQ");
+    expect(screen.queryByRole("combobox", { name: "Kind of page" }) === null).toBe(true);
+    await desk.decide();
+    expect((await screen.findByRole("alert")).textContent).toBe("Write the page's text.");
+    expect(desk.state.resolved.length).toBe(0);
+    await desk.app.user.type(screen.getByRole("textbox", { name: "Text" }), "Monday to Saturday.");
+    expect(screen.getByRole("figure", { name: "Changes to the page" })).toBeDefined();
+    await desk.decide();
+    expect(await desk.sent()).toEqual({
+      choice: "No",
+      wiki: {
+        pageId: null,
+        title: "Do you deliver on Sundays?",
+        body: "Monday to Saturday.",
+        docKind: "faq_external",
+      },
+      desk: { ...NO_ACTS, knowledgeAction: "faq_external" },
+    });
+    expect(await screen.findByText("Published in the official customer FAQ")).toBeDefined();
+  });
+
+  test("editing a page of another kind says its kind changes, and sends the kind chosen", async () => {
+    const desk = await openDesk();
+    await desk.record("Official customer FAQ");
+    await desk.app.user.click(screen.getByRole("radio", { name: "Edit a page" }));
+    await chooseOption(desk.app, screen.getByRole("combobox", { name: "Page to edit" }), "Press checklist");
+    expect(
+      await screen.findByText("This page's kind today is Document. Saving here changes it."),
+    ).toBeDefined();
+    await desk.decide();
+    expect((await desk.sent())?.wiki).toMatchObject({
+      pageId: "pg_press-checklist",
+      docKind: "faq_external",
+      version: 2,
+    });
+  });
+
+  test("a Base note alone writes no wiki page", async () => {
+    const desk = await openDesk();
+    await desk.record("Base (catalog)");
+    expect(screen.queryByRole("textbox", { name: "Title" }) === null).toBe(true);
+    await desk.app.user.type(screen.getByRole("textbox", { name: "What was updated" }), "Sunday column");
+    await desk.decide();
+    expect(await desk.sent()).toEqual({
+      choice: "No",
+      desk: {
+        ...NO_ACTS,
+        knowledgeAction: "base_record",
+        baseRecord: { databaseId: null, summary: "Sunday column" },
+      },
+    });
+    expect(await screen.findByText("Sunday column")).toBeDefined();
+  });
+
+  test("a policy is an explicit choice, and goes as a policy", async () => {
+    const desk = await openDesk();
+    await desk.record("Policy");
+    await desk.app.user.type(screen.getByRole("textbox", { name: "Text" }), "No Sundays.");
+    await desk.decide();
+    const body = await desk.sent();
+    expect(body?.wiki).toMatchObject({ docKind: "policy" });
+    expect(body?.desk).toEqual({ ...NO_ACTS, knowledgeAction: "policy" });
+  });
+
+  test("the three acts go together", async () => {
+    const desk = await openDesk("desk_handoff");
+    await desk.reply("Not on Sundays.");
+    await desk.record("Official customer FAQ");
+    await desk.app.user.type(screen.getByRole("textbox", { name: "Text" }), "Monday to Saturday.");
+    await desk.resume();
+    await desk.decide();
+    const body = await desk.sent();
+    expect(body?.wiki).toMatchObject({ docKind: "faq_external", body: "Monday to Saturday." });
+    expect(body?.desk).toEqual({
+      replyCustomer: { text: "Not on Sundays." },
+      knowledgeAction: "faq_external",
+      baseRecord: null,
+      resumeAi: true,
+    });
+  });
+
+  test("a reply turned on and left blank is held back", async () => {
+    const desk = await openDesk();
+    await desk.reply("");
+    await desk.decide();
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Write the reply to the customer, or turn the reply off.",
+    );
+    expect(desk.state.resolved.length).toBe(0);
+  });
+
+  test("a desk knowledge gap links back to its conversation", async () => {
+    await openDesk();
+    expect(screen.getByRole("link", { name: "Desk conversation" }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/desk/conv_wa_1`,
+    );
   });
 });

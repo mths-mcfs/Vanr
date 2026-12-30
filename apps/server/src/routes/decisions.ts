@@ -65,6 +65,30 @@ const resolveBody = z
       })
       .strict()
       .optional(),
+    desk: z
+      .object({
+        replyCustomer: z
+          .object({
+            text: z.string().trim().min(1).max(16_000),
+          })
+          .strict()
+          .nullable()
+          .optional(),
+        knowledgeAction: z.enum(["none", "base_record", "faq_external", "policy"]).optional(),
+        baseRecord: z
+          .object({
+            databaseId: id.nullable().optional(),
+            rowId: id.nullable().optional(),
+            summary: z.string().trim().max(1000).nullable().optional(),
+          })
+          .strict()
+          .nullable()
+          .optional(),
+        resumeAi: z.boolean().optional(),
+        overrideOperatorPause: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 
@@ -125,6 +149,7 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
       ...(body.payloadHash ? { payloadHash: body.payloadHash } : {}),
       ...(body.wiki ? { wiki: body.wiki } : {}),
       ...(body.precedent ? { precedent: body.precedent } : {}),
+      ...(body.desk ? { desk: body.desk } : {}),
     });
     await notifyDecision(c, me.workspaceId, item);
     return c.json(item satisfies DecisionItem);
