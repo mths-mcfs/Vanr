@@ -47,6 +47,8 @@ export const fromKnowledgeGap = (g: {
   question: string;
   detail?: string;
   channelId?: string | null;
+  bridgeId?: string | null;
+  destinationEpoch?: number | null;
   subjectKind: string;
   subjectId: string;
   attempt?: number | null;
@@ -64,10 +66,11 @@ export const fromKnowledgeGap = (g: {
   payload: {
     gap: g.gap,
     ...(g.channelId ? { channelId: g.channelId } : {}),
+    ...(g.bridgeId ? { bridgeId: g.bridgeId } : {}),
+    ...(typeof g.destinationEpoch === "number" ? { destinationEpoch: g.destinationEpoch } : {}),
     ...(g.processId ? { processId: g.processId } : {}),
     ...(typeof g.attempt === "number" ? { attempt: g.attempt } : {}),
   },
-  // Per waiting run: two runs at the same step each get their item; a retry of one run finds its own.
   dedupeKey: g.processRunId
     ? `gap:${g.processRunId}:${g.subjectKind}:${g.subjectId}${typeof g.attempt === "number" ? `:${g.attempt}` : ""}`
     : `gap:${g.subjectKind}:${g.subjectId}`,
@@ -209,6 +212,7 @@ export const fromDeskHandoff = (h: {
   sectorId: string | null;
   bridgeId: string;
   conversationId: string;
+  destinationEpoch?: number | null;
   reason: string;
   title: string;
 }): DecisionInput => ({
@@ -219,8 +223,10 @@ export const fromDeskHandoff = (h: {
   sectorId: h.sectorId,
   subjectKind: "desk_conversation",
   subjectId: h.conversationId,
-  payload: { bridgeId: h.bridgeId },
-  // Per sector: after a rebind, the new sector gets its own item while the old one is still open.
+  payload: {
+    bridgeId: h.bridgeId,
+    ...(typeof h.destinationEpoch === "number" ? { destinationEpoch: h.destinationEpoch } : {}),
+  },
   dedupeKey: `handoff:${h.bridgeId}:${h.conversationId}:${h.sectorId}`,
   createdBy: null,
 });

@@ -690,6 +690,20 @@ export function buildDeskHistoryEntries(
   });
 }
 
+export function formatDeskTurnContextSummary(ctx: DeskTurnContext): string {
+  const lines = [
+    `Current local date/time: ${ctx.localDateTime} (${ctx.weekday}, ${ctx.nowIso})`,
+    `Timezone: ${ctx.timezone}`,
+  ];
+  if (ctx.businessHours) {
+    const availability = ctx.isWithinBusinessHours ? "within business hours" : "outside business hours";
+    lines.push(
+      `Business hours: ${ctx.businessHours.days.join(",")} ${ctx.businessHours.start}-${ctx.businessHours.end} (${availability})`,
+    );
+  }
+  return lines.join("\n");
+}
+
 export function deskSourceRiskReasons(provenance: T.DeskSourceProvenance): T.RiskReason[] {
   if (
     (DESK_PUBLISHED_SOURCE_KINDS as readonly string[]).includes(provenance.kind) &&

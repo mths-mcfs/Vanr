@@ -2378,3 +2378,14 @@ export async function createDeskDraft(
     : undefined;
   return { text, agentId: null, runId: done.runId, ...(note ? { note } : {}) };
 }
+
+export function dispatchDeskOutboundMessage(
+  deps: AppDeps,
+  messageId: string,
+  opts?: RuntimeOpts,
+): Promise<boolean> {
+  return dispatchOutbound(deps, messageId, opts);
+}
+
+export const resolveDeskConversationTarget = resolveTargetOf;
+export const assertDeskProvider = assertProvider;

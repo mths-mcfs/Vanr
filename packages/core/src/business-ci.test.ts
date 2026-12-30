@@ -133,6 +133,49 @@ describe("deterministic policies", () => {
     expect(runsWithoutPerson(combineVerdicts(v, { ...approvedReview, outcome: "gap_evidence" }))).toBe(false);
   });
 
+  test("publishable and audience metadata are accepted on ruled and prose-only policies while invalid specs still fail closed", () => {
+    const ruled = evaluate({ ...discountAction, facts: { discount_pct: 10, margin_pct: 22 } }, [
+      {
+        id: "ruled-publishable",
+        spec: {
+          ...(marginPolicy.spec as object),
+          publishable: true,
+          audience: "external",
+        },
+      },
+    ]);
+    expect(ruled).toMatchObject({
+      outcome: "approved",
+      findings: [],
+      authorization: "auto",
+      semanticPending: false,
+    });
+
+    for (const spec of [
+      { publishable: true },
+      { audience: "external" },
+      { publishable: false, audience: "internal" },
+    ]) {
+      const v = evaluate({ ...discountAction, facts: {} }, [{ id: "prose-publishable", spec }]);
+      expect(v).toMatchObject({
+        outcome: "approved",
+        findings: [],
+        authorization: "auto",
+        semanticPending: true,
+      });
+    }
+
+    for (const spec of [{}, { version: 1, rules: [] }, { publishable: true, unknown: true }]) {
+      const v = evaluate(discountAction, [{ id: "invalid", spec }]);
+      expect(v).toMatchObject({
+        outcome: "gap_criterion",
+        findings: [
+          { outcome: "gap_criterion", policyId: "invalid", message: "The policy's rules do not parse" },
+        ],
+      });
+    }
+  });
+
   test("a blocked rule outweighs gaps, and a policy for other tools is skipped", () => {
     const v = evaluate({ ...discountAction, facts: { discount_pct: 40 } });
     expect(v.findings.map((f) => f.outcome)).toEqual(["gap_evidence", "blocked"]);

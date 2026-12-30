@@ -13,9 +13,18 @@ import {
 import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import type { Decide } from "./decide.ts";
-import { type Capture, draftsOf, GapResolver, newCapture } from "./GapResolver.tsx";
+import { type Capture, deskActionsOf, draftsOf, GapResolver, newCapture } from "./GapResolver.tsx";
 import { capturesKnowledge, type Preset, presetAction, presetsOf } from "./kinds.tsx";
-import { answerFits, CHOICE_MAX, captureProblem, type KindView, NOTE_MAX, resolveBody } from "./payload.ts";
+import {
+  answerFits,
+  CHOICE_MAX,
+  captureProblem,
+  deskCaptureProblem,
+  isDeskDecisionItem,
+  type KindView,
+  NOTE_MAX,
+  resolveBody,
+} from "./payload.ts";
 import { type MayResolve, useMayResolve } from "./shared.tsx";
 
 type Answers = { presets: readonly Preset[]; options: readonly string[]; takesFree: boolean };
@@ -174,25 +183,37 @@ function AnswerForm({
   const [free, setFree] = useState("");
   const [note, setNote] = useState("");
   const [capture, setCapture] = useState<Capture>(() => newCapture(item));
-  const [problem, setProblem] = useState<"answer" | NonNullable<ReturnType<typeof captureProblem>> | null>(
-    null,
-  );
+  const [problem, setProblem] = useState<
+    "answer" | NonNullable<ReturnType<typeof deskCaptureProblem>> | null
+  >(null);
   const answers = answersOf(item, view);
   const fixed = answers.presets.length + answers.options.length > 0;
 
   const submit = (choice: string) => {
-    const drafts = capturesKnowledge(item.kind) ? draftsOf(capture) : { precedent: null, wiki: null };
-    const missing = answerFits(view, choice) ? captureProblem(drafts.precedent, drafts.wiki) : "answer";
+    const desk = isDeskDecisionItem(item);
+    const drafts = capturesKnowledge(item) ? draftsOf(capture, desk) : { precedent: null, wiki: null };
+    const missing = !answerFits(view, choice)
+      ? "answer"
+      : desk
+        ? deskCaptureProblem(capture, drafts.precedent, drafts.wiki)
+        : captureProblem(drafts.precedent, drafts.wiki);
     setProblem(missing);
     if (missing !== null) return;
     decide.resolve(
-      resolveBody({ choice, note, payloadHash: null, precedent: drafts.precedent, wiki: drafts.wiki }),
+      resolveBody({
+        choice,
+        note,
+        payloadHash: null,
+        precedent: drafts.precedent,
+        wiki: drafts.wiki,
+        desk: desk ? deskActionsOf(capture) : null,
+      }),
     );
   };
 
   return (
     <>
-      {capturesKnowledge(item.kind) && (
+      {capturesKnowledge(item) && (
         <GapResolver workspaceId={workspaceId} item={item} capture={capture} onChange={setCapture} />
       )}
       <Group label={t("answer.title")} list={false}>

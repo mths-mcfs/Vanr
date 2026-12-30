@@ -147,6 +147,15 @@ describe("desk outcomes", () => {
         sectorName: "Sales",
         autoReplyStop: null,
         handoffDecisionId: item?.id,
+        gapDecisionId: null,
+        decisions: [
+          {
+            id: item?.id,
+            kind: "desk_handoff",
+            status: "pending",
+            title: item?.title,
+          },
+        ],
         processRun: null,
       });
       expect((await call(world.member, "GET", `${world.w}/desk/conversations/${cid}`)).status).toBe(404);

@@ -14,14 +14,31 @@ export type DecisionKind =
 
 export type DecisionStatus = "canceled" | "dismissed" | "expired" | "pending" | "resolved";
 
-/** How a person resolved an item, and what it wrote down so the next case decides itself. */
+export type DeskKnowledgeAction = "none" | "base_record" | "faq_external" | "policy";
+
+export type WikiPromotionOutcome = "promoted" | "conflicts" | "over_budget" | "failed";
+
+export interface DeskBaseRecordRef {
+  databaseId?: string | null;
+  rowId?: string | null;
+  summary?: string | null;
+}
+
+export interface DeskDecisionActions {
+  replyCustomer?: { text: string } | null;
+  knowledgeAction?: DeskKnowledgeAction;
+  baseRecord?: DeskBaseRecordRef | null;
+  resumeAi?: boolean;
+  overrideOperatorPause?: boolean;
+}
+
 export interface DecisionResolution {
   choice: string;
   note: string | null;
-  /** A precedent saved with the decision (memory item id). */
   precedentId?: string | null;
-  /** A wiki page written with the decision. */
   wikiPageId?: string | null;
+  wikiPromotion?: WikiPromotionOutcome | null;
+  deskActions?: DeskDecisionActions | null;
 }
 
 export interface DecisionItem {

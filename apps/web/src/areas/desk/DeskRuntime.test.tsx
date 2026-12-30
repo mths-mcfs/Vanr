@@ -952,6 +952,34 @@ describe("Desk conversation status", () => {
     expect(within(other).queryByText("Handed off to a person") === null).toBe(true);
   });
 
+  test("open and resolved decisions link to their pages, each one once", async () => {
+    const { server } = withDeskRuntime();
+    conv(server, "conv_wa_1").runtime = runtime({
+      sectorId: "sec_sales",
+      sectorName: "Vendas",
+      handoffDecisionId: "dec_handoff",
+      gapDecisionId: "dec_gap",
+      decisions: [
+        { id: "dec_handoff", kind: "desk_handoff", status: "pending", title: "Invoice" },
+        { id: "dec_gap", kind: "knowledge_gap", status: "pending", title: "Sundays" },
+        { id: "dec_old_handoff", kind: "desk_handoff", status: "resolved", title: "Refund" },
+        { id: "dec_old_gap", kind: "knowledge_gap", status: "resolved", title: "Parking" },
+        { id: "dec_dismissed", kind: "knowledge_gap", status: "dismissed", title: "Spam" },
+      ],
+    });
+    await renderApp({ path: `${DESK}/conv_wa_1`, signedInAs: "usr_ana", server });
+    const chips = await screen.findByRole("list", { name: "Conversation status" });
+    const links = within(chips)
+      .getAllByRole("link")
+      .map((link) => [link.textContent, link.getAttribute("href"), link.closest("li")?.dataset.tone]);
+    expect(links).toEqual([
+      ["Handed off to a person", `/workspace/${WS}/decisions/dec_handoff`, "decision"],
+      ["Open knowledge gap", `/workspace/${WS}/decisions/dec_gap`, "decision"],
+      ["Resolved handoff: Refund", `/workspace/${WS}/decisions/dec_old_handoff`, undefined],
+      ["Resolved knowledge gap: Parking", `/workspace/${WS}/decisions/dec_old_gap`, undefined],
+    ]);
+  });
+
   test("pausing the sector or rebinding the bridge updates an open conversation's status without a new message", async () => {
     const { server } = withDeskRuntime();
     const c = conv(server, "conv_wa_1");

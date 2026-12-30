@@ -9,9 +9,7 @@ const D = `${W}/:decisionId` as const;
 export interface ResolveDecisionBody {
   choice: string;
   note?: string;
-  /** Returns 409 if the item changed since approval. */
   payloadHash?: string;
-  /** Written in the same transaction (`pageId: null` creates one). */
   wiki?: {
     pageId: string | null;
     title: string;
@@ -26,6 +24,7 @@ export interface ResolveDecisionBody {
     supersedes?: string | null;
     scope?: "sector" | "process";
   };
+  desk?: T.DeskDecisionActions;
 }
 
 export const decisions = {

@@ -3,6 +3,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { fromPremiseChallenged } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
+import { deskDecisionRelay } from "../desk/decision-relay";
 import { deskOutcomes } from "../desk/outcomes";
 import { HttpError } from "../http";
 import { issueRoutines } from "../issues";
@@ -263,6 +264,7 @@ export function serverSubscribers(deps: AppDeps, motor: ProcessMotor): Subscribe
     premiseChallengedDecisions(deps),
     browserSignals(deps),
     deskOutcomes(deps, motor),
+    deskDecisionRelay(deps),
     pluginEventSubscriber(deps),
   ];
 }

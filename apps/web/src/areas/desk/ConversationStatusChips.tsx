@@ -1,7 +1,7 @@
 import { useApiQuery } from "@vanr/client/react";
 import type * as T from "@vanr/contract";
 import * as UI from "@vanr/ui";
-import { Building2, CircleAlert, CircleCheck, HandHelping, Workflow } from "lucide-react";
+import { BookOpen, Building2, CircleAlert, CircleCheck, HandHelping, Workflow } from "lucide-react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 
@@ -74,7 +74,13 @@ export function ConversationStatus({
   const run = r.processRun;
   const stop = r.autoReplyStop;
   const name = r.sectorName ?? "";
-  if (!r.handoffDecisionId && !run && !stop) return null;
+  const decisions = (r.decisions ?? []).filter(
+    (decision) =>
+      (decision.status === "pending" || decision.status === "resolved") &&
+      decision.id !== r.handoffDecisionId &&
+      decision.id !== r.gapDecisionId,
+  );
+  if (!r.handoffDecisionId && !r.gapDecisionId && decisions.length === 0 && !run && !stop) return null;
 
   return (
     <ul className="desk-did" aria-label={t("state.label")}>
@@ -86,6 +92,28 @@ export function ConversationStatus({
           </AppLink>
         </li>
       )}
+      {r.gapDecisionId && (
+        <li data-tone="decision">
+          <AppLink route="decision" params={{ workspaceId, decisionId: r.gapDecisionId }}>
+            <UI.Icon icon={BookOpen} size="sm" />
+            {t("state.gap")}
+          </AppLink>
+        </li>
+      )}
+      {decisions.map((decision) => {
+        const handoff = decision.kind === "desk_handoff";
+        const open = decision.status === "pending";
+        return (
+          <li key={decision.id} data-tone={open ? "decision" : undefined}>
+            <AppLink route="decision" params={{ workspaceId, decisionId: decision.id }}>
+              <UI.Icon icon={open ? (handoff ? HandHelping : BookOpen) : CircleCheck} size="sm" />
+              {open
+                ? t(handoff ? "state.handoff" : "state.gap")
+                : t(handoff ? "state.handoffResolved" : "state.gapResolved", { title: decision.title })}
+            </AppLink>
+          </li>
+        );
+      })}
       {run && (
         <li data-tone={run.status === "waiting" ? "decision" : undefined}>
           <AppLink route="processRun" params={{ workspaceId, processId: run.processId, runId: run.id }}>

@@ -1,5 +1,5 @@
 import type { ArgsOf } from "@vanr/client";
-import type { DecisionItem, DecisionKind, WikiDocKind } from "@vanr/contract";
+import type { DecisionItem, DecisionKind, DeskDecisionActions, WikiDocKind } from "@vanr/contract";
 
 export const DECISION_KINDS = [
   "action_approval",
@@ -24,6 +24,11 @@ export const NOTE_MAX = 2_000;
 export const PRECEDENT_MAX = 4_000;
 export const PATH_MAX = 300;
 export const TITLE_MAX = 300;
+export const REPLY_MAX = 16_000;
+export const BASE_SUMMARY_MAX = 1_000;
+
+export const isDeskDecisionItem = (item: Pick<DecisionItem, "kind" | "subjectKind">): boolean =>
+  (item.kind === "desk_handoff" || item.kind === "knowledge_gap") && item.subjectKind === "desk_conversation";
 
 export type KindView =
   | { kind: "action_approval"; tool: string | null; agentId: string | null }
@@ -129,6 +134,7 @@ export function resolveBody(input: {
   payloadHash: string | null;
   precedent: PrecedentDraft | null;
   wiki: WikiDraft | null;
+  desk?: DeskDecisionActions | null;
 }): ResolveBody {
   const note = input.note.trim();
   const body: ResolveBody = { choice: input.choice.trim() };
@@ -152,6 +158,7 @@ export function resolveBody(input: {
       ...(input.wiki.pageId !== null && input.wiki.version !== null && { version: input.wiki.version }),
     };
   }
+  if (input.desk != null) body.desk = input.desk;
   return body;
 }
 
@@ -170,4 +177,15 @@ export function captureProblem(
     if (length === 0 || length > TITLE_MAX) return "wikiTitle";
   }
   return null;
+}
+
+export function deskCaptureProblem(
+  reply: { replyOn: boolean; replyText: string },
+  precedent: PrecedentDraft | null,
+  wiki: WikiDraft | null,
+): "replyEmpty" | "wikiBody" | ReturnType<typeof captureProblem> {
+  if (reply.replyOn && reply.replyText.trim() === "") return "replyEmpty";
+  const problem = captureProblem(precedent, wiki);
+  if (problem !== null) return problem;
+  return wiki !== null && wiki.body.trim() === "" ? "wikiBody" : null;
 }

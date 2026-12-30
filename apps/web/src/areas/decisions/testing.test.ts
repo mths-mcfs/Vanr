@@ -13,6 +13,9 @@ const fail = (status: number, code: string, message = code): Answer => ({
   body: { error: { code, message } },
 });
 
+const isFaq = (wiki: unknown) =>
+  typeof wiki === "object" && wiki !== null && "docKind" in wiki && wiki.docKind === "faq_external";
+
 export function decisionsServer() {
   const server = newServer();
   const state = {
@@ -82,6 +85,8 @@ export function decisionsServer() {
         note: typeof body.note === "string" ? body.note : null,
         precedentId: body.precedent === undefined ? null : "mem_new",
         wikiPageId: body.wiki === undefined ? null : "pg_new",
+        ...(isFaq(body.wiki) && { wikiPromotion: "promoted" as const }),
+        ...(body.desk !== undefined && { deskActions: body.desk }),
       },
       resolvedAt: AT,
       resolvedBy: "usr_ana",

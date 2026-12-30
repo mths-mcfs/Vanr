@@ -116,7 +116,10 @@ async function handleProviderHealthEvent(deps: AppDeps, event: BusEvent): Promis
   await notifyDeskProviderRecovered(deps, base);
 }
 
-type Conv = Pick<typeof convs.$inferSelect, "id" | "bridgeId" | "contactName" | "contactHandle">;
+type Conv = Pick<
+  typeof convs.$inferSelect,
+  "id" | "bridgeId" | "destinationEpoch" | "contactName" | "contactHandle"
+>;
 
 async function runtimeConversation(db: Db, event: BusEvent): Promise<Conv | null> {
   const bridgeId = str(event.payload.bridgeId);
@@ -133,6 +136,7 @@ async function runtimeConversation(db: Db, event: BusEvent): Promise<Conv | null
     .select({
       id: convs.id,
       bridgeId: convs.bridgeId,
+      destinationEpoch: convs.destinationEpoch,
       contactName: convs.contactName,
       contactHandle: convs.contactHandle,
     })
@@ -189,6 +193,7 @@ async function queueHandoff(deps: AppDeps, event: BusEvent, conv: Conv) {
     sectorId: event.sectorId,
     bridgeId: conv.bridgeId,
     conversationId: conv.id,
+    destinationEpoch: conv.destinationEpoch,
     reason: summary,
     title: contactLabel,
   });
@@ -223,6 +228,8 @@ async function queueGap(deps: AppDeps, event: BusEvent, conv: Conv) {
     gap: "gap_evidence",
     question,
     detail: summary ?? "",
+    bridgeId: conv.bridgeId,
+    destinationEpoch: conv.destinationEpoch,
     subjectKind: "desk_conversation",
     subjectId: conv.id,
   });
@@ -324,20 +331,36 @@ export async function deskConversationRuntime(
     .from(bridges)
     .innerJoin(sectors, and(eq(sectors.workspaceId, bridges.workspaceId), eq(sectors.id, bridges.sectorId)))
     .where(and(eq(bridges.workspaceId, conv.workspaceId), eq(bridges.id, conv.bridgeId)));
-  const handoffWhere: (SQL | undefined)[] = [
+  const decisionWhere: (SQL | undefined)[] = [
     eq(decisionItems.workspaceId, conv.workspaceId),
-    eq(decisionItems.kind, "desk_handoff"),
-    eq(decisionItems.status, "pending"),
+    inArray(decisionItems.kind, ["desk_handoff", "knowledge_gap"]),
     eq(decisionItems.subjectKind, "desk_conversation"),
     eq(decisionItems.subjectId, conv.id),
     inSeen(decisionItems.sectorId, seen),
   ];
-  const [handoff] = await db
-    .select({ id: decisionItems.id })
+  const decisionRows = await db
+    .select({
+      id: decisionItems.id,
+      kind: decisionItems.kind,
+      status: decisionItems.status,
+      title: decisionItems.title,
+    })
     .from(decisionItems)
-    .where(and(...handoffWhere))
-    .orderBy(desc(decisionItems.createdAt), desc(decisionItems.id))
-    .limit(1);
+    .where(and(...decisionWhere))
+    .orderBy(
+      sql`case when ${decisionItems.status} = 'pending' then 0 else 1 end asc`,
+      desc(decisionItems.createdAt),
+      desc(decisionItems.id),
+    )
+    .limit(10);
+  const handoff = decisionRows.find((d) => d.kind === "desk_handoff" && d.status === "pending");
+  const gap = decisionRows.find((d) => d.kind === "knowledge_gap" && d.status === "pending");
+  const decisions = decisionRows
+    .filter(
+      (d): d is typeof d & { kind: "desk_handoff" | "knowledge_gap" } =>
+        d.kind === "desk_handoff" || d.kind === "knowledge_gap",
+    )
+    .map((d) => ({ id: d.id, kind: d.kind, status: d.status, title: d.title }));
   const events = db
     .select({ id: domainEvents.id })
     .from(domainEvents)
@@ -382,6 +405,8 @@ export async function deskConversationRuntime(
           ? "sector_paused"
           : null,
     handoffDecisionId: handoff?.id ?? null,
+    gapDecisionId: gap?.id ?? null,
+    decisions,
     processRun: run ?? null,
   };
 }
