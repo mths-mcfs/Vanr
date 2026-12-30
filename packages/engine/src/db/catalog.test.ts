@@ -4357,6 +4357,13 @@ describe("the migrations", () => {
           "status = 'failed', rejection_reason = 'r', completed_at = now()",
         ],
         ["23514", "desk_intents_terminal_chk", "status = 'failed', error_code = 'e'"],
+        ["23514", "desk_intents_claim_chk", "claim_token = 'dic_1'"],
+        ["23514", "desk_intents_claim_chk", "lease_until = now() + interval '1 minute'"],
+        [
+          "23514",
+          "desk_intents_claim_chk",
+          "status = 'started', process_run_id = 'pr_1_free', claim_token = 'dic_1', lease_until = now() + interval '1 minute'",
+        ],
         ["23505", "desk_intents_process_run_uq", "status = 'started', process_run_id = 'pr_1'"],
         ["23503", "desk_intents_workspace_id_workspaces_id_fk", "workspace_id = 'w_missing'"],
         ["23503", "desk_intents_conversation_tenant_fk", "bridge_id = 'eb_2'"],

@@ -19,6 +19,14 @@
     },
     {
       "table": "desk_intents",
+      "name": "claim_token",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
       "name": "completed_at",
       "type": "timestamp with time zone",
       "notNull": false,
@@ -70,6 +78,14 @@
       "name": "id",
       "type": "text",
       "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_intents",
+      "name": "lease_until",
+      "type": "timestamp with time zone",
+      "notNull": false,
       "default": null,
       "collation": null
     },
@@ -172,6 +188,12 @@
       "name": "desk_intents_bridge_tenant_fk",
       "type": "f",
       "definition": "FOREIGN KEY (workspace_id, bridge_id) REFERENCES external_bridges(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_intents",
+      "name": "desk_intents_claim_chk",
+      "type": "c",
+      "definition": "CHECK ((((claim_token IS NULL) AND (lease_until IS NULL)) OR ((status = 'requested'::text) AND (claim_token IS NOT NULL) AND (lease_until IS NOT NULL))))"
     },
     {
       "table": "desk_intents",

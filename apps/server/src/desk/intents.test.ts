@@ -15,7 +15,13 @@ import { bindDeskRuntime, resetDeskRuntimeForTest, saveDeskOutcome } from "../in
 import { finishRun } from "../processes/motor-read";
 import type { RunningServer } from "../server";
 import { DEFAULT_DESK_PROCESS_REPLY, loadDeskReplyToMap } from "./context";
-import { createDeskIntentInTx, handleDeskProcessRequested, handleDeskProcessRunTerminal } from "./intents";
+import {
+  configureDeskIntentLimitsForTest,
+  createDeskIntentInTx,
+  DeskIntentClaimedError,
+  handleDeskProcessRequested,
+  handleDeskProcessRunTerminal,
+} from "./intents";
 import { DESK_INTENT_FAILED_SLA_MS } from "./notify";
 import { deskOutcomes } from "./outcomes";
 
@@ -1636,6 +1642,166 @@ describe("desk intents durable engine", () => {
       if (!req) throw new Error("missing cap turn 2 request");
       expect(req.tools.map((t) => t.name)).not.toContain("trigger_sector_process");
       expect(requestText(req)).not.toContain("Oldest intake intent");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "DB claim lease blocks overlapping worker from rejecting while another worker is launching, and expired lease allows recovery",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      await publishIntake(world);
+      const seeded = await seedIntentWithEvent(world, { summary: "Overlapping delivery" });
+      let launchedRunId = "";
+
+      let enteredLaunch!: () => void;
+      const launchReached = new Promise<void>((resolve) => {
+        enteredLaunch = resolve;
+      });
+      let resumeLaunch!: () => void;
+      const launchGate = new Promise<void>((resolve) => {
+        resumeLaunch = resolve;
+      });
+
+      const workerALauncher = recordingLauncher(async () => {
+        enteredLaunch();
+        await launchGate;
+        const run = await seedPendingRun(world, "running", {
+          input: { conversationId: seeded.cid, intentId: seeded.intent.id },
+        });
+        launchedRunId = run.id;
+        return { ok: true, duplicate: false, run };
+      });
+      const workerBLauncher = recordingLauncher(async () => ({ ok: false, reason: "process_paused" }));
+
+      const workerA = handleDeskProcessRequested(
+        server.deps,
+        workerALauncher.launcher,
+        seeded.event,
+        convInput(seeded.cid, world.bridgeId, seeded.bridge.destinationEpoch, seeded.bridge.version),
+      );
+      await launchReached;
+
+      expect((await world.patch({ enabled: false })).status).toBe(200);
+      await expect(
+        handleDeskProcessRequested(
+          server.deps,
+          workerBLauncher.launcher,
+          seeded.event,
+          convInput(seeded.cid, world.bridgeId, seeded.bridge.destinationEpoch, seeded.bridge.version),
+        ),
+      ).rejects.toBeInstanceOf(DeskIntentClaimedError);
+
+      expect(workerBLauncher.calls).toHaveLength(0);
+      expect(await notificationsOf(world, world.admin.user.id)).toHaveLength(0);
+
+      resumeLaunch();
+      await workerA;
+
+      const [afterA] = await intentsOf(world, seeded.cid);
+      expect(afterA).toMatchObject({
+        status: "started",
+        processRunId: launchedRunId,
+        rejectionReason: null,
+        claimToken: null,
+        leaseUntil: null,
+      });
+      expect(workerALauncher.calls).toHaveLength(1);
+      expect(await notificationsOf(world, world.admin.user.id)).toHaveLength(0);
+
+      expect((await world.patch({ enabled: true })).status).toBe(200);
+      const expiredSeed = await seedIntentWithEvent(world, { summary: "Expired claim takeover" });
+      await server.deps.db
+        .update(deskIntents)
+        .set({
+          claimToken: "dic_dead_worker",
+          leaseUntil: sql`clock_timestamp() - interval '5 seconds'`,
+        })
+        .where(eq(deskIntents.id, expiredSeed.intent.id));
+      let takenRunId = "";
+      const takeoverLauncher = recordingLauncher(async () => {
+        const recoveredRun = await seedPendingRun(world, "running", {
+          input: { conversationId: expiredSeed.cid, intentId: expiredSeed.intent.id },
+        });
+        takenRunId = recoveredRun.id;
+        return {
+          ok: true,
+          duplicate: false,
+          run: recoveredRun,
+        };
+      });
+      try {
+        configureDeskIntentLimitsForTest({ claimLeaseMs: 1_000 });
+        await handleDeskProcessRequested(
+          server.deps,
+          takeoverLauncher.launcher,
+          expiredSeed.event,
+          convInput(
+            expiredSeed.cid,
+            world.bridgeId,
+            expiredSeed.bridge.destinationEpoch,
+            expiredSeed.bridge.version,
+          ),
+        );
+      } finally {
+        configureDeskIntentLimitsForTest();
+      }
+      const [taken] = await intentsOf(world, expiredSeed.cid);
+      expect(taken).toMatchObject({
+        status: "started",
+        processRunId: takenRunId,
+        claimToken: null,
+        leaseUntil: null,
+      });
+      expect(takeoverLauncher.calls).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "does not disclose previous sector process intents to the model after rebinding the bridge to another sector",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      await publishIntake(world);
+      expect((await world.patch({ autoReplyEnabled: false })).status).toBe(200);
+      const init = await world.post("Sector A message", "rebind-init");
+      const cid = init.body.conversationId as string;
+      const bridge = await world.bridgeRow();
+      if (!bridge) throw new Error("missing bridge");
+
+      await server.deps.db.insert(deskIntents).values({
+        id: newId("din"),
+        workspaceId: world.workspaceId,
+        sectorId: world.sectorId,
+        bridgeId: world.bridgeId,
+        conversationId: cid,
+        processId: world.intakeId,
+        destinationEpoch: bridge.destinationEpoch,
+        bindingRevision: bridge.version,
+        status: "failed",
+        summary: "Onboarding request",
+        fieldsJson: {},
+        errorCode: "prev_sector_code",
+        completedAt: clock,
+        createdAt: clock,
+        updatedAt: clock,
+      });
+
+      const sectorB = await seedDeskSector(server, world.workspaceId, { name: "Billing" });
+      expect(
+        (await world.patch({ sectorId: sectorB, intakeProcessId: null, autoReplyEnabled: true })).status,
+      ).toBe(200);
+
+      const before = world.asked().length;
+      await world.post("[[reply:Hello from Billing]]", "rebind-turn2");
+      await settle(server);
+      const req = world.asked()[before];
+      if (!req) throw new Error("missing rebind turn 2 request");
+      const prompt = requestText(req);
+      expect(prompt).not.toContain("Trial signup");
+      expect(prompt).not.toContain("Onboarding request");
+      expect(prompt).not.toContain("prev_sector_code");
+      expect(prompt).not.toContain("process_intents:");
     },
     SERVER_TEST_MS,
   );

@@ -14,6 +14,8 @@ CREATE TABLE "desk_intents" (
 	"fields_json" jsonb DEFAULT '{}'::jsonb NOT NULL,
 	"rejection_reason" text,
 	"error_code" text,
+	"claim_token" text,
+	"lease_until" timestamp with time zone,
 	"notified_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
@@ -23,7 +25,8 @@ CREATE TABLE "desk_intents" (
 	CONSTRAINT "desk_intents_fields_chk" CHECK (jsonb_typeof("desk_intents"."fields_json") = 'object'),
 	CONSTRAINT "desk_intents_terminal_chk" CHECK (("desk_intents"."status" in ('requested', 'started') and "desk_intents"."completed_at" is null) or ("desk_intents"."status" = 'rejected' and "desk_intents"."process_run_id" is null and "desk_intents"."rejection_reason" is not null and "desk_intents"."completed_at" is not null) or ("desk_intents"."status" = 'completed' and "desk_intents"."rejection_reason" is null and "desk_intents"."error_code" is null and "desk_intents"."completed_at" is not null) or ("desk_intents"."status" = 'failed' and "desk_intents"."rejection_reason" is null and "desk_intents"."completed_at" is not null)),
 	CONSTRAINT "desk_intents_requested_clean_chk" CHECK ("desk_intents"."status" <> 'requested' or ("desk_intents"."process_run_id" is null and "desk_intents"."rejection_reason" is null and "desk_intents"."error_code" is null)),
-	CONSTRAINT "desk_intents_started_clean_chk" CHECK ("desk_intents"."status" <> 'started' or ("desk_intents"."rejection_reason" is null and "desk_intents"."error_code" is null))
+	CONSTRAINT "desk_intents_started_clean_chk" CHECK ("desk_intents"."status" <> 'started' or ("desk_intents"."rejection_reason" is null and "desk_intents"."error_code" is null)),
+	CONSTRAINT "desk_intents_claim_chk" CHECK (("desk_intents"."claim_token" is null and "desk_intents"."lease_until" is null) or ("desk_intents"."status" = 'requested' and "desk_intents"."claim_token" is not null and "desk_intents"."lease_until" is not null))
 );
 --> statement-breakpoint
 ALTER TABLE "desk_intents" ADD CONSTRAINT "desk_intents_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint

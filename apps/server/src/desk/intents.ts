@@ -1,14 +1,38 @@
 import type { ProcessLaunchPort, ProcessLaunchResult } from "@vanr/contract";
-import { storableText } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, desc, eq, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { AppDeps } from "../context";
 import type { BusEvent } from "../events/bus";
 import { HttpError } from "../http";
 import { log } from "../logger";
+import {
+  ACTIVE_DESK_INTENT_STATUSES,
+  activeDeskIntentProcessIds,
+  clampSummary,
+  createDeskIntentInTx,
+  type DeskIntentRow,
+  type DeskIntentStatus,
+  type DeskIntentSummary,
+  formatDeskIntentsSummary,
+  loadActiveDeskIntentProcessIds,
+  loadConversationDeskIntents,
+  sanitizeFields,
+} from "./intent-queries";
 import { notifyDeskIntentFailure } from "./notify";
+
+export {
+  ACTIVE_DESK_INTENT_STATUSES,
+  activeDeskIntentProcessIds,
+  createDeskIntentInTx,
+  type DeskIntentRow,
+  type DeskIntentStatus,
+  type DeskIntentSummary,
+  formatDeskIntentsSummary,
+  loadActiveDeskIntentProcessIds,
+  loadConversationDeskIntents,
+};
 
 const {
   deskIntents,
@@ -19,43 +43,21 @@ const {
   sectors,
 } = schema;
 
-export type DeskIntentRow = typeof deskIntents.$inferSelect;
-export type DeskIntentStatus = DeskIntentRow["status"];
+export const DEFAULT_DESK_INTENT_CLAIM_LEASE_MS = 25_000;
 
-export const ACTIVE_DESK_INTENT_STATUSES = ["requested", "started"] as const;
+let activeClaimLeaseMs = DEFAULT_DESK_INTENT_CLAIM_LEASE_MS;
 
-export interface DeskIntentSummary {
-  id: string;
-  processId: string | null;
-  processName: string | null;
-  status: DeskIntentStatus;
-  summary: string;
-  rejectionReason: string | null;
-  errorCode: string | null;
-  processRunId: string | null;
-  createdAt: Date;
-  completedAt: Date | null;
+export function configureDeskIntentLimitsForTest(override?: { claimLeaseMs?: number }): void {
+  activeClaimLeaseMs =
+    override?.claimLeaseMs !== undefined
+      ? Math.max(10, Math.trunc(override.claimLeaseMs))
+      : DEFAULT_DESK_INTENT_CLAIM_LEASE_MS;
 }
 
-const MAX_INTENT_SUMMARY = 500;
-const MAX_FORMATTED_SUMMARY = 160;
-
-const launchLocks = new Map<string, Promise<void>>();
-
-async function withIntentLaunchLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const prev = launchLocks.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const tail = prev.then(() => gate);
-  launchLocks.set(key, tail);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (launchLocks.get(key) === tail) launchLocks.delete(key);
+export class DeskIntentClaimedError extends Error {
+  constructor(readonly intentId: string) {
+    super(`Desk intent ${intentId} is currently claimed by another worker`);
+    this.name = "DeskIntentClaimedError";
   }
 }
 
@@ -67,156 +69,6 @@ const obj = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 const posInt = (v: unknown): number | null =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= 1 ? v : null;
-
-function clampText(value: string, limit: number): string {
-  const chars = Array.from(storableText(value).trim());
-  return chars.length > limit ? `${chars.slice(0, limit - 1).join("")}…` : chars.join("");
-}
-
-function clampSummary(value: string): string {
-  return Array.from(storableText(value).trim()).slice(0, MAX_INTENT_SUMMARY).join("");
-}
-
-function sanitizeFields(raw: unknown): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-  for (const [k, v] of Object.entries(raw)) {
-    if (typeof v !== "string") continue;
-    const key = storableText(k);
-    if (!key) continue;
-    out[key] = storableText(v);
-  }
-  return out;
-}
-
-export async function createDeskIntentInTx(
-  tx: Db,
-  input: {
-    workspaceId: string;
-    sectorId: string | null;
-    bridgeId: string;
-    conversationId: string;
-    turnId: string | null;
-    processId: string;
-    destinationEpoch: number;
-    bindingRevision: number;
-    summary: string;
-    fields: Record<string, string>;
-  },
-): Promise<DeskIntentRow> {
-  const [row] = await tx
-    .insert(deskIntents)
-    .values({
-      id: newId("din"),
-      workspaceId: input.workspaceId,
-      sectorId: input.sectorId,
-      bridgeId: input.bridgeId,
-      conversationId: input.conversationId,
-      turnId: input.turnId,
-      processId: input.processId,
-      destinationEpoch: input.destinationEpoch,
-      bindingRevision: input.bindingRevision,
-      status: "requested",
-      summary: clampSummary(input.summary),
-      fieldsJson: sanitizeFields(input.fields),
-      createdAt: sql`clock_timestamp()`,
-      updatedAt: sql`clock_timestamp()`,
-    })
-    .returning();
-  if (!row) throw new Error("Failed to insert desk intent");
-  return row;
-}
-
-export async function loadConversationDeskIntents(
-  db: Db,
-  workspaceId: string,
-  conversationId: string,
-  limit = 5,
-): Promise<DeskIntentSummary[]> {
-  if (limit <= 0) return [];
-  const rows = await db
-    .select({
-      id: deskIntents.id,
-      processId: deskIntents.processId,
-      processName: processes.name,
-      status: deskIntents.status,
-      summary: deskIntents.summary,
-      rejectionReason: deskIntents.rejectionReason,
-      errorCode: deskIntents.errorCode,
-      processRunId: deskIntents.processRunId,
-      createdAt: deskIntents.createdAt,
-      completedAt: deskIntents.completedAt,
-    })
-    .from(deskIntents)
-    .leftJoin(
-      processes,
-      and(eq(processes.workspaceId, deskIntents.workspaceId), eq(processes.id, deskIntents.processId)),
-    )
-    .where(and(eq(deskIntents.workspaceId, workspaceId), eq(deskIntents.conversationId, conversationId)))
-    .orderBy(
-      sql`case when ${deskIntents.status} in ('requested', 'started') then 0 else 1 end asc`,
-      desc(deskIntents.createdAt),
-      desc(deskIntents.id),
-    )
-    .limit(Math.max(1, Math.trunc(limit)));
-  return rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
-}
-
-export function activeDeskIntentProcessIds(
-  intents: readonly Pick<DeskIntentSummary, "processId" | "status">[],
-): Set<string> {
-  const active = new Set<string>();
-  for (const intent of intents) {
-    if (intent.processId && (intent.status === "requested" || intent.status === "started")) {
-      active.add(intent.processId);
-    }
-  }
-  return active;
-}
-
-export async function loadActiveDeskIntentProcessIds(
-  db: Db,
-  workspaceId: string,
-  conversationId: string,
-): Promise<Set<string>> {
-  const rows = await db
-    .selectDistinct({ processId: deskIntents.processId })
-    .from(deskIntents)
-    .where(
-      and(
-        eq(deskIntents.workspaceId, workspaceId),
-        eq(deskIntents.conversationId, conversationId),
-        inArray(deskIntents.status, [...ACTIVE_DESK_INTENT_STATUSES]),
-        isNotNull(deskIntents.processId),
-      ),
-    );
-  const active = new Set<string>();
-  for (const row of rows) {
-    if (row.processId) active.add(row.processId);
-  }
-  return active;
-}
-
-export function formatDeskIntentsSummary(intents: readonly DeskIntentSummary[]): string | null {
-  if (intents.length === 0) return null;
-  let hasActive = false;
-  const parts = intents.map((intent) => {
-    const label = intent.processName?.trim() || intent.processId || "process";
-    const details: string[] = [];
-    const summary = intent.summary.trim();
-    if (summary) details.push(clampText(summary, MAX_FORMATTED_SUMMARY));
-    if (intent.status === "rejected" && intent.rejectionReason) {
-      details.push(`reason=${intent.rejectionReason}`);
-    }
-    if (intent.status === "failed" && intent.errorCode) {
-      details.push(`error=${intent.errorCode}`);
-    }
-    if (intent.status === "requested" || intent.status === "started") hasActive = true;
-    return `${label}: ${intent.status}${details.length > 0 ? ` (${details.join(", ")})` : ""}`;
-  });
-  const base = parts.join("; ");
-  return hasActive ? `${base} (active — do not trigger this process again)` : base;
-}
 
 async function processInfoFor(
   db: Db,
@@ -291,7 +143,7 @@ async function loadIntentByRunId(db: Db, workspaceId: string, runId: string) {
 async function linkRequestedIntent(db: Db, workspaceId: string, intentId: string, runId: string, now: Date) {
   const [row] = await db
     .update(deskIntents)
-    .set({ status: "started", processRunId: runId, updatedAt: now })
+    .set({ status: "started", processRunId: runId, claimToken: null, leaseUntil: null, updatedAt: now })
     .where(
       and(
         eq(deskIntents.workspaceId, workspaceId),
@@ -301,6 +153,70 @@ async function linkRequestedIntent(db: Db, workspaceId: string, intentId: string
     )
     .returning();
   return row ?? null;
+}
+
+async function claimRequestedIntent(
+  db: Db,
+  workspaceId: string,
+  conversationId: string,
+  intentId: string,
+  leaseMs: number,
+): Promise<
+  | { kind: "missing" }
+  | { kind: "changed"; row: DeskIntentRow }
+  | { kind: "in_flight" }
+  | { kind: "claimed"; row: DeskIntentRow; claimToken: string }
+> {
+  return db.transaction(async (tx) => {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${`desk-intent:${conversationId}`}, 0))`,
+    );
+    const [current] = await tx
+      .select()
+      .from(deskIntents)
+      .where(and(eq(deskIntents.workspaceId, workspaceId), eq(deskIntents.id, intentId)))
+      .for("update");
+    if (!current) return { kind: "missing" as const };
+    if (current.status !== "requested") return { kind: "changed" as const, row: current };
+    const [clock] = await tx
+      .select({
+        live: sql<boolean>`(${deskIntents.claimToken} is not null and ${deskIntents.leaseUntil} > clock_timestamp())`,
+      })
+      .from(deskIntents)
+      .where(eq(deskIntents.id, current.id));
+    if (clock?.live) return { kind: "in_flight" as const };
+    const claimToken = newId("dic");
+    const [claimed] = await tx
+      .update(deskIntents)
+      .set({
+        claimToken,
+        leaseUntil: sql`clock_timestamp() + ${Math.max(10, Math.trunc(leaseMs))} * interval '1 millisecond'`,
+        updatedAt: sql`clock_timestamp()`,
+      })
+      .where(eq(deskIntents.id, current.id))
+      .returning();
+    if (!claimed) return { kind: "missing" as const };
+    return { kind: "claimed" as const, row: claimed, claimToken };
+  });
+}
+
+async function releaseIntentClaim(
+  db: Db,
+  workspaceId: string,
+  intentId: string,
+  claimToken: string,
+): Promise<void> {
+  await db
+    .update(deskIntents)
+    .set({ claimToken: null, leaseUntil: null, updatedAt: sql`clock_timestamp()` })
+    .where(
+      and(
+        eq(deskIntents.workspaceId, workspaceId),
+        eq(deskIntents.id, intentId),
+        eq(deskIntents.status, "requested"),
+        eq(deskIntents.claimToken, claimToken),
+      ),
+    );
 }
 
 async function reconcileIfRunTerminal(deps: AppDeps, workspaceId: string, runId: string): Promise<void> {
@@ -404,47 +320,56 @@ export async function handleDeskProcessRequested(
     }
   }
 
-  const lockKey = `${event.workspaceId}:${conv.id}:${initialIntent.processId ?? initialIntent.id}`;
-  await withIntentLaunchLock(lockKey, async () => {
-    const intent = await findIntent(initialIntent.id);
-    if (!intent) return;
-
-    const settleExistingTerminal = async (row: DeskIntentRow): Promise<boolean> => {
-      if (row.status === "completed") return true;
-      if (row.status === "started") {
-        if (row.processRunId) await reconcileIfRunTerminal(deps, event.workspaceId, row.processRunId);
-        return true;
-      }
-      if (row.status === "rejected" || row.status === "failed") {
-        if (row.notifiedAt === null) {
-          let failureSummary = row.summary || str(event.payload.summary);
-          if (row.status === "failed" && row.processRunId) {
-            const [run] = await deps.db
-              .select({ error: processRuns.error })
-              .from(processRuns)
-              .where(
-                and(eq(processRuns.workspaceId, event.workspaceId), eq(processRuns.id, row.processRunId)),
-              )
-              .limit(1);
-            if (run?.error?.trim()) failureSummary = run.error.trim();
-          }
-          await notifyAndMarkIntent(deps, row, {
-            status: row.status,
-            reason:
-              row.status === "rejected"
-                ? (row.rejectionReason ?? row.errorCode ?? "rejected")
-                : (row.errorCode ?? "process_failed"),
-            summary: failureSummary,
-            contactLabel,
-          });
+  const settleExistingTerminal = async (row: DeskIntentRow): Promise<boolean> => {
+    if (row.status === "completed") return true;
+    if (row.status === "started") {
+      if (row.processRunId) await reconcileIfRunTerminal(deps, event.workspaceId, row.processRunId);
+      return true;
+    }
+    if (row.status === "rejected" || row.status === "failed") {
+      if (row.notifiedAt === null) {
+        let failureSummary = row.summary || str(event.payload.summary);
+        if (row.status === "failed" && row.processRunId) {
+          const [run] = await deps.db
+            .select({ error: processRuns.error })
+            .from(processRuns)
+            .where(and(eq(processRuns.workspaceId, event.workspaceId), eq(processRuns.id, row.processRunId)))
+            .limit(1);
+          if (run?.error?.trim()) failureSummary = run.error.trim();
         }
-        return true;
+        await notifyAndMarkIntent(deps, row, {
+          status: row.status,
+          reason:
+            row.status === "rejected"
+              ? (row.rejectionReason ?? row.errorCode ?? "rejected")
+              : (row.errorCode ?? "process_failed"),
+          summary: failureSummary,
+          contactLabel,
+        });
       }
-      return false;
-    };
+      return true;
+    }
+    return false;
+  };
 
-    if (await settleExistingTerminal(intent)) return;
+  if (await settleExistingTerminal(initialIntent)) return;
 
+  const claimed = await claimRequestedIntent(
+    deps.db,
+    event.workspaceId,
+    conv.id,
+    initialIntent.id,
+    activeClaimLeaseMs,
+  );
+  if (claimed.kind === "missing") return;
+  if (claimed.kind === "changed") {
+    await settleExistingTerminal(claimed.row);
+    return;
+  }
+  if (claimed.kind === "in_flight") throw new DeskIntentClaimedError(initialIntent.id);
+
+  const { row: intent, claimToken } = claimed;
+  try {
     const [existingRun] = await deps.db
       .select({ id: processRuns.id })
       .from(processRuns)
@@ -469,12 +394,14 @@ export async function handleDeskProcessRequested(
 
     const rejectIntent = async (reason: string): Promise<void> => {
       const now = deps.now();
-      await deps.db
+      const [rejected] = await deps.db
         .update(deskIntents)
         .set({
           status: "rejected",
           rejectionReason: reason,
           errorCode: reason,
+          claimToken: null,
+          leaseUntil: null,
           completedAt: now,
           updatedAt: now,
         })
@@ -483,20 +410,16 @@ export async function handleDeskProcessRequested(
             eq(deskIntents.workspaceId, event.workspaceId),
             eq(deskIntents.id, intent.id),
             eq(deskIntents.status, "requested"),
+            eq(deskIntents.claimToken, claimToken),
           ),
-        );
-      const [latest] = await deps.db
-        .select()
-        .from(deskIntents)
-        .where(and(eq(deskIntents.workspaceId, event.workspaceId), eq(deskIntents.id, intent.id)))
-        .limit(1);
-      if (latest?.status !== "rejected" || latest.notifiedAt !== null) return;
-      const effectiveReason = latest.rejectionReason ?? reason;
-      log.info("desk.intent_rejected", { intentId: latest.id, eventId: event.id, reason: effectiveReason });
-      await notifyAndMarkIntent(deps, latest, {
+        )
+        .returning();
+      if (!rejected) return;
+      log.info("desk.intent_rejected", { intentId: rejected.id, eventId: event.id, reason });
+      await notifyAndMarkIntent(deps, rejected, {
         status: "rejected",
-        reason: effectiveReason,
-        summary: latest.summary || str(event.payload.summary),
+        reason,
+        summary: rejected.summary || str(event.payload.summary),
         contactLabel,
       });
     };
@@ -573,6 +496,13 @@ export async function handleDeskProcessRequested(
         .limit(1);
       if (!current) return { kind: "missing" as const };
       if (current.status !== "requested") return { kind: "changed" as const, row: current };
+      const [clock] = await tx
+        .select({
+          owned: sql<boolean>`(${deskIntents.claimToken} = ${claimToken} and ${deskIntents.leaseUntil} > clock_timestamp())`,
+        })
+        .from(deskIntents)
+        .where(eq(deskIntents.id, current.id));
+      if (!clock?.owned) return { kind: "claim_lost" as const };
       const cur = alias(deskIntents, "cur");
       const other = alias(deskIntents, "other");
       const [conflict] = await tx
@@ -613,6 +543,7 @@ export async function handleDeskProcessRequested(
       await settleExistingTerminal(gate.row);
       return;
     }
+    if (gate.kind === "claim_lost") throw new DeskIntentClaimedError(intent.id);
     if (gate.kind === "duplicate") {
       await rejectIntent("duplicate_active_intent");
       return;
@@ -650,7 +581,12 @@ export async function handleDeskProcessRequested(
     }
 
     await linkRunAndReconcile(deps, event.workspaceId, intent.id, out.run.id);
-  });
+  } catch (err) {
+    if (!(err instanceof DeskIntentClaimedError)) {
+      await releaseIntentClaim(deps.db, event.workspaceId, intent.id, claimToken).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 export async function handleDeskProcessRunTerminal(deps: AppDeps, event: BusEvent): Promise<void> {

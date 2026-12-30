@@ -225,8 +225,8 @@ async function loadRunInputs(deps: AppDeps, input: DeskTurnExecutionInput) {
     .from(workspaces)
     .where(eq(workspaces.id, snap.workspaceId));
   const [recentIntents, activeProcessIds] = await Promise.all([
-    loadConversationDeskIntents(deps.db, snap.workspaceId, snap.conversationId),
-    loadActiveDeskIntentProcessIds(deps.db, snap.workspaceId, snap.conversationId),
+    loadConversationDeskIntents(deps.db, snap.workspaceId, snap.conversationId, 5, snap.sectorId),
+    loadActiveDeskIntentProcessIds(deps.db, snap.workspaceId, snap.conversationId, snap.sectorId),
   ]);
   const tools = await deskToolsetFor(deps, bridge, snap, { activeProcessIds });
   const run: Pick<RunInput, "tools" | "history" | "batch" | "stage" | "known" | "turnContext" | "signal"> = {
