@@ -266,7 +266,16 @@ describe("desk facts: normalization, extraction and repetition", () => {
       rewriteReserveMs: opts?.rewriteReserveMs,
       maxSteps: MAX_STEPS,
     });
-    return { calls, reserves, requests, settled, released, result };
+    return {
+      calls,
+      reserves,
+      requests,
+      settled,
+      get released() {
+        return released;
+      },
+      result,
+    };
   };
 
   test("a repeated reply survives when the step ceiling leaves no room to retry", async () => {
@@ -444,6 +453,27 @@ describe("desk facts: normalization, extraction and repetition", () => {
       retried: false,
       resolved: false,
     });
+
+    const stalledReserveStartedAt = Date.now();
+    const stalledReserve = await runWith(() => says("Qual é o seu e-mail?"), Number.POSITIVE_INFINITY, {
+      rewriteDeadlineAtMs: stalledReserveStartedAt + 350,
+      rewriteReserveMs: 250,
+      onReserve: async (step) => {
+        if (step === 1) await Bun.sleep(240);
+      },
+    });
+    expect(Date.now() - stalledReserveStartedAt).toBeLessThan(200);
+    expect(stalledReserve.reserves).toBe(2);
+    expect(stalledReserve.calls).toBe(1);
+    expect(stalledReserve.result.outcome).toEqual({ kind: "replied", text: "Qual é o seu e-mail?" });
+    expect(stalledReserve.result.rewriteError).toBeUndefined();
+    expect(stalledReserve.result.repeatedQuestion).toMatchObject({
+      detected: true,
+      retried: false,
+      resolved: false,
+    });
+    await Bun.sleep(260);
+    expect(stalledReserve.released).toBe(1);
 
     const startedAt = Date.now();
     const bounded = await runWith(

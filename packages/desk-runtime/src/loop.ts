@@ -306,6 +306,54 @@ export function deskTurnErrorTelemetry(err: unknown): DeskErrorTelemetry | null 
   return err !== null && typeof err === "object" ? (errorTelemetry.get(err) ?? null) : null;
 }
 
+async function reserveWithDeadline(
+  reserve: ReserveStep,
+  req: ModelRequest,
+  step: number,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<{ kind: "ok"; hold: StepHold | null } | { kind: "timed_out" }> {
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const reserveRes = reserve(req, step).then((hold) => {
+    if (timedOut) {
+      if (hold) void hold.release().catch(() => {});
+      return { kind: "timed_out" as const };
+    }
+    return { kind: "ok" as const, hold };
+  });
+  reserveRes.catch(() => {});
+  const race = new Promise<{ kind: "timed_out" }>((resolve) => {
+    if (signal.aborted) {
+      timedOut = true;
+      resolve({ kind: "timed_out" });
+      return;
+    }
+    onAbort = () => {
+      timedOut = true;
+      resolve({ kind: "timed_out" });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(
+      () => {
+        timedOut = true;
+        resolve({ kind: "timed_out" });
+      },
+      Math.max(1, Math.trunc(timeoutMs)),
+    );
+    timer.unref?.();
+  });
+  try {
+    const res = await Promise.race([reserveRes, race]);
+    if (res.kind === "timed_out" && signal.aborted) signal.throwIfAborted();
+    return res;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult> {
   let maxSteps = Math.min(Math.max(1, input.maxSteps ?? DEFAULT_STEPS), MAX_STEPS);
   const messages: ModelMessage[] = [openingMessage(input, input.supportsVision !== false)];
@@ -399,7 +447,27 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
         signal: input.signal,
         cacheTtl: input.prefix.cacheTtl,
       };
-      const hold = await input.reserve(req, steps);
+      let hold: StepHold | null;
+      if (isRewrite && fallbackReplyText !== null && effectiveRewriteTimeoutMs !== undefined) {
+        try {
+          const reserved = await reserveWithDeadline(
+            input.reserve,
+            req,
+            steps,
+            effectiveRewriteTimeoutMs,
+            input.signal,
+          );
+          if (reserved.kind === "timed_out") {
+            return finish({ kind: "replied", text: fallbackReplyText });
+          }
+          hold = reserved.hold;
+        } catch (err) {
+          if (input.signal.aborted) throw err;
+          return finish({ kind: "replied", text: fallbackReplyText });
+        }
+      } else {
+        hold = await input.reserve(req, steps);
+      }
       if (!hold)
         return fallbackOr(
           runtimeHandoff("budget", "The channel's budget refused the next model call.", null),
