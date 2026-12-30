@@ -9,7 +9,7 @@ import { updateDeskBridge } from "../src/integrations/desk-bridges";
 import { bindDeskRuntime, resetDeskRuntimeForTest } from "../src/integrations/desk-compiler";
 import type { RunningServer } from "../src/server";
 import { type ScriptedDesk, scriptedDesk, seedDeskSector } from "./desk-kit";
-import { deskWorld } from "./desk-runtime-scenarios";
+import { deskWorld, rawConversation } from "./desk-runtime-scenarios";
 import { SERVER_TEST_MS, settle, startTestServer, waitFor } from "./harness";
 import { call } from "./route-calls";
 import type { Person } from "./seed";
@@ -17,8 +17,10 @@ import type { Person } from "./seed";
 const {
   dbDatabases,
   decisionItems,
+  deskIntents,
   domainEvents,
   knowledgePages,
+  notifications,
   outsideCalendars,
   processes,
   processRuns,
@@ -283,14 +285,69 @@ describe("desk outcomes", () => {
       const sub = deskOutcomes(server.deps, recorder);
       launches.length = 0;
       await sub.handle(event);
+      expect(launches).toEqual([]);
+
+      const freshConv = await rawConversation(server, world, ["Another trial"]);
+      const freshEvent = {
+        ...event,
+        id: newId("dev"),
+        subjectId: freshConv.cid,
+        payload: {
+          ...event.payload,
+          conversationId: freshConv.cid,
+          intentId: undefined,
+          bindingRevision: (await world.bridgeRow())?.version,
+          bridgeVersion: (await world.bridgeRow())?.version,
+        },
+      };
+      launches.length = 0;
+      await sub.handle(freshEvent);
       expect(launches.map((l) => [l.trigger, l.dedupeKey, l.sourceEventId, l.untrusted])).toEqual([
-        ["desk", `desk:${event.id}`, event.id, true],
+        ["desk", `desk:${freshEvent.id}`, freshEvent.id, true],
       ]);
 
       expect((await world.patch({ sectorId: null })).status).toBe(200);
+      const unboundConv = await rawConversation(server, world, ["Trial after unbind"]);
+      const unboundVersion = (await world.bridgeRow())?.version;
+      const unboundEvent = {
+        ...event,
+        id: newId("dev"),
+        subjectId: unboundConv.cid,
+        payload: {
+          ...event.payload,
+          conversationId: unboundConv.cid,
+          intentId: undefined,
+          bindingRevision: unboundVersion,
+          bridgeVersion: unboundVersion,
+        },
+      };
       launches.length = 0;
-      await sub.handle(event);
+      await sub.handle(unboundEvent);
       expect(launches).toEqual([]);
+      const [rejectedIntent] = await server.deps.db
+        .select()
+        .from(deskIntents)
+        .where(
+          and(
+            eq(deskIntents.workspaceId, world.workspaceId),
+            eq(deskIntents.conversationId, unboundConv.cid),
+          ),
+        );
+      expect(rejectedIntent).toMatchObject({ status: "rejected", rejectionReason: "rebound" });
+      expect(rejectedIntent?.notifiedAt).not.toBeNull();
+      const adminNotices = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.workspaceId, world.workspaceId),
+            eq(notifications.userId, world.admin.user.id),
+            eq(notifications.kind, "desk_handoff"),
+            eq(notifications.groupKey, `desk_handoff:${unboundConv.cid}`),
+          ),
+        );
+      expect(adminNotices).toHaveLength(1);
+      expect(adminNotices[0]?.source.counted).toContain(`desk_intent:${rejectedIntent?.id}`);
       const after = (await conversation(world, world.admin, cid)).runtime;
       expect([after.sectorId, after.autoReplyStop, after.processRun?.id]).toEqual([
         null,
@@ -469,20 +526,59 @@ describe("desk outcomes", () => {
       await waitFor(async () => (await runsOf(world)).length > 0);
       const event = await eventOf(world, "desk.process_requested");
       const sub = deskOutcomes(server.deps, recorder);
-      const launched = async () => {
+      const freshLaunch = async (bindingRevision?: number) => {
+        const freshConv = await rawConversation(server, world, ["Fresh request"]);
+        const ev = {
+          ...event,
+          id: newId("dev"),
+          subjectId: freshConv.cid,
+          payload: {
+            ...event.payload,
+            conversationId: freshConv.cid,
+            intentId: undefined,
+            bindingRevision: bindingRevision ?? (await world.bridgeRow())?.version,
+            bridgeVersion: bindingRevision ?? (await world.bridgeRow())?.version,
+          },
+        };
         launches.length = 0;
-        await sub.handle(event);
-        return launches.length;
+        await sub.handle(ev);
+        const [intent] = await server.deps.db
+          .select()
+          .from(deskIntents)
+          .where(
+            and(
+              eq(deskIntents.workspaceId, world.workspaceId),
+              eq(deskIntents.conversationId, freshConv.cid),
+            ),
+          );
+        return { count: launches.length, intent };
       };
 
+      const oldVersion = (await world.bridgeRow())?.version;
       expect((await world.patch({ enabled: false })).status).toBe(200);
-      expect(await launched()).toBe(0);
+      const paused = await freshLaunch();
+      expect([paused.count, paused.intent?.status, paused.intent?.rejectionReason]).toEqual([
+        0,
+        "rejected",
+        "bridge_paused",
+      ]);
       expect((await world.patch({ enabled: true, deskConfig: { tools: ["save_lead_field"] } })).status).toBe(
         200,
       );
-      expect(await launched()).toBe(0);
+      const withdrawn = await freshLaunch();
+      expect([withdrawn.count, withdrawn.intent?.status, withdrawn.intent?.rejectionReason]).toEqual([
+        0,
+        "rejected",
+        "tool_withdrawn",
+      ]);
       expect((await world.patch({ deskConfig: { tools: ["trigger_sector_process"] } })).status).toBe(200);
-      expect(await launched()).toBe(1);
+      const stale = await freshLaunch(oldVersion);
+      expect([stale.count, stale.intent?.status, stale.intent?.rejectionReason]).toEqual([
+        0,
+        "rejected",
+        "binding_revision_mismatch",
+      ]);
+      expect((await freshLaunch()).count).toBe(1);
     },
     SERVER_TEST_MS,
   );

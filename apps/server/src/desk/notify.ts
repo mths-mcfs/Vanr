@@ -24,6 +24,7 @@ export const DESK_HANDOFF_SLA_MS = 15 * 60_000;
 export const DESK_GAP_SLA_MS = 30 * 60_000;
 export const DESK_DELIVERY_FAILED_SLA_MS = 10 * 60_000;
 export const DESK_PROVIDER_INCIDENT_SLA_MS = 15 * 60_000;
+export const DESK_INTENT_FAILED_SLA_MS = 15 * 60_000;
 
 const URGENT_HANDOFF_REASONS = new Set(["sensitive", "customer_request", "budget"]);
 const EXCERPT_LIMIT = 180;
@@ -273,6 +274,36 @@ export function notifyDeskDeliveryFailed(
     dedupeToken: `desk_delivery:${input.messageId}:a${input.attempt}:${input.status}`,
     slaMs: DESK_DELIVERY_FAILED_SLA_MS,
     text: input.error?.trim() || input.status,
+  });
+}
+
+export function notifyDeskIntentFailure(
+  deps: AppDeps,
+  input: {
+    workspaceId: string;
+    conversationId: string;
+    bridgeId: string;
+    intentId: string;
+    status: "rejected" | "failed";
+    reason: string;
+    summary?: string | null;
+    processName?: string | null;
+    contactLabel?: string | null;
+  },
+): Promise<string[]> {
+  const processName = input.processName?.trim();
+  const title = excerpt(processName ? `${processName} (${input.status})` : `Process ${input.status}`);
+  const text = [input.reason.trim(), input.summary?.trim()].filter(Boolean).join(": ") || input.status;
+  return emitDeskNotification(deps, {
+    workspaceId: input.workspaceId,
+    conversationId: input.conversationId,
+    kind: "desk_handoff",
+    priority: "critical",
+    dedupeToken: `desk_intent:${input.intentId}`,
+    slaMs: DESK_INTENT_FAILED_SLA_MS,
+    contactLabel: input.contactLabel,
+    title,
+    text,
   });
 }
 

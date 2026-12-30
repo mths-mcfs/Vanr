@@ -39,6 +39,7 @@ import {
   lockWorkspaceWikiPromotions,
   warnExternalFaqBudget,
 } from "./faq-budget";
+import { type DeskIntentSummary, formatDeskIntentsSummary } from "./intents";
 
 export {
   checkExternalFaqBudgetForPage,
@@ -609,6 +610,14 @@ export function summarizeReplyToMessage(msg: {
   };
 }
 
+export const DESK_HISTORY_EXCLUDED_DELIVERY_STATUSES = ["failed", "revoked", "ambiguous"] as const;
+
+export const deskHistoryOutboundVisibleSql = () =>
+  and(
+    eq(schema.externalMessages.direction, "outbound"),
+    notInArray(schema.externalMessages.deliveryStatus, [...DESK_HISTORY_EXCLUDED_DELIVERY_STATUSES]),
+  );
+
 export async function loadDeskReplyToMap(
   db: Db,
   workspaceId: string,
@@ -646,10 +655,7 @@ export async function loadDeskReplyToMap(
               eq(schema.externalMessages.admissionStatus, "eligible"),
             ),
           ),
-          and(
-            eq(schema.externalMessages.direction, "outbound"),
-            notInArray(schema.externalMessages.deliveryStatus, ["failed", "revoked"]),
-          ),
+          deskHistoryOutboundVisibleSql(),
         ),
       ),
     );
@@ -674,20 +680,36 @@ export function buildDeskHistoryEntries(
     body: string;
     attachmentsJson: T.DeskAttachment[];
     untrustedMetaJson: T.DeskUntrustedMeta | null;
+    deliveryStatus?: T.DeskDeliveryStatus | null;
   }[],
   replyToByMessage: ReadonlyMap<string, DeskReplyToContext>,
   formatHistoryText: (body: string, attachments: readonly T.DeskAttachment[]) => string,
 ): DeskHistoryEntry[] {
-  return earlier.map((m) => {
-    const inbound = m.direction === "inbound";
-    const replyTo = replyToByMessage.get(m.id);
-    return {
-      from: inbound ? "customer" : "support",
-      text: formatHistoryText(m.body, m.attachmentsJson),
-      ...(replyTo ? { replyTo } : {}),
-      ...(inbound ? extractUntrustedPromptMeta(m.untrustedMetaJson) : {}),
-    };
-  });
+  const excluded = new Set<string>(DESK_HISTORY_EXCLUDED_DELIVERY_STATUSES);
+  return earlier
+    .filter(
+      (m) =>
+        m.direction !== "internal_note" &&
+        !(m.direction === "outbound" && m.deliveryStatus && excluded.has(m.deliveryStatus)),
+    )
+    .map((m) => {
+      const inbound = m.direction === "inbound";
+      const replyTo = replyToByMessage.get(m.id);
+      return {
+        from: inbound ? "customer" : "support",
+        text: formatHistoryText(m.body, m.attachmentsJson),
+        ...(replyTo ? { replyTo } : {}),
+        ...(inbound ? extractUntrustedPromptMeta(m.untrustedMetaJson) : {}),
+      };
+    });
+}
+
+export function withDeskIntentsInKnown(
+  known: Record<string, string>,
+  intents: readonly DeskIntentSummary[],
+): Record<string, string> {
+  const summary = formatDeskIntentsSummary(intents);
+  return summary ? { ...known, process_intents: summary } : known;
 }
 
 export function formatDeskTurnContextSummary(ctx: DeskTurnContext): string {
