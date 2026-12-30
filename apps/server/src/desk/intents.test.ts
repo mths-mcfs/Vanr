@@ -3,7 +3,7 @@ import type { ProcessLaunchInput, ProcessLaunchPort, ProcessLaunchResult } from 
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import type { ModelRequest } from "@vanr/engine/models/types";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { type ScriptedDesk, scriptedDesk, seedDeskSector } from "../../test/desk-kit";
 import { deskWorld, rawConversation } from "../../test/desk-runtime-scenarios";
 import { SERVER_TEST_MS, settle, startTestServer, waitFor } from "../../test/harness";
@@ -15,7 +15,7 @@ import { bindDeskRuntime, resetDeskRuntimeForTest, saveDeskOutcome } from "../in
 import { finishRun } from "../processes/motor-read";
 import type { RunningServer } from "../server";
 import { DEFAULT_DESK_PROCESS_REPLY, loadDeskReplyToMap } from "./context";
-import { createDeskIntentInTx, handleDeskProcessRequested } from "./intents";
+import { createDeskIntentInTx, handleDeskProcessRequested, handleDeskProcessRunTerminal } from "./intents";
 import { DESK_INTENT_FAILED_SLA_MS } from "./notify";
 import { deskOutcomes } from "./outcomes";
 
@@ -135,6 +135,9 @@ async function seedPendingRun(
   extra?: {
     errorCode?: string | null;
     error?: string | null;
+    dedupeKey?: string | null;
+    sourceEventId?: string | null;
+    input?: Record<string, unknown>;
   },
 ) {
   const id = newId("prun");
@@ -149,6 +152,9 @@ async function seedPendingRun(
       status,
       trigger: "desk",
       workflowId: `proc:${id}`,
+      dedupeKey: extra?.dedupeKey ?? null,
+      sourceEventId: extra?.sourceEventId ?? null,
+      input: extra?.input ?? {},
       errorCode: extra?.errorCode ?? null,
       error: extra?.error ?? null,
       ...(status === "running" ? {} : { finishedAt: clock }),
@@ -470,7 +476,10 @@ describe("desk intents durable engine", () => {
           error: "CRM rejected payload",
         }),
       ).toBe(true);
-      await waitFor(async () => (await intentsOf(world, cid))[0]?.status === "failed");
+      await waitFor(async () => {
+        const row = (await intentsOf(world, cid))[0];
+        return row?.status === "failed" && row.notifiedAt !== null;
+      });
 
       const [failed] = await intentsOf(world, cid);
       expect(failed).toMatchObject({
@@ -532,7 +541,10 @@ describe("desk intents durable engine", () => {
         .set({ status: "started", processRunId: canceledRun.id })
         .where(eq(deskIntents.id, cancelSeed.intent.id));
       expect(await finishRun(server.deps, canceledRun, "canceled")).toBe(true);
-      await waitFor(async () => (await intentsOf(world, cancelSeed.cid))[0]?.status === "failed");
+      await waitFor(async () => {
+        const row = (await intentsOf(world, cancelSeed.cid))[0];
+        return row?.status === "failed" && row.notifiedAt !== null;
+      });
       const [canceledIntent] = await intentsOf(world, cancelSeed.cid);
       expect(canceledIntent).toMatchObject({
         status: "failed",
@@ -1230,6 +1242,400 @@ describe("desk intents durable engine", () => {
         `${stageWorld.w}/desk/conversations/${stageCid}`,
       );
       expect(patchCheck.status).toBe(200);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "recovers started intent whose run already failed on redelivery and links out-of-order terminal events for requested intents",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      await publishIntake(world);
+      const noLaunch = recordingLauncher(async () => ({ ok: false, reason: "not_found" }));
+
+      const crashSeed = await seedIntentWithEvent(world, { summary: "Crashed before reconcile" });
+      const crashedRun = await seedPendingRun(world, "failed", {
+        errorCode: "crash_mid_reconcile",
+        error: "Lost before reconcile",
+      });
+      await server.deps.db
+        .update(deskIntents)
+        .set({ status: "started", processRunId: crashedRun.id })
+        .where(eq(deskIntents.id, crashSeed.intent.id));
+
+      await handleDeskProcessRequested(
+        server.deps,
+        noLaunch.launcher,
+        crashSeed.event,
+        convInput(crashSeed.cid, world.bridgeId, crashSeed.bridge.destinationEpoch, crashSeed.bridge.version),
+      );
+      expect(noLaunch.calls).toHaveLength(0);
+      const [reconciled] = await intentsOf(world, crashSeed.cid);
+      expect(reconciled).toMatchObject({
+        status: "failed",
+        processRunId: crashedRun.id,
+        errorCode: "crash_mid_reconcile",
+      });
+      expect(reconciled?.completedAt).not.toBeNull();
+      expect(reconciled?.notifiedAt).not.toBeNull();
+      expect(await notificationsOf(world, world.admin.user.id)).toHaveLength(1);
+
+      await handleDeskProcessRequested(
+        server.deps,
+        noLaunch.launcher,
+        crashSeed.event,
+        convInput(crashSeed.cid, world.bridgeId, crashSeed.bridge.destinationEpoch, crashSeed.bridge.version),
+      );
+      expect((await notificationsOf(world, world.admin.user.id))[0]?.count).toBe(1);
+
+      const earlyFailSeed = await seedIntentWithEvent(world, { summary: "Terminal arrived while requested" });
+      const earlyFailedRun = await seedPendingRun(world, "failed", {
+        errorCode: "early_fail",
+        error: "Failed before link",
+        input: { intentId: `  ${earlyFailSeed.intent.id}  ` },
+      });
+      const failTerminalEvent: BusEvent = {
+        id: newId("dev"),
+        workspaceId: world.workspaceId,
+        sectorId: world.sectorId,
+        type: "process.run_failed",
+        subjectKind: "process_run",
+        subjectId: earlyFailedRun.id,
+        actor: null,
+        untrusted: false,
+        source: "process",
+        payload: { processRunId: earlyFailedRun.id },
+        occurredAt: clock.toISOString(),
+        attempt: 1,
+        dedupeKey: null,
+      };
+      await handleDeskProcessRunTerminal(server.deps, failTerminalEvent);
+      const [earlyFailed] = await intentsOf(world, earlyFailSeed.cid);
+      expect(earlyFailed).toMatchObject({
+        status: "failed",
+        processRunId: earlyFailedRun.id,
+        errorCode: "early_fail",
+      });
+      expect(earlyFailed?.completedAt).not.toBeNull();
+      expect(earlyFailed?.notifiedAt).not.toBeNull();
+      const earlyFailNotice = (await notificationsOf(world, world.admin.user.id)).find(
+        (n) => n.groupKey === `desk_handoff:${earlyFailSeed.cid}`,
+      );
+      expect(earlyFailNotice?.source.counted).toContain(`desk_intent:${earlyFailSeed.intent.id}`);
+
+      await handleDeskProcessRunTerminal(server.deps, failTerminalEvent);
+      expect(
+        (await notificationsOf(world, world.admin.user.id)).find(
+          (n) => n.groupKey === `desk_handoff:${earlyFailSeed.cid}`,
+        )?.count,
+      ).toBe(1);
+
+      const earlyOkSeed = await seedIntentWithEvent(world, { summary: "Succeeded while requested" });
+      const earlyOkRun = await seedPendingRun(world, "succeeded", {
+        input: { intentId: earlyOkSeed.intent.id },
+      });
+      await handleDeskProcessRunTerminal(server.deps, {
+        ...failTerminalEvent,
+        id: newId("dev"),
+        type: "process.run_completed",
+        subjectId: earlyOkRun.id,
+        payload: { processRunId: earlyOkRun.id },
+      });
+      const [earlyOk] = await intentsOf(world, earlyOkSeed.cid);
+      expect(earlyOk).toMatchObject({
+        status: "completed",
+        processRunId: earlyOkRun.id,
+        errorCode: null,
+        notifiedAt: null,
+      });
+      expect(earlyOk?.completedAt).not.toBeNull();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "recovers already-committed run on redelivery before validating bridge version or binding revision",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      await publishIntake(world);
+      const runningSeed = await seedIntentWithEvent(world, { summary: "Committed before bump" });
+      const committedRun = await seedPendingRun(world, "running", {
+        dedupeKey: `desk:${runningSeed.event.id}`,
+      });
+      const failedSeed = await seedIntentWithEvent(world, { summary: "Committed failed before bump" });
+      const committedFailedRun = await seedPendingRun(world, "failed", {
+        dedupeKey: `desk:${failedSeed.event.id}`,
+        errorCode: "post_commit_boom",
+        error: "Run died after commit",
+      });
+
+      expect((await world.patch({ deskConfig: { debounceMs: 500 } })).status).toBe(200);
+      const noLaunch = recordingLauncher(async () => ({ ok: false, reason: "not_found" }));
+
+      await handleDeskProcessRequested(
+        server.deps,
+        noLaunch.launcher,
+        runningSeed.event,
+        convInput(
+          runningSeed.cid,
+          world.bridgeId,
+          runningSeed.bridge.destinationEpoch,
+          runningSeed.bridge.version,
+        ),
+      );
+      expect(noLaunch.calls).toHaveLength(0);
+      expect((await intentsOf(world, runningSeed.cid))[0]).toMatchObject({
+        status: "started",
+        processRunId: committedRun.id,
+        rejectionReason: null,
+      });
+      expect(await notificationsOf(world, world.admin.user.id)).toHaveLength(0);
+
+      await handleDeskProcessRequested(
+        server.deps,
+        noLaunch.launcher,
+        failedSeed.event,
+        convInput(
+          failedSeed.cid,
+          world.bridgeId,
+          failedSeed.bridge.destinationEpoch,
+          failedSeed.bridge.version,
+        ),
+      );
+      expect(noLaunch.calls).toHaveLength(0);
+      const [recoveredFailed] = await intentsOf(world, failedSeed.cid);
+      expect(recoveredFailed).toMatchObject({
+        status: "failed",
+        processRunId: committedFailedRun.id,
+        rejectionReason: null,
+        errorCode: "post_commit_boom",
+      });
+      expect(recoveredFailed?.notifiedAt).not.toBeNull();
+      expect(await notificationsOf(world, world.admin.user.id)).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "serializes concurrent intents separated by 100 microseconds in Postgres so strictly the earlier row launches",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      await publishIntake(world);
+      const cid = (await rawConversation(server, world, ["Sub-ms race"])).cid;
+      const first = await seedIntentWithEvent(world, { cid, summary: "Earlier 0us" });
+      const second = await seedIntentWithEvent(world, { cid, summary: "Later 100us" });
+
+      await server.deps.db.execute(
+        sql`update desk_intents set created_at = date_trunc('milliseconds', clock_timestamp()), updated_at = date_trunc('milliseconds', clock_timestamp()) where id = ${first.intent.id}`,
+      );
+      await server.deps.db.execute(
+        sql`update desk_intents set created_at = (select created_at + interval '100 microseconds' from desk_intents where id = ${first.intent.id}), updated_at = (select created_at + interval '100 microseconds' from desk_intents where id = ${first.intent.id}) where id = ${second.intent.id}`,
+      );
+
+      const run = await seedPendingRun(world, "running");
+      const { calls, launcher } = recordingLauncher(async () => ({ ok: true, duplicate: false, run }));
+
+      await Promise.all([
+        handleDeskProcessRequested(
+          server.deps,
+          launcher,
+          second.event,
+          convInput(cid, world.bridgeId, second.bridge.destinationEpoch, second.bridge.version),
+        ),
+        handleDeskProcessRequested(
+          server.deps,
+          launcher,
+          first.event,
+          convInput(cid, world.bridgeId, first.bridge.destinationEpoch, first.bridge.version),
+        ),
+      ]);
+
+      expect(calls).toHaveLength(1);
+      const rows = await intentsOf(world, cid);
+      expect(rows.find((r) => r.id === first.intent.id)).toMatchObject({
+        status: "started",
+        processRunId: run.id,
+      });
+      expect(rows.find((r) => r.id === second.intent.id)).toMatchObject({
+        status: "rejected",
+        rejectionReason: "duplicate_active_intent",
+        processRunId: null,
+      });
+      expect(rows.find((r) => r.id === second.intent.id)?.notifiedAt).not.toBeNull();
+      expect(await notificationsOf(world, world.admin.user.id)).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "redacts process details in failure and rejection notifications for non-sector assignees while preserving full details for authorized recipients",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      await publishIntake(world);
+      const outsiderAssignee = await memberOf(
+        server,
+        world.workspaceId,
+        "Outsider Assignee",
+        `outsider.${world.tag}@desk-intents.test`,
+      );
+      const lead = await memberOf(
+        server,
+        world.workspaceId,
+        "Sector Lead",
+        `slead.${world.tag}@desk-intents.test`,
+      );
+      await server.deps.db.insert(sectorMembers).values({
+        workspaceId: world.workspaceId,
+        sectorId: world.sectorId,
+        userId: lead.user.id,
+        role: "lead",
+      });
+
+      const failSeed = await seedIntentWithEvent(world, { summary: "Secret failure payload" });
+      await server.deps.db
+        .update(externalConversations)
+        .set({ assignedUserId: outsiderAssignee.user.id })
+        .where(eq(externalConversations.id, failSeed.cid));
+      const failedRun = await seedPendingRun(world, "running", {
+        input: { conversationId: failSeed.cid, intentId: failSeed.intent.id },
+      });
+      await server.deps.db
+        .update(deskIntents)
+        .set({ status: "started", processRunId: failedRun.id })
+        .where(eq(deskIntents.id, failSeed.intent.id));
+
+      const convRes = await call(outsiderAssignee, "GET", `${world.w}/desk/conversations/${failSeed.cid}`);
+      expect(convRes.status).toBe(200);
+      expect(convRes.body.conversation.runtime.processRun).toBeNull();
+
+      expect(
+        await finishRun(server.deps, failedRun, "failed", {
+          errorCode: "secret_crm_err",
+          error: "CRM secret token leaked",
+        }),
+      ).toBe(true);
+      await waitFor(async () => {
+        const row = (await intentsOf(world, failSeed.cid))[0];
+        return row?.status === "failed" && row.notifiedAt !== null;
+      });
+      const assigneeFailNotices = await notificationsOf(world, outsiderAssignee.user.id);
+      expect(assigneeFailNotices).toHaveLength(1);
+      expect(assigneeFailNotices[0]?.latest).toEqual({
+        title: "Workflow needs attention",
+        text: "A linked workflow could not complete for this conversation. Review the conversation to follow up.",
+      });
+      expect(JSON.stringify(assigneeFailNotices[0]?.latest)).not.toContain("Trial signup");
+      expect(JSON.stringify(assigneeFailNotices[0]?.latest)).not.toContain("secret_crm_err");
+      expect(JSON.stringify(assigneeFailNotices[0]?.latest)).not.toContain("CRM secret token leaked");
+
+      const rejectSeed = await seedIntentWithEvent(world, { summary: "Secret rejection payload" });
+      await server.deps.db
+        .update(externalConversations)
+        .set({ assignedUserId: outsiderAssignee.user.id })
+        .where(eq(externalConversations.id, rejectSeed.cid));
+      const pausedLauncher = recordingLauncher(async () => ({ ok: false, reason: "process_paused" }));
+      await handleDeskProcessRequested(
+        server.deps,
+        pausedLauncher.launcher,
+        rejectSeed.event,
+        convInput(
+          rejectSeed.cid,
+          world.bridgeId,
+          rejectSeed.bridge.destinationEpoch,
+          rejectSeed.bridge.version,
+        ),
+      );
+      const assigneeRejectNotice = (await notificationsOf(world, outsiderAssignee.user.id)).find(
+        (n) => n.groupKey === `desk_handoff:${rejectSeed.cid}`,
+      );
+      expect(assigneeRejectNotice?.latest).toEqual({
+        title: "Workflow needs attention",
+        text: "A linked workflow could not complete for this conversation. Review the conversation to follow up.",
+      });
+      expect(JSON.stringify(assigneeRejectNotice?.latest)).not.toContain("Trial signup");
+      expect(JSON.stringify(assigneeRejectNotice?.latest)).not.toContain("process_paused");
+
+      const leadFailSeed = await seedIntentWithEvent(world, { summary: "Visible to lead" });
+      const leadFailedRun = await seedPendingRun(world, "running", {
+        input: { conversationId: leadFailSeed.cid, intentId: leadFailSeed.intent.id },
+      });
+      await server.deps.db
+        .update(deskIntents)
+        .set({ status: "started", processRunId: leadFailedRun.id })
+        .where(eq(deskIntents.id, leadFailSeed.intent.id));
+      expect(
+        await finishRun(server.deps, leadFailedRun, "failed", {
+          errorCode: "secret_crm_err",
+          error: "CRM secret token leaked",
+        }),
+      ).toBe(true);
+      await waitFor(async () => {
+        const row = (await intentsOf(world, leadFailSeed.cid))[0];
+        return row?.status === "failed" && row.notifiedAt !== null;
+      });
+      const leadNotices = await notificationsOf(world, lead.user.id);
+      expect(leadNotices).toHaveLength(1);
+      expect(leadNotices[0]?.latest).toEqual({
+        title: "Trial signup (failed)",
+        text: "secret_crm_err: CRM secret token leaked",
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "suppresses trigger_sector_process when the bound intake process has an active intent older than the top 5 displayed intents",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      await publishIntake(world);
+      expect((await world.patch({ autoReplyEnabled: false })).status).toBe(200);
+      const init = await world.post("Seed cap test", "cap-init");
+      const cid = init.body.conversationId as string;
+      const bridge = await world.bridgeRow();
+      if (!bridge) throw new Error("missing bridge");
+
+      const base = clock.getTime() - 60_000;
+      await seedIntentWithEvent(world, {
+        cid,
+        summary: "Oldest intake intent",
+        createdAt: new Date(base),
+      });
+      for (let i = 1; i <= 5; i++) {
+        const otherProcessId = newId("prc");
+        await server.deps.db.insert(processes).values({
+          id: otherProcessId,
+          workspaceId: world.workspaceId,
+          sectorId: world.sectorId,
+          name: `Other Process ${i}`,
+          status: "active",
+          createdBy: world.admin.user.id,
+        });
+        const at = new Date(base + i * 1_000);
+        await server.deps.db.insert(deskIntents).values({
+          id: newId("din"),
+          workspaceId: world.workspaceId,
+          sectorId: world.sectorId,
+          bridgeId: world.bridgeId,
+          conversationId: cid,
+          processId: otherProcessId,
+          destinationEpoch: bridge.destinationEpoch,
+          bindingRevision: bridge.version,
+          status: "requested",
+          summary: `Newer other ${i}`,
+          fieldsJson: {},
+          createdAt: at,
+          updatedAt: at,
+        });
+      }
+
+      expect((await world.patch({ autoReplyEnabled: true })).status).toBe(200);
+      const before = world.asked().length;
+      await world.post("[[reply:Checking active cap]]", "cap-turn2");
+      await settle(server);
+      const req = world.asked()[before];
+      if (!req) throw new Error("missing cap turn 2 request");
+      expect(req.tools.map((t) => t.name)).not.toContain("trigger_sector_process");
+      expect(requestText(req)).not.toContain("Oldest intake intent");
     },
     SERVER_TEST_MS,
   );

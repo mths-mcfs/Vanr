@@ -116,7 +116,7 @@ export async function resolveDeskNotificationRecipients(
 async function decisionVisibleRecipients(
   db: Db,
   workspaceId: string,
-  sectorId: string,
+  sectorId: string | null,
   userIds: readonly string[],
 ): Promise<Set<string>> {
   if (userIds.length === 0) return new Set();
@@ -125,6 +125,7 @@ async function decisionVisibleRecipients(
     .from(members)
     .where(and(eq(members.workspaceId, workspaceId), inArray(members.userId, [...userIds])));
   const visible = new Set(wsMembers.filter((m) => can(m.role, "configure")).map((m) => m.userId));
+  if (!sectorId) return visible;
   const remaining = userIds.filter((id) => !visible.has(id));
   if (remaining.length > 0) {
     const inSector = await db
@@ -156,9 +157,13 @@ async function emitDeskNotification(
     contactLabel?: string | null;
     title?: string;
     text: string;
+    target?: DeskNotificationTarget;
+    contentFor?: (userId: string) => { title?: string; text: string };
   },
 ): Promise<string[]> {
-  const target = await resolveDeskNotificationRecipients(deps.db, input.workspaceId, input.conversationId);
+  const target =
+    input.target ??
+    (await resolveDeskNotificationRecipients(deps.db, input.workspaceId, input.conversationId));
   if (!target || target.userIds.length === 0) return [];
   if (input.sectorId !== undefined && target.sectorId !== input.sectorId) return [];
   const label = input.contactLabel?.trim() || target.contactLabel;
@@ -169,6 +174,7 @@ async function emitDeskNotification(
       : null;
   const remindAt = new Date(deps.now().getTime() + input.slaMs);
   for (const userId of target.userIds) {
+    const content = input.contentFor?.(userId) ?? { title: input.title, text: input.text };
     const includeDecisionId =
       Boolean(input.decisionId) && (!decisionVisibility || decisionVisibility.has(userId));
     await notify(deps, {
@@ -189,7 +195,7 @@ async function emitDeskNotification(
         ...(includeDecisionId && input.decisionId ? { decisionId: input.decisionId } : {}),
         label,
       },
-      latest: { ...(input.title ? { title: input.title } : {}), text: excerpt(input.text) },
+      latest: { ...(content.title ? { title: content.title } : {}), text: excerpt(content.text) },
     });
   }
   return target.userIds;
@@ -277,7 +283,7 @@ export function notifyDeskDeliveryFailed(
   });
 }
 
-export function notifyDeskIntentFailure(
+export async function notifyDeskIntentFailure(
   deps: AppDeps,
   input: {
     workspaceId: string;
@@ -288,12 +294,24 @@ export function notifyDeskIntentFailure(
     reason: string;
     summary?: string | null;
     processName?: string | null;
+    processSectorId?: string | null;
     contactLabel?: string | null;
   },
 ): Promise<string[]> {
+  const target = await resolveDeskNotificationRecipients(deps.db, input.workspaceId, input.conversationId);
+  if (!target || target.userIds.length === 0) return [];
+  const visible = await decisionVisibleRecipients(
+    deps.db,
+    input.workspaceId,
+    input.processSectorId ?? null,
+    target.userIds,
+  );
   const processName = input.processName?.trim();
   const title = excerpt(processName ? `${processName} (${input.status})` : `Process ${input.status}`);
   const text = [input.reason.trim(), input.summary?.trim()].filter(Boolean).join(": ") || input.status;
+  const redactedTitle = "Workflow needs attention";
+  const redactedText =
+    "A linked workflow could not complete for this conversation. Review the conversation to follow up.";
   return emitDeskNotification(deps, {
     workspaceId: input.workspaceId,
     conversationId: input.conversationId,
@@ -304,6 +322,9 @@ export function notifyDeskIntentFailure(
     contactLabel: input.contactLabel,
     title,
     text,
+    target,
+    contentFor: (userId) =>
+      visible.has(userId) ? { title, text } : { title: redactedTitle, text: redactedText },
   });
 }
 

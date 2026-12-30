@@ -46,7 +46,7 @@ import {
   WORKSPACE_PRIMARY_CREDENTIAL_KEY,
   WORKSPACE_PRIMARY_LABEL,
 } from "./health";
-import { activeDeskIntentProcessIds, loadConversationDeskIntents } from "./intents";
+import { loadActiveDeskIntentProcessIds, loadConversationDeskIntents } from "./intents";
 import { usageCostUsd } from "./turn-errors";
 import { raceWithTimeout } from "./turn-lifecycle";
 import { nudgeDeskBridgeTurns } from "./turn-worker";
@@ -224,10 +224,11 @@ async function loadRunInputs(deps: AppDeps, input: DeskTurnExecutionInput) {
     .select({ timezone: workspaces.timezone })
     .from(workspaces)
     .where(eq(workspaces.id, snap.workspaceId));
-  const recentIntents = await loadConversationDeskIntents(deps.db, snap.workspaceId, snap.conversationId);
-  const tools = await deskToolsetFor(deps, bridge, snap, {
-    activeProcessIds: activeDeskIntentProcessIds(recentIntents),
-  });
+  const [recentIntents, activeProcessIds] = await Promise.all([
+    loadConversationDeskIntents(deps.db, snap.workspaceId, snap.conversationId),
+    loadActiveDeskIntentProcessIds(deps.db, snap.workspaceId, snap.conversationId),
+  ]);
+  const tools = await deskToolsetFor(deps, bridge, snap, { activeProcessIds });
   const run: Pick<RunInput, "tools" | "history" | "batch" | "stage" | "known" | "turnContext" | "signal"> = {
     tools: tools.toolset,
     history: input.history,
