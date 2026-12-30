@@ -18,12 +18,18 @@ export interface DeskInboundAttachment {
   error?: string;
 }
 
+export interface DeskReplyToContext {
+  from: "customer" | "support";
+  excerpt: string;
+}
+
 export interface DeskInbound {
   id: string;
   text: string;
   at: Date;
   images?: readonly DeskInboundImage[];
   attachments?: readonly DeskInboundAttachment[];
+  replyTo?: DeskReplyToContext;
   untrustedNotice?: string;
   injectionSignals?: readonly string[];
 }
@@ -31,6 +37,7 @@ export interface DeskInbound {
 export interface DeskHistoryEntry {
   from: "customer" | "support";
   text: string;
+  replyTo?: DeskReplyToContext;
   untrustedNotice?: string;
   injectionSignals?: readonly string[];
 }

@@ -17,6 +17,7 @@ import confinedLessons from "./fixtures/catalog-confined-lessons-and-free-channe
 import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
 import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
+import deskChannelTruth from "./fixtures/catalog-desk-channel-truth.json";
 import hotPollingPartialIndexes from "./fixtures/catalog-hot-polling-partial-indexes.json";
 import humanProjectManagement from "./fixtures/catalog-human-project-management.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
@@ -1946,6 +1947,7 @@ const additions: MigrationDelta[] = [
   deskOpenAudience,
   deskDeliveryOwnership,
   deskTurnsDelta,
+  deskChannelTruth,
 ];
 
 const sections = [
@@ -3956,6 +3958,122 @@ describe("the migrations", () => {
       expect((await pg.query("select sector_id from desk_turns where id = 'dtn_2'")).rows).toEqual([
         { sector_id: null },
       ]);
+    } finally {
+      await pg.close();
+    }
+  }, 20_000);
+
+  test("0035 upgrades 0034 cleanly, adds channel truth, pause provenance, reply_to isolation and fromMe reconciliations", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const journal = (await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json()) as {
+        entries: { tag: string }[];
+      };
+      const tags = journal.entries.map((e) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const target = tags.find((t) => t.startsWith("0035_")) ?? "";
+      expect(target).toStartWith("0035_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1');
+        insert into users (id, name, email) values ('u_op', 'Op', 'op@desk.test');
+        insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash)
+          values ('eb_1', 'w1', 'whatsapp', 'uazapi', 'Main', 's', 'h1');
+        insert into external_conversations (id, workspace_id, bridge_id, platform, destination_epoch, external_key, contact_handle, automation_generation)
+          values
+            ('ec_1', 'w1', 'eb_1', 'whatsapp', 1, 'k1', 'h1', 3),
+            ('ec_2', 'w1', 'eb_1', 'whatsapp', 1, 'k2', 'h2', 1);
+        insert into external_messages (id, workspace_id, conversation_id, bridge_id, destination_epoch, direction, sender_type, body, delivery_status, delivery_payload_json)
+          values
+            ('em_1', 'w1', 'ec_1', 'eb_1', 1, 'outbound', 'agent', 'Hello', 'sent', null),
+            ('em_2', 'w1', 'ec_2', 'eb_1', 1, 'inbound', 'contact', 'Other', 'received', null),
+            ('em_legacy_pending', 'w1', 'ec_1', 'eb_1', 1, 'outbound', 'agent', 'Legacy pending auto', 'pending', '{"expectedVersion":1,"target":"h1","isAutoReply":true}'::jsonb);
+      `);
+      await run(target);
+      expect(
+        (
+          await pg.query(
+            "select delivery_payload_json->>'expectedAutomationGeneration' as gen from external_messages where id = 'em_legacy_pending'",
+          )
+        ).rows,
+      ).toEqual([{ gen: "3" }]);
+      expect(
+        (
+          await pg.query(
+            "select pause_reason, paused_at, pause_expires_at, paused_by_user_id, pause_sla_at, pause_sla_notified_at from external_conversations where id = 'ec_1'",
+          )
+        ).rows,
+      ).toEqual([
+        {
+          pause_reason: null,
+          paused_at: null,
+          pause_expires_at: null,
+          paused_by_user_id: null,
+          pause_sla_at: null,
+          pause_sla_notified_at: null,
+        },
+      ]);
+      await pg.exec(`
+        update external_messages set delivery_status = 'delivered', provider_message_id = 'wamid.1' where id = 'em_1';
+        update external_messages set delivery_status = 'read' where id = 'em_1';
+        insert into external_messages (id, workspace_id, conversation_id, bridge_id, destination_epoch, direction, sender_type, body, delivery_status, reply_to_external_message_id, reply_to_message_id)
+          values ('em_reply', 'w1', 'ec_1', 'eb_1', 1, 'inbound', 'contact', 'Replying', 'received', 'wamid.1', 'em_1');
+        update external_conversations set auto_reply_override = 'off', pause_reason = 'human_reply', paused_at = now(), pause_expires_at = now() + interval '1 hour', paused_by_user_id = 'u_op' where id = 'ec_1';
+        insert into desk_from_me_reconciliations (id, workspace_id, bridge_id, conversation_id, destination_epoch, external_message_id, body, reconcile_after)
+          values ('dfr_1', 'w1', 'eb_1', 'ec_1', 1, 'ext_fm_1', 'Hi from phone', now() + interval '15 seconds');
+      `);
+      for (const [bad, code] of [
+        ["update external_conversations set pause_reason = 'bogus' where id = 'ec_1'", "23514"],
+        [
+          "update external_conversations set pause_reason = null, pause_expires_at = now() + interval '1 hour' where id = 'ec_1'",
+          "23514",
+        ],
+        [
+          "update external_conversations set pause_reason = 'operator', pause_expires_at = now() + interval '1 hour' where id = 'ec_1'",
+          "23514",
+        ],
+        [
+          "update external_conversations set pause_reason = 'handoff', pause_expires_at = now() + interval '1 hour' where id = 'ec_1'",
+          "23514",
+        ],
+        ["update external_messages set reply_to_message_id = 'em_2' where id = 'em_reply'", "23503"],
+        ["update external_messages set reply_to_message_id = 'em_reply' where id = 'em_reply'", "23514"],
+        [
+          "insert into desk_from_me_reconciliations (id, workspace_id, bridge_id, conversation_id, destination_epoch, external_message_id, body, reconcile_after) values ('dfr_dup', 'w1', 'eb_1', 'ec_1', 1, 'ext_fm_1', 'Dup', now())",
+          "23505",
+        ],
+        ["update desk_from_me_reconciliations set status = 'bogus' where id = 'dfr_1'", "23514"],
+        [
+          "insert into desk_delivery_parts (id, workspace_id, bridge_id, conversation_id, message_id, destination_epoch, delivery_attempt, part_index, provider_message_id, delivery_status) values ('ddp_bad', 'w1', 'eb_1', 'ec_1', 'em_1', 1, 0, 0, 'p1', 'sent')",
+          "23514",
+        ],
+        [
+          "insert into desk_pending_status_events (id, workspace_id, bridge_id, destination_epoch, provider_message_id, status, expires_at) values ('dps_bad', 'w1', 'eb_1', 1, 'p1', 'bogus', now())",
+          "23514",
+        ],
+      ] as const) {
+        await expect(pg.exec(bad)).rejects.toMatchObject({ code });
+      }
+      await pg.exec("delete from users where id = 'u_op'");
+      expect(
+        (await pg.query("select paused_by_user_id from external_conversations where id = 'ec_1'")).rows,
+      ).toEqual([{ paused_by_user_id: null }]);
+      await pg.exec("delete from external_messages where id = 'em_1'");
+      expect(
+        (await pg.query("select reply_to_message_id from external_messages where id = 'em_reply'")).rows,
+      ).toEqual([{ reply_to_message_id: null }]);
     } finally {
       await pg.close();
     }

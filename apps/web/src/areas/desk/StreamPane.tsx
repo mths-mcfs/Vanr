@@ -17,15 +17,14 @@ import { PlatformIcon } from "./PlatformIcon.tsx";
 const PAGE_LIMIT = 30;
 const NONE = "__none__";
 type Mode = "outbound" | "internal_note";
-const DELIVERY_KEY: Partial<
-  Record<
-    T.DeskDeliveryStatus,
-    `stream.delivery.${"pending" | "sending" | "sent" | "failed" | "ambiguous" | "revoked"}`
-  >
-> = {
+type DeliveryStatusKey =
+  `stream.delivery.${"pending" | "sending" | "sent" | "delivered" | "read" | "failed" | "ambiguous" | "revoked"}`;
+const DELIVERY_KEY: Partial<Record<T.DeskDeliveryStatus, DeliveryStatusKey>> = {
   pending: "stream.delivery.pending",
   sending: "stream.delivery.sending",
   sent: "stream.delivery.sent",
+  delivered: "stream.delivery.delivered",
+  read: "stream.delivery.read",
   failed: "stream.delivery.failed",
   ambiguous: "stream.delivery.ambiguous",
   revoked: "stream.delivery.revoked",

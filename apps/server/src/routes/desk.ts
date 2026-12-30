@@ -3,6 +3,7 @@ import {
   DESK_AUDIENCE_MODES,
   DESK_AUTO_REPLY_OVERRIDES,
   DESK_CONVERSATION_STATUSES,
+  DESK_PAUSE_REASONS,
   DESK_PLATFORMS,
   DESK_PROVIDERS,
 } from "@vanr/contract";
@@ -72,6 +73,7 @@ const updateConvBody = z
     status: z.enum(DESK_CONVERSATION_STATUSES),
     assignedUserId: s(80).nullable(),
     autoReplyOverride: z.enum(DESK_AUTO_REPLY_OVERRIDES),
+    pauseReason: z.enum(DESK_PAUSE_REASONS),
     markRead: z.boolean(),
   })
   .partial()

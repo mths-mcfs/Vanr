@@ -18,6 +18,12 @@ import {
 import { admitWebhookInboundEvent } from "../desk/admission";
 import { attachDeskBridgeFilterDrift } from "../desk/catalog-projection";
 import {
+  applyChannelStatusEvents,
+  extractProviderMessageId,
+  hasChannelStatusAccountMismatch,
+  parseMetaMessagingPayload,
+} from "../desk/channel-events";
+import {
   authorizeManualRetry,
   claimPendingDelivery,
   cleanupAbandonedDelivery,
@@ -26,17 +32,21 @@ import {
   fencedDeliveryLaunch,
   isAuthorizedClosingReply,
   recoverStaleSendingDeliveries,
+  releaseDeferredDeliveryClaim,
   requeueRetryableDelivery,
   selectDuePendingDeliveryIds,
   settleOutboundDelivery,
 } from "../desk/delivery";
+import { updateDeskConversationWithProvenance } from "../desk/escalation";
+import {
+  dispatchChannelFromMeOrApiEvent,
+  hasPendingFromMeReconciliationInTx,
+  reconcilePendingFromMeForConversation,
+  setFromMeSendingLeaseMs,
+} from "../desk/from-me";
 import { notifyDeskDeliveryFailed } from "../desk/notify";
 import { nudgeDeskBridgeTurns, nudgeDeskTurnWorker } from "../desk/turn-worker";
-import {
-  cancelConversationTurnsInTx,
-  reconcileDeskTurnsOnBridgeUpdateInTx,
-  registerDefaultDeskTurnHooks,
-} from "../desk/turns";
+import { reconcileDeskTurnsOnBridgeUpdateInTx, registerDefaultDeskTurnHooks } from "../desk/turns";
 import { badRequest, conflict, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import {
@@ -88,13 +98,11 @@ import {
 import {
   attachmentSummary,
   buildProviderSendRequests,
-  type InboundEvent,
-  MAX_TEXT,
+  type InboundParse,
   type OutboundRequest,
   parseWhatsAppPayload,
   rec,
   safeHttpUrl,
-  str,
   validateAttachmentUrl,
 } from "./desk-media";
 import type { MailAccountRow } from "./mail";
@@ -177,6 +185,7 @@ const sealers = new Map<string, Sealer>();
 
 export function configureDeskLimitsForTest(patch?: Partial<typeof DEF_LIM>): void {
   lim = patch ? { ...DEF_LIM, ...patch } : { ...DEF_LIM };
+  setFromMeSendingLeaseMs(lim.outboundClaimLeaseMs);
   for (const m of [rates.u, rates.i, rates.o, inFlight]) m.clear();
   resetDeskEmailPollState();
   resetDeskAudienceLimitersForTest();
@@ -436,6 +445,10 @@ export function toDeskConversation(row: ConvRow): T.DeskConversation {
     inboundSeq: _is,
     bindingRevision: _br,
     automationGeneration: _ag,
+    pauseSlaNotifiedAt: _psn,
+    pausedAt,
+    pauseExpiresAt,
+    pauseSlaAt,
     lastMessageAt,
     createdAt,
     updatedAt,
@@ -443,6 +456,9 @@ export function toDeskConversation(row: ConvRow): T.DeskConversation {
   } = row;
   return {
     ...rest,
+    pausedAt: pausedAt?.toISOString() ?? null,
+    pauseExpiresAt: pauseExpiresAt?.toISOString() ?? null,
+    pauseSlaAt: pauseSlaAt?.toISOString() ?? null,
     lastMessageAt: lastMessageAt?.toISOString() ?? null,
     createdAt: createdAt.toISOString(),
     updatedAt: updatedAt.toISOString(),
@@ -1023,8 +1039,12 @@ export async function testDeskBridge(
       { method: "GET", headers, signal: AbortSignal.timeout(OUT_TIMEOUT) },
       opts,
     );
-    if (out.kind === "revoked") return { ok: false, status: null, message: out.reason };
-    if (out.kind === "ownership_lost") return { ok: false, status: null, message: "delivery_ownership_lost" };
+    if (out.kind !== "response")
+      return {
+        ok: false,
+        status: null,
+        message: out.kind === "ownership_lost" ? "delivery_ownership_lost" : out.reason,
+      };
     if (out.res.ok) {
       out.res.body?.cancel().catch(() => {});
       return { ok: true, status: out.res.status, message: "Connection verified" };
@@ -1093,29 +1113,7 @@ function verifyWebhookAuth(
     : rej(401, "webhook.invalid_signature", "Invalid webhook secret");
 }
 
-type InboundEv = InboundEvent;
-type ParseRes =
-  | { kind: "messages"; events: InboundEv[] }
-  | { kind: "ignore"; reason: string }
-  | { kind: "invalid"; message: string };
-
-function parseMetaMessagingAttachments(raw: unknown): T.DeskAttachment[] {
-  if (!Array.isArray(raw)) return [];
-  const out: T.DeskAttachment[] = [];
-  for (const item of raw) {
-    const a = rec(item);
-    if (!a) continue;
-    const payload = rec(a.payload);
-    const kind = str(a.type).slice(0, 40) || "attachment";
-    const name = str(payload?.title).slice(0, 200) || undefined;
-    const url = safeHttpUrl(str(payload?.url));
-    out.push({ kind, ...(name ? { name } : {}), ...(url ? { url } : {}) });
-    if (out.length >= 10) break;
-  }
-  return out;
-}
-
-function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): ParseRes {
+function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): InboundParse {
   let raw: unknown;
   try {
     raw = JSON.parse(Buffer.from(rawBytes).toString("utf8"));
@@ -1124,83 +1122,9 @@ function parsePayload(provider: T.DeskProvider, rawBytes: Uint8Array): ParseRes 
   }
   const p = rec(raw);
   if (!p) return { kind: "invalid", message: "Webhook body must be a JSON object" };
-
   if (provider === "instagram_meta" || provider === "messenger_meta") {
-    const expectedObj = provider === "instagram_meta" ? "instagram" : "page";
-    if (str(p.object) !== expectedObj)
-      return { kind: "invalid", message: `Unexpected Meta webhook object (expected "${expectedObj}")` };
-    if (!Array.isArray(p.entry)) return { kind: "invalid", message: "Missing Meta entry array" };
-    const events: InboundEv[] = [];
-    let ignoredReason: string | null = null;
-    for (const e of p.entry) {
-      const entry = rec(e);
-      if (!entry) continue;
-      const entryId = str(entry.id) || null;
-      const list = Array.isArray(entry.messaging) ? entry.messaging : [];
-      for (const rawItem of list) {
-        const item = rec(rawItem);
-        if (!item) continue;
-        if (item.delivery) {
-          ignoredReason ??= "delivery_receipt";
-          continue;
-        }
-        if (item.read) {
-          ignoredReason ??= "read_receipt";
-          continue;
-        }
-        if (item.reaction) {
-          ignoredReason ??= "reaction";
-          continue;
-        }
-        const msg = rec(item.message);
-        if (!msg) {
-          ignoredReason ??= "non_message";
-          continue;
-        }
-        if (msg.is_echo === true) {
-          ignoredReason ??= "self_echo";
-          continue;
-        }
-        if (msg.is_deleted === true || msg.is_unsupported === true) {
-          ignoredReason ??= "non_message";
-          continue;
-        }
-        const sender = rec(item.sender);
-        const senderId = str(sender?.id);
-        const recipientId = str(rec(item.recipient)?.id) || null;
-        if (item.recipient !== undefined && !recipientId)
-          return { kind: "invalid", message: "Invalid Meta recipient id" };
-        const mid = str(msg.mid);
-        if (!mid || !senderId) return { kind: "invalid", message: "Missing Meta message id or sender" };
-        if (entryId && senderId === entryId) {
-          ignoredReason ??= "self_echo";
-          continue;
-        }
-        const attachments = parseMetaMessagingAttachments(msg.attachments);
-        const fallback = attachments.map((a) => `[${a.kind}${a.name ? `: ${a.name}` : ""}]`).join(" ");
-        const text = (str(msg.text) || fallback).slice(0, MAX_TEXT);
-        if (!text) {
-          ignoredReason ??= "empty_text";
-          continue;
-        }
-        events.push({
-          externalMessageId: mid,
-          senderId,
-          senderName: str(sender?.name) || null,
-          chatId: senderId,
-          accountRef: entryId,
-          recipientId,
-          isGroup: false,
-          text,
-          ...(attachments.length ? { attachments } : {}),
-        });
-      }
-    }
-    return events.length
-      ? { kind: "messages", events }
-      : { kind: "ignore", reason: ignoredReason ?? "no_messages" };
+    return parseMetaMessagingPayload(provider, p);
   }
-
   return parseWhatsAppPayload(provider, p);
 }
 
@@ -1254,11 +1178,15 @@ type SendRes = {
   retryable?: boolean;
   ambiguous?: boolean;
   revoked?: boolean;
+  deferred?: boolean;
   ownershipLost?: boolean;
   launched?: boolean;
   deleted?: boolean;
   aborted?: boolean;
   error?: string;
+  providerMessageId?: string | null;
+  providerMessageIds?: string[];
+  expectedPartCount?: number;
 };
 const failSend = (error: string, extra?: Partial<SendRes>): SendRes => ({
   ok: false,
@@ -1333,6 +1261,12 @@ async function sendProviderMessage(
   const baseKey = `vanr-desk-${h?.messageId ?? ""}`;
   let anySent = false;
   let lastStatus = 200;
+  const providerMessageIds: string[] = [];
+  const providerMeta = () => ({
+    ...(providerMessageIds[0] ? { providerMessageId: providerMessageIds[0] } : {}),
+    ...(providerMessageIds.length ? { providerMessageIds } : {}),
+    expectedPartCount: specs.length,
+  });
   for (const [i, spec] of specs.entries()) {
     const timeout = AbortSignal.timeout(OUT_TIMEOUT);
     const signal = h?.signal ? AbortSignal.any([h.signal, timeout]) : timeout;
@@ -1362,14 +1296,25 @@ async function sendProviderMessage(
       );
       if (out.kind === "ownership_lost")
         return anySent
-          ? failSend("delivery_ownership_lost", { ambiguous: true, ownershipLost: true, launched: true })
+          ? failSend("delivery_ownership_lost", {
+              ambiguous: true,
+              ownershipLost: true,
+              launched: true,
+              ...providerMeta(),
+            })
           : failSend("delivery_ownership_lost", { ownershipLost: true, launched: false });
       if (out.kind === "revoked")
         return anySent
-          ? failSend(out.reason, { ambiguous: true, deleted: out.deleted, launched: true })
+          ? failSend(out.reason, { ambiguous: true, deleted: out.deleted, launched: true, ...providerMeta() })
           : failSend(out.reason, { revoked: true, deleted: out.deleted, launched: false });
+      if (out.kind === "deferred")
+        return anySent
+          ? failSend(out.reason, { ambiguous: true, launched: true, ...providerMeta() })
+          : failSend(out.reason, { deferred: true, launched: false });
       if (out.res.ok) {
-        out.res.body?.cancel().catch(() => {});
+        const okBody = await readCapped(out.res).catch(() => "");
+        const extractedId = extractProviderMessageId(provider, okBody);
+        if (extractedId) providerMessageIds.push(extractedId);
         anySent = true;
         lastStatus = out.res.status;
         continue;
@@ -1385,13 +1330,14 @@ async function sendProviderMessage(
         launched: true,
         ...(retryable ? { retryable: true } : {}),
         ...(ambiguous ? { ambiguous: true } : {}),
+        ...providerMeta(),
       });
     } catch (err) {
       if (typeof err === "string" || h?.signal?.aborted) {
         const r = abortReason(err, h?.signal);
         const deleted = r === "bridge_deleted";
         return launched || anySent
-          ? failSend(r, { ambiguous: true, deleted, launched: true })
+          ? failSend(r, { ambiguous: true, deleted, launched: true, ...providerMeta() })
           : failSend(r, { revoked: true, deleted, aborted: true, launched: false });
       }
       const pre =
@@ -1400,10 +1346,11 @@ async function sendProviderMessage(
       return failSend(outsideText(err, red), {
         ambiguous: !(pre || !launched) || anySent,
         launched: launched || anySent,
+        ...providerMeta(),
       });
     }
   }
-  return { ok: true, status: lastStatus, launched: true };
+  return { ok: true, status: lastStatus, launched: true, ...providerMeta() };
 }
 
 async function evalLiveGate(
@@ -1471,8 +1418,15 @@ async function evalLiveGate(
       return { ok: false as const, reason: "sector_paused", deleted: false };
     const c = await loadConv();
     if (!c) return { ok: false as const, reason: "conversation_deleted", deleted: true };
+    if (
+      typeof p.expectedAutomationGeneration !== "number" ||
+      c.automationGeneration !== p.expectedAutomationGeneration
+    )
+      return { ok: false as const, reason: "automation_generation_stale", deleted: false };
     if (!autoReplyOn(b, c) && !(await isAuthorizedClosingReply(db, msg, b, c)))
       return { ok: false as const, reason: "auto_reply_disabled", deleted: false };
+    if (await hasPendingFromMeReconciliationInTx(db, c.id))
+      return { ok: false as const, reason: "from_me_reconciliation_pending", deleted: false, defer: true };
     const gate = evaluateAudienceGate(b, p.target, p.isGroup === true);
     if (!gate.ok) return { ok: false as const, reason: gate.reason, deleted: false };
     const revoked = await creatorRevoked(db, b, opts?.lock === true);
@@ -1508,7 +1462,14 @@ function scheduleOutbound(
         status: "sent" | "failed" | "ambiguous" | "revoked",
         attempts: number,
         error: string | null,
-        extra?: { deleted?: boolean; launched?: boolean; httpStatus?: number | null },
+        extra?: {
+          deleted?: boolean;
+          launched?: boolean;
+          httpStatus?: number | null;
+          providerMessageId?: string | null;
+          providerMessageIds?: string[];
+          expectedPartCount?: number;
+        },
       ) => {
         settled = true;
         if (extra?.deleted) return;
@@ -1520,7 +1481,27 @@ function scheduleOutbound(
           launched: extra?.launched === true,
           leaseMs: lim.outboundClaimLeaseMs,
           recordedAt: deps.now().toISOString(),
+          providerMessageId: extra?.providerMessageId ?? null,
+          providerMessageIds: extra?.providerMessageIds,
+          expectedPartCount: extra?.expectedPartCount,
         });
+        const recOut = await reconcilePendingFromMeForConversation(deps, {
+          workspaceId: claimed.workspaceId,
+          bridgeId: claimed.bridgeId,
+          conversationId: claimed.conversationId,
+          destinationEpoch: claimed.destinationEpoch,
+        }).catch(() => ({ matchedEcho: 0, promotedHuman: 0 }));
+        if (recOut.matchedEcho > 0 && recOut.promotedHuman === 0) {
+          nudgeDeskTurnWorker(deps, {
+            conversationId: claimed.conversationId,
+            delayMs: 0,
+            hooks: turnHooks(deps, opts),
+          });
+          recoverPendingDeskDeliveries(deps, {
+            ...opts,
+            conversationId: claimed.conversationId,
+          }).catch(() => {});
+        }
         if (!outcome.applied) return;
         await emitDeskConversationEvent(deps, claimed.workspaceId, {
           type: "desk.conversation_updated",
@@ -1535,7 +1516,7 @@ function scheduleOutbound(
             messageId: claimed.id,
             attempt: ownership.attempt,
             status: outcome.status,
-            error,
+            error: outcome.error ?? error,
           }).catch((err) =>
             log.warn("desk.notify_failed", {
               kind: "desk_delivery_failed",
@@ -1560,7 +1541,14 @@ function scheduleOutbound(
           const abort = trackAbort(claimed.bridgeId);
           try {
             const pre = await evalLiveGate(deps.db, claimed, p);
-            if (!pre.ok) return await finish("revoked", attempts, pre.reason, { deleted: pre.deleted });
+            if (!pre.ok) {
+              if ("defer" in pre && pre.defer) {
+                await releaseDeferredDeliveryClaim(deps.db, ownership, attempts);
+                settled = true;
+                return;
+              }
+              return await finish("revoked", attempts, pre.reason, { deleted: pre.deleted });
+            }
             if (!hitRate(rates.o, pre.bridge.id, deps.now().getTime(), lim.outMax))
               return await finish("failed", attempts, "outbound_rate_limited");
             const prev = attempts;
@@ -1633,6 +1621,11 @@ function scheduleOutbound(
               });
               return;
             }
+            if (sent.deferred && !sent.launched) {
+              await releaseDeferredDeliveryClaim(deps.db, ownership, prev);
+              settled = true;
+              return;
+            }
             if (sent.revoked) {
               const post = sent.aborted ? await evalLiveGate(deps.db, claimed, p) : null;
               return await finish(
@@ -1653,6 +1646,9 @@ function scheduleOutbound(
               return await finish("sent", attempts, null, {
                 launched: true,
                 httpStatus: sent.status,
+                providerMessageId: sent.providerMessageId ?? null,
+                providerMessageIds: sent.providerMessageIds,
+                expectedPartCount: sent.expectedPartCount,
               });
             lastErr = sent.error ?? `HTTP ${sent.status ?? "error"}`;
             if (sent.ambiguous) {
@@ -1660,6 +1656,9 @@ function scheduleOutbound(
                 deleted: sent.deleted === true,
                 launched: sent.launched === true,
                 httpStatus: sent.status,
+                providerMessageId: sent.providerMessageId ?? null,
+                providerMessageIds: sent.providerMessageIds,
+                expectedPartCount: sent.expectedPartCount,
               });
               log.warn("desk.outbound_ambiguous", {
                 bridgeId: claimed.bridgeId,
@@ -1757,15 +1756,17 @@ async function dispatchOutbound(
 
 export async function recoverPendingDeskDeliveries(
   deps: AppDeps,
-  opts?: RuntimeOpts & { limit?: number; forceExpired?: boolean },
+  opts?: RuntimeOpts & { limit?: number; forceExpired?: boolean; conversationId?: string },
 ): Promise<number> {
   const limit = opts?.limit ?? 50;
-  const transitioned = await recoverStaleSendingDeliveries(deps.db, {
-    leaseMs: lim.outboundClaimLeaseMs,
-    limit,
-    forceExpired: opts?.forceExpired,
-    localClaims: claims,
-  });
+  const transitioned = opts?.conversationId
+    ? []
+    : await recoverStaleSendingDeliveries(deps.db, {
+        leaseMs: lim.outboundClaimLeaseMs,
+        limit,
+        forceExpired: opts?.forceExpired,
+        localClaims: claims,
+      });
   for (const r of transitioned) {
     await emitDeskConversationEvent(deps, r.wsId, {
       type: "desk.conversation_updated",
@@ -1786,6 +1787,7 @@ export async function recoverPendingDeskDeliveries(
     leaseMs: lim.outboundClaimLeaseMs,
     limit,
     forceExpired: opts?.forceExpired,
+    conversationId: opts?.conversationId,
   });
   let count = 0;
   for (const id of due) if (await dispatchOutbound(deps, id, opts, opts?.forceExpired)) count++;
@@ -1907,6 +1909,20 @@ export async function receiveDeskWebhook(
     if (parsed.kind === "invalid") return rej(400 as const, "invalid_request", parsed.message);
     if (parsed.kind === "ignore")
       return { status: 200 as const, body: { ok: true as const, ignored: true, reason: parsed.reason } };
+    const statusList =
+      parsed.kind === "statuses" ? parsed.statuses : "statuses" in parsed ? (parsed.statuses ?? []) : [];
+    if (hasChannelStatusAccountMismatch(bridge, statusList))
+      return rej(
+        403 as const,
+        bridge.provider === "zapi" ? "desk.instance_mismatch" : "desk.account_mismatch",
+        "Webhook account/instance mismatch",
+      );
+    if (parsed.kind === "statuses") {
+      const stRes = await applyChannelStatusEvents(deps, bridge, parsed.statuses);
+      return stRes.updated > 0
+        ? { status: 200 as const, body: { ok: true as const, statusesUpdated: stRes.updated } }
+        : { status: 200 as const, body: { ok: true as const, ignored: true, reason: "status_callback" } };
+    }
     const acctMismatch = META.has(bridge.provider)
       ? !bridge.accountRef ||
         parsed.events.some(
@@ -1922,20 +1938,45 @@ export async function receiveDeskWebhook(
         bridge.provider === "zapi" ? "desk.instance_mismatch" : "desk.account_mismatch",
         "Webhook account/instance mismatch",
       );
+    const statusOutcome = statusList.length ? await applyChannelStatusEvents(deps, bridge, statusList) : null;
 
     let lastConvId: string | undefined;
     let lastMsgId: string | undefined;
     let processed = 0;
     let dups = 0;
+    let ignoredReason: string | null = null;
     let autoReplyQueued = false;
     for (const ev of parsed.events) {
       const externalKey = convKeyOf(bridge.provider, ev);
+      const rawSender = ev.fromMe === true ? ev.chatId || ev.senderId : ev.senderId;
       const norm =
         bridge.provider === "plugin_adapter"
           ? ev.senderId.trim()
           : bridge.provider === "instagram_meta" || bridge.provider === "messenger_meta"
             ? ev.senderId
-            : normAudienceSender(ev.senderId) || ev.senderId;
+            : normAudienceSender(rawSender) || rawSender;
+      if (ev.fromMe === true || ev.wasSentByApi === true) {
+        const fm = await enqueue(`desk-in:${bridge.id}:e${bridge.destinationEpoch}:${externalKey}`, () =>
+          dispatchChannelFromMeOrApiEvent(deps, bridge, { ...ev, externalKey, contactHandle: norm }),
+        );
+        if (fm.kind === "paused") return rej(409 as const, "desk.bridge_paused", "This bridge is paused");
+        if (fm.kind === "revoked")
+          return rej(403 as const, "desk.bridge_changed", "Bridge configuration changed during receipt");
+        if (fm.kind === "ignored") {
+          ignoredReason ??= fm.reason;
+          continue;
+        }
+        if (fm.kind === "duplicate") {
+          dups++;
+          lastConvId = fm.cid;
+          lastMsgId = fm.mid;
+          continue;
+        }
+        processed++;
+        lastConvId = fm.conversationId;
+        if ("messageId" in fm) lastMsgId = fm.messageId;
+        continue;
+      }
       const attachmentNames = (ev.attachments ?? []).map((a) => a.name);
       const sigs = injectionSignals(ev.senderName, ev.senderId, ev.text, ...attachmentNames);
       const notice = injectionNotice(
@@ -1964,6 +2005,7 @@ export async function receiveDeskWebhook(
           preview: (ev.text || attachmentSummary(ev.attachments)).slice(0, 160),
           attachments: ev.attachments ?? [],
           meta,
+          replyToExternalMessageId: ev.replyToExternalMessageId,
           targetOf,
           isGroup: ev.isGroup,
           expectedManifestHash,
@@ -2023,6 +2065,9 @@ export async function receiveDeskWebhook(
         });
       }
     }
+    if (processed === 0 && dups === 0 && ignoredReason && !(statusOutcome?.updated ?? 0)) {
+      return { status: 200 as const, body: { ok: true as const, ignored: true, reason: ignoredReason } };
+    }
     return processed === 0 && dups > 0
       ? {
           status: 200 as const,
@@ -2033,6 +2078,7 @@ export async function receiveDeskWebhook(
           body: {
             ok: true as const,
             processed,
+            ...(statusOutcome?.updated ? { statusesUpdated: statusOutcome.updated } : {}),
             conversationId: lastConvId,
             messageId: lastMsgId,
             autoReplyQueued,
@@ -2087,40 +2133,14 @@ export async function updateDeskConversation(
   id: string,
   input: T.UpdateDeskConversationInput,
 ): Promise<T.DeskConversation> {
-  const updated = await deps.db.transaction(async (tx) => {
-    const txDb = tx as unknown as Db;
-    const { conversation: existing } = await requireDeskConversationAccess(txDb, me, id, { lock: "update" });
-    if (input.assignedUserId) {
-      const m = await tx
-        .select({ u: members.userId })
-        .from(members)
-        .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, input.assignedUserId)));
-      if (!m[0]) throw notFound("Assignee not found in this workspace");
-    }
-    const [row] = await tx
-      .update(convs)
-      .set({
-        updatedAt: deps.now(),
-        ...(input.status !== undefined ? { status: input.status } : {}),
-        ...(input.assignedUserId !== undefined ? { assignedUserId: input.assignedUserId } : {}),
-        ...(input.autoReplyOverride !== undefined ? { autoReplyOverride: input.autoReplyOverride } : {}),
-        ...(input.markRead ? { unreadCount: 0 } : {}),
-      })
-      .where(byConv(me.workspaceId, existing.id))
-      .returning();
-    if (!row) throw notFound("Conversation not found");
-    if (input.autoReplyOverride === "off") {
-      await cancelConversationTurnsInTx(txDb, me.workspaceId, row.id, "auto_reply_disabled");
-    }
-    return row;
-  });
-  if (input.autoReplyOverride === "off")
+  const { row: updated, canceledTurns } = await updateDeskConversationWithProvenance(deps, me, id, input);
+  if (canceledTurns)
     cancelDeskConversationTurns(
       deps,
       updated.bridgeId,
       updated.destinationEpoch,
       updated.id,
-      "auto_reply_disabled",
+      updated.pauseReason === "takeover" ? "takeover" : "auto_reply_disabled",
     );
   await emitDeskConversationEvent(deps, me.workspaceId, {
     type: "desk.conversation_updated",

@@ -37,6 +37,8 @@ import {
   MAX_DESK_CALENDAR_SLOTS,
   MAX_DESK_DEBOUNCE_MS,
 } from "../desk/context";
+import { applyDeskOutcomePauseInTx } from "../desk/escalation";
+import { hasPendingFromMeReconciliationInTx } from "../desk/from-me";
 import {
   getDeskWorkerLifecycle,
   type RecordDeskTurnAttemptInput,
@@ -719,6 +721,7 @@ export async function saveDeskOutcome(
         }
         if (input.signal?.aborted) return fenced("turn_canceled");
         if (!autoReplyOn(b, c)) return fenced("auto_reply_disabled");
+        if (await hasPendingFromMeReconciliationInTx(txDb, c.id)) return fenced("superseded");
         if (turnClock.deadlineExpired && result.outcome.kind !== "configuration_error") {
           return fenced("deadline_exceeded");
         }
@@ -821,6 +824,7 @@ export async function saveDeskOutcome(
               target: out.target,
               isGroup: out.isGroup,
               isAutoReply: true,
+              expectedAutomationGeneration: c.automationGeneration,
               ...(pausesAutoReply ? { isClosingReply: true, closingBatchKey: key } : {}),
               ...(last.senderId ? { senderId: last.senderId } : {}),
             },
@@ -841,19 +845,15 @@ export async function saveDeskOutcome(
             })
             .where(eq(convs.id, c.id));
       }
-      if (o.kind === "handoff" || o.kind === "gap" || o.kind === "configuration_error") {
-        await tx
-          .update(convs)
-          .set({
-            status: "pending",
-            bindingRevision: b.version,
-            ...(pausesAutoReply ? { autoReplyOverride: "off" as const } : {}),
-            updatedAt: now,
-          })
-          .where(eq(convs.id, c.id));
-      } else if (!messageId && c.bindingRevision !== b.version) {
-        await tx.update(convs).set({ bindingRevision: b.version }).where(eq(convs.id, c.id));
-      }
+      await applyDeskOutcomePauseInTx(txDb, {
+        workspaceId: snap.workspaceId,
+        conversation: c,
+        bridge: b,
+        pausesAutoReply,
+        outcomeKind: o.kind,
+        hasMessage: Boolean(messageId),
+        now,
+      });
 
       let followUpTurnId: string | undefined;
       if (input.turn && lockedTurnRow) {

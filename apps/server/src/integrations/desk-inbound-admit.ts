@@ -1,7 +1,7 @@
 import type * as T from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import {
   assertDeskConversationAccess,
@@ -11,6 +11,7 @@ import {
   lockWorkspaceKeyShare,
   requireDeskConversationAccess,
 } from "../desk/access";
+import { applyConversationPauseInTx, resolveHumanReplyPauseTtlMs } from "../desk/escalation";
 import { cancelConversationTurnsInTx } from "../desk/turns";
 import { badRequest, HttpError, notFound } from "../http";
 import { requireActiveDeskPlugin } from "../plugins/desk-adapter";
@@ -157,22 +158,42 @@ export async function saveHumanOutboundDeskMessage(
         field: "attachments",
       });
     const pauseAutoReply = shouldPause(bridge);
-    const [touched] = await tx
-      .update(convs)
-      .set({
-        lastMessageAt: now,
-        lastMessagePreview: preview,
-        unreadCount: 0,
-        ...(pauseAutoReply
-          ? {
-              autoReplyOverride: sql`case when ${convs.autoReplyOverride} = 'inherit' then 'off' else ${convs.autoReplyOverride} end`,
-            }
-          : {}),
-        updatedAt: now,
-      })
-      .where(and(eq(convs.id, conv.id), eq(convs.workspaceId, me.workspaceId)))
-      .returning({ id: convs.id, autoReplyOverride: convs.autoReplyOverride });
-    if (!touched) throw notFound("Conversation not found");
+    let touchedOverride = liveConv.autoReplyOverride;
+    let appliedHumanPause = false;
+    if (pauseAutoReply) {
+      const pauseRes = await applyConversationPauseInTx(db, {
+        workspaceId: me.workspaceId,
+        conversation: liveConv,
+        reason: "human_reply",
+        pausedByUserId: fields.senderId,
+        ttlMs: resolveHumanReplyPauseTtlMs(bridge.deskConfig),
+        preserveAutoReplyOn: true,
+        extraPatch: {
+          lastMessageAt: now,
+          lastMessagePreview: preview,
+          unreadCount: 0,
+        },
+      });
+      touchedOverride = pauseRes.conv.autoReplyOverride;
+      appliedHumanPause = pauseRes.applied || pauseRes.downgradedBlocked;
+    } else {
+      const [touched] = await tx
+        .update(convs)
+        .set({
+          lastMessageAt: now,
+          lastMessagePreview: preview,
+          unreadCount: 0,
+          updatedAt: now,
+        })
+        .where(and(eq(convs.id, conv.id), eq(convs.workspaceId, me.workspaceId)))
+        .returning({ id: convs.id, autoReplyOverride: convs.autoReplyOverride });
+      if (!touched) throw notFound("Conversation not found");
+      touchedOverride = touched.autoReplyOverride;
+    }
+    const pausedAutoReply = Boolean(pauseAutoReply && appliedHumanPause && touchedOverride === "off");
+    if (pausedAutoReply) {
+      await cancelConversationTurnsInTx(db, me.workspaceId, conv.id, "human_replied");
+    }
     const [msg] = await tx
       .insert(msgs)
       .values({
@@ -197,10 +218,6 @@ export async function saveHumanOutboundDeskMessage(
       })
       .returning();
     if (!msg) throw new Error("Failed to insert Desk message");
-    const pausedAutoReply = Boolean(pauseAutoReply && touched.autoReplyOverride === "off");
-    if (pausedAutoReply) {
-      await cancelConversationTurnsInTx(db, me.workspaceId, conv.id, "human_replied");
-    }
     return {
       msg,
       bridge,

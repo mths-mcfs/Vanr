@@ -8,10 +8,13 @@ import type { AppDeps } from "../context";
 import {
   finalizePendingAdmissionInTx,
   markPendingAdmissionTerminalInTx,
+  type PendingRateLimitAdmission,
   persistAndAdmitInboundMessage,
   withLockedBridgeShare,
 } from "../desk/admission";
 import { type FencedDeliveryResult, InboundDuplicateRollbackError } from "../desk/delivery";
+import type { DeskPauseNotificationTask } from "../desk/escalation";
+import { notifyDeskHandoff } from "../desk/notify";
 import type { DeskTurnRow } from "../desk/turns";
 import { badRequest, HttpError, notFound } from "../http";
 import { log } from "../logger";
@@ -55,11 +58,13 @@ export interface EmailSendResult {
   retryable?: boolean;
   ambiguous?: boolean;
   revoked?: boolean;
+  deferred?: boolean;
   ownershipLost?: boolean;
   launched?: boolean;
   deleted?: boolean;
   aborted?: boolean;
   error?: string;
+  providerMessageId?: string | null;
 }
 export interface EmailPollHooks {
   pollMs: number;
@@ -1265,13 +1270,14 @@ export async function sendDeskEmailMessage(
             : undefined,
         );
       },
-      { externalMessageId: rfcId },
+      { externalMessageId: rfcId, providerMessageId: rfcId },
     );
     if (out.kind === "ownership_lost")
       return failEmail("delivery_ownership_lost", { ownershipLost: true, launched: false });
+    if (out.kind === "deferred") return failEmail(out.reason, { deferred: true, launched: false });
     return out.kind === "revoked"
       ? failEmail(out.reason, { revoked: true, deleted: out.deleted, launched: false })
-      : { ok: true, status: 250, launched: true };
+      : { ok: true, status: 250, launched: true, providerMessageId: rfcId };
   } catch (err) {
     if (sentOutOf(err)) {
       log.warn("desk.email_sent_post_error", {
@@ -1279,7 +1285,7 @@ export async function sendDeskEmailMessage(
         messageId: msg.id,
         err: outsideText(err, []),
       });
-      return { ok: true, status: 250, launched: true };
+      return { ok: true, status: 250, launched: true, providerMessageId: rfcId };
     }
     if (typeof err === "string" || signal?.aborted) {
       const reason =
@@ -1381,18 +1387,9 @@ async function ingestEmail(
           turn: DeskTurnRow | null;
           shouldAbortInFlight: boolean;
           nudgeExistingTurn?: boolean;
+          ttlPendingAlert?: DeskPauseNotificationTask | null;
         }
-      | {
-          kind: "needs_rate_limit";
-          bridge: BridgeRow;
-          conv: ConvRow;
-          msg: MsgRow;
-          target: string;
-          isGroup: boolean;
-          senderAuthenticated: boolean;
-          expectedAutomationGeneration: number;
-          claimToken: string;
-        };
+      | (PendingRateLimitAdmission & { senderAuthenticated: boolean });
     const toCreated = (
       b: BridgeRow,
       f: Extract<Awaited<ReturnType<typeof persistAndAdmitInboundMessage>>, { kind: "created" }>,
@@ -1407,6 +1404,7 @@ async function ingestEmail(
       turn: f.turn,
       shouldAbortInFlight: f.shouldAbortInFlight,
       nudgeExistingTurn: f.nudgeExistingTurn,
+      ttlPendingAlert: f.ttlPendingAlert,
     });
     try {
       phase1 = await withLockedBridgeShare(
@@ -1512,6 +1510,8 @@ async function ingestEmail(
           requireSenderAuth: true,
           senderAuthenticated: phase1.senderAuthenticated,
           expectedAutomationGeneration: phase1.expectedAutomationGeneration,
+          autoReplyEligibleAtReceipt: phase1.autoReplyEligibleAtReceipt,
+          lazyResumeEligibleAtReceipt: phase1.lazyResumeEligibleAtReceipt,
           claimToken: phase1.claimToken,
           rateVerdict,
           now: deps.now(),
@@ -1524,6 +1524,7 @@ async function ingestEmail(
     );
   });
   if (out.kind !== "created") return out.kind;
+  if (out.ttlPendingAlert) await notifyDeskHandoff(deps, out.ttlPendingAlert).catch(() => {});
   await hooks.onCreated(out.bridge, out.conv, out.msg, from, out.senderAuthenticated, inlineBlobs, {
     mediaAllowed: out.mediaAllowed,
     turn: out.turn,

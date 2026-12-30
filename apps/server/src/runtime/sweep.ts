@@ -4,6 +4,9 @@ import { failInterruptedAgentJobs } from "../agent-lab";
 import { googleSweep } from "../calendar/google";
 import { refreshDueOutsideCalendars } from "../calendar/ics";
 import { debateDeadlines, resumeDebates } from "../debates";
+import { pruneExpiredPendingStatusEvents, reconcilePendingStatusEvents } from "../desk/channel-events";
+import { sweepDeskPauseLifecycle } from "../desk/escalation";
+import { sweepPendingFromMeReconciliations } from "../desk/from-me";
 import { processDueDeskTurns } from "../desk/turn-worker";
 import { pollConnectorTasks } from "../integrations/connector-tasks";
 import { pollDeskEmailBridges, recoverPendingDeskDeliveries } from "../integrations/desk-bridges";
@@ -73,7 +76,17 @@ export function createSweeper(host: RuntimeHost): Sweeper {
       await resumeUnsettledAgentPosts(host.deps);
       await retryUnresolvedFinishes(host);
       scheduleDeskTurns();
+      await sweepPendingFromMeReconciliations(host.deps).catch((err) =>
+        log.warn("desk.from_me_sweep_failed", { err }),
+      );
       await recoverPendingDeskDeliveries(host.deps).catch((err) => log.warn("desk.recover_failed", { err }));
+      await sweepDeskPauseLifecycle(host.deps).catch((err) => log.warn("desk.pause_sweep_failed", { err }));
+      await reconcilePendingStatusEvents(host.deps).catch((err) =>
+        log.warn("desk.pending_status_reconcile_failed", { err }),
+      );
+      await pruneExpiredPendingStatusEvents(host.deps.db).catch((err) =>
+        log.warn("desk.pending_status_prune_failed", { err }),
+      );
       if (!calendarsBusy) {
         calendarsBusy = true;
         host.track(
@@ -147,7 +160,17 @@ export function createSweeper(host: RuntimeHost): Sweeper {
         await failInterruptedAgentJobs(host.deps.db);
       }
       scheduleDeskTurns();
+      await sweepPendingFromMeReconciliations(host.deps).catch((err) =>
+        log.warn("desk.from_me_sweep_failed", { err }),
+      );
       await recoverPendingDeskDeliveries(host.deps).catch((err) => log.warn("desk.recover_failed", { err }));
+      await sweepDeskPauseLifecycle(host.deps).catch((err) => log.warn("desk.pause_sweep_failed", { err }));
+      await reconcilePendingStatusEvents(host.deps).catch((err) =>
+        log.warn("desk.pending_status_reconcile_failed", { err }),
+      );
+      await pruneExpiredPendingStatusEvents(host.deps.db).catch((err) =>
+        log.warn("desk.pending_status_prune_failed", { err }),
+      );
       const every = host.opts.tickEveryMs ?? 15_000;
       if (every > 0) {
         timer = setInterval(() => host.track(tick(), "tick"), every);
