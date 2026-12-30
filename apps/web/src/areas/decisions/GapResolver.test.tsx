@@ -422,7 +422,9 @@ describe("the three acts of a desk decision", () => {
       });
       const outcome = within(await screen.findByRole("group", { name: "Outcome" }));
       expect(outcome.getByText("Not on Sundays.")).toBeDefined();
-      expect(outcome.queryByText("Resumed after the handoff") === null).toBe(true);
+      expect(
+        outcome.queryByText("AI resume requested (applies unless paused by operator or takeover)") === null,
+      ).toBe(true);
     });
 
     test(`${kind}: resuming the AI alone sends no reply and records nothing`, async () => {
@@ -430,7 +432,9 @@ describe("the three acts of a desk decision", () => {
       await desk.resume();
       await desk.decide();
       expect(await desk.sent()).toEqual({ choice, desk: { ...NO_ACTS, resumeAi: true } });
-      expect(await screen.findByText("Resumed after the handoff")).toBeDefined();
+      expect(
+        await screen.findByText("AI resume requested (applies unless paused by operator or takeover)"),
+      ).toBeDefined();
     });
   }
 

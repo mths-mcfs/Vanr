@@ -514,11 +514,11 @@ export async function resolveDecision(
   )
     throw badRequest("Pick one of the question's options", { field: "choice" });
   const shouldPromoteFaqExternal =
+    deskItem &&
     input.outcome === "resolved" &&
     choice !== "reject" &&
     input.wiki?.docKind === "faq_external" &&
-    (row.kind === "knowledge_gap" ||
-      (row.kind === "desk_handoff" && deskActions?.knowledgeAction === "faq_external"));
+    deskActions?.knowledgeAction === "faq_external";
   const at = deps.now();
   const actor: ActorRef = { type: "person", id: me.userId };
   const { next, after } = await db.transaction(async (tx) => {
@@ -641,6 +641,7 @@ export async function resolveDecision(
           wikiPromotion = promoted.report.faqBudget?.overBudget ? "over_budget" : "conflicts";
         }
       } catch (err) {
+        wikiPromotion = "failed";
         log.warn("decision.faq_promotion_failed", {
           decisionId: next.id,
           pageId: written.id,

@@ -237,7 +237,7 @@ export const AcceptedDebateSuggestion: Schema<C.AcceptedDebateSuggestion> = s.ob
 export const DecisionKind: Schema<C.DecisionKind> = s.literal("action_approval", "cross_sector_debate", "desk_handoff", "knowledge_gap", "premise_challenged", "process_ask", "wiki_promote_conflict");
 export const DecisionStatus: Schema<C.DecisionStatus> = s.literal("canceled", "dismissed", "expired", "pending", "resolved");
 export const DeskKnowledgeAction: Schema<C.DeskKnowledgeAction> = s.literal("none", "base_record", "faq_external", "policy");
-export const WikiPromotionOutcome: Schema<C.WikiPromotionOutcome> = s.literal("promoted", "conflicts", "over_budget");
+export const WikiPromotionOutcome: Schema<C.WikiPromotionOutcome> = s.literal("promoted", "conflicts", "over_budget", "failed");
 export const DeskBaseRecordRef: Schema<C.DeskBaseRecordRef> = s.object({ databaseId: s.optional(s.nullable(s.string)), rowId: s.optional(s.nullable(s.string)), summary: s.optional(s.nullable(s.string)) });
 export const DeskDecisionActions: Schema<C.DeskDecisionActions> = s.object({ replyCustomer: s.optional(s.nullable(s.object({ text: s.string }))), knowledgeAction: s.optional(s.lazy(() => DeskKnowledgeAction)), baseRecord: s.optional(s.nullable(s.lazy(() => DeskBaseRecordRef))), resumeAi: s.optional(s.boolean), overrideOperatorPause: s.optional(s.boolean) });
 export const DecisionResolution: Schema<C.DecisionResolution> = s.object({ choice: s.string, note: s.nullable(s.string), precedentId: s.optional(s.nullable(s.string)), wikiPageId: s.optional(s.nullable(s.string)), wikiPromotion: s.optional(s.nullable(s.lazy(() => WikiPromotionOutcome))), deskActions: s.optional(s.nullable(s.lazy(() => DeskDecisionActions))) });

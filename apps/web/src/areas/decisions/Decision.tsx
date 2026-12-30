@@ -148,7 +148,9 @@ function DeskOutcome({ resolution }: { resolution: DecisionResolution }) {
   const reply = actions.replyCustomer?.text;
   const knowledge =
     actions.knowledgeAction === "faq_external"
-      ? t(`outcome.desk.faq.${resolution.wikiPromotion ?? "draft"}`)
+      ? resolution.wikiPromotion === "failed"
+        ? t("outcome.desk.wiki.failed")
+        : t(`outcome.desk.faq.${resolution.wikiPromotion ?? "draft"}`)
       : actions.knowledgeAction === "base_record"
         ? actions.baseRecord?.summary || t("outcome.desk.base")
         : actions.knowledgeAction === "policy"
@@ -161,7 +163,10 @@ function DeskOutcome({ resolution }: { resolution: DecisionResolution }) {
         actions.knowledgeAction === "base_record" ? t("outcome.desk.baseTitle") : t("outcome.desk.knowledge"),
       value: knowledge,
     },
-    { title: t("outcome.desk.resume"), value: actions.resumeAi === true ? t("outcome.desk.resumed") : null },
+    {
+      title: t("outcome.desk.resume"),
+      value: actions.resumeAi === true ? t("outcome.desk.resume.on") : null,
+    },
   ];
   return facts.map(
     ({ title, value }) =>

@@ -16,7 +16,7 @@ export type DecisionStatus = "canceled" | "dismissed" | "expired" | "pending" | 
 
 export type DeskKnowledgeAction = "none" | "base_record" | "faq_external" | "policy";
 
-export type WikiPromotionOutcome = "promoted" | "conflicts" | "over_budget";
+export type WikiPromotionOutcome = "promoted" | "conflicts" | "over_budget" | "failed";
 
 export interface DeskBaseRecordRef {
   databaseId?: string | null;

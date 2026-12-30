@@ -67,8 +67,17 @@ export const policySpecSchema = z.strictObject({
   appliesTo: z.strictObject({ tools: z.array(z.string().min(1).max(100)).min(1).max(100) }).optional(),
   rules: z.array(policyRule).min(1).max(100),
   baseQueries: z.array(policyBaseQuery).max(10).optional(),
+  publishable: z.boolean().optional(),
+  audience: z.enum(["internal", "external"]).optional(),
 });
 export type PolicySpec = z.infer<typeof policySpecSchema>;
+
+const publishOnlyPolicySpecSchema = z
+  .strictObject({
+    publishable: z.boolean().optional(),
+    audience: z.enum(["internal", "external"]).optional(),
+  })
+  .refine((v) => v.publishable !== undefined || v.audience !== undefined);
 
 export interface BusinessCIPolicy {
   id: string;
@@ -158,7 +167,7 @@ export function evaluateDeterministicPolicies(input: {
   let covered = 0;
   let semanticPending = false;
   for (const policy of policies) {
-    if (policy.spec == null) {
+    if (policy.spec == null || publishOnlyPolicySpecSchema.safeParse(policy.spec).success) {
       covered++;
       semanticPending = true;
       continue;

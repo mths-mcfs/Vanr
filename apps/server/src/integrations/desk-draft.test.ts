@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { evaluateDeterministicPolicies } from "@vanr/core/business-ci";
+import { RiskTracker } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
@@ -8,7 +10,7 @@ import { seedWorkspace } from "../../test/seed";
 import { createDatabase } from "../bases/write";
 import type { WorkspaceMember } from "../context";
 import type { RunningServer } from "../server";
-import { wikiTxWriter } from "../wiki/official";
+import { publishablePolicyPages, wikiTxWriter } from "../wiki/official";
 import { runDeskDraft } from "./desk-draft";
 
 const { dbDatabases, dbTables, dbViews, externalConversations, externalMessages, sectors } = schema;
@@ -411,5 +413,154 @@ describe("runDeskDraft commercial context", () => {
     if (!firstCall) throw new Error("missing captured draft call");
     expect(firstCall.prompt).not.toContain("HIDDEN-DRIFTED-SKU");
     expect(firstCall.prompt).not.toContain("<approved_catalog>");
+  });
+
+  test("M4: publishable ruled and prose-only policies pass both Business CI evaluation and Desk draft publication", async () => {
+    captured = [];
+    const ownerClient = await signedIn(server, "DraftOwner3", "draft-owner3@desk-draft.test");
+    const { workspaceId } = await seedWorkspace(server, ownerClient, "DraftCo3");
+    const owner: WorkspaceMember = {
+      workspaceId,
+      userId: ownerClient.user.id,
+      role: "owner",
+      handle: "draftowner3",
+    };
+    const actor = { type: "person" as const, id: owner.userId };
+    const sectorId = newId("sec");
+    await server.deps.db.insert(sectors).values({
+      id: sectorId,
+      workspaceId,
+      name: "Commerce",
+      slug: "commerce",
+    });
+
+    const ruledSpec = {
+      version: 1,
+      rules: [
+        {
+          kind: "compare",
+          id: "max-discount",
+          left: { fact: "discount_pct" },
+          op: "<=",
+          right: { value: 20 },
+          message: "Discount capped at 20%",
+        },
+      ],
+      publishable: true,
+    };
+    const proseSpec = { publishable: true };
+
+    const writer = wikiTxWriter(server.deps);
+    await server.deps.db.transaction(async (tx) => {
+      await writer.writePage(tx, {
+        actor,
+        workspaceId,
+        sectorId,
+        pageId: null,
+        title: "Public Discount Policy",
+        body: "Standard discounts up to 20 percent apply automatically.",
+        docKind: "policy",
+        docStatus: "official",
+        policySpec: ruledSpec,
+      });
+      await writer.writePage(tx, {
+        actor,
+        workspaceId,
+        sectorId,
+        pageId: null,
+        title: "Public Support Promise",
+        body: "We answer every customer within one business day.",
+        docKind: "policy",
+        docStatus: "official",
+        policySpec: proseSpec,
+      });
+    });
+
+    const ruledVerdict = evaluateDeterministicPolicies({
+      run: new RiskTracker(),
+      action: {
+        tool: "base_update_row",
+        effect: "K1",
+        destination: { kind: "internal" },
+        input: { discount: 15 },
+        preview: { title: "Apply 15% discount" },
+        facts: { discount_pct: 15 },
+      },
+      policies: [{ id: "discount", spec: ruledSpec }],
+    });
+    expect(ruledVerdict).toMatchObject({
+      outcome: "approved",
+      findings: [],
+      semanticPending: false,
+    });
+
+    const proseVerdict = evaluateDeterministicPolicies({
+      run: new RiskTracker(),
+      action: {
+        tool: "base_update_row",
+        effect: "K1",
+        destination: { kind: "internal" },
+        input: { ticket: "t1" },
+        preview: { title: "Update ticket" },
+        facts: {},
+      },
+      policies: [{ id: "support-promise", spec: proseSpec }],
+    });
+    expect(proseVerdict).toMatchObject({
+      outcome: "approved",
+      findings: [],
+      semanticPending: true,
+    });
+
+    const published = await publishablePolicyPages(server.deps, { workspaceId, sectorId });
+    expect(published.map((p) => p.title)).toEqual(["Public Discount Policy", "Public Support Promise"]);
+
+    const createdBridge = await call(ownerClient, "POST", `${ws(workspaceId)}/desk/bridges`, {
+      platform: "whatsapp",
+      provider: "uazapi",
+      label: "M4 Bridge",
+      baseUrl: "https://uaz.example",
+      apiToken: `m4-tok-${newId("k")}`,
+      autoReplyEnabled: true,
+      allowlist: ["5511955553333"],
+      sectorId,
+      deskConfig: { debounceMs: 0 },
+    });
+    expect(createdBridge.status).toBe(201);
+    const bridgeId = createdBridge.body.bridge.id as string;
+    const convId = newId("ecv");
+    const now = server.deps.now();
+    await server.deps.db.insert(externalConversations).values({
+      id: convId,
+      workspaceId,
+      bridgeId,
+      destinationEpoch: 1,
+      platform: "whatsapp",
+      externalKey: "5511955553333",
+      contactHandle: "5511955553333",
+      status: "open",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await server.deps.db.insert(externalMessages).values({
+      id: newId("ems"),
+      workspaceId,
+      conversationId: convId,
+      bridgeId,
+      destinationEpoch: 1,
+      direction: "inbound",
+      senderType: "contact",
+      body: "What is your discount and support SLA?",
+      deliveryStatus: "received",
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const draft = await runDeskDraft(server.deps, owner, convId);
+    expect(draft.ok).toBe(true);
+    const firstCall = captured[0];
+    if (!firstCall) throw new Error("missing captured draft call");
+    expect(firstCall.prompt).toContain("Standard discounts up to 20 percent apply automatically.");
+    expect(firstCall.prompt).toContain("We answer every customer within one business day.");
   });
 });

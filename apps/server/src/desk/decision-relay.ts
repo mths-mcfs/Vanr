@@ -294,27 +294,36 @@ export function deskDecisionRelay(
         let canceledTurns = false;
         let cancelReason = "decision_resume_ai";
 
+        let resumeStatus: "none" | "resumed" | "blocked" = "none";
+        let resumeBlockReason: string | null = null;
+
         if (input.resumeAi) {
           const currentPause = effectivePauseReason(currentConv);
-          if (currentPause === "operator" && !input.overrideOperatorPause) {
+          if ((currentPause === "operator" || currentPause === "takeover") && !input.overrideOperatorPause) {
+            resumeStatus = "blocked";
+            resumeBlockReason =
+              currentPause === "operator" ? "operator_pause_protected" : "takeover_pause_protected";
             log.info("desk.decision_relay_resume_blocked", {
               eventId: event.id,
               decisionId: input.decisionId,
               conversationId: currentConv.id,
               bridgeId: bridge.id,
-              reason: "operator_pause_protected",
+              reason: resumeBlockReason,
             });
           } else {
+            const nextOverride =
+              currentPause === null && currentConv.autoReplyOverride === "on" ? "on" : "inherit";
             const cleared = await clearConversationPauseInTx(
               tx,
               event.workspaceId,
               currentConv.id,
-              "inherit",
+              nextOverride,
               currentConv.status === "pending" ? { status: "open" } : undefined,
             );
             if (cleared) {
               currentConv = cleared;
               resumedAi = true;
+              resumeStatus = "resumed";
             }
             await cancelConversationTurnsInTx(tx, event.workspaceId, currentConv.id, "decision_resume_ai");
             canceledTurns = true;
@@ -322,9 +331,11 @@ export function deskDecisionRelay(
           }
         }
 
+        let replyStatus: "none" | "enqueued" | "skipped" = "none";
         let messageId: string | null = null;
         if (input.replyText) {
           if (replySkipReason !== null) {
+            replyStatus = "skipped";
             log.info("desk.decision_relay_reply_skipped", {
               eventId: event.id,
               decisionId: input.decisionId,
@@ -334,10 +345,7 @@ export function deskDecisionRelay(
             });
           } else {
             const preview = input.replyText.slice(0, 160);
-            const shouldApplyHumanPause =
-              !input.resumeAi &&
-              effectivePauseReason(currentConv) === null &&
-              shouldPauseOnHumanReply(bridge);
+            const shouldApplyHumanPause = !input.resumeAi && shouldPauseOnHumanReply(bridge);
             if (shouldApplyHumanPause) {
               const pauseRes = await applyConversationPauseInTx(tx, {
                 workspaceId: event.workspaceId,
@@ -353,7 +361,10 @@ export function deskDecisionRelay(
                 },
               });
               currentConv = pauseRes.conv;
-              if (pauseRes.applied && pauseRes.conv.autoReplyOverride === "off") {
+              if (
+                (pauseRes.applied || pauseRes.downgradedBlocked) &&
+                pauseRes.conv.autoReplyOverride === "off"
+              ) {
                 await cancelConversationTurnsInTx(tx, event.workspaceId, currentConv.id, "human_replied");
                 canceledTurns = true;
                 cancelReason = "human_replied";
@@ -407,8 +418,27 @@ export function deskDecisionRelay(
               })
               .returning({ id: msgs.id });
             messageId = msg?.id ?? null;
+            replyStatus = messageId ? "enqueued" : "skipped";
           }
         }
+
+        await tx
+          .update(domainEvents)
+          .set({
+            payload: {
+              decisionId: input.decisionId,
+              conversationId: currentConv.id,
+              bridgeId: bridge.id,
+              destinationEpoch: currentConv.destinationEpoch,
+              sourceEventId: event.id,
+              replyStatus,
+              replySkipReason,
+              messageId,
+              resumeStatus,
+              resumeBlockReason,
+            },
+          })
+          .where(eq(domainEvents.id, claimed.id));
 
         return {
           kind: "applied",
