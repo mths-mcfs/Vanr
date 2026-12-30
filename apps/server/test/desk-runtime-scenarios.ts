@@ -745,7 +745,11 @@ export function registerDeskScenarios(
         };
         const search = () => deskCatalogSearch(server.deps, snap, { query: "Pizza", limit: 10 }, signal());
 
-        expect(await search()).toEqual([]);
+        expect(await search()).toEqual({
+          status: "unavailable",
+          items: [],
+          reason: "grant_missing",
+        });
         const grantId = newId("sgr");
         await server.deps.db.insert(schema.sectorGrants).values({
           id: grantId,
@@ -756,8 +760,13 @@ export function registerDeskScenarios(
           mode: "read",
         });
         const rows = await search();
-        expect(rows).toEqual([{ Name: "Pizza Margherita", Price: 30 }]);
-        expect(JSON.stringify(rows)).not.toMatch(/Hidden|COST|public/);
+        expect(rows).toEqual({
+          status: "matches",
+          items: [{ Name: "Pizza Margherita", Price: 30 }],
+          totalMatches: 1,
+          normalizedQuery: "pizza",
+        });
+        expect(JSON.stringify(rows.items)).not.toMatch(/Hidden|COST|public/);
 
         await world.post("[[catalog:Pizza]]");
         await settle(server);
@@ -769,21 +778,33 @@ export function registerDeskScenarios(
           .update(schema.sectorGrants)
           .set({ revokedAt: new Date() })
           .where(eq(schema.sectorGrants.id, grantId));
-        expect(await search()).toEqual([]);
+        expect(await search()).toEqual({
+          status: "unavailable",
+          items: [],
+          reason: "grant_revoked",
+        });
         await server.deps.db
           .update(schema.dbDatabases)
           .set({ sectorId: world.sectorId })
           .where(eq(schema.dbDatabases.id, base.id));
-        expect((await search()).map((r) => r.Name)).toEqual(["Pizza Margherita"]);
+        expect((await search()).items.map((r) => r.Name)).toEqual(["Pizza Margherita"]);
         expect(allView?.id).not.toBe(publicView);
         await server.deps.db
           .update(schema.externalBridges)
           .set({ deskConfig: { tools: ["catalog_search"], bases: [{ ...grant, databaseId: foreign.id }] } })
           .where(eq(schema.externalBridges.id, b.id));
-        expect(await search()).toEqual([]);
+        expect(await search()).toEqual({
+          status: "unavailable",
+          items: [],
+          reason: "grant_missing",
+        });
 
         await world.patch({ deskConfig: { tools: ["catalog_search"], bases: [grant] } });
-        await expect(search()).rejects.toThrow();
+        expect(await search()).toEqual({
+          status: "unavailable",
+          items: [],
+          reason: "grant_revoked",
+        });
         const tools = new DeskToolset({
           ports: { catalogSearch: () => search() },
           leadFields: [],
@@ -793,7 +814,14 @@ export function registerDeskScenarios(
           { tool: "catalog_search", query: { query: "Pizza", limit: 5 } },
           signal(),
         );
-        expect(looked).toEqual({ content: "The lookup failed. Try again later or hand off.", isError: true });
+        expect(looked.isError).toBe(true);
+        expect(looked.status).toBe("unavailable");
+        expect(looked.errorCode).toBe("catalog_unavailable");
+        expect(JSON.parse(looked.content)).toMatchObject({
+          status: "unavailable",
+          items: [],
+          reason: "grant_revoked",
+        });
       },
       SERVER_TEST_MS,
     );
@@ -931,18 +959,22 @@ export function registerDeskScenarios(
         };
         const check = () =>
           deskCalendarCheck(server.deps, snap, { from: D, to: D, durationMinutes: 30 }, signal());
-        const slots = await check();
+        const checked = await check();
         const at = (h: number, m = 0) => new Date(`${D}T00:00:00.000Z`).getTime() + (h * 60 + m) * 60_000;
         const iso = (t: number) => new Date(t).toISOString();
-        expect(slots).toEqual([
-          { start: iso(at(8)), end: iso(at(9)) },
-          { start: iso(at(10)), end: iso(at(11)) },
-          { start: iso(at(11, 30)), end: iso(at(13)) },
-          { start: iso(at(14)), end: iso(at(15)) },
-          { start: iso(at(16)), end: iso(at(18)) },
-        ]);
-        for (const s of slots) expect(Object.keys(s).sort()).toEqual(["end", "start"]);
-        expect(JSON.stringify(slots)).not.toMatch(/Board|merger|Confidential|Room/);
+        expect(checked).toEqual({
+          status: "ok",
+          timezone: "UTC",
+          slots: [
+            { start: iso(at(8)), end: iso(at(9)) },
+            { start: iso(at(10)), end: iso(at(11)) },
+            { start: iso(at(11, 30)), end: iso(at(13)) },
+            { start: iso(at(14)), end: iso(at(15)) },
+            { start: iso(at(16)), end: iso(at(18)) },
+          ],
+        });
+        for (const s of checked.slots) expect(Object.keys(s).sort()).toEqual(["end", "start"]);
+        expect(JSON.stringify(checked.slots)).not.toMatch(/Board|merger|Confidential|Room/);
 
         await world.post(`[[calendar:${D}:${D}]]`);
         await settle(server);
@@ -956,24 +988,29 @@ export function registerDeskScenarios(
           { from: dayIso(-2), to: dayIso(-1), durationMinutes: 30 },
           signal(),
         );
-        expect(past).toEqual([]);
+        expect(past).toEqual({ status: "not_found", slots: [], timezone: "UTC" });
         const today = await deskCalendarCheck(
           server.deps,
           snap,
           { from: dayIso(0), to: dayIso(0) },
           signal(),
         );
-        for (const s of today) expect(Date.parse(s.start)).toBeGreaterThanOrEqual(Date.now() - 60_000);
+        for (const s of today.slots) expect(Date.parse(s.start)).toBeGreaterThanOrEqual(Date.now() - 60_000);
         await server.deps.db
           .update(schema.outsideCalendars)
           .set({ readAt: null })
           .where(eq(schema.outsideCalendars.id, cal));
-        expect(await check()).toEqual([]);
+        expect(await check()).toEqual({
+          status: "unavailable",
+          slots: [],
+          timezone: "UTC",
+          reason: "calendar_unread",
+        });
         await server.deps.db
           .update(schema.outsideCalendars)
           .set({ readAt: new Date() })
           .where(eq(schema.outsideCalendars.id, cal));
-        expect(await check()).toHaveLength(5);
+        expect((await check()).slots).toHaveLength(5);
 
         const personal = newId("ocal");
         await server.deps.db.insert(schema.outsideCalendars).values({
@@ -993,22 +1030,34 @@ export function registerDeskScenarios(
           end: new Date(`${D}T18:00:00.000Z`),
         });
         const withPersonal = await check();
-        expect(withPersonal).toEqual([
-          { start: iso(at(8)), end: iso(at(9)) },
-          { start: iso(at(10)), end: iso(at(11)) },
-          { start: iso(at(11, 30)), end: iso(at(13)) },
-          { start: iso(at(14)), end: iso(at(15)) },
-          { start: iso(at(16)), end: iso(at(17)) },
-        ]);
+        expect(withPersonal).toEqual({
+          status: "ok",
+          timezone: "UTC",
+          slots: [
+            { start: iso(at(8)), end: iso(at(9)) },
+            { start: iso(at(10)), end: iso(at(11)) },
+            { start: iso(at(11, 30)), end: iso(at(13)) },
+            { start: iso(at(14)), end: iso(at(15)) },
+            { start: iso(at(16)), end: iso(at(17)) },
+          ],
+        });
 
         await server.deps.db
           .delete(schema.sectorMembers)
           .where(
             and(eq(schema.sectorMembers.sectorId, world.sectorId), eq(schema.sectorMembers.userId, owner)),
           );
-        expect(await check()).toEqual([]);
+        expect(await check()).toEqual({
+          status: "unavailable",
+          slots: [],
+          reason: "calendar_access_revoked",
+        });
         await server.deps.db.update(sectors).set({ status: "paused" }).where(eq(sectors.id, world.sectorId));
-        await expect(check()).rejects.toThrow();
+        expect(await check()).toEqual({
+          status: "unavailable",
+          slots: [],
+          reason: "grant_revoked",
+        });
       },
       SERVER_TEST_MS,
     );
@@ -1131,19 +1180,20 @@ export function registerDeskScenarios(
         };
         const search = (query: string) =>
           deskCatalogSearch(server.deps, snap, { query, limit: 10 }, signal());
-        expect(await search("Secret Recipe")).toEqual([]);
-        expect(await search("Pizza")).toEqual([]);
-        expect((await search("COST-9")).map((r) => r.Price)).toEqual([30]);
+        expect(await search("Secret Recipe")).toMatchObject({ status: "not_found", items: [] });
+        expect(await search("Pizza")).toMatchObject({ status: "not_found", items: [] });
+        expect((await search("COST-9")).items.map((r) => r.Price)).toEqual([30]);
         await setType({
           id: "p_cost",
           name: "Secret cost",
           type: "formula",
           formula: { expression: 'prop("Name")', resultType: "text" },
         });
-        expect(await search("COST-9")).toEqual([]);
+        expect(await search("COST-9")).toMatchObject({ status: "not_found", items: [] });
         const rows = await search("public");
-        expect(rows).toHaveLength(2);
-        for (const r of rows) expect(Object.keys(r).sort()).toEqual(["Price", "Status"]);
+        expect(rows.status).toBe("matches");
+        expect(rows.items).toHaveLength(2);
+        for (const r of rows.items) expect(Object.keys(r).sort()).toEqual(["Price", "Status"]);
       },
       SERVER_TEST_MS,
     );

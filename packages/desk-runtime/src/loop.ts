@@ -388,11 +388,22 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
           toolCalls.push({
             tool: call.tool,
             ok: !result.isError,
-            ...(result.isError ? { errorCode: "lookup_error" } : {}),
+            ...(result.isError
+              ? {
+                  errorCode:
+                    result.errorCode ??
+                    (call.tool === "catalog_search" ? "catalog_unavailable" : "calendar_unavailable"),
+                }
+              : {}),
           });
           if (!result.isError)
             stage = advance(stage, call.tool === "catalog_search" ? "catalog" : "calendar");
-          results.push({ type: "tool_result", toolUseId: id, ...result });
+          results.push({
+            type: "tool_result",
+            toolUseId: id,
+            content: result.content,
+            isError: result.isError,
+          });
         }
       }
       messages.push({ role: "user", content: results });
