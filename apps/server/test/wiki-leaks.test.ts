@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
 import { strToU8, zipSync } from "fflate";
+import { getLogContext } from "../src/log-context";
 import { joinWorkspace } from "../src/members";
 import { searchAs } from "../src/routes/search";
 import type { RunningServer } from "../src/server";
@@ -45,6 +46,7 @@ function holdNextTransaction() {
     release = r;
   });
   conn.transaction = (async (...args: Parameters<typeof original>) => {
+    if (!getLogContext()?.requestId) return original(...args);
     conn.transaction = original;
     reached();
     await gate;
