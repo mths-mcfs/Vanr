@@ -293,7 +293,7 @@ export function registerDeskScenarios(
   });
 
   describe("the database fence before saving", () => {
-    for (const change of ["bridge config change", "bridge pause", "sector pause"] as const)
+    for (const change of ["incompatible bridge config change", "bridge pause", "sector pause"] as const)
       test(
         `a ${change} while the model works drops the turn without sending or emitting`,
         async () => {
@@ -304,8 +304,8 @@ export function registerDeskScenarios(
             `[[hold:${hold}]] [[handoff:customer_request:Wants a person]] [[reply:Never sent]]`,
           );
           await model.held(hold);
-          if (change === "bridge config change")
-            expect((await world.patch({ allowlist: [PHONE, "5511900000002"] })).status).toBe(200);
+          if (change === "incompatible bridge config change")
+            expect((await world.patch({ allowlist: ["5511900000002"] })).status).toBe(200);
           else if (change === "bridge pause")
             expect(
               (await call(world.admin, "POST", `${world.w}/desk/bridges/${world.bridgeId}/pause`)).status,
@@ -322,6 +322,45 @@ export function registerDeskScenarios(
         },
         SERVER_TEST_MS,
       );
+
+    test(
+      "a compatible bridge config change while the model works fences the stale attempt and replans with the new config",
+      async () => {
+        const { server, model } = get();
+        const world = await deskWorld(server, model);
+        const hold = `fence-replan-${world.tag}`;
+        const posted = await world.post(`[[hold:${hold}]] [[reply:Replanned answer]]`);
+        await model.held(hold);
+        expect(
+          (
+            await world.patch({
+              allowlist: [PHONE, "5511900000002"],
+              outboundPersona: { name: "Lia", signature: "-- Lia" },
+            })
+          ).status,
+        ).toBe(200);
+        model.release(hold);
+        await settle(server);
+        const out = await world.outbound();
+        expect(out.map((m) => m.body)).toEqual(["Replanned answer\n\n-- Lia"]);
+        const cid = posted.body.conversationId as string;
+        const turns = await server.deps.db
+          .select()
+          .from(schema.deskTurns)
+          .where(eq(schema.deskTurns.conversationId, cid));
+        expect(turns).toHaveLength(1);
+        const turn = turns[0];
+        if (!turn) throw new Error("expected replanned turn");
+        expect(turn.status).toBe("done");
+        const attempts = await server.deps.db
+          .select()
+          .from(schema.deskTurnAttempts)
+          .where(eq(schema.deskTurnAttempts.turnId, turn.id))
+          .orderBy(asc(schema.deskTurnAttempts.attemptNo));
+        expect(attempts.map((a) => a.status)).toEqual(["fenced", "ok"]);
+      },
+      SERVER_TEST_MS,
+    );
 
     test(
       "two flushes of the same batch at once save one reply and one event set",

@@ -537,4 +537,21 @@ export const MUTANT_CHECKS: readonly MutantCheck[] = [
       },
     ],
   },
+  {
+    id: "desk-turn-claim-fence",
+    name: "The forced desk turn claim lock and lease fence tests fail without the lock or fence",
+    runs: [
+      {
+        file: "apps/server/test/desk-runtime-postgres.test.ts",
+        pattern: "forced: (two workers contending for the same due desk turn|expired desk turn lease)",
+        preload: "./apps/server/test/drop-desk-turn-claim-lock.ts",
+        env: POSTGRES_ENV,
+        exitZeroMessage: "the forced desk turn tests passed without the claim lock or lease fence",
+        broken: FENCE_BROKEN,
+        requiredOutput: ["drop-desk-turn-claim-lock: desk turn claim lock and lease fence left out"],
+        labels: ["desk-turn-claim", "desk-turn-lease-fence"],
+        failedTests: { contains: "forced", count: 2 },
+      },
+    ],
+  },
 ];

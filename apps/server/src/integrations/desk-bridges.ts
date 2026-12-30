@@ -15,6 +15,7 @@ import {
   requireDeskConversationAccess,
   visibleDeskConversationsSql,
 } from "../desk/access";
+import { admitWebhookInboundEvent } from "../desk/admission";
 import { attachDeskBridgeFilterDrift } from "../desk/catalog-projection";
 import {
   authorizeManualRetry,
@@ -23,16 +24,19 @@ import {
   type DeliveryOwnership,
   type FencedDeliveryResult,
   fencedDeliveryLaunch,
-  InboundDuplicateRollbackError,
   isAuthorizedClosingReply,
-  lookupDuplicateInbound,
-  persistInboundConversationMessage,
   recoverStaleSendingDeliveries,
   requeueRetryableDelivery,
   selectDuePendingDeliveryIds,
   settleOutboundDelivery,
 } from "../desk/delivery";
 import { notifyDeskDeliveryFailed } from "../desk/notify";
+import { nudgeDeskBridgeTurns, nudgeDeskTurnWorker } from "../desk/turn-worker";
+import {
+  cancelConversationTurnsInTx,
+  reconcileDeskTurnsOnBridgeUpdateInTx,
+  registerDefaultDeskTurnHooks,
+} from "../desk/turns";
 import { badRequest, conflict, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import {
@@ -57,11 +61,8 @@ import {
   autoReplyOn,
   cancelDeskBridgeTurns,
   cancelDeskConversationTurns,
-  captureDeskCancelStamp,
-  type DeskCancelStamp,
   type DeskTurnHooks,
-  deskAutoReplies,
-  queueDeskTurn,
+  deskDebounceMs,
   resolveDeskBinding,
 } from "./desk-compiler";
 import { runDeskDraft } from "./desk-draft";
@@ -75,7 +76,6 @@ import {
   testDeskEmailBridge,
 } from "./desk-email";
 import {
-  admitDeskInboundMessage,
   checkWritableDeskBridge,
   saveAuthorizedDeskNote,
   saveHumanOutboundDeskMessage,
@@ -431,7 +431,16 @@ export function toDeskBridge(deps: AppDeps, row: BridgeRow, sec?: Secrets): T.De
 }
 
 export function toDeskConversation(row: ConvRow): T.DeskConversation {
-  const { workspaceId: _w, lastMessageAt, createdAt, updatedAt, ...rest } = row;
+  const {
+    workspaceId: _w,
+    inboundSeq: _is,
+    bindingRevision: _br,
+    automationGeneration: _ag,
+    lastMessageAt,
+    createdAt,
+    updatedAt,
+    ...rest
+  } = row;
   return {
     ...rest,
     lastMessageAt: lastMessageAt?.toISOString() ?? null,
@@ -443,6 +452,8 @@ export function toDeskConversation(row: ConvRow): T.DeskConversation {
 export function toDeskMessage(row: MsgRow): T.DeskMessage {
   const {
     workspaceId: _w,
+    inboundSeq: _is,
+    admissionStatus: _as,
     attachmentsJson: attachments,
     untrustedMetaJson: untrustedMeta,
     deliveryAttempt: _da,
@@ -921,16 +932,24 @@ export async function updateDeskBridge(
         : input.autoReplyEnabled === false
           ? "auto_reply_disabled"
           : "bridge_config_changed";
+    const reconciled = await reconcileDeskTurnsOnBridgeUpdateInTx(
+      tx as unknown as Db,
+      curRow,
+      updated,
+      reason,
+    );
     return {
       response: { bridge: toDeskBridge(deps, updated, nextSec), ...extra },
       reason,
       destChanged,
       nextSectorId: updated.sectorId,
+      replanned: reconciled.replanned,
     };
   });
   if (pre.provider === "email_imap" && res.destChanged) resetDeskEmailPollState(bridgeId);
   abortBridge(bridgeId, res.reason);
   cancelDeskBridgeTurns(deps, bridgeId, res.reason);
+  if (res.replanned > 0) nudgeDeskBridgeTurns(deps);
   await emitDeskBridgeEvent(deps, me.workspaceId, bridgeId);
   const [hydrated] = await attachDeskBridgeFilterDrift(deps.db, me.workspaceId, [res.response.bridge]);
   return { ...res.response, bridge: hydrated ?? res.response.bridge };
@@ -1839,24 +1858,7 @@ function turnHooks(deps: AppDeps, opts?: RuntimeOpts): DeskTurnHooks {
   };
 }
 
-function queueAutoReply(
-  deps: AppDeps,
-  bridge: BridgeRow,
-  conv: ConvRow,
-  messageId: string,
-  opts?: RuntimeOpts,
-  isGroupHint?: boolean,
-  cancelStamp?: DeskCancelStamp,
-) {
-  const t = targetOf(conv);
-  if (
-    !deskAutoReplies(bridge) ||
-    !autoReplyOn(bridge, conv) ||
-    !evaluateAudienceGate(bridge, t.target, isGroupHint ?? t.isGroup).ok
-  )
-    return false;
-  return queueDeskTurn(deps, turnHooks(deps, opts), bridge, conv, messageId, cancelStamp);
-}
+registerDefaultDeskTurnHooks((deps) => turnHooks(deps));
 
 export async function receiveDeskWebhook(
   deps: AppDeps,
@@ -1949,60 +1951,23 @@ export async function receiveDeskWebhook(
         ...(notice ? { notice } : {}),
         ...(ev.isGroup ? { isGroup: true } : {}),
       };
-      const out = await enqueue(
-        `desk-in:${bridge.id}:e${bridge.destinationEpoch}:${externalKey}`,
-        async () => {
-          try {
-            return await deps.db.transaction(async (tx) => {
-              const [locked] = await tx.select().from(bridges).where(eq(bridges.id, bridge.id)).for("share");
-              if (!locked?.enabled) return { kind: "paused" as const };
-              if (locked.version !== bridge.version || locked.destinationEpoch !== bridge.destinationEpoch)
-                return { kind: "revoked" as const };
-              if (locked.provider === "plugin_adapter") {
-                try {
-                  await requireActiveDeskPlugin(
-                    tx as unknown as Db,
-                    locked.workspaceId,
-                    locked.pluginInstallationId,
-                    {
-                      lock: "share",
-                      expectedManifestHash:
-                        "manifestHash" in parsed && typeof parsed.manifestHash === "string"
-                          ? parsed.manifestHash
-                          : undefined,
-                    },
-                  );
-                } catch {
-                  return { kind: "plugin_unavailable" as const };
-                }
-              }
-              const res = await persistInboundConversationMessage(tx as unknown as Db, {
-                bridge: locked,
-                externalMessageId: ev.externalMessageId,
-                externalKey,
-                contactHandle: norm,
-                contactName: ev.senderName,
-                body: ev.text,
-                preview: (ev.text || attachmentSummary(ev.attachments)).slice(0, 160),
-                attachments: ev.attachments ?? [],
-                meta,
-                now: deps.now(),
-              });
-              return res.kind === "created" ? { ...res, bridge: locked } : res;
-            });
-          } catch (err) {
-            if (err instanceof InboundDuplicateRollbackError) {
-              const dup = await lookupDuplicateInbound(
-                deps.db,
-                bridge.id,
-                bridge.destinationEpoch,
-                ev.externalMessageId,
-              );
-              return { kind: "duplicate" as const, cid: dup.cid, mid: dup.mid };
-            }
-            throw err;
-          }
-        },
+      const expectedManifestHash =
+        "manifestHash" in parsed && typeof parsed.manifestHash === "string" ? parsed.manifestHash : undefined;
+      const out = await enqueue(`desk-in:${bridge.id}:e${bridge.destinationEpoch}:${externalKey}`, () =>
+        admitWebhookInboundEvent(deps, {
+          bridge,
+          externalMessageId: ev.externalMessageId,
+          externalKey,
+          contactHandle: norm,
+          contactName: ev.senderName,
+          body: ev.text,
+          preview: (ev.text || attachmentSummary(ev.attachments)).slice(0, 160),
+          attachments: ev.attachments ?? [],
+          meta,
+          targetOf,
+          isGroup: ev.isGroup,
+          expectedManifestHash,
+        }),
       );
       if (out.kind === "paused") return rej(409 as const, "desk.bridge_paused", "This bridge is paused");
       if (out.kind === "plugin_unavailable")
@@ -2030,14 +1995,7 @@ export async function receiveDeskWebhook(
         bridgeId: out.bridge.id,
       });
       const hasMedia = out.msg.attachmentsJson.length > 0;
-      const wantsReply = deskAutoReplies(out.bridge) && autoReplyOn(out.bridge, out.conv);
-      if (!hasMedia && !wantsReply) continue;
-      const cancelStamp = captureDeskCancelStamp(deps, out.bridge, out.conv);
-      const target = targetOf(out.conv);
-      const isGroup = ev.isGroup ?? target.isGroup;
-      const admitted = await admitDeskInboundMessage(deps, out.bridge, out.conv, target.target, isGroup);
-      if (!admitted.ok) continue;
-      if (hasMedia)
+      if (hasMedia && out.mediaAllowed)
         scheduleDeskMediaIngest(deps, {
           workspaceId: out.bridge.workspaceId,
           messageId: out.msg.id,
@@ -2049,8 +2007,21 @@ export async function receiveDeskWebhook(
           fetch: opts?.fetch,
           resolve: opts?.resolve,
         });
-      if (queueAutoReply(deps, out.bridge, out.conv, out.msg.id, opts, isGroup, cancelStamp))
+      if (out.turn) {
+        nudgeDeskTurnWorker(deps, {
+          conversationId: out.conv.id,
+          delayMs: deskDebounceMs(out.bridge),
+          abortInFlight: out.shouldAbortInFlight,
+          hooks: turnHooks(deps, opts),
+        });
         autoReplyQueued = true;
+      } else if (out.nudgeExistingTurn) {
+        nudgeDeskTurnWorker(deps, {
+          conversationId: out.conv.id,
+          delayMs: 0,
+          hooks: turnHooks(deps, opts),
+        });
+      }
     }
     return processed === 0 && dups > 0
       ? {
@@ -2138,6 +2109,9 @@ export async function updateDeskConversation(
       .where(byConv(me.workspaceId, existing.id))
       .returning();
     if (!row) throw notFound("Conversation not found");
+    if (input.autoReplyOverride === "off") {
+      await cancelConversationTurnsInTx(txDb, me.workspaceId, row.id, "auto_reply_disabled");
+    }
     return row;
   });
   if (input.autoReplyOverride === "off")
@@ -2200,7 +2174,7 @@ export function pollDeskEmailBridges(
       pollMs: lim.mailPollMs,
       maxPerPoll: lim.mailMaxPerPoll,
       enqueue,
-      onCreated: async (bridge, conv, msg, senderId, senderAuthenticated, inlineBlobs) => {
+      onCreated: async (bridge, conv, msg, _senderId, _senderAuthenticated, inlineBlobs, admission) => {
         await emitDeskConversationEvent(deps, bridge.workspaceId, {
           type: "desk.message_created",
           conversationId: conv.id,
@@ -2213,15 +2187,7 @@ export function pollDeskEmailBridges(
           bridgeId: bridge.id,
         });
         const hasMedia = msg.attachmentsJson.length > 0;
-        const wantsReply = deskAutoReplies(bridge) && autoReplyOn(bridge, conv);
-        if (!hasMedia && !wantsReply) return;
-        const cancelStamp = captureDeskCancelStamp(deps, bridge, conv);
-        const admitted = await admitDeskInboundMessage(deps, bridge, conv, senderId, false, {
-          requireSenderAuth: true,
-          senderAuthenticated,
-        });
-        if (!admitted.ok) return;
-        if (hasMedia)
+        if (hasMedia && admission?.mediaAllowed)
           scheduleDeskMediaIngest(deps, {
             workspaceId: bridge.workspaceId,
             messageId: msg.id,
@@ -2233,7 +2199,20 @@ export function pollDeskEmailBridges(
             fetch: opts?.fetch,
             resolve: opts?.resolve,
           });
-        queueAutoReply(deps, bridge, conv, msg.id, opts, undefined, cancelStamp);
+        if (admission?.turn) {
+          nudgeDeskTurnWorker(deps, {
+            conversationId: conv.id,
+            delayMs: deskDebounceMs(bridge),
+            abortInFlight: admission.shouldAbortInFlight,
+            hooks: turnHooks(deps, opts),
+          });
+        } else if (admission?.nudgeExistingTurn) {
+          nudgeDeskTurnWorker(deps, {
+            conversationId: conv.id,
+            delayMs: 0,
+            hooks: turnHooks(deps, opts),
+          });
+        }
       },
     },
     opts,

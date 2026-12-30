@@ -17,6 +17,7 @@ import {
   type DeskHistoryEntry,
   type DeskInbound,
   type DeskInboundAttachment,
+  type DeskToolCallSummary,
   type DeskTurnContext,
   type DeskTurnOutcome,
   type DeskTurnResult,
@@ -235,6 +236,23 @@ function withConciseRetryPrompt(messages: ModelMessage[]): void {
   messages.push({ role: "user", content: [{ type: "text", text: MAX_TOKENS_RETRY_PROMPT }] });
 }
 
+export interface DeskErrorTelemetry {
+  usage: Usage;
+  toolCalls: readonly DeskToolCallSummary[];
+}
+
+const errorTelemetry = new WeakMap<object, DeskErrorTelemetry>();
+
+function attachErrorTelemetry(err: unknown, usage: Usage, toolCalls: readonly DeskToolCallSummary[]): void {
+  if (err !== null && typeof err === "object") {
+    errorTelemetry.set(err, { usage, toolCalls: [...toolCalls] });
+  }
+}
+
+export function deskTurnErrorTelemetry(err: unknown): DeskErrorTelemetry | null {
+  return err !== null && typeof err === "object" ? (errorTelemetry.get(err) ?? null) : null;
+}
+
 export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult> {
   let maxSteps = Math.min(Math.max(1, input.maxSteps ?? DEFAULT_STEPS), MAX_STEPS);
   const messages: ModelMessage[] = [openingMessage(input, input.supportsVision !== false)];
@@ -243,12 +261,16 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
   let usage = emptyUsage();
   let steps = 0;
   let maxTokensRetried = false;
+  let lastStopReason: string | null = null;
+  const toolCalls: DeskToolCallSummary[] = [];
   const finish = (outcome: DeskTurnOutcome): DeskTurnResult => ({
     outcome,
     leadFields,
     stage: advance(stage, EVENT_OF[outcome.kind]),
     steps,
     usage,
+    stopReason: lastStopReason,
+    toolCalls,
   });
   const handleMaxTokens = (): DeskTurnResult | null => {
     if (maxTokensRetried || steps >= MAX_STEPS)
@@ -265,91 +287,111 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     return null;
   };
 
-  while (steps < maxSteps) {
-    input.signal.throwIfAborted();
-    const req: ModelRequest = {
-      model: input.model,
-      system: input.prefix.system,
-      messages: [...messages],
-      tools: input.tools.specs,
-      maxTokens: input.maxTokens ?? DEFAULT_MAX_TOKENS,
-      signal: input.signal,
-      cacheTtl: input.prefix.cacheTtl,
-    };
-    const hold = await input.reserve(req, steps);
-    if (!hold)
-      return finish(runtimeHandoff("budget", "The channel's budget refused the next model call.", null));
-    if (input.signal.aborted) {
-      await hold.release();
+  try {
+    while (steps < maxSteps) {
       input.signal.throwIfAborted();
-    }
-    steps++;
-    let turn: Awaited<ReturnType<typeof complete>>;
-    try {
-      turn = await complete(input.provider, req);
-    } catch (err) {
-      const billed = billedUsage(err);
-      if (billed) {
-        usage = addUsage(usage, billed);
-        await hold.settle(billed);
-      } else await hold.release();
-      if (err instanceof ModelError && err.truncated) {
+      const req: ModelRequest = {
+        model: input.model,
+        system: input.prefix.system,
+        messages: [...messages],
+        tools: input.tools.specs,
+        maxTokens: input.maxTokens ?? DEFAULT_MAX_TOKENS,
+        signal: input.signal,
+        cacheTtl: input.prefix.cacheTtl,
+      };
+      const hold = await input.reserve(req, steps);
+      if (!hold)
+        return finish(runtimeHandoff("budget", "The channel's budget refused the next model call.", null));
+      if (input.signal.aborted) {
+        await hold.release();
+        input.signal.throwIfAborted();
+      }
+      steps++;
+      let turn: Awaited<ReturnType<typeof complete>>;
+      try {
+        turn = await complete(input.provider, req);
+      } catch (err) {
+        const billed = billedUsage(err);
+        if (billed) {
+          usage = addUsage(usage, billed);
+          await hold.settle(billed);
+        } else await hold.release();
+        if (err instanceof ModelError && err.truncated) {
+          const done = handleMaxTokens();
+          if (done) return done;
+          continue;
+        }
+        const sentImages = messages[0]?.content.some((c) => c.type === "image");
+        if (steps > 1 || !sentImages || !rejectsImages(err)) throw err;
+        messages[0] = openingMessage(input, false);
+        maxSteps = Math.min(maxSteps + 1, MAX_STEPS);
+        continue;
+      }
+      await hold.settle(turn.usage);
+      usage = addUsage(usage, turn.usage);
+      lastStopReason = turn.stop;
+
+      const text = textOf(turn.content) || null;
+      if (turn.stop === "refusal")
+        return finish(runtimeHandoff("refusal", "The model declined to answer.", text));
+      if (turn.stop === "max_tokens") {
         const done = handleMaxTokens();
         if (done) return done;
         continue;
       }
-      const sentImages = messages[0]?.content.some((c) => c.type === "image");
-      if (steps > 1 || !sentImages || !rejectsImages(err)) throw err;
-      messages[0] = openingMessage(input, false);
-      maxSteps = Math.min(maxSteps + 1, MAX_STEPS);
-      continue;
-    }
-    await hold.settle(turn.usage);
-    usage = addUsage(usage, turn.usage);
-
-    const text = textOf(turn.content) || null;
-    if (turn.stop === "refusal")
-      return finish(runtimeHandoff("refusal", "The model declined to answer.", text));
-    if (turn.stop === "max_tokens") {
-      const done = handleMaxTokens();
-      if (done) return done;
-      continue;
-    }
-    messages.push({ role: "assistant", content: turn.content, raw: turn.raw });
-    const calls = turn.content.flatMap((c) =>
-      c.type === "tool_use" ? [{ id: c.id, call: input.tools.parse(c.name, c.input) }] : [],
-    );
-    if (!calls.length)
-      return finish(
-        text
-          ? { kind: "replied", text }
-          : runtimeHandoff("empty_reply", "The model ended without a reply.", null),
+      messages.push({ role: "assistant", content: turn.content, raw: turn.raw });
+      const calls = turn.content.flatMap((c) =>
+        c.type === "tool_use" ? [{ id: c.id, call: input.tools.parse(c.name, c.input) }] : [],
       );
+      if (!calls.length)
+        return finish(
+          text
+            ? { kind: "replied", text }
+            : runtimeHandoff("empty_reply", "The model ended without a reply.", null),
+        );
 
-    for (const { call } of calls)
-      if (call.tool === "save_lead_field") {
-        leadFields[call.field] = call.value;
-        stage = advance(stage, "lead_field");
+      for (const { call } of calls)
+        if (call.tool === "save_lead_field") {
+          leadFields[call.field] = call.value;
+          stage = advance(stage, "lead_field");
+        }
+      const parsed = calls.map((c) => c.call);
+      const terminal =
+        parsed.find((c): c is Terminal => c.tool === "handoff_human") ??
+        parsed.find((c): c is Terminal => c.tool === "trigger_sector_process");
+      if (terminal) {
+        for (const { call } of calls) {
+          if (call.tool === "save_lead_field") toolCalls.push({ tool: call.tool, ok: true });
+        }
+        toolCalls.push({ tool: terminal.tool, ok: true });
+        return finish(outcomeOf(terminal, text));
       }
-    const parsed = calls.map((c) => c.call);
-    const terminal =
-      parsed.find((c): c is Terminal => c.tool === "handoff_human") ??
-      parsed.find((c): c is Terminal => c.tool === "trigger_sector_process");
-    if (terminal) return finish(outcomeOf(terminal, text));
 
-    const results: ModelContent[] = [];
-    for (const { id, call } of calls) {
-      if (call.tool === null) {
-        results.push({ type: "tool_result", toolUseId: id, content: call.error, isError: true });
-      } else if (call.tool === "save_lead_field") {
-        results.push({ type: "tool_result", toolUseId: id, content: "Saved.", isError: false });
-      } else if (call.tool === "catalog_search" || call.tool === "calendar_check") {
-        const result = await input.tools.lookup(call, input.signal);
-        if (!result.isError) stage = advance(stage, call.tool === "catalog_search" ? "catalog" : "calendar");
-        results.push({ type: "tool_result", toolUseId: id, ...result });
+      const results: ModelContent[] = [];
+      for (const { id, call } of calls) {
+        if (call.tool === null) {
+          toolCalls.push({ tool: "unknown", ok: false, errorCode: "invalid_tool_call" });
+          results.push({ type: "tool_result", toolUseId: id, content: call.error, isError: true });
+        } else if (call.tool === "save_lead_field") {
+          toolCalls.push({ tool: call.tool, ok: true });
+          results.push({ type: "tool_result", toolUseId: id, content: "Saved.", isError: false });
+        } else if (call.tool === "catalog_search" || call.tool === "calendar_check") {
+          const result = await input.tools.lookup(call, input.signal);
+          toolCalls.push({
+            tool: call.tool,
+            ok: !result.isError,
+            ...(result.isError ? { errorCode: "lookup_error" } : {}),
+          });
+          if (!result.isError)
+            stage = advance(stage, call.tool === "catalog_search" ? "catalog" : "calendar");
+          results.push({ type: "tool_result", toolUseId: id, ...result });
+        }
       }
+      messages.push({ role: "user", content: results });
     }
-    messages.push({ role: "user", content: results });
+  } catch (err) {
+    attachErrorTelemetry(err, usage, toolCalls);
+    throw err;
   }
   return finish(
     runtimeHandoff("max_steps", `The turn used all ${maxSteps} model calls without a reply.`, null),

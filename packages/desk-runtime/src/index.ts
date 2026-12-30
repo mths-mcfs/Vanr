@@ -9,7 +9,9 @@ export {
 export { advance, type FunnelEvent, stageGuidance } from "./funnel";
 export {
   DEFAULT_STEPS,
+  type DeskErrorTelemetry,
   type DeskTurnInput,
+  deskTurnErrorTelemetry,
   MAX_STEPS,
   type ReserveStep,
   runDeskTurn,

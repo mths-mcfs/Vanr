@@ -543,7 +543,7 @@ export async function authorizeManualRetry(
 export async function persistInboundConversationMessage(
   tx: Db,
   input: {
-    bridge: Pick<BridgeRow, "id" | "workspaceId" | "platform" | "destinationEpoch">;
+    bridge: Pick<BridgeRow, "id" | "workspaceId" | "platform" | "destinationEpoch"> & { version?: number };
     externalMessageId: string;
     existingConversationId?: string | null;
     externalKey: string;
@@ -554,6 +554,7 @@ export async function persistInboundConversationMessage(
     preview: string;
     attachments: T.DeskAttachment[];
     meta: T.DeskUntrustedMeta;
+    admissionStatus?: MsgRow["admissionStatus"];
     now: Date;
   },
 ): Promise<
@@ -588,11 +589,13 @@ export async function persistInboundConversationMessage(
         bridgeId: bridge.id,
         platform: bridge.platform,
         destinationEpoch: bridge.destinationEpoch,
+        bindingRevision: Math.max(1, bridge.version ?? 1),
         externalKey: input.externalKey,
         contactName: input.contactName,
         contactHandle: input.contactHandle,
         ...(input.subject ? { subject: input.subject } : {}),
         unreadCount: 0,
+        inboundSeq: 0,
         createdAt: now,
         updatedAt: now,
       })
@@ -615,6 +618,7 @@ export async function persistInboundConversationMessage(
   }
   if (!conv) throw new Error("Failed to upsert conversation");
 
+  const nextInboundSeq = conv.inboundSeq + 1;
   const [msg] = await tx
     .insert(msgs)
     .values({
@@ -630,6 +634,8 @@ export async function persistInboundConversationMessage(
       body: input.body,
       attachmentsJson: input.attachments,
       externalMessageId: input.externalMessageId,
+      inboundSeq: nextInboundSeq,
+      admissionStatus: input.admissionStatus ?? null,
       untrustedMetaJson: input.meta,
       deliveryStatus: "received",
       createdAt: now,
@@ -656,6 +662,7 @@ export async function persistInboundConversationMessage(
       ...(input.subject ? { subject: sql`coalesce(${convs.subject}, ${input.subject})` } : {}),
       status: sql`case when ${convs.status} = 'resolved' then 'open' else ${convs.status} end`,
       unreadCount: sql`${convs.unreadCount} + 1`,
+      inboundSeq: nextInboundSeq,
       lastMessageAt: now,
       lastMessagePreview: input.preview,
       updatedAt: now,

@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm";
 import {
   boolean,
   check,
+  doublePrecision,
   foreignKey,
   index,
   integer,
@@ -49,6 +50,41 @@ const DELIV = [
   "revoked",
   "internal",
 ] as const;
+export const DESK_ADMISSION_STATUSES = [
+  "pending",
+  "eligible",
+  "manual",
+  "unauthenticated",
+  "blocked",
+  "rate_limited",
+  "ignored",
+] as const;
+export type DeskAdmissionStatus = (typeof DESK_ADMISSION_STATUSES)[number];
+export const DESK_TURN_STATUSES = [
+  "pending",
+  "running",
+  "waiting_provider",
+  "waiting_config",
+  "done",
+  "escalated",
+  "canceled",
+] as const;
+export type DeskTurnStatus = (typeof DESK_TURN_STATUSES)[number];
+export const DESK_TURN_ATTEMPT_STATUSES = [
+  "ok",
+  "fenced",
+  "retryable_error",
+  "fatal_error",
+  "config_error",
+  "canceled",
+] as const;
+export type DeskTurnAttemptStatus = (typeof DESK_TURN_ATTEMPT_STATUSES)[number];
+
+export interface DeskTurnAttemptToolCall {
+  tool: string;
+  ok: boolean;
+  errorCode?: string;
+}
 
 export interface DeskDeliveryAttemptRecord {
   attempt: number;
@@ -64,6 +100,15 @@ export interface DeskStoredAttachment extends T.DeskAttachment {
   storedBlobToken?: string;
 }
 
+export interface DeskPendingAdmissionContext {
+  expectedAutomationGeneration: number;
+  webhookSecretHash?: string | null;
+  expectedManifestHash?: string | null;
+  mailConnectionId?: string | null;
+  requireSenderAuth?: boolean;
+  senderAuthenticated?: boolean;
+}
+
 export interface DeskDeliveryPayload {
   expectedVersion: number;
   target: string;
@@ -73,6 +118,7 @@ export interface DeskDeliveryPayload {
   closingBatchKey?: string;
   senderId?: string;
   authorizedByUserId?: string;
+  pendingAdmission?: DeskPendingAdmissionContext;
 }
 
 export const externalBridges = pgTable(
@@ -173,6 +219,9 @@ export const externalConversations = pgTable(
       .notNull()
       .default("inherit"),
     unreadCount: integer("unread_count").notNull().default(0),
+    inboundSeq: integer("inbound_seq").notNull().default(0),
+    bindingRevision: integer("binding_revision").notNull().default(1),
+    automationGeneration: integer("automation_generation").notNull().default(1),
     lastMessageAt: ts("last_message_at"),
     lastMessagePreview: text("last_message_preview"),
     createdAt: createdAt(),
@@ -195,6 +244,9 @@ export const externalConversations = pgTable(
       "external_conversations_auto_reply_override_chk",
       sql`${t.autoReplyOverride} in ('inherit', 'on', 'off')`,
     ),
+    check("external_conversations_inbound_seq_chk", sql`${t.inboundSeq} >= 0`),
+    check("external_conversations_binding_revision_chk", sql`${t.bindingRevision} >= 1`),
+    check("external_conversations_automation_generation_chk", sql`${t.automationGeneration} >= 1`),
     foreignKey({
       name: "external_conversations_bridge_tenant_fk",
       columns: [t.workspaceId, t.bridgeId],
@@ -225,6 +277,8 @@ export const externalMessages = pgTable(
     body: text("body").notNull(),
     attachmentsJson: jsonb("attachments_json").$type<DeskStoredAttachment[]>().notNull().default([]),
     externalMessageId: text("external_message_id"),
+    inboundSeq: integer("inbound_seq"),
+    admissionStatus: text("admission_status", { enum: DESK_ADMISSION_STATUSES }),
     untrustedMetaJson: jsonb("untrusted_meta_json").$type<T.DeskUntrustedMeta | null>(),
     deliveryStatus: text("delivery_status", { enum: DELIV }).$type<T.DeskDeliveryStatus>().notNull(),
     deliveryAttempts: integer("delivery_attempts").notNull().default(0),
@@ -257,6 +311,15 @@ export const externalMessages = pgTable(
       sql`${t.direction} <> 'internal_note' or ${t.deliveryStatus} = 'internal'`,
     ),
     check("external_messages_delivery_attempt_chk", sql`${t.deliveryAttempt} >= 0`),
+    check("external_messages_inbound_seq_chk", sql`${t.inboundSeq} is null or ${t.inboundSeq} >= 1`),
+    check(
+      "external_messages_admission_status_chk",
+      sql`${t.admissionStatus} is null or ${t.admissionStatus} in ('pending', 'eligible', 'manual', 'unauthenticated', 'blocked', 'rate_limited', 'ignored')`,
+    ),
+    check(
+      "external_messages_eligible_seq_chk",
+      sql`${t.admissionStatus} is null or ${t.admissionStatus} <> 'eligible' or ${t.inboundSeq} is not null`,
+    ),
     foreignKey({
       name: "external_messages_conversation_tenant_fk",
       columns: [t.workspaceId, t.conversationId, t.bridgeId, t.destinationEpoch],
@@ -275,7 +338,127 @@ export const externalMessages = pgTable(
     uniqueIndex("external_messages_bridge_epoch_ext_id_uq")
       .on(t.bridgeId, t.destinationEpoch, t.externalMessageId)
       .where(sql`${t.externalMessageId} is not null`),
+    uniqueIndex("external_messages_conv_inbound_seq_uq")
+      .on(t.conversationId, t.inboundSeq)
+      .where(sql`${t.inboundSeq} is not null`),
     index("external_messages_conv_created_idx").on(t.conversationId, t.createdAt),
     index("external_messages_delivery_pending_idx").on(t.deliveryStatus, t.deliveryClaimedAt),
+  ],
+);
+
+export const deskTurns = pgTable(
+  "desk_turns",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: wsCol(),
+    sectorId: text("sector_id"),
+    bridgeId: text("bridge_id").notNull(),
+    conversationId: text("conversation_id").notNull(),
+    destinationEpoch: integer("destination_epoch").notNull().default(1),
+    bindingRevision: integer("binding_revision").notNull().default(1),
+    automationGeneration: integer("automation_generation").notNull().default(1),
+    firstInboundSeq: integer("first_inbound_seq").notNull(),
+    lastInboundSeq: integer("last_inbound_seq").notNull(),
+    wantedSeq: integer("wanted_seq").notNull(),
+    claimedSeq: integer("claimed_seq"),
+    status: text("status", { enum: DESK_TURN_STATUSES }).notNull().default("pending"),
+    availableAt: ts("available_at").notNull(),
+    maxWaitAt: ts("max_wait_at").notNull(),
+    autoReplyDeadlineAt: ts("auto_reply_deadline_at").notNull(),
+    claimToken: text("claim_token"),
+    leaseUntil: ts("lease_until"),
+    attempts: integer("attempts").notNull().default(0),
+    lastErrorCode: text("last_error_code"),
+    outcomeKind: text("outcome_kind"),
+    batchKey: text("batch_key"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    unique("desk_turns_workspace_id_id_uq").on(t.workspaceId, t.id),
+    foreignKey({
+      name: "desk_turns_conversation_tenant_fk",
+      columns: [t.workspaceId, t.conversationId, t.bridgeId, t.destinationEpoch],
+      foreignColumns: [
+        externalConversations.workspaceId,
+        externalConversations.id,
+        externalConversations.bridgeId,
+        externalConversations.destinationEpoch,
+      ],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "desk_turns_bridge_tenant_fk",
+      columns: [t.workspaceId, t.bridgeId],
+      foreignColumns: [externalBridges.workspaceId, externalBridges.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "desk_turns_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
+    check(
+      "desk_turns_status_chk",
+      sql`${t.status} in ('pending', 'running', 'waiting_provider', 'waiting_config', 'done', 'escalated', 'canceled')`,
+    ),
+    check(
+      "desk_turns_seq_chk",
+      sql`${t.firstInboundSeq} >= 1 and ${t.lastInboundSeq} >= ${t.firstInboundSeq} and ${t.lastInboundSeq} <= ${t.wantedSeq} and ${t.wantedSeq} >= ${t.firstInboundSeq} and (${t.claimedSeq} is null or (${t.claimedSeq} >= ${t.firstInboundSeq} and ${t.claimedSeq} <= ${t.wantedSeq}))`,
+    ),
+    check(
+      "desk_turns_running_lease_chk",
+      sql`${t.status} <> 'running' or (${t.claimToken} is not null and ${t.leaseUntil} is not null and ${t.claimedSeq} is not null)`,
+    ),
+    check(
+      "desk_turns_revisions_chk",
+      sql`${t.bindingRevision} >= 1 and ${t.automationGeneration} >= 1 and ${t.attempts} >= 0`,
+    ),
+    uniqueIndex("desk_turns_active_conv_uq")
+      .on(t.conversationId)
+      .where(sql`${t.status} in ('pending', 'running', 'waiting_provider', 'waiting_config')`),
+    index("desk_turns_claim_due_idx")
+      .on(t.status, t.availableAt, t.leaseUntil)
+      .where(sql`${t.status} in ('pending', 'running', 'waiting_provider')`),
+    index("desk_turns_bridge_status_idx").on(t.workspaceId, t.bridgeId, t.status),
+  ],
+);
+
+export const deskTurnAttempts = pgTable(
+  "desk_turn_attempts",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: wsCol(),
+    turnId: text("turn_id").notNull(),
+    attemptNo: integer("attempt_no").notNull(),
+    model: text("model"),
+    credentialId: text("credential_id"),
+    status: text("status", { enum: DESK_TURN_ATTEMPT_STATUSES }).notNull(),
+    stopReason: text("stop_reason"),
+    errorCode: text("error_code"),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    cacheReadTokens: integer("cache_read_tokens").notNull().default(0),
+    cacheWriteTokens: integer("cache_write_tokens").notNull().default(0),
+    costUsd: doublePrecision("cost_usd").notNull().default(0),
+    latencyMs: integer("latency_ms").notNull().default(0),
+    toolCallsJson: jsonb("tool_calls_json").$type<DeskTurnAttemptToolCall[]>().notNull().default([]),
+    messageIdsJson: jsonb("message_ids_json").$type<string[]>().notNull().default([]),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    unique("desk_turn_attempts_turn_attempt_uq").on(t.turnId, t.attemptNo),
+    foreignKey({
+      name: "desk_turn_attempts_turn_tenant_fk",
+      columns: [t.workspaceId, t.turnId],
+      foreignColumns: [deskTurns.workspaceId, deskTurns.id],
+    }).onDelete("cascade"),
+    check(
+      "desk_turn_attempts_status_chk",
+      sql`${t.status} in ('ok', 'fenced', 'retryable_error', 'fatal_error', 'config_error', 'canceled')`,
+    ),
+    check(
+      "desk_turn_attempts_metrics_chk",
+      sql`${t.attemptNo} >= 1 and ${t.inputTokens} >= 0 and ${t.outputTokens} >= 0 and ${t.cacheReadTokens} >= 0 and ${t.cacheWriteTokens} >= 0 and ${t.costUsd} >= 0 and ${t.latencyMs} >= 0`,
+    ),
+    index("desk_turn_attempts_turn_created_idx").on(t.workspaceId, t.turnId, t.createdAt),
   ],
 );

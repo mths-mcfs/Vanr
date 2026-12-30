@@ -4,6 +4,7 @@ import { failInterruptedAgentJobs } from "../agent-lab";
 import { googleSweep } from "../calendar/google";
 import { refreshDueOutsideCalendars } from "../calendar/ics";
 import { debateDeadlines, resumeDebates } from "../debates";
+import { processDueDeskTurns } from "../desk/turn-worker";
 import { pollConnectorTasks } from "../integrations/connector-tasks";
 import { pollDeskEmailBridges, recoverPendingDeskDeliveries } from "../integrations/desk-bridges";
 import { pollEmailRoutines } from "../integrations/mail-trigger";
@@ -37,6 +38,19 @@ export function createSweeper(host: RuntimeHost): Sweeper {
   const wakes = new Set<ReturnType<typeof setTimeout>>();
   let ticking = false;
   let calendarsBusy = false;
+  let deskTurnsBusy = false;
+  const scheduleDeskTurns = () => {
+    if (deskTurnsBusy) return;
+    deskTurnsBusy = true;
+    host.track(
+      processDueDeskTurns(host.deps)
+        .catch((err) => log.warn("desk.turn_sweep_failed", { err }))
+        .finally(() => {
+          deskTurnsBusy = false;
+        }),
+      "desk.turns",
+    );
+  };
 
   const tick = async (): Promise<number> => {
     if (ticking || host.stopped) return 0;
@@ -58,6 +72,7 @@ export function createSweeper(host: RuntimeHost): Sweeper {
       await deliverDue(host.deps);
       await resumeUnsettledAgentPosts(host.deps);
       await retryUnresolvedFinishes(host);
+      scheduleDeskTurns();
       await recoverPendingDeskDeliveries(host.deps).catch((err) => log.warn("desk.recover_failed", { err }));
       if (!calendarsBusy) {
         calendarsBusy = true;
@@ -131,6 +146,7 @@ export function createSweeper(host: RuntimeHost): Sweeper {
       if (!opts?.skipGlobalRecovery) {
         await failInterruptedAgentJobs(host.deps.db);
       }
+      scheduleDeskTurns();
       await recoverPendingDeskDeliveries(host.deps).catch((err) => log.warn("desk.recover_failed", { err }));
       const every = host.opts.tickEveryMs ?? 15_000;
       if (every > 0) {
