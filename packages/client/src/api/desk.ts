@@ -43,6 +43,11 @@ export const desk = {
     "/api/v1/workspaces/:workspaceId/desk/sectors/:sectorId/resources",
     C.DeskSectorResources,
   ),
+  getDeskHealth: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/desk/health",
+    C.DeskHealthSummary,
+  ).query<T.DeskHealthWindowQuery>(),
   listDeskConversations: e("GET", C0, s.field("conversations", s.array(C.DeskConversation))).query<{
     platform?: T.DeskPlatform;
     bridgeId?: string;

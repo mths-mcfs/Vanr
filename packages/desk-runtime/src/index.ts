@@ -47,5 +47,10 @@ export {
   type DeskToolConfig,
   type DeskToolName,
   DeskToolset,
+  FAQ_SEARCH_STATUSES,
+  type FaqSearchQuery,
+  type FaqSearchResult,
+  type FaqSearchStatus,
+  type FaqSnippet,
 } from "./tools";
 export * from "./types";

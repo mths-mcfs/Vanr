@@ -18,7 +18,7 @@ import {
   Screen,
   Skeleton,
 } from "@vanr/ui";
-import { ArrowLeft, ListFilter } from "lucide-react";
+import { Activity, ArrowLeft, ListFilter } from "lucide-react";
 import { useState } from "react";
 import { z } from "zod";
 import { AppLink, useSearch } from "../../app/navigation.tsx";
@@ -26,12 +26,13 @@ import { ScreenError, useDocumentTitle } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { useSession } from "../../session/react.tsx";
+import { DeskHealthPanel } from "./DeskHealthPanel.tsx";
 import { PlatformIcon } from "./PlatformIcon.tsx";
 import { StreamPane } from "./StreamPane.tsx";
 
 const ALL = "all";
 
-const ViewSearch = z.object({ view: z.enum(["resolved"]).optional() });
+const ViewSearch = z.object({ view: z.enum(["resolved", "health"]).optional() });
 type View = z.infer<typeof ViewSearch>;
 const OPEN_VIEW: View = {};
 
@@ -80,6 +81,7 @@ export function DeskScreen() {
   const canConfigure = can(role, "configure");
   const { view } = useSearch(ViewSearch, OPEN_VIEW);
   const resolved = view === "resolved";
+  const healthView = view === "health";
 
   const [filters, setFilters] = useState<Filters>({ platform: ALL, bridgeId: ALL, search: "" });
   const bridges = useApiQuery("listDeskBridges", { workspaceId }, { enabled: canConfigure }).data;
@@ -119,6 +121,24 @@ export function DeskScreen() {
       </div>
     );
 
+  if (healthView)
+    return (
+      <div className="desk">
+        <QueueTitle />
+        <div className="desk-queue">
+          <Screen>
+            <div className="desk-queue__tools">
+              <AppLink className="desk-queue__back" route="desk" params={{ workspaceId }}>
+                <Icon icon={ArrowLeft} size="sm" />
+                {t("queue.backToOpen")}
+              </AppLink>
+            </div>
+            <DeskHealthPanel workspaceId={workspaceId} />
+          </Screen>
+        </div>
+      </div>
+    );
+
   const empty = queue.waiting.length === 0 && queue.rest.length === 0;
   return (
     <div className="desk">
@@ -145,6 +165,16 @@ export function DeskScreen() {
               setFilters={setFilters}
               bridges={canConfigure ? bridges : undefined}
             />
+            <AppLink
+              className="desk-queue__health-link"
+              route="desk"
+              params={{ workspaceId }}
+              search={{ view: "health" }}
+              exact
+            >
+              <Icon icon={Activity} size="sm" />
+              {t("health.open")}
+            </AppLink>
           </div>
           {queue.pending ? (
             <div className="desk-queue__loading" aria-busy="true">

@@ -4,6 +4,7 @@ import { HANDOFF_REASONS, type HandoffReason, NO_REPLY_REASONS, type NoReplyReas
 
 export const DESK_TOOL_NAMES = [
   "catalog_search",
+  "faq_search",
   "calendar_check",
   "save_lead_field",
   "consult_team",
@@ -37,6 +38,24 @@ export interface CatalogLookupResult {
   reason?: string;
 }
 
+export const FAQ_SEARCH_STATUSES = ["exact", "matches", "not_found", "unavailable", "truncated"] as const;
+export type FaqSearchStatus = (typeof FAQ_SEARCH_STATUSES)[number];
+
+export interface FaqSnippet {
+  id: string;
+  title: string;
+  snippet: string;
+  docKind: "faq_external" | "policy";
+  sectorId: string | null;
+}
+
+export interface FaqSearchResult {
+  status: FaqSearchStatus;
+  items: readonly FaqSnippet[];
+  totalMatches?: number;
+  reason?: string;
+}
+
 export const CALENDAR_LOOKUP_STATUSES = ["ok", "not_found", "unavailable", "truncated"] as const;
 export type CalendarLookupStatus = (typeof CALENDAR_LOOKUP_STATUSES)[number];
 
@@ -50,7 +69,7 @@ export interface CalendarLookupResult {
 export interface DeskLookupResult {
   content: string;
   isError: boolean;
-  status: CatalogLookupStatus | CalendarLookupStatus;
+  status: CatalogLookupStatus | FaqSearchStatus | CalendarLookupStatus;
   errorCode?: string;
 }
 
@@ -96,8 +115,15 @@ const CalendarQuery = z
   });
 export type CalendarQuery = z.output<typeof CalendarQuery>;
 
+const FaqSearchQuery = z.strictObject({
+  query: z.string().trim().min(1).max(200),
+  limit: z.number().int().min(1).max(10).default(5),
+});
+export type FaqSearchQuery = z.output<typeof FaqSearchQuery>;
+
 export interface DeskPorts {
   catalogSearch?(query: CatalogQuery, signal: AbortSignal): Promise<CatalogLookupResult | readonly DeskRow[]>;
+  faqSearch?(query: FaqSearchQuery, signal: AbortSignal): Promise<FaqSearchResult>;
   calendarCheck?(
     query: CalendarQuery,
     signal: AbortSignal,
@@ -112,6 +138,7 @@ export interface DeskToolConfig {
 
 export type DeskCall =
   | { tool: "catalog_search"; query: CatalogQuery }
+  | { tool: "faq_search"; query: FaqSearchQuery }
   | { tool: "calendar_check"; query: CalendarQuery }
   | { tool: "save_lead_field"; field: string; value: string }
   | { tool: "consult_team"; question: string; summary: string }
@@ -125,6 +152,8 @@ const Summary = z.string().trim().min(1).max(500);
 const SAFE_REASON_RE = /^[a-z0-9_:-]{1,64}$/;
 const CATALOG_UNAVAILABLE_MESSAGE =
   "Catalog lookup is currently unavailable. Do not claim the item does not exist; offer to check again later or hand off to a person.";
+const FAQ_UNAVAILABLE_MESSAGE =
+  "FAQ lookup is currently unavailable. Do not invent policy or FAQ answers; offer to check with the team or hand off to a person.";
 const CALENDAR_UNAVAILABLE_MESSAGE =
   "Calendar availability lookup is currently unavailable. Do not claim there are no open times; offer to check again later or hand off to a person.";
 
@@ -132,6 +161,7 @@ const safeReason = (value: unknown): string | undefined =>
   typeof value === "string" && SAFE_REASON_RE.test(value) ? value : undefined;
 
 const CATALOG_STATUS_SET = new Set<string>(CATALOG_LOOKUP_STATUSES);
+const FAQ_STATUS_SET = new Set<string>(FAQ_SEARCH_STATUSES);
 const CALENDAR_STATUS_SET = new Set<string>(CALENDAR_LOOKUP_STATUSES);
 
 function normalizeCatalogResult(raw: unknown): CatalogLookupResult {
@@ -183,6 +213,75 @@ function normalizeCalendarResult(raw: unknown): CalendarLookupResult {
     }
   }
   return { status: "unavailable", slots: [], reason: "invalid_result" };
+}
+
+function normalizeFaqResult(raw: unknown): FaqSearchResult {
+  if (typeof raw === "object" && raw !== null && "status" in raw && "items" in raw) {
+    const entry = raw as Record<string, unknown>;
+    if (typeof entry.status === "string" && FAQ_STATUS_SET.has(entry.status) && Array.isArray(entry.items)) {
+      const items: FaqSnippet[] = [];
+      for (const item of entry.items) {
+        if (typeof item !== "object" || item === null) {
+          return { status: "unavailable", items: [], reason: "invalid_result" };
+        }
+        const rec = item as Record<string, unknown>;
+        if (
+          typeof rec.id !== "string" ||
+          typeof rec.title !== "string" ||
+          typeof rec.snippet !== "string" ||
+          (rec.docKind !== "faq_external" && rec.docKind !== "policy") ||
+          (rec.sectorId !== null && typeof rec.sectorId !== "string")
+        ) {
+          return { status: "unavailable", items: [], reason: "invalid_result" };
+        }
+        items.push({
+          id: rec.id,
+          title: rec.title,
+          snippet: rec.snippet,
+          docKind: rec.docKind,
+          sectorId: rec.sectorId,
+        });
+      }
+      const reason = safeReason(entry.reason);
+      return {
+        status: entry.status as FaqSearchStatus,
+        items,
+        ...(typeof entry.totalMatches === "number" && Number.isFinite(entry.totalMatches)
+          ? { totalMatches: Math.max(0, Math.trunc(entry.totalMatches)) }
+          : {}),
+        ...(reason ? { reason } : {}),
+      };
+    }
+  }
+  return { status: "unavailable", items: [], reason: "invalid_result" };
+}
+
+function formatFaqLookup(result: FaqSearchResult): DeskLookupResult {
+  if (result.status === "unavailable") {
+    const reason = safeReason(result.reason);
+    return {
+      status: "unavailable",
+      isError: true,
+      errorCode: "faq_unavailable",
+      content: JSON.stringify({
+        status: "unavailable",
+        items: [],
+        ...(reason ? { reason } : {}),
+        message: FAQ_UNAVAILABLE_MESSAGE,
+      }),
+    };
+  }
+  return {
+    status: result.status,
+    isError: false,
+    content: JSON.stringify({
+      status: result.status,
+      items: result.items,
+      ...(result.totalMatches !== undefined ? { totalMatches: result.totalMatches } : {}),
+      ...(result.status === "truncated" ? { truncated: true } : {}),
+      ...(result.reason ? { reason: safeReason(result.reason) } : {}),
+    }),
+  };
 }
 
 function formatCatalogLookup(result: CatalogLookupResult): DeskLookupResult {
@@ -294,6 +393,15 @@ export class DeskToolset {
           (query) => ({ tool: "catalog_search", query }),
         ),
       );
+    if (config.ports.faqSearch)
+      enabled.push(
+        tool(
+          "faq_search",
+          "Searches the sector's official external FAQ and publishable policies. Read-only.",
+          FaqSearchQuery,
+          (query) => ({ tool: "faq_search", query }),
+        ),
+      );
     if (config.ports.calendarCheck)
       enabled.push(
         tool(
@@ -399,7 +507,7 @@ export class DeskToolset {
   }
 
   async lookup(
-    call: Extract<DeskCall, { tool: "catalog_search" | "calendar_check" }>,
+    call: Extract<DeskCall, { tool: "catalog_search" | "faq_search" | "calendar_check" }>,
     signal: AbortSignal,
   ): Promise<DeskLookupResult> {
     try {
@@ -410,6 +518,13 @@ export class DeskToolset {
         const raw = await this.config.ports.catalogSearch(call.query, signal);
         return formatCatalogLookup(normalizeCatalogResult(raw));
       }
+      if (call.tool === "faq_search") {
+        if (!this.config.ports.faqSearch) {
+          return formatFaqLookup({ status: "unavailable", items: [], reason: "port_missing" });
+        }
+        const raw = await this.config.ports.faqSearch(call.query, signal);
+        return formatFaqLookup(normalizeFaqResult(raw));
+      }
       if (!this.config.ports.calendarCheck) {
         return formatCalendarLookup({ status: "unavailable", slots: [], reason: "port_missing" });
       }
@@ -419,7 +534,9 @@ export class DeskToolset {
       signal.throwIfAborted();
       return call.tool === "catalog_search"
         ? formatCatalogLookup({ status: "unavailable", items: [], reason: "lookup_failed" })
-        : formatCalendarLookup({ status: "unavailable", slots: [], reason: "lookup_failed" });
+        : call.tool === "faq_search"
+          ? formatFaqLookup({ status: "unavailable", items: [], reason: "lookup_failed" })
+          : formatCalendarLookup({ status: "unavailable", slots: [], reason: "lookup_failed" });
     }
   }
 }

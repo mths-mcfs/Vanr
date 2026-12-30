@@ -891,4 +891,179 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+
+  .desk-queue__health-link {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+    min-height: var(--vr-control-sm, 32px);
+    padding: 0 var(--vr-space-2);
+    border-radius: var(--vr-radius-2);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    font-weight: var(--vr-weight-medium);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .desk-queue__health-link:hover {
+    color: var(--vr-fg);
+    background-color: var(--vr-bg-hover);
+  }
+
+  .desk-health {
+    display: grid;
+    gap: var(--vr-space-5);
+  }
+
+  .desk-health__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--vr-space-3);
+  }
+
+  .desk-health__heading {
+    display: grid;
+    gap: var(--vr-space-1);
+    min-width: 0;
+  }
+
+  .desk-health__title {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin: 0;
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+    color: var(--vr-fg);
+  }
+
+  .desk-health__lead {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .desk-health__controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .desk-health__body {
+    display: grid;
+    gap: var(--vr-space-5);
+  }
+
+  .desk-health__cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: var(--vr-space-3);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .desk-health__card {
+    display: grid;
+    gap: var(--vr-space-1);
+    padding: var(--vr-space-3) var(--vr-space-4);
+    border-radius: var(--vr-radius-2);
+    border: var(--vr-border) solid var(--vr-line);
+    background-color: var(--vr-bg-raised);
+  }
+
+  .desk-health__card[data-tone="danger"] {
+    border-color: var(--vr-danger-fg);
+  }
+
+  .desk-health__card[data-tone="warning"] {
+    border-color: var(--vr-warning-fg);
+  }
+
+  .desk-health__card[data-tone="decision"] {
+    border-color: var(--vr-decision);
+  }
+
+  .desk-health__card-label {
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .desk-health__card-value {
+    color: var(--vr-fg);
+    font-size: var(--vr-text-lg);
+    line-height: var(--vr-text-lg-lh);
+    font-weight: var(--vr-weight-strong);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .desk-health__card[data-tone="danger"] .desk-health__card-value {
+    color: var(--vr-danger-fg);
+  }
+
+  .desk-health__card[data-tone="warning"] .desk-health__card-value {
+    color: var(--vr-warning-fg);
+  }
+
+  .desk-health__card[data-tone="decision"] .desk-health__card-value {
+    color: var(--vr-decision);
+  }
+
+  .desk-health__card[data-tone="ok"] .desk-health__card-value {
+    color: var(--vr-success-fg);
+  }
+
+  .desk-health__card-detail {
+    color: var(--vr-fg-subtle);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
+  .desk-health__sectors {
+    display: grid;
+    gap: var(--vr-space-4);
+  }
+
+  .desk-health__chips {
+    display: inline-flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--vr-space-1);
+  }
+
+  .desk-health__chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px var(--vr-space-2);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-sunken);
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+    font-weight: var(--vr-weight-medium);
+    white-space: nowrap;
+  }
+
+  .desk-health__chip[data-tone="ok"] {
+    color: var(--vr-success-fg);
+  }
+
+  .desk-health__chip[data-tone="warning"] {
+    color: var(--vr-warning-fg);
+  }
+
+  .desk-health__chip[data-tone="danger"] {
+    color: var(--vr-danger-fg);
+  }
+
+  .desk-health__chip[data-tone="decision"] {
+    color: var(--vr-decision);
+  }
 }

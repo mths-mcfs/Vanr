@@ -669,6 +669,126 @@ export class FakeDesk {
           },
         });
       }),
+      getDeskHealth: within((s, p) => {
+        const now = this.host.now();
+        const rawHours = Number(p.windowHours ?? 24);
+        const windowHours = Number.isFinite(rawHours) ? Math.min(Math.max(Math.trunc(rawHours), 1), 720) : 24;
+        const windowStart = new Date(now.getTime() - windowHours * 3_600_000);
+        const admin = can(s.role, "configure");
+        const memberSectorIds = new Set(
+          this.sectorMembers.filter((m) => m.userId === s.user.id).map((m) => m.sectorId),
+        );
+        const sectorFilter = str(p.sectorId);
+        const bridgeFilter = str(p.bridgeId);
+        const visibleBridges = this.bridges.filter((b) => {
+          if (b.workspaceId !== s.workspaceId) return false;
+          if (!admin && (!b.sectorId || !memberSectorIds.has(b.sectorId))) return false;
+          if (sectorFilter && b.sectorId !== sectorFilter) return false;
+          if (bridgeFilter && b.id !== bridgeFilter) return false;
+          return true;
+        });
+        const zeroTurns = (): T.DeskHealthTurnCounts => ({
+          pending: 0,
+          running: 0,
+          waitingProvider: 0,
+          waitingConfig: 0,
+          done: 0,
+          escalated: 0,
+          canceled: 0,
+        });
+        const zeroDeliveries = (): T.DeskHealthDeliveryCounts => ({
+          sent: 0,
+          delivered: 0,
+          read: 0,
+          failed: 0,
+          ambiguous: 0,
+        });
+        const zeroQuality = (): T.DeskHealthQualityCounts => ({
+          repeatedQuestionDetected: 0,
+          repeatedQuestionResolved: 0,
+          noReply: 0,
+          consultTeam: 0,
+          intentsRejected: 0,
+          intentsFailed: 0,
+          pendingEffectApprovals: 0,
+          driftedCatalogBridges: 0,
+        });
+        const totalDeliveries = zeroDeliveries();
+        const totalQuality = zeroQuality();
+        const buckets = new Map<string, T.DeskHealthSectorSummary>();
+        for (const b of visibleBridges) {
+          const sid = b.sectorId ?? null;
+          const key = sid ?? "__unbound__";
+          let bucket = buckets.get(key);
+          if (!bucket) {
+            bucket = {
+              sectorId: sid,
+              sectorName: sid ?? "Unbound",
+              bridgeCount: 0,
+              openIncidents: 0,
+              credentials: [],
+              turns: zeroTurns(),
+              deliveries: zeroDeliveries(),
+              quality: zeroQuality(),
+              bridges: [],
+            };
+            buckets.set(key, bucket);
+          }
+          const d = zeroDeliveries();
+          for (const m of this.messages) {
+            if (m.bridgeId !== b.id || m.direction !== "outbound") continue;
+            if (new Date(m.updatedAt).getTime() < windowStart.getTime()) continue;
+            if (m.deliveryStatus === "sent") d.sent += 1;
+            else if (m.deliveryStatus === "delivered") d.delivered += 1;
+            else if (m.deliveryStatus === "read") d.read += 1;
+            else if (m.deliveryStatus === "failed") d.failed += 1;
+            else if (m.deliveryStatus === "ambiguous") d.ambiguous += 1;
+          }
+          const q = zeroQuality();
+          if (b.viewFilterDrifted) q.driftedCatalogBridges = 1;
+          bucket.bridges.push({
+            bridgeId: b.id,
+            label: b.label,
+            platform: b.platform,
+            provider: b.provider,
+            sectorId: sid,
+            sectorName: sid,
+            enabled: b.enabled,
+            autoReplyEnabled: b.autoReplyEnabled,
+            viewFilterDrifted: Boolean(b.viewFilterDrifted),
+            driftedViewIds: [],
+            turns: zeroTurns(),
+            deliveries: d,
+            quality: q,
+          });
+          bucket.bridgeCount += 1;
+          bucket.deliveries.sent += d.sent;
+          bucket.deliveries.delivered += d.delivered;
+          bucket.deliveries.read += d.read;
+          bucket.deliveries.failed += d.failed;
+          bucket.deliveries.ambiguous += d.ambiguous;
+          bucket.quality.driftedCatalogBridges += q.driftedCatalogBridges;
+          totalDeliveries.sent += d.sent;
+          totalDeliveries.delivered += d.delivered;
+          totalDeliveries.read += d.read;
+          totalDeliveries.failed += d.failed;
+          totalDeliveries.ambiguous += d.ambiguous;
+          totalQuality.driftedCatalogBridges += q.driftedCatalogBridges;
+        }
+        return ok(200, {
+          generatedAt: now.toISOString(),
+          windowHours,
+          windowStart: windowStart.toISOString(),
+          openIncidents: 0,
+          credentials: [],
+          turns: zeroTurns(),
+          deliveries: totalDeliveries,
+          quality: totalQuality,
+          driftedCatalogBridges: totalQuality.driftedCatalogBridges,
+          pendingEffectApprovals: 0,
+          sectors: [...buckets.values()],
+        });
+      }),
     };
   }
 }
