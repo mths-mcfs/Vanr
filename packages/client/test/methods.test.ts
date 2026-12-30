@@ -43,7 +43,7 @@ describe("route table", () => {
         wrong.push(`${row.name}: ${ep.verb} ${ep.path} != ${row.verb} ${row.path}`);
     }
     expect(wrong).toEqual([]);
-    expect(rows.length).toBe(623);
+    expect(rows.length).toBe(624);
   });
 
   test("the client has nothing the table doesn't list", () => {

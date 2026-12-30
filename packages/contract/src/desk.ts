@@ -418,3 +418,96 @@ export interface DeskDraftResult {
   runId: string;
   note?: DeskMessage;
 }
+
+export type DeskCredentialHealthState = "healthy" | "open" | "half_open";
+export const DESK_CREDENTIAL_HEALTH_STATES = ["healthy", "open", "half_open"] as const;
+
+export interface DeskHealthWindowQuery {
+  windowHours?: number;
+  sectorId?: string;
+  bridgeId?: string;
+}
+
+export interface DeskHealthCredentialSummary {
+  credentialKey: string;
+  label: string;
+  state: DeskCredentialHealthState;
+  consecutiveFailures: number;
+  lastErrorCode: string | null;
+  lastErrorStatus: number | null;
+  incidentId: string | null;
+  openedAt: string | null;
+  cooldownUntil: string | null;
+  recoveredAt: string | null;
+}
+
+export interface DeskHealthTurnCounts {
+  pending: number;
+  running: number;
+  waitingProvider: number;
+  waitingConfig: number;
+  done: number;
+  escalated: number;
+  canceled: number;
+}
+
+export interface DeskHealthDeliveryCounts {
+  sent: number;
+  delivered: number;
+  read: number;
+  failed: number;
+  ambiguous: number;
+}
+
+export interface DeskHealthQualityCounts {
+  repeatedQuestionDetected: number;
+  repeatedQuestionResolved: number;
+  noReply: number;
+  consultTeam: number;
+  intentsRejected: number;
+  intentsFailed: number;
+  pendingEffectApprovals: number;
+  driftedCatalogBridges: number;
+}
+
+export interface DeskHealthBridgeSummary {
+  bridgeId: string;
+  label: string;
+  platform: DeskPlatform;
+  provider: DeskProvider;
+  sectorId: string | null;
+  sectorName: string | null;
+  enabled: boolean;
+  autoReplyEnabled: boolean;
+  viewFilterDrifted: boolean;
+  driftedViewIds: string[];
+  turns: DeskHealthTurnCounts;
+  deliveries: DeskHealthDeliveryCounts;
+  quality: DeskHealthQualityCounts;
+}
+
+export interface DeskHealthSectorSummary {
+  sectorId: string | null;
+  sectorName: string;
+  bridgeCount: number;
+  openIncidents: number;
+  credentials: DeskHealthCredentialSummary[];
+  turns: DeskHealthTurnCounts;
+  deliveries: DeskHealthDeliveryCounts;
+  quality: DeskHealthQualityCounts;
+  bridges: DeskHealthBridgeSummary[];
+}
+
+export interface DeskHealthSummary {
+  generatedAt: string;
+  windowHours: number;
+  windowStart: string;
+  openIncidents: number;
+  credentials: DeskHealthCredentialSummary[];
+  turns: DeskHealthTurnCounts;
+  deliveries: DeskHealthDeliveryCounts;
+  quality: DeskHealthQualityCounts;
+  driftedCatalogBridges: number;
+  pendingEffectApprovals: number;
+  sectors: DeskHealthSectorSummary[];
+}

@@ -11,6 +11,7 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps, AppEnv, Ctx, WorkspaceMember } from "../context";
 import { requireDeskConversationAccess } from "../desk/access";
+import { getDeskHealthSummary } from "../desk/metrics";
 import { deskConversationRuntime, deskSectorResources } from "../desk/outcomes";
 import { errorBody, HttpError, param, readJson, readQuery } from "../http";
 import { imageResponse } from "../images";
@@ -92,6 +93,11 @@ const createMsgBody = z
 const listMsgsQuery = z.object({
   before: z.string().trim().min(1).max(80).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(100),
+});
+const healthQuery = z.object({
+  windowHours: z.coerce.number().int().min(1).max(720).default(24),
+  sectorId: s(80).optional(),
+  bridgeId: s(80).optional(),
 });
 const createDraftBody = z
   .object({
@@ -214,6 +220,11 @@ export function registerDesk(app: Hono<AppEnv>) {
   app.get(
     `${WORKSPACE}/desk/sectors/:sectorId/resources`,
     adm(async (d, me, c) => c.json(await deskSectorResources(d, me, param(c, "sectorId")))),
+  );
+
+  app.get(
+    `${WORKSPACE}/desk/health`,
+    mem(async (d, me, c) => c.json(await getDeskHealthSummary(d, me, readQuery(c, healthQuery)))),
   );
 
   app.get(

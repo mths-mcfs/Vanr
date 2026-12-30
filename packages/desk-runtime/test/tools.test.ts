@@ -275,4 +275,57 @@ describe("the toolset", () => {
     expect(full.parse("no_reply", { reason: "spam_or_noise", summary: "  " }).tool).toBeNull();
     expect(full.parse("no_reply", { reason: "spam_or_noise", summary: "spam", extra: 1 }).tool).toBeNull();
   });
+
+  test("enables faq_search only when faqSearch port is provided and fails closed on errors", async () => {
+    const withFaq = new DeskToolset({
+      ports: {
+        faqSearch: async (q) => {
+          if (q.query === "exact") {
+            return {
+              status: "exact",
+              items: [
+                {
+                  id: "pg_1",
+                  title: "Horário",
+                  snippet: "Atendemos das 8h às 18h.",
+                  docKind: "faq_external",
+                  sectorId: "sec_1",
+                },
+              ],
+              totalMatches: 1,
+            };
+          }
+          if (q.query === "bad") return { wrong: true } as never;
+          if (q.query === "boom") throw new Error("secret db token");
+          return { status: "not_found", items: [], totalMatches: 0 };
+        },
+      },
+      leadFields: [],
+      processes: [],
+    });
+    expect(withFaq.names).toEqual(["faq_search", "consult_team", "handoff_human", "no_reply"]);
+    expect(full.names).not.toContain("faq_search");
+
+    const parsed = withFaq.parse("faq_search", { query: " exact " });
+    expect(parsed).toEqual({ tool: "faq_search", query: { query: "exact", limit: 5 } });
+    if (parsed.tool !== "faq_search") throw new Error("expected faq_search");
+    const ok = await withFaq.lookup(parsed, new AbortController().signal);
+    expect(ok.isError).toBe(false);
+    expect(ok.status).toBe("exact");
+    expect(JSON.parse(ok.content)).toMatchObject({ status: "exact", totalMatches: 1 });
+
+    const bad = withFaq.parse("faq_search", { query: "bad" });
+    if (bad.tool !== "faq_search") throw new Error("expected faq_search");
+    const badRes = await withFaq.lookup(bad, new AbortController().signal);
+    expect(badRes.isError).toBe(true);
+    expect(badRes.status).toBe("unavailable");
+    expect(badRes.errorCode).toBe("faq_unavailable");
+
+    const boom = withFaq.parse("faq_search", { query: "boom" });
+    if (boom.tool !== "faq_search") throw new Error("expected faq_search");
+    const boomRes = await withFaq.lookup(boom, new AbortController().signal);
+    expect(boomRes.isError).toBe(true);
+    expect(boomRes.status).toBe("unavailable");
+    expect(boomRes.content).not.toContain("secret db token");
+  });
 });

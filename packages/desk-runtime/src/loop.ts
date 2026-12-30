@@ -657,7 +657,11 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
             content: consultResult.content,
             isError: consultResult.isError,
           });
-        } else if (call.tool === "catalog_search" || call.tool === "calendar_check") {
+        } else if (
+          call.tool === "catalog_search" ||
+          call.tool === "faq_search" ||
+          call.tool === "calendar_check"
+        ) {
           const result = await input.tools.lookup(call, input.signal);
           toolCalls.push({
             tool: call.tool,
@@ -666,11 +670,15 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
               ? {
                   errorCode:
                     result.errorCode ??
-                    (call.tool === "catalog_search" ? "catalog_unavailable" : "calendar_unavailable"),
+                    (call.tool === "catalog_search"
+                      ? "catalog_unavailable"
+                      : call.tool === "faq_search"
+                        ? "faq_unavailable"
+                        : "calendar_unavailable"),
                 }
               : {}),
           });
-          if (!result.isError)
+          if (!result.isError && (call.tool === "catalog_search" || call.tool === "calendar_check"))
             stage = advance(stage, call.tool === "catalog_search" ? "catalog" : "calendar");
           results.push({
             type: "tool_result",

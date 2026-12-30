@@ -929,6 +929,11 @@
       "path": "/api/v1/workspaces/:workspaceId/desk/conversations/:conversationId"
     },
     {
+      "name": "getDeskHealth",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/desk/health"
+    },
+    {
       "name": "getDeskSectorResources",
       "verb": "GET",
       "path": "/api/v1/workspaces/:workspaceId/desk/sectors/:sectorId/resources"
