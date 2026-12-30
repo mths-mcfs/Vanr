@@ -107,6 +107,7 @@ export interface DeskDeliveryAttemptRecord {
   error: string | null;
   providerMessageId?: string | null;
   providerMessageIds?: string[];
+  expectedPartCount?: number;
   lateConfirmation?: boolean;
   recordedAt: string;
 }
@@ -118,6 +119,7 @@ export interface DeskStoredAttachment extends T.DeskAttachment {
 export interface DeskPendingAdmissionContext {
   expectedAutomationGeneration: number;
   autoReplyEligibleAtReceipt?: boolean;
+  lazyResumeEligibleAtReceipt?: boolean;
   webhookSecretHash?: string | null;
   expectedManifestHash?: string | null;
   mailConnectionId?: string | null;

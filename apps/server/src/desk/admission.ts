@@ -15,13 +15,21 @@ import type { DeskTurnHooks } from "../integrations/desk-compiler";
 import { hasPendingDeskMedia } from "../integrations/desk-inbound-media-helpers";
 import { requireActiveDeskPlugin } from "../plugins/desk-adapter";
 import { sectorStopped } from "../sectors";
-import { lockBridgeSectorShare } from "./access";
 import {
   InboundDuplicateRollbackError,
   lookupDuplicateInbound,
   persistInboundConversationMessage,
 } from "./delivery";
-import { maybeLazyResumeExpiredHumanReplyInTx } from "./escalation";
+import { targetFromConversation, withLockedBridgeShare } from "./inbound-persist";
+
+export { withLockedBridgeShare };
+
+import {
+  type DeskPauseNotificationTask,
+  hasExpiredHumanReplyPauseInTx,
+  maybeLazyResumeExpiredHumanReplyInTx,
+} from "./escalation";
+import { notifyDeskHandoff } from "./notify";
 import {
   type DeskTurnRow,
   getDefaultDeskTurnHooks,
@@ -57,6 +65,7 @@ export interface PendingRateLimitAdmission {
   isGroup: boolean;
   expectedAutomationGeneration: number;
   autoReplyEligibleAtReceipt: boolean;
+  lazyResumeEligibleAtReceipt: boolean;
   claimToken: string;
 }
 
@@ -75,6 +84,7 @@ export type PersistedInboundAdmission =
       turnAction: "created" | "coalesced" | "queued_behind_running" | "resumed_config" | null;
       shouldAbortInFlight: boolean;
       nudgeExistingTurn: boolean;
+      ttlPendingAlert?: DeskPauseNotificationTask | null;
     };
 
 export type OpenRateLimitVerdict =
@@ -92,39 +102,6 @@ const resolveQuietMs = (b: Pick<BridgeRow, "deskConfig">) =>
 const PENDING_RECOVERY_AGE_MS = 10_000;
 const PENDING_RECOVERY_LIMIT = 50;
 
-class BridgeSectorRaced extends Error {}
-
-export async function withLockedBridgeShare<R>(
-  db: Db,
-  workspaceId: string,
-  bridgeId: string,
-  fn: (tx: Db, bridge: BridgeRow | null, lockedSectorId: string | null) => Promise<R>,
-  onRace: () => R,
-): Promise<R> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      return await db.transaction(async (rawTx) => {
-        const tx = rawTx as unknown as Db;
-        const lockedSectorId = await lockBridgeSectorShare(tx, workspaceId, bridgeId);
-        const [locked] = await tx
-          .select()
-          .from(bridges)
-          .where(and(eq(bridges.workspaceId, workspaceId), eq(bridges.id, bridgeId)))
-          .for("share");
-        if (locked && locked.sectorId !== lockedSectorId) throw new BridgeSectorRaced();
-        return fn(tx, locked ?? null, lockedSectorId);
-      });
-    } catch (err) {
-      if (err instanceof BridgeSectorRaced) {
-        if (attempt === 0) continue;
-        return onRace();
-      }
-      throw err;
-    }
-  }
-  return onRace();
-}
-
 export async function evaluateInboundAdmissionInTx(
   tx: Db,
   deps: Pick<AppDeps, "now" | "rateLimitStore">,
@@ -140,6 +117,7 @@ export async function evaluateInboundAdmissionInTx(
     precheckedRateLimit?: OpenRateLimitVerdict;
     expectedAutomationGeneration?: number | null;
     autoReplyEligibleAtReceipt?: boolean;
+    lazyResumeEligibleAtReceipt?: boolean;
   },
 ): Promise<DeskInboundAdmissionDecision> {
   const { bridge, conv, target, isGroup, hasMedia } = input;
@@ -168,7 +146,7 @@ export async function evaluateInboundAdmissionInTx(
   const wantsAutoReply =
     input.autoReplyEligibleAtReceipt !== false &&
     bridgeAutoReplies(bridge) &&
-    autoReplyEnabledOn(bridge, conv);
+    (autoReplyEnabledOn(bridge, conv) || Boolean(input.lazyResumeEligibleAtReceipt));
   if (bridge.audienceMode === "open" && (wantsAutoReply || hasMedia)) {
     const rate =
       input.precheckedRateLimit ??
@@ -258,6 +236,7 @@ export async function finalizePendingAdmissionInTx(
     senderAuthenticated?: boolean;
     expectedAutomationGeneration: number;
     autoReplyEligibleAtReceipt?: boolean;
+    lazyResumeEligibleAtReceipt?: boolean;
     claimToken?: string;
     rateVerdict?: OpenRateLimitVerdict;
     now: Date;
@@ -271,7 +250,8 @@ export async function finalizePendingAdmissionInTx(
   const [pending] = await tx.select({ id: msgs.id }).from(msgs).where(pendingCond).for("update");
   if (!pending) return null;
 
-  const effectiveConv = input.conv;
+  let effectiveConv = input.conv;
+  let ttlPendingAlert: DeskPauseNotificationTask | null = null;
   const decision = await evaluateInboundAdmissionInTx(tx, deps, {
     bridge: input.bridge,
     conv: effectiveConv,
@@ -284,7 +264,16 @@ export async function finalizePendingAdmissionInTx(
     precheckedRateLimit: input.rateVerdict,
     expectedAutomationGeneration: input.expectedAutomationGeneration,
     autoReplyEligibleAtReceipt: input.autoReplyEligibleAtReceipt,
+    lazyResumeEligibleAtReceipt: input.lazyResumeEligibleAtReceipt,
   });
+  if (decision.admissionStatus === "eligible" && input.lazyResumeEligibleAtReceipt) {
+    const resumed = await maybeLazyResumeExpiredHumanReplyInTx(tx, effectiveConv, {
+      excludeMessageId: input.msg.id,
+      sectorId: input.bridge.sectorId,
+    });
+    effectiveConv = resumed.conv;
+    ttlPendingAlert = resumed.ttlPendingAlert;
+  }
   const [updatedMsg] = await tx
     .update(msgs)
     .set({
@@ -335,6 +324,7 @@ export async function finalizePendingAdmissionInTx(
     turnAction,
     shouldAbortInFlight,
     nudgeExistingTurn,
+    ttlPendingAlert,
   };
 }
 
@@ -385,15 +375,19 @@ export async function persistAndAdmitInboundMessage(
   });
   if (persisted.kind === "duplicate") return persisted;
 
-  const { conv: effectiveConv } = await maybeLazyResumeExpiredHumanReplyInTx(tx, persisted.conv);
+  const effectiveConv = persisted.conv;
   const hasMedia = persisted.msg.attachmentsJson.length > 0;
-  const wantsAutoReply = bridgeAutoReplies(input.bridge) && autoReplyEnabledOn(input.bridge, effectiveConv);
   const authOk = !input.requireSenderAuth || Boolean(input.senderAuthenticated);
   const gateOk = evaluateAudienceGate(input.bridge, input.target, input.isGroup).ok;
   const genOk =
     input.expectedAutomationGeneration === undefined ||
     input.expectedAutomationGeneration === null ||
     effectiveConv.automationGeneration === input.expectedAutomationGeneration;
+  const lazyResumeEligibleAtReceipt =
+    authOk && gateOk && genOk && (await hasExpiredHumanReplyPauseInTx(tx, effectiveConv));
+  const wantsAutoReply =
+    bridgeAutoReplies(input.bridge) &&
+    (autoReplyEnabledOn(input.bridge, effectiveConv) || lazyResumeEligibleAtReceipt);
   if (
     input.deferOpenRateLimit &&
     authOk &&
@@ -415,6 +409,7 @@ export async function persistAndAdmitInboundMessage(
           pendingAdmission: {
             expectedAutomationGeneration: effectiveConv.automationGeneration,
             autoReplyEligibleAtReceipt: wantsAutoReply,
+            lazyResumeEligibleAtReceipt,
             webhookSecretHash: input.expectedWebhookSecretHash ?? null,
             expectedManifestHash: input.expectedManifestHash ?? null,
             mailConnectionId: input.expectedMailConnectionId ?? null,
@@ -433,6 +428,7 @@ export async function persistAndAdmitInboundMessage(
       isGroup: input.isGroup,
       expectedAutomationGeneration: effectiveConv.automationGeneration,
       autoReplyEligibleAtReceipt: wantsAutoReply,
+      lazyResumeEligibleAtReceipt,
       claimToken,
     };
   }
@@ -447,22 +443,12 @@ export async function persistAndAdmitInboundMessage(
     senderAuthenticated: input.senderAuthenticated,
     expectedAutomationGeneration: input.expectedAutomationGeneration ?? effectiveConv.automationGeneration,
     autoReplyEligibleAtReceipt: wantsAutoReply,
+    lazyResumeEligibleAtReceipt,
     rateVerdict: input.precheckedRateLimit,
     now: input.now,
   });
   if (!finalized) throw new Error("Failed to finalize inbound admission");
   return finalized;
-}
-
-function targetFromConversation(c: Pick<ConvRow, "platform" | "externalKey" | "contactHandle">) {
-  if (c.platform === "plugin") return { target: c.externalKey, isGroup: false };
-  if (c.platform === "email") return { target: c.contactHandle.trim().toLowerCase(), isGroup: false };
-  if (c.externalKey.startsWith("group:")) return { target: c.externalKey.slice(6), isGroup: true };
-  if (c.externalKey.startsWith("chat:")) return { target: c.externalKey.slice(5), isGroup: false };
-  if (c.externalKey.startsWith("ig:") || c.externalKey.startsWith("fb:")) {
-    return { target: c.externalKey.slice(3), isGroup: false };
-  }
-  return { target: c.contactHandle, isGroup: false };
 }
 
 export async function recoverPendingAdmissions(
@@ -612,6 +598,7 @@ export async function recoverPendingAdmissions(
             : !isEmail || !liveConv.externalKey.startsWith("email-unauth:"),
           expectedAutomationGeneration: ctx?.expectedAutomationGeneration ?? liveConv.automationGeneration,
           autoReplyEligibleAtReceipt: ctx?.autoReplyEligibleAtReceipt,
+          lazyResumeEligibleAtReceipt: ctx?.lazyResumeEligibleAtReceipt,
           claimToken: row.claimToken,
           rateVerdict,
           now: deps.now(),
@@ -622,6 +609,9 @@ export async function recoverPendingAdmissions(
     );
     if (outcome.kind === "finalized") {
       const { result } = outcome;
+      if (result.ttlPendingAlert && "hub" in deps && deps.hub) {
+        await notifyDeskHandoff(deps as unknown as AppDeps, result.ttlPendingAlert).catch(() => {});
+      }
       if (result.mediaAllowed && hasPendingDeskMedia(result.msg.attachmentsJson)) {
         const hooks = opts?.hooks ?? getDefaultDeskTurnHooks()?.(deps as AppDeps);
         if (hooks?.ingestMedia) {
@@ -736,12 +726,17 @@ export async function admitWebhookInboundEvent(
     }
     throw err;
   }
-  if (phase1.kind !== "needs_rate_limit") return phase1;
+  if (phase1.kind !== "needs_rate_limit") {
+    if (phase1.kind === "created" && phase1.ttlPendingAlert && "hub" in deps && deps.hub) {
+      await notifyDeskHandoff(deps as unknown as AppDeps, phase1.ttlPendingAlert).catch(() => {});
+    }
+    return phase1;
+  }
   const rateVerdict = await takeOpenSenderRateLimitWithCount(deps, phase1.bridge, phase1.target, {
     preserveCase: phase1.bridge.provider === "plugin_adapter",
     idempotencyKey: phase1.msg.id,
   });
-  return withLockedBridgeShare(
+  const phase2 = await withLockedBridgeShare(
     deps.db,
     bridge.workspaceId,
     bridge.id,
@@ -777,6 +772,7 @@ export async function admitWebhookInboundEvent(
         isGroup: phase1.isGroup,
         expectedAutomationGeneration: phase1.expectedAutomationGeneration,
         autoReplyEligibleAtReceipt: phase1.autoReplyEligibleAtReceipt,
+        lazyResumeEligibleAtReceipt: phase1.lazyResumeEligibleAtReceipt,
         claimToken: phase1.claimToken,
         rateVerdict,
         now: deps.now(),
@@ -785,4 +781,8 @@ export async function admitWebhookInboundEvent(
     },
     () => ({ kind: "revoked" as const }),
   );
+  if (phase2.kind === "created" && phase2.ttlPendingAlert && "hub" in deps && deps.hub) {
+    await notifyDeskHandoff(deps as unknown as AppDeps, phase2.ttlPendingAlert).catch(() => {});
+  }
+  return phase2;
 }

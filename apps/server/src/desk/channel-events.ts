@@ -1,10 +1,10 @@
 import type * as T from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, desc, eq, gt, inArray, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lte, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
-import { emitDeskConversationEvent } from "./access";
+import { emitDeskConversationEvent, lockWorkspaceKeyShare } from "./access";
 import {
   type ChannelDeliveryStatus,
   type ChannelStatusEvent,
@@ -38,6 +38,7 @@ const {
   deskDeliveryParts: deliveryParts,
   deskPendingStatusEvents: pendingStatuses,
   externalBridges: bridges,
+  externalConversations: convs,
   externalMessages: msgs,
 } = schema;
 
@@ -64,7 +65,9 @@ export function canTransitionChannelDeliveryStatus(
   current: T.DeskDeliveryStatus,
   incoming: ChannelDeliveryStatus,
 ): boolean {
-  if (current === "received" || current === "internal" || current === "revoked") return false;
+  if (current === "pending" || current === "received" || current === "internal" || current === "revoked") {
+    return false;
+  }
   if (incoming === "failed") {
     return current === "sending" || current === "ambiguous" || current === "sent";
   }
@@ -74,11 +77,52 @@ export function canTransitionChannelDeliveryStatus(
   return nextRank > curRank;
 }
 
+export async function lockProviderStatusKeysInTx(
+  tx: Db,
+  bridgeId: string,
+  destinationEpoch: number,
+  providerMessageIds: readonly string[],
+): Promise<void> {
+  const scopeKey = `desk_status:${bridgeId}:${destinationEpoch}`;
+  const keys = [
+    ...new Set(
+      providerMessageIds.map((id) => sanitizeProviderId(id)).filter((id): id is string => Boolean(id)),
+    ),
+  ].sort();
+  for (const key of keys) {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${scopeKey}), hashtext(${key}))`);
+  }
+}
+
+function resolveExpectedPartCount(
+  attemptsJson: readonly DeliveryAttemptRecord[] | null | undefined,
+  attemptNo: number,
+  actualPartCount: number,
+): number {
+  const list = attemptsJson ?? [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const entry = list[i];
+    if (entry && entry.attempt === attemptNo && typeof entry.expectedPartCount === "number") {
+      return Math.max(entry.expectedPartCount, actualPartCount, 1);
+    }
+  }
+  return Math.max(actualPartCount, 1);
+}
+
 function aggregatePartsStatus(
   parts: readonly { deliveryStatus: ChannelDeliveryStatus; deliveryError: string | null }[],
-): { status: ChannelDeliveryStatus; error: string | null } {
+  expectedPartCount: number,
+  baseStatus: T.DeskDeliveryStatus,
+  baseError: string | null,
+): { status: T.DeskDeliveryStatus; error: string | null } {
   const failed = parts.find((p) => p.deliveryStatus === "failed");
   if (failed) return { status: "failed", error: failed.deliveryError ?? "channel_delivery_failed" };
+  if (parts.length < Math.max(1, expectedPartCount)) {
+    return {
+      status: baseStatus === "ambiguous" ? "ambiguous" : baseStatus,
+      error: baseStatus === "ambiguous" ? (baseError ?? "partial_multipart_delivery") : baseError,
+    };
+  }
   if (parts.length > 0 && parts.every((p) => p.deliveryStatus === "read")) {
     return { status: "read", error: null };
   }
@@ -172,7 +216,8 @@ export async function recordDeliveryPartsAndReconcilePendingInTx(
     destinationEpoch: number;
     deliveryAttempt: number;
     providerMessageIds: readonly string[];
-    baseStatus: "sent" | "failed" | "ambiguous" | "revoked";
+    expectedPartCount?: number;
+    baseStatus: T.DeskDeliveryStatus;
     baseError: string | null;
     attemptsJson: readonly DeliveryAttemptRecord[];
     recordedAt: string;
@@ -196,6 +241,7 @@ export async function recordDeliveryPartsAndReconcilePendingInTx(
   }
 
   const attemptNo = Math.max(1, input.deliveryAttempt);
+  const expectedParts = Math.max(input.expectedPartCount ?? cleanIds.length, cleanIds.length, 1);
   for (const [partIndex, providerMessageId] of cleanIds.entries()) {
     await tx
       .insert(deliveryParts)
@@ -290,7 +336,7 @@ export async function recordDeliveryPartsAndReconcilePendingInTx(
     };
   }
 
-  const agg = aggregatePartsStatus(parts);
+  const agg = aggregatePartsStatus(parts, expectedParts, input.baseStatus, input.baseError);
   if (input.baseStatus === "ambiguous" && agg.status === "sent") {
     return {
       status: "ambiguous",
@@ -315,6 +361,72 @@ export async function pruneExpiredPendingStatusEvents(db: Db): Promise<number> {
   return deleted.length;
 }
 
+export async function reconcilePendingStatusEvents(
+  deps: AppDeps,
+  opts?: { limit?: number },
+): Promise<number> {
+  const limit = Math.min(Math.max(Math.trunc(opts?.limit ?? 50), 1), 200);
+  const due = await deps.db
+    .select({
+      id: pendingStatuses.id,
+      workspaceId: pendingStatuses.workspaceId,
+      bridgeId: pendingStatuses.bridgeId,
+      destinationEpoch: pendingStatuses.destinationEpoch,
+      providerMessageId: pendingStatuses.providerMessageId,
+      status: pendingStatuses.status,
+      error: pendingStatuses.error,
+      provider: bridges.provider,
+    })
+    .from(pendingStatuses)
+    .innerJoin(
+      bridges,
+      and(
+        eq(bridges.workspaceId, pendingStatuses.workspaceId),
+        eq(bridges.id, pendingStatuses.bridgeId),
+        eq(bridges.destinationEpoch, pendingStatuses.destinationEpoch),
+      ),
+    )
+    .where(
+      and(
+        gt(pendingStatuses.expiresAt, sql`clock_timestamp()`),
+        sql`(exists (
+          select 1 from ${deliveryParts} p
+          where p.workspace_id = ${pendingStatuses.workspaceId}
+            and p.bridge_id = ${pendingStatuses.bridgeId}
+            and p.destination_epoch = ${pendingStatuses.destinationEpoch}
+            and p.provider_message_id = ${pendingStatuses.providerMessageId}
+        ) or exists (
+          select 1 from ${msgs} m
+          where m.workspace_id = ${pendingStatuses.workspaceId}
+            and m.bridge_id = ${pendingStatuses.bridgeId}
+            and m.destination_epoch = ${pendingStatuses.destinationEpoch}
+            and m.direction = 'outbound'
+            and (m.provider_message_id = ${pendingStatuses.providerMessageId}
+              or m.external_message_id = ${pendingStatuses.providerMessageId})
+        ))`,
+      ),
+    )
+    .orderBy(asc(pendingStatuses.createdAt), asc(pendingStatuses.id))
+    .limit(limit);
+
+  let applied = 0;
+  for (const row of due) {
+    const res = await applyChannelStatusEvents(
+      deps,
+      {
+        id: row.bridgeId,
+        workspaceId: row.workspaceId,
+        destinationEpoch: row.destinationEpoch,
+        provider: row.provider,
+      },
+      [{ providerMessageId: row.providerMessageId, status: row.status, error: row.error }],
+    );
+    await deps.db.delete(pendingStatuses).where(eq(pendingStatuses.id, row.id));
+    applied += res.updated;
+  }
+  return applied;
+}
+
 export async function applyChannelStatusEvents(
   deps: AppDeps,
   bridge: Pick<BridgeRow, "id" | "workspaceId" | "destinationEpoch" | "provider">,
@@ -337,6 +449,21 @@ export async function applyChannelStatusEvents(
 
     const result = await deps.db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
+      await lockProviderStatusKeysInTx(tx, bridge.id, bridge.destinationEpoch, [providerId]);
+      await lockWorkspaceKeyShare(tx, bridge.workspaceId);
+      const [lockedBridge] = await tx
+        .select({ id: bridges.id })
+        .from(bridges)
+        .where(
+          and(
+            eq(bridges.workspaceId, bridge.workspaceId),
+            eq(bridges.id, bridge.id),
+            eq(bridges.destinationEpoch, bridge.destinationEpoch),
+          ),
+        )
+        .for("key share");
+      if (!lockedBridge) return { kind: "noop" as const };
+
       const [matchedPart] = await tx
         .select()
         .from(deliveryParts)
@@ -351,12 +478,11 @@ export async function applyChannelStatusEvents(
         .orderBy(desc(deliveryParts.deliveryAttempt), desc(deliveryParts.createdAt))
         .limit(1);
 
-      let found: MsgRow | undefined;
-      if (matchedPart) {
-        [found] = await tx.select().from(msgs).where(eq(msgs.id, matchedPart.messageId)).for("update");
-      } else {
-        [found] = await tx
-          .select()
+      let targetMsgId: string | null = matchedPart?.messageId ?? null;
+      let targetConvId: string | null = matchedPart?.conversationId ?? null;
+      if (!targetMsgId) {
+        const [peekMsg] = await tx
+          .select({ id: msgs.id, conversationId: msgs.conversationId })
           .from(msgs)
           .where(
             and(
@@ -368,9 +494,22 @@ export async function applyChannelStatusEvents(
             ),
           )
           .orderBy(desc(msgs.updatedAt), desc(msgs.createdAt))
-          .limit(1)
-          .for("update");
+          .limit(1);
+        targetMsgId = peekMsg?.id ?? null;
+        targetConvId = peekMsg?.conversationId ?? null;
       }
+
+      if (targetConvId) {
+        await tx
+          .select({ id: convs.id })
+          .from(convs)
+          .where(and(eq(convs.workspaceId, bridge.workspaceId), eq(convs.id, targetConvId)))
+          .for("key share");
+      }
+
+      const [found] = targetMsgId
+        ? await tx.select().from(msgs).where(eq(msgs.id, targetMsgId)).for("update")
+        : [];
 
       if (!found) {
         const errText = ev.status === "failed" ? ev.error?.trim() || "channel_delivery_failed" : null;
@@ -403,6 +542,15 @@ export async function applyChannelStatusEvents(
             },
           });
         return { kind: "buffered" as const };
+      }
+
+      if (
+        found.deliveryStatus === "pending" ||
+        found.deliveryStatus === "revoked" ||
+        found.deliveryStatus === "received" ||
+        found.deliveryStatus === "internal"
+      ) {
+        return { kind: "noop" as const };
       }
 
       const activeAttempt = Math.max(1, found.deliveryAttempt || found.deliveryAttempts || 1);
@@ -442,7 +590,12 @@ export async function applyChannelStatusEvents(
           })
           .where(eq(deliveryParts.id, targetPart.id));
 
-        const agg = aggregatePartsStatus(allParts);
+        const expectedParts = resolveExpectedPartCount(
+          found.deliveryAttemptsJson,
+          activeAttempt,
+          allParts.length,
+        );
+        const agg = aggregatePartsStatus(allParts, expectedParts, found.deliveryStatus, found.deliveryError);
         const nextAttempts = appendChannelStatusRecord(found.deliveryAttemptsJson, {
           attempt: activeAttempt,
           claimToken: `channel:${bridge.provider}`,
@@ -462,7 +615,7 @@ export async function applyChannelStatusEvents(
             ...(shouldUpdateMsg
               ? {
                   deliveryStatus: agg.status,
-                  deliveryError: agg.status === "failed" ? agg.error : null,
+                  deliveryError: agg.status === "failed" ? agg.error : agg.error,
                   deliveryClaimToken: null,
                   deliveryClaimedAt: null,
                 }

@@ -6,7 +6,11 @@ import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { assertDeskConversationAccess, lockBridgeSectorShare, lockWorkspaceKeyShare } from "./access";
-import { deliveryStatusRank, recordDeliveryPartsAndReconcilePendingInTx } from "./channel-events";
+import {
+  deliveryStatusRank,
+  lockProviderStatusKeysInTx,
+  recordDeliveryPartsAndReconcilePendingInTx,
+} from "./channel-events";
 import {
   InboundDuplicateRollbackError,
   lookupDuplicateInbound,
@@ -277,9 +281,47 @@ export async function settleOutboundDelivery(
     recordedAt: string;
     providerMessageId?: string | null;
     providerMessageIds?: string[];
+    expectedPartCount?: number;
   },
 ): Promise<DeliverySettlementOutcome> {
+  const allProviderIds = (
+    input.providerMessageIds?.length
+      ? input.providerMessageIds
+      : input.providerMessageId
+        ? [input.providerMessageId]
+        : []
+  )
+    .map((id) => id.trim())
+    .filter(Boolean);
+  const [parent] = await db
+    .select({
+      workspaceId: msgs.workspaceId,
+      bridgeId: msgs.bridgeId,
+      conversationId: msgs.conversationId,
+      destinationEpoch: msgs.destinationEpoch,
+    })
+    .from(msgs)
+    .where(eq(msgs.id, ownership.messageId))
+    .limit(1);
+  if (!parent) return { applied: false, promotedFromAmbiguous: false, status: null };
+
   return db.transaction(async (tx) => {
+    const txDb = tx as unknown as Db;
+    if (allProviderIds.length > 0) {
+      await lockProviderStatusKeysInTx(txDb, parent.bridgeId, parent.destinationEpoch, allProviderIds);
+    }
+    await lockWorkspaceKeyShare(txDb, parent.workspaceId);
+    await tx
+      .select({ id: bridges.id })
+      .from(bridges)
+      .where(and(eq(bridges.workspaceId, parent.workspaceId), eq(bridges.id, parent.bridgeId)))
+      .for("key share");
+    await tx
+      .select({ id: convs.id })
+      .from(convs)
+      .where(and(eq(convs.workspaceId, parent.workspaceId), eq(convs.id, parent.conversationId)))
+      .for("key share");
+
     const [cur] = await tx
       .select({
         id: msgs.id,
@@ -312,15 +354,6 @@ export async function settleOutboundDelivery(
       cur.deliveryAttempt === ownership.attempt &&
       (cur.deliveryStatus === "pending" || cur.deliveryStatus === "sending");
     const stillOwned = tokenAndAttemptMatch && leaseLive;
-    const allProviderIds = (
-      input.providerMessageIds?.length
-        ? input.providerMessageIds
-        : input.providerMessageId
-          ? [input.providerMessageId]
-          : []
-    )
-      .map((id) => id.trim())
-      .filter(Boolean);
     const resolvedProviderId = allProviderIds[0] ?? null;
 
     const record: DeliveryAttemptRecord = {
@@ -331,6 +364,7 @@ export async function settleOutboundDelivery(
       error: input.error,
       ...(resolvedProviderId ? { providerMessageId: resolvedProviderId } : {}),
       ...(allProviderIds.length ? { providerMessageIds: allProviderIds } : {}),
+      ...(input.expectedPartCount !== undefined ? { expectedPartCount: input.expectedPartCount } : {}),
       ...(input.status === "sent" && input.launched && !stillOwned ? { lateConfirmation: true } : {}),
       recordedAt: input.recordedAt,
     };
@@ -339,7 +373,7 @@ export async function settleOutboundDelivery(
     if (stillOwned) {
       const reconciled =
         input.launched && allProviderIds.length > 0
-          ? await recordDeliveryPartsAndReconcilePendingInTx(tx as unknown as Db, {
+          ? await recordDeliveryPartsAndReconcilePendingInTx(txDb, {
               workspaceId: cur.workspaceId,
               bridgeId: cur.bridgeId,
               conversationId: cur.conversationId,
@@ -347,6 +381,7 @@ export async function settleOutboundDelivery(
               destinationEpoch: cur.destinationEpoch,
               deliveryAttempt: ownership.attempt,
               providerMessageIds: allProviderIds,
+              expectedPartCount: input.expectedPartCount,
               baseStatus: input.status,
               baseError: input.error,
               attemptsJson: nextAttempts,
@@ -406,7 +441,7 @@ export async function settleOutboundDelivery(
       if (canPromote) {
         const reconciled =
           allProviderIds.length > 0
-            ? await recordDeliveryPartsAndReconcilePendingInTx(tx as unknown as Db, {
+            ? await recordDeliveryPartsAndReconcilePendingInTx(txDb, {
                 workspaceId: cur.workspaceId,
                 bridgeId: cur.bridgeId,
                 conversationId: cur.conversationId,
@@ -414,6 +449,7 @@ export async function settleOutboundDelivery(
                 destinationEpoch: cur.destinationEpoch,
                 deliveryAttempt: ownership.attempt,
                 providerMessageIds: allProviderIds,
+                expectedPartCount: input.expectedPartCount,
                 baseStatus: "sent",
                 baseError: null,
                 attemptsJson: nextAttempts,

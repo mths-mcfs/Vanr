@@ -42,6 +42,7 @@ import {
   dispatchChannelFromMeOrApiEvent,
   hasPendingFromMeReconciliationInTx,
   reconcilePendingFromMeForConversation,
+  setFromMeSendingLeaseMs,
 } from "../desk/from-me";
 import { notifyDeskDeliveryFailed } from "../desk/notify";
 import { nudgeDeskBridgeTurns, nudgeDeskTurnWorker } from "../desk/turn-worker";
@@ -184,6 +185,7 @@ const sealers = new Map<string, Sealer>();
 
 export function configureDeskLimitsForTest(patch?: Partial<typeof DEF_LIM>): void {
   lim = patch ? { ...DEF_LIM, ...patch } : { ...DEF_LIM };
+  setFromMeSendingLeaseMs(lim.outboundClaimLeaseMs);
   for (const m of [rates.u, rates.i, rates.o, inFlight]) m.clear();
   resetDeskEmailPollState();
   resetDeskAudienceLimitersForTest();
@@ -1184,6 +1186,7 @@ type SendRes = {
   error?: string;
   providerMessageId?: string | null;
   providerMessageIds?: string[];
+  expectedPartCount?: number;
 };
 const failSend = (error: string, extra?: Partial<SendRes>): SendRes => ({
   ok: false,
@@ -1262,6 +1265,7 @@ async function sendProviderMessage(
   const providerMeta = () => ({
     ...(providerMessageIds[0] ? { providerMessageId: providerMessageIds[0] } : {}),
     ...(providerMessageIds.length ? { providerMessageIds } : {}),
+    expectedPartCount: specs.length,
   });
   for (const [i, spec] of specs.entries()) {
     const timeout = AbortSignal.timeout(OUT_TIMEOUT);
@@ -1415,7 +1419,7 @@ async function evalLiveGate(
     const c = await loadConv();
     if (!c) return { ok: false as const, reason: "conversation_deleted", deleted: true };
     if (
-      p.expectedAutomationGeneration !== undefined &&
+      typeof p.expectedAutomationGeneration !== "number" ||
       c.automationGeneration !== p.expectedAutomationGeneration
     )
       return { ok: false as const, reason: "automation_generation_stale", deleted: false };
@@ -1464,6 +1468,7 @@ function scheduleOutbound(
           httpStatus?: number | null;
           providerMessageId?: string | null;
           providerMessageIds?: string[];
+          expectedPartCount?: number;
         },
       ) => {
         settled = true;
@@ -1478,6 +1483,7 @@ function scheduleOutbound(
           recordedAt: deps.now().toISOString(),
           providerMessageId: extra?.providerMessageId ?? null,
           providerMessageIds: extra?.providerMessageIds,
+          expectedPartCount: extra?.expectedPartCount,
         });
         const recOut = await reconcilePendingFromMeForConversation(deps, {
           workspaceId: claimed.workspaceId,
@@ -1642,6 +1648,7 @@ function scheduleOutbound(
                 httpStatus: sent.status,
                 providerMessageId: sent.providerMessageId ?? null,
                 providerMessageIds: sent.providerMessageIds,
+                expectedPartCount: sent.expectedPartCount,
               });
             lastErr = sent.error ?? `HTTP ${sent.status ?? "error"}`;
             if (sent.ambiguous) {
@@ -1651,6 +1658,7 @@ function scheduleOutbound(
                 httpStatus: sent.status,
                 providerMessageId: sent.providerMessageId ?? null,
                 providerMessageIds: sent.providerMessageIds,
+                expectedPartCount: sent.expectedPartCount,
               });
               log.warn("desk.outbound_ambiguous", {
                 bridgeId: claimed.bridgeId,

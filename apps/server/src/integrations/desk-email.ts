@@ -13,6 +13,8 @@ import {
   withLockedBridgeShare,
 } from "../desk/admission";
 import { type FencedDeliveryResult, InboundDuplicateRollbackError } from "../desk/delivery";
+import type { DeskPauseNotificationTask } from "../desk/escalation";
+import { notifyDeskHandoff } from "../desk/notify";
 import type { DeskTurnRow } from "../desk/turns";
 import { badRequest, HttpError, notFound } from "../http";
 import { log } from "../logger";
@@ -1385,6 +1387,7 @@ async function ingestEmail(
           turn: DeskTurnRow | null;
           shouldAbortInFlight: boolean;
           nudgeExistingTurn?: boolean;
+          ttlPendingAlert?: DeskPauseNotificationTask | null;
         }
       | (PendingRateLimitAdmission & { senderAuthenticated: boolean });
     const toCreated = (
@@ -1401,6 +1404,7 @@ async function ingestEmail(
       turn: f.turn,
       shouldAbortInFlight: f.shouldAbortInFlight,
       nudgeExistingTurn: f.nudgeExistingTurn,
+      ttlPendingAlert: f.ttlPendingAlert,
     });
     try {
       phase1 = await withLockedBridgeShare(
@@ -1507,6 +1511,7 @@ async function ingestEmail(
           senderAuthenticated: phase1.senderAuthenticated,
           expectedAutomationGeneration: phase1.expectedAutomationGeneration,
           autoReplyEligibleAtReceipt: phase1.autoReplyEligibleAtReceipt,
+          lazyResumeEligibleAtReceipt: phase1.lazyResumeEligibleAtReceipt,
           claimToken: phase1.claimToken,
           rateVerdict,
           now: deps.now(),
@@ -1519,6 +1524,7 @@ async function ingestEmail(
     );
   });
   if (out.kind !== "created") return out.kind;
+  if (out.ttlPendingAlert) await notifyDeskHandoff(deps, out.ttlPendingAlert).catch(() => {});
   await hooks.onCreated(out.bridge, out.conv, out.msg, from, out.senderAuthenticated, inlineBlobs, {
     mediaAllowed: out.mediaAllowed,
     turn: out.turn,

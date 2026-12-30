@@ -3991,16 +3991,24 @@ describe("the migrations", () => {
         insert into users (id, name, email) values ('u_op', 'Op', 'op@desk.test');
         insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash)
           values ('eb_1', 'w1', 'whatsapp', 'uazapi', 'Main', 's', 'h1');
-        insert into external_conversations (id, workspace_id, bridge_id, platform, destination_epoch, external_key, contact_handle)
+        insert into external_conversations (id, workspace_id, bridge_id, platform, destination_epoch, external_key, contact_handle, automation_generation)
           values
-            ('ec_1', 'w1', 'eb_1', 'whatsapp', 1, 'k1', 'h1'),
-            ('ec_2', 'w1', 'eb_1', 'whatsapp', 1, 'k2', 'h2');
-        insert into external_messages (id, workspace_id, conversation_id, bridge_id, destination_epoch, direction, sender_type, body, delivery_status)
+            ('ec_1', 'w1', 'eb_1', 'whatsapp', 1, 'k1', 'h1', 3),
+            ('ec_2', 'w1', 'eb_1', 'whatsapp', 1, 'k2', 'h2', 1);
+        insert into external_messages (id, workspace_id, conversation_id, bridge_id, destination_epoch, direction, sender_type, body, delivery_status, delivery_payload_json)
           values
-            ('em_1', 'w1', 'ec_1', 'eb_1', 1, 'outbound', 'agent', 'Hello', 'sent'),
-            ('em_2', 'w1', 'ec_2', 'eb_1', 1, 'inbound', 'contact', 'Other', 'received');
+            ('em_1', 'w1', 'ec_1', 'eb_1', 1, 'outbound', 'agent', 'Hello', 'sent', null),
+            ('em_2', 'w1', 'ec_2', 'eb_1', 1, 'inbound', 'contact', 'Other', 'received', null),
+            ('em_legacy_pending', 'w1', 'ec_1', 'eb_1', 1, 'outbound', 'agent', 'Legacy pending auto', 'pending', '{"expectedVersion":1,"target":"h1","isAutoReply":true}'::jsonb);
       `);
       await run(target);
+      expect(
+        (
+          await pg.query(
+            "select delivery_payload_json->>'expectedAutomationGeneration' as gen from external_messages where id = 'em_legacy_pending'",
+          )
+        ).rows,
+      ).toEqual([{ gen: "3" }]);
       expect(
         (
           await pg.query(

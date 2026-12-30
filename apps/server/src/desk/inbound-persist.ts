@@ -2,6 +2,7 @@ import type * as T from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, sql } from "drizzle-orm";
+import { lockBridgeSectorShare } from "./access";
 import { resolveReplyToMessageIdInTx } from "./channel-events";
 
 const { externalBridges: bridges, externalConversations: convs, externalMessages: msgs } = schema;
@@ -9,6 +10,50 @@ const { externalBridges: bridges, externalConversations: convs, externalMessages
 type BridgeRow = typeof bridges.$inferSelect;
 type ConvRow = typeof convs.$inferSelect;
 type MsgRow = typeof msgs.$inferSelect;
+
+class BridgeSectorRaced extends Error {}
+
+export async function withLockedBridgeShare<R>(
+  db: Db,
+  workspaceId: string,
+  bridgeId: string,
+  fn: (tx: Db, bridge: BridgeRow | null, lockedSectorId: string | null) => Promise<R>,
+  onRace: () => R,
+): Promise<R> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as Db;
+        const lockedSectorId = await lockBridgeSectorShare(tx, workspaceId, bridgeId);
+        const [locked] = await tx
+          .select()
+          .from(bridges)
+          .where(and(eq(bridges.workspaceId, workspaceId), eq(bridges.id, bridgeId)))
+          .for("share");
+        if (locked && locked.sectorId !== lockedSectorId) throw new BridgeSectorRaced();
+        return fn(tx, locked ?? null, lockedSectorId);
+      });
+    } catch (err) {
+      if (err instanceof BridgeSectorRaced) {
+        if (attempt === 0) continue;
+        return onRace();
+      }
+      throw err;
+    }
+  }
+  return onRace();
+}
+
+export function targetFromConversation(c: Pick<ConvRow, "platform" | "externalKey" | "contactHandle">) {
+  if (c.platform === "plugin") return { target: c.externalKey, isGroup: false };
+  if (c.platform === "email") return { target: c.contactHandle.trim().toLowerCase(), isGroup: false };
+  if (c.externalKey.startsWith("group:")) return { target: c.externalKey.slice(6), isGroup: true };
+  if (c.externalKey.startsWith("chat:")) return { target: c.externalKey.slice(5), isGroup: false };
+  if (c.externalKey.startsWith("ig:") || c.externalKey.startsWith("fb:")) {
+    return { target: c.externalKey.slice(3), isGroup: false };
+  }
+  return { target: c.contactHandle, isGroup: false };
+}
 
 export class InboundDuplicateRollbackError extends Error {
   constructor() {

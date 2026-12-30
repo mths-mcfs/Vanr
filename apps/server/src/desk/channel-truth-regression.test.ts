@@ -16,7 +16,8 @@ import {
   persistAndAdmitInboundMessage,
   recoverPendingAdmissions,
 } from "./admission";
-import { pruneExpiredPendingStatusEvents } from "./channel-events";
+import { pruneExpiredPendingStatusEvents, reconcilePendingStatusEvents } from "./channel-events";
+import { authorizeManualRetry } from "./delivery";
 import {
   applyConversationPauseInTx,
   configureDeskEscalationForTest,
@@ -214,8 +215,11 @@ describe("R1 blocker regressions (B1–B10 + non-blockers)", () => {
       const hook = b.tokenizedWebhookUrl as string;
 
       let releaseSend!: (res: Response) => void;
+      let heldOnce = false;
       const sendStarted = new Promise<void>((resolve) => {
         externalHandler = () => {
+          if (heldOnce) return Response.json({ messageid: "wamid-r2-extra" });
+          heldOnce = true;
           resolve();
           return new Promise<Response>((res) => {
             releaseSend = res;
@@ -458,8 +462,11 @@ describe("R1 blocker regressions (B1–B10 + non-blockers)", () => {
       const hook = b.tokenizedWebhookUrl as string;
 
       let releaseSend!: (res: Response) => void;
+      let heldOnce = false;
       const sendStarted = new Promise<void>((resolve) => {
         externalHandler = () => {
+          if (heldOnce) return Response.json({ messageid: "wamid-r2-extra" });
+          heldOnce = true;
           resolve();
           return new Promise<Response>((res) => {
             releaseSend = res;
@@ -973,6 +980,381 @@ describe("R1 blocker regressions (B1–B10 + non-blockers)", () => {
         .from(schema.deskFromMeReconciliations)
         .where(eq(schema.deskFromMeReconciliations.id, staleRecId));
       expect(recRow?.status).toBe("expired");
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("R2 blocker regressions", () => {
+  test(
+    "R2-B1 & R2-B2: pending status reconciliation sweep catches stranded failures and echo ID recovery drains buffered failures",
+    async () => {
+      const t = await setupWorld();
+      const b = await t.mkBridge({ label: "R2 B1+B2" });
+      const hook = b.tokenizedWebhookUrl as string;
+
+      const phone1 = "5511922220001";
+      externalHandler = () => Response.json({ messageid: "wamid-r2-stranded" });
+      const r1 = await postJson(hook, {
+        message: {
+          messageid: "r2-b1-in",
+          chatid: `${phone1}@s.whatsapp.net`,
+          sender: phone1,
+          text: "[[reply:Resposta stranded]]",
+        },
+      });
+      const { conversationId: cid1 } = (await r1.json()) as { conversationId: string };
+      await settle(server);
+      const out1 = (await t.msgsOf(cid1)).find((m) => m.direction === "outbound");
+      expect(out1?.deliveryStatus).toBe("sent");
+
+      await server.deps.db.insert(schema.deskPendingStatusEvents).values({
+        id: newId("dps"),
+        workspaceId: t.workspaceId,
+        bridgeId: b.bridge.id,
+        destinationEpoch: b.bridge.destinationEpoch,
+        providerMessageId: "wamid-r2-stranded",
+        status: "failed",
+        error: "late_stranded_failure",
+        expiresAt: new Date(Date.now() + 60_000),
+      });
+      expect(await reconcilePendingStatusEvents(server.deps)).toBe(1);
+      expect((await t.msgRow(out1?.id as string))?.deliveryStatus).toBe("failed");
+      expect((await t.notificationsOf(cid1, "desk_delivery_failed")).length).toBe(1);
+
+      let releaseSend!: (res: Response) => void;
+      let heldOnce = false;
+      const sendStarted = new Promise<void>((resolve) => {
+        externalHandler = () => {
+          if (heldOnce) return Response.json({ messageid: "wamid-r2-extra" });
+          heldOnce = true;
+          resolve();
+          return new Promise<Response>((res) => {
+            releaseSend = res;
+          });
+        };
+      });
+      const phone2 = "5511922220002";
+      const r2 = await postJson(hook, {
+        message: {
+          messageid: "r2-b2-in",
+          chatid: `${phone2}@s.whatsapp.net`,
+          sender: phone2,
+          text: "[[reply:Texto recuperado por eco]]",
+        },
+      });
+      const { conversationId: cid2 } = (await r2.json()) as { conversationId: string };
+      await sendStarted;
+
+      await postJson(hook, {
+        message: {
+          messageid: "wamid-r2-echo-fail",
+          chatid: `${phone2}@s.whatsapp.net`,
+          fromMe: true,
+          wasSentByApi: true,
+          text: "Texto recuperado por eco",
+        },
+      });
+      await postJson(hook, {
+        EventType: "messages_update",
+        message: { messageid: "wamid-r2-echo-fail", status: "failed", error: "echo_buffered_fail" },
+      });
+
+      releaseSend(Response.json({ ok: true }));
+      await settle(server);
+
+      const out2 = (await t.msgsOf(cid2)).find((m) => m.direction === "outbound");
+      expect(out2?.providerMessageId).toBe("wamid-r2-echo-fail");
+      expect(out2?.deliveryStatus).toBe("failed");
+      expect(out2?.deliveryError).toContain("echo_buffered_fail");
+      expect((await t.notificationsOf(cid2, "desk_delivery_failed")).length).toBe(1);
+      const leftover = await server.deps.db
+        .select()
+        .from(schema.deskPendingStatusEvents)
+        .where(eq(schema.deskPendingStatusEvents.providerMessageId, "wamid-r2-echo-fail"));
+      expect(leftover.length).toBe(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R2-B3 & R2-B4: stale multipart callback never cancels an authorized retry and partial multipart failure never becomes read",
+    async () => {
+      const t = await setupWorld();
+      const b = await t.mkBridge({ label: "R2 B3+B4" });
+      const hook = b.tokenizedWebhookUrl as string;
+
+      const phone = "5511922220003";
+      const rIn = await postJson(hook, {
+        message: {
+          messageid: "r2-b3-in",
+          chatid: `${phone}@s.whatsapp.net`,
+          sender: phone,
+          text: "Oi R2 multipart",
+        },
+      });
+      const { conversationId: cid } = (await rIn.json()) as { conversationId: string };
+      await settle(server);
+
+      let partNo = 0;
+      externalHandler = () => {
+        partNo++;
+        return Response.json({ messageid: `r2-retry-p${partNo}` });
+      };
+      const sendRes = await call(t.admin, "POST", `${t.w}/desk/conversations/${cid}/messages`, {
+        direction: "outbound",
+        body: "Multipart para retry",
+        attachments: [{ kind: "audio", url: "https://files.example/r2.ogg", name: "r2.ogg" }],
+      });
+      expect(sendRes.status).toBe(201);
+      await settle(server);
+      const msg1 = (await t.msgsOf(cid)).find((m) => m.body === "Multipart para retry");
+      const mid1 = msg1?.id as string;
+
+      await postJson(hook, {
+        EventType: "messages_update",
+        message: { messageid: "r2-retry-p2", status: "failed", error: "part2_failed" },
+      });
+      expect((await t.msgRow(mid1))?.deliveryStatus).toBe("failed");
+
+      const convObj = await t.convRow(cid);
+      const [bridgeRow] = await server.deps.db
+        .select()
+        .from(schema.externalBridges)
+        .where(eq(schema.externalBridges.id, b.bridge.id));
+      await authorizeManualRetry(
+        server.deps,
+        {
+          workspaceId: t.workspaceId,
+          userId: t.admin.user.id,
+          role: "admin",
+          handle: "ana",
+        },
+        convObj as NonNullable<typeof convObj>,
+        mid1,
+        async () => bridgeRow as NonNullable<typeof bridgeRow>,
+        async () => ({ target: phone, isGroup: false }),
+      );
+      expect((await t.msgRow(mid1))?.deliveryStatus).toBe("pending");
+
+      await postJson(hook, {
+        EventType: "messages_update",
+        message: { messageid: "r2-retry-p1", status: "delivered" },
+      });
+      expect((await t.msgRow(mid1))?.deliveryStatus).toBe("pending");
+
+      let retryPartNo = 0;
+      externalHandler = () => {
+        retryPartNo++;
+        return Response.json({ messageid: `r2-retry-b-p${retryPartNo}` });
+      };
+      expect(await recoverPendingDeskDeliveries(server.deps, { forceExpired: true })).toBe(1);
+      await settle(server);
+      expect((await t.msgRow(mid1))?.deliveryStatus).toBe("sent");
+      expect((await t.msgRow(mid1))?.providerMessageId).toBe("r2-retry-b-p1");
+
+      let partialStep = 0;
+      externalHandler = () => {
+        partialStep++;
+        if (partialStep === 1) return Response.json({ messageid: "r2-partial-p1" });
+        return new Response("upstream error", { status: 500 });
+      };
+      const sendPartial = await call(t.admin, "POST", `${t.w}/desk/conversations/${cid}/messages`, {
+        direction: "outbound",
+        body: "Multipart parcial",
+        attachments: [{ kind: "audio", url: "https://files.example/partial.ogg", name: "partial.ogg" }],
+      });
+      expect(sendPartial.status).toBe(201);
+      await settle(server);
+      const partialMsg = (await t.msgsOf(cid)).find((m) => m.body === "Multipart parcial");
+      const partialId = partialMsg?.id as string;
+      expect(partialMsg?.deliveryStatus).toBe("ambiguous");
+
+      await postJson(hook, {
+        EventType: "messages_update",
+        message: { messageid: "r2-partial-p1", status: "read" },
+      });
+      expect((await t.msgRow(partialId))?.deliveryStatus).toBe("ambiguous");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R2-E1 & R2-B6: expired Class 3 window never promotes a live in-flight echo and unfenced legacy auto-replies fail closed",
+    async () => {
+      const t = await setupWorld();
+      const b = await t.mkBridge({ label: "R2 E1+B6" });
+      const hook = b.tokenizedWebhookUrl as string;
+
+      configureFromMeReconcileWindowForTest(15, 60_000);
+      let releaseSend!: (res: Response) => void;
+      let heldOnce = false;
+      const sendStarted = new Promise<void>((resolve) => {
+        externalHandler = () => {
+          if (heldOnce) return Response.json({ messageid: "wamid-r2-extra" });
+          heldOnce = true;
+          resolve();
+          return new Promise<Response>((res) => {
+            releaseSend = res;
+          });
+        };
+      });
+
+      const phone = "5511922220004";
+      const rIn = await postJson(hook, {
+        message: {
+          messageid: "r2-e1-in",
+          chatid: `${phone}@s.whatsapp.net`,
+          sender: phone,
+          text: "[[reply:Eco lento em voo]]",
+        },
+      });
+      const { conversationId: cid } = (await rIn.json()) as { conversationId: string };
+      await sendStarted;
+
+      await postJson(hook, {
+        message: {
+          messageid: "wamid-r2-slow-echo",
+          chatid: `${phone}@s.whatsapp.net`,
+          fromMe: true,
+          wasSentByApi: false,
+          text: "Eco lento em voo",
+        },
+      });
+
+      await Bun.sleep(40);
+      const earlySweep = await sweepPendingFromMeReconciliations(server.deps, { forceExpired: true });
+      expect(earlySweep.promotedHuman).toBe(0);
+      expect((await t.convRow(cid))?.pauseReason).toBeNull();
+
+      releaseSend(Response.json({ messageid: "wamid-r2-slow-echo" }));
+      await settle(server);
+
+      expect((await t.convRow(cid))?.pauseReason).toBeNull();
+      expect((await t.convRow(cid))?.autoReplyOverride).toBe("inherit");
+      const outMsgs = (await t.msgsOf(cid)).filter((m) => m.direction === "outbound");
+      expect(outMsgs.map((m) => m.senderType)).toEqual(["agent"]);
+
+      const legacyId = newId("ems");
+      const now = new Date();
+      await server.deps.db.insert(schema.externalMessages).values({
+        id: legacyId,
+        workspaceId: t.workspaceId,
+        conversationId: cid,
+        bridgeId: b.bridge.id,
+        destinationEpoch: b.bridge.destinationEpoch,
+        direction: "outbound",
+        senderType: "agent",
+        body: "Pre-upgrade sem expectedAutomationGeneration",
+        deliveryStatus: "pending",
+        deliveryPayloadJson: {
+          expectedVersion: b.bridge.version,
+          target: phone,
+          isGroup: false,
+          isAutoReply: true,
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+      await recoverPendingDeskDeliveries(server.deps, { forceExpired: true });
+      await settle(server);
+      const legacyAfter = await t.msgRow(legacyId);
+      expect(legacyAfter?.deliveryStatus).toBe("revoked");
+      expect(legacyAfter?.deliveryError).toBe("automation_generation_stale");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R2-E2: lazy resume preserves TTL pending notification before clearing and never clears for blocked senders",
+    async () => {
+      const t = await setupWorld();
+      const blockedPhone = "5511922228888";
+      const okPhone = "5511922220005";
+      const b = await t.mkBridge({
+        label: "R2 E2",
+        blocklist: [blockedPhone],
+        deskConfig: { debounceMs: 0, humanReplyPauseTtlMinutes: 1 },
+      });
+      const hook = b.tokenizedWebhookUrl as string;
+
+      const blockedConvId = newId("ecv");
+      const past = new Date(Date.now() - 60_000);
+      await server.deps.db.insert(schema.externalConversations).values({
+        id: blockedConvId,
+        workspaceId: t.workspaceId,
+        bridgeId: b.bridge.id,
+        platform: "whatsapp",
+        destinationEpoch: b.bridge.destinationEpoch,
+        externalKey: `chat:${blockedPhone}`,
+        contactHandle: blockedPhone,
+        autoReplyOverride: "off",
+        pauseReason: "human_reply",
+        pausedAt: past,
+        pauseExpiresAt: new Date(Date.now() - 5_000),
+        createdAt: past,
+        updatedAt: past,
+      });
+
+      await postJson(hook, {
+        message: {
+          messageid: "r2-blocked-after-ttl",
+          chatid: `${blockedPhone}@s.whatsapp.net`,
+          sender: blockedPhone,
+          text: "Mensagem bloqueada",
+        },
+      });
+      await settle(server);
+      expect((await t.convRow(blockedConvId))?.pauseReason).toBe("human_reply");
+      expect((await t.convRow(blockedConvId))?.autoReplyOverride).toBe("off");
+
+      const okConvId = newId("ecv");
+      await server.deps.db.insert(schema.externalConversations).values({
+        id: okConvId,
+        workspaceId: t.workspaceId,
+        bridgeId: b.bridge.id,
+        platform: "whatsapp",
+        destinationEpoch: b.bridge.destinationEpoch,
+        externalKey: `chat:${okPhone}`,
+        contactHandle: okPhone,
+        autoReplyOverride: "off",
+        pauseReason: "human_reply",
+        pausedAt: past,
+        pauseExpiresAt: new Date(Date.now() - 5_000),
+        createdAt: past,
+        updatedAt: past,
+      });
+      await server.deps.db.insert(schema.externalMessages).values({
+        id: newId("ems"),
+        workspaceId: t.workspaceId,
+        conversationId: okConvId,
+        bridgeId: b.bridge.id,
+        destinationEpoch: b.bridge.destinationEpoch,
+        direction: "inbound",
+        senderType: "contact",
+        senderId: okPhone,
+        body: "Fiquei sem resposta durante a pausa",
+        externalMessageId: "r2-unanswered-during-pause",
+        deliveryStatus: "received",
+        createdAt: new Date(past.getTime() + 10_000),
+        updatedAt: new Date(past.getTime() + 10_000),
+      });
+
+      const freshRes = await postJson(hook, {
+        message: {
+          messageid: "r2-fresh-after-ttl",
+          chatid: `${okPhone}@s.whatsapp.net`,
+          sender: okPhone,
+          text: "[[reply:Voltando a atender]]",
+        },
+      });
+      expect(freshRes.status).toBe(202);
+      await settle(server);
+
+      expect((await t.convRow(okConvId))?.pauseReason).toBeNull();
+      expect((await t.convRow(okConvId))?.autoReplyOverride).toBe("inherit");
+      const notifs = await t.notificationsOf(okConvId, "desk_handoff");
+      expect(notifs.length).toBe(1);
     },
     SERVER_TEST_MS,
   );

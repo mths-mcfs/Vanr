@@ -215,16 +215,13 @@ export async function clearConversationPauseInTx(
   return updated ?? null;
 }
 
-export async function maybeLazyResumeExpiredHumanReplyInTx(
-  tx: Db,
-  conversation: ConvRow,
-): Promise<{ resumed: boolean; conv: ConvRow }> {
+export async function hasExpiredHumanReplyPauseInTx(tx: Db, conversation: ConvRow): Promise<boolean> {
   if (
     conversation.autoReplyOverride !== "off" ||
     conversation.pauseReason !== "human_reply" ||
     conversation.pauseExpiresAt === null
   ) {
-    return { resumed: false, conv: conversation };
+    return false;
   }
   const [clockCheck] = await tx
     .select({
@@ -232,11 +229,46 @@ export async function maybeLazyResumeExpiredHumanReplyInTx(
     })
     .from(convs)
     .where(and(eq(convs.id, conversation.id), eq(convs.workspaceId, conversation.workspaceId)));
-  if (!clockCheck?.expired) {
-    return { resumed: false, conv: conversation };
+  return Boolean(clockCheck?.expired);
+}
+
+export async function maybeLazyResumeExpiredHumanReplyInTx(
+  tx: Db,
+  conversation: ConvRow,
+  opts?: { excludeMessageId?: string; sectorId?: string | null },
+): Promise<{ resumed: boolean; conv: ConvRow; ttlPendingAlert: DeskPauseNotificationTask | null }> {
+  if (!(await hasExpiredHumanReplyPauseInTx(tx, conversation))) {
+    return { resumed: false, conv: conversation, ttlPendingAlert: null };
+  }
+  let ttlPendingAlert: DeskPauseNotificationTask | null = null;
+  if (conversation.pauseSlaNotifiedAt === null && conversation.status !== "resolved") {
+    const hadUnanswered = await hasUnansweredCustomerMessageInTx(
+      tx,
+      conversation.workspaceId,
+      conversation.id,
+      conversation.pausedAt,
+      opts?.excludeMessageId,
+    );
+    if (hadUnanswered) {
+      const pauseKey = conversation.pausedAt?.toISOString() ?? conversation.updatedAt.toISOString();
+      const contactLabel = conversation.contactName?.trim() || conversation.contactHandle;
+      ttlPendingAlert = {
+        workspaceId: conversation.workspaceId,
+        conversationId: conversation.id,
+        bridgeId: conversation.bridgeId,
+        sectorId: opts?.sectorId ?? null,
+        eventId: `pause_ttl_pending:${conversation.id}:${pauseKey}`,
+        reason: "human_reply_ttl_expired_pending",
+        summary: "Human reply pause TTL expired while a customer message remained unanswered.",
+        contactLabel,
+        urgent: false,
+      };
+    }
   }
   const cleared = await clearConversationPauseInTx(tx, conversation.workspaceId, conversation.id, "inherit");
-  return cleared ? { resumed: true, conv: cleared } : { resumed: false, conv: conversation };
+  return cleared
+    ? { resumed: true, conv: cleared, ttlPendingAlert }
+    : { resumed: false, conv: conversation, ttlPendingAlert: null };
 }
 
 export async function updateDeskConversationWithProvenance(
@@ -320,6 +352,7 @@ async function hasUnansweredCustomerMessageInTx(
   workspaceId: string,
   conversationId: string,
   since: Date | null,
+  excludeMessageId?: string,
 ): Promise<boolean> {
   const [latestInbound] = await tx
     .select({ id: msgs.id, createdAt: msgs.createdAt })
@@ -331,6 +364,7 @@ async function hasUnansweredCustomerMessageInTx(
         eq(msgs.direction, "inbound"),
         eq(msgs.senderType, "contact"),
         since ? gt(msgs.createdAt, since) : undefined,
+        excludeMessageId ? ne(msgs.id, excludeMessageId) : undefined,
       ),
     )
     .orderBy(desc(msgs.createdAt), desc(msgs.id))
@@ -380,7 +414,7 @@ async function hasOpenPausePendencyInTx(
   return false;
 }
 
-interface PendingNotificationTask {
+export interface DeskPauseNotificationTask {
   workspaceId: string;
   conversationId: string;
   bridgeId: string;
@@ -397,7 +431,7 @@ export async function sweepDeskPauseLifecycle(
   opts?: { limit?: number },
 ): Promise<{ slaEscalated: number; ttlPendingNotified: number }> {
   const limit = Math.min(Math.max(Math.trunc(opts?.limit ?? 50), 1), 200);
-  const notifications: PendingNotificationTask[] = [];
+  const notifications: DeskPauseNotificationTask[] = [];
   let slaEscalated = 0;
   let ttlPendingNotified = 0;
 
@@ -435,7 +469,7 @@ export async function sweepDeskPauseLifecycle(
   )`;
 
   for (const cand of slaCandidates) {
-    const task = await deps.db.transaction(async (rawTx): Promise<PendingNotificationTask | null> => {
+    const task = await deps.db.transaction(async (rawTx): Promise<DeskPauseNotificationTask | null> => {
       const tx = rawTx as unknown as Db;
       await lockWorkspaceKeyShare(tx, cand.workspaceId);
       const lockedSectorId = await lockBridgeSectorShare(tx, cand.workspaceId, cand.bridgeId);
@@ -504,7 +538,7 @@ export async function sweepDeskPauseLifecycle(
     .limit(limit);
 
   for (const cand of ttlCandidates) {
-    const task = await deps.db.transaction(async (rawTx): Promise<PendingNotificationTask | null> => {
+    const task = await deps.db.transaction(async (rawTx): Promise<DeskPauseNotificationTask | null> => {
       const tx = rawTx as unknown as Db;
       await lockWorkspaceKeyShare(tx, cand.workspaceId);
       const lockedSectorId = await lockBridgeSectorShare(tx, cand.workspaceId, cand.bridgeId);

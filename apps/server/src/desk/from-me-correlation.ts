@@ -7,7 +7,9 @@ import { lockBridgeSectorShare, lockWorkspaceKeyShare } from "./access";
 import {
   appendChannelStatusRecord,
   canTransitionChannelDeliveryStatus,
+  lockProviderStatusKeysInTx,
   normalizeComparableText,
+  recordDeliveryPartsAndReconcilePendingInTx,
   resolveReplyToMessageIdInTx,
   sanitizeProviderId,
 } from "./channel-events";
@@ -36,11 +38,20 @@ export async function withLockedBridgeShareOrdered<R>(
   bridgeId: string,
   fn: (tx: Db, bridge: BridgeRow | null) => Promise<R>,
   onRace: () => R,
+  advisory?: { destinationEpoch: number; providerMessageIds: readonly string[] },
 ): Promise<R> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       return await db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as Db;
+        if (advisory?.providerMessageIds.length) {
+          await lockProviderStatusKeysInTx(
+            tx,
+            bridgeId,
+            advisory.destinationEpoch,
+            advisory.providerMessageIds,
+          );
+        }
         await lockWorkspaceKeyShare(tx, workspaceId);
         const lockedSectorId = await lockBridgeSectorShare(tx, workspaceId, bridgeId);
         const [bridge] = await tx
@@ -205,18 +216,24 @@ export async function reconcileEchoOutboundInTx(
   provider: T.DeskProvider,
   recordedAt: string,
   matchedPart: PartRow | null,
-): Promise<boolean> {
+): Promise<{ reconciled: boolean; failedError: string | null; attempt: number }> {
   const [outbound] = await tx.select().from(msgs).where(eq(msgs.id, outboundId)).for("update");
-  if (!outbound) return false;
-  if (outbound.deliveryStatus === "sending" || outbound.deliveryStatus === "pending") return false;
+  if (!outbound) return { reconciled: false, failedError: null, attempt: 1 };
   const activeAttempt = Math.max(1, outbound.deliveryAttempt || outbound.deliveryAttempts || 1);
-  if (matchedPart && matchedPart.deliveryAttempt !== activeAttempt) return false;
+  if (outbound.deliveryStatus === "sending" || outbound.deliveryStatus === "pending") {
+    return { reconciled: false, failedError: null, attempt: activeAttempt };
+  }
+  if (matchedPart && matchedPart.deliveryAttempt !== activeAttempt) {
+    return { reconciled: false, failedError: null, attempt: activeAttempt };
+  }
 
   const canAdvance = canTransitionChannelDeliveryStatus(outbound.deliveryStatus, "sent");
   const needsProviderId = !matchedPart && !outbound.providerMessageId;
-  if (!canAdvance && !needsProviderId) return false;
+  if (!canAdvance && !needsProviderId) {
+    return { reconciled: false, failedError: null, attempt: activeAttempt };
+  }
 
-  const nextAttempts = canAdvance
+  const baseAttempts = canAdvance
     ? appendChannelStatusRecord(outbound.deliveryAttemptsJson, {
         attempt: activeAttempt,
         claimToken: `echo:${provider}`,
@@ -228,23 +245,52 @@ export async function reconcileEchoOutboundInTx(
       })
     : outbound.deliveryAttemptsJson;
 
+  const baseStatus = canAdvance ? ("sent" as const) : outbound.deliveryStatus;
+  const baseError = canAdvance ? null : outbound.deliveryError;
+  const reconciledParts = needsProviderId
+    ? await recordDeliveryPartsAndReconcilePendingInTx(tx, {
+        workspaceId: outbound.workspaceId,
+        bridgeId: outbound.bridgeId,
+        conversationId: outbound.conversationId,
+        messageId: outbound.id,
+        destinationEpoch: outbound.destinationEpoch,
+        deliveryAttempt: activeAttempt,
+        providerMessageIds: [externalMessageId],
+        expectedPartCount: 1,
+        baseStatus,
+        baseError,
+        attemptsJson: baseAttempts,
+        recordedAt,
+      })
+    : { status: baseStatus, error: baseError, attemptsJson: baseAttempts, reconciledPending: false };
+
+  const statusChanged = reconciledParts.status !== outbound.deliveryStatus;
+  const wasFailed = outbound.deliveryStatus === "failed";
   await tx
     .update(msgs)
     .set({
-      ...(canAdvance
+      ...(canAdvance || statusChanged || reconciledParts.reconciledPending
         ? {
-            deliveryStatus: "sent" as const,
-            deliveryError: null,
+            deliveryStatus: reconciledParts.status,
+            deliveryError: reconciledParts.error,
             deliveryClaimToken: null,
             deliveryClaimedAt: null,
-            deliveryAttemptsJson: nextAttempts,
+            deliveryAttemptsJson: reconciledParts.attemptsJson,
           }
         : {}),
       ...(!matchedPart ? { providerMessageId: outbound.providerMessageId ?? externalMessageId } : {}),
       updatedAt: sql`clock_timestamp()`,
     })
     .where(eq(msgs.id, outbound.id));
-  return canAdvance;
+
+  return {
+    reconciled: canAdvance || statusChanged || reconciledParts.reconciledPending,
+    failedError:
+      reconciledParts.status === "failed" && !wasFailed
+        ? (reconciledParts.error ?? "channel_delivery_failed")
+        : null,
+    attempt: activeAttempt,
+  };
 }
 
 export async function findExistingByExtIdInTx(
@@ -273,7 +319,15 @@ export async function hasSendingOutboundInTx(
   bridgeId: string,
   conversationId: string,
   destinationEpoch: number,
+  liveLeaseMs?: number,
 ): Promise<boolean> {
+  const leaseCond =
+    liveLeaseMs !== undefined
+      ? or(
+          isNull(msgs.deliveryClaimedAt),
+          sql`${msgs.deliveryClaimedAt} > clock_timestamp() - ${Math.max(1, liveLeaseMs)} * interval '1 millisecond'`,
+        )
+      : undefined;
   const [row] = await tx
     .select({ id: msgs.id })
     .from(msgs)
@@ -285,6 +339,7 @@ export async function hasSendingOutboundInTx(
         eq(msgs.destinationEpoch, destinationEpoch),
         eq(msgs.direction, "outbound"),
         eq(msgs.deliveryStatus, "sending"),
+        leaseCond,
       ),
     )
     .limit(1);

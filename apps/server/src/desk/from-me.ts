@@ -3,6 +3,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, lte, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import { log } from "../logger";
 import { emitDeskConversationEvent } from "./access";
 import { matchesAutoGreetingPattern, sanitizeProviderId } from "./channel-events";
 import {
@@ -17,6 +18,7 @@ import {
   reconcileEchoOutboundInTx,
   withLockedBridgeShareOrdered,
 } from "./from-me-correlation";
+import { notifyDeskDeliveryFailed } from "./notify";
 import { getDeskWorkerLifecycle } from "./turn-lifecycle";
 
 const {
@@ -45,15 +47,29 @@ export type FromMeClassificationResult =
   | { kind: "revoked" }
   | { kind: "ignored"; reason: string }
   | { kind: "duplicate"; cid?: string; mid?: string }
-  | { kind: "echo"; conversationId: string; messageId: string; reconciled: boolean }
+  | {
+      kind: "echo";
+      conversationId: string;
+      messageId: string;
+      reconciled: boolean;
+      failedError?: string | null;
+      attempt?: number;
+    }
   | { kind: "human_reply"; conversationId: string; messageId: string; paused: boolean }
   | { kind: "reconciliation_pending"; conversationId: string; reconciliationId: string };
 
 const DEFAULT_RECONCILE_WINDOW_MS = 15_000;
+const DEFAULT_SENDING_LEASE_MS = 60_000;
 let reconcileWindowMs = DEFAULT_RECONCILE_WINDOW_MS;
+let sendingLeaseMs = DEFAULT_SENDING_LEASE_MS;
 
-export function configureFromMeReconcileWindowForTest(ms?: number): void {
+export function configureFromMeReconcileWindowForTest(ms?: number, leaseMs?: number): void {
   reconcileWindowMs = ms === undefined ? DEFAULT_RECONCILE_WINDOW_MS : Math.max(0, Math.trunc(ms));
+  sendingLeaseMs = leaseMs === undefined ? DEFAULT_SENDING_LEASE_MS : Math.max(1, Math.trunc(leaseMs));
+}
+
+export function setFromMeSendingLeaseMs(ms: number): void {
+  sendingLeaseMs = Math.max(1, Math.trunc(ms));
 }
 
 export async function hasPendingFromMeReconciliationInTx(tx: Db, conversationId: string): Promise<boolean> {
@@ -146,7 +162,7 @@ export async function handleConflictingApiOriginEvent(
         externalMessageId,
       });
       if (correlated) {
-        const reconciled = await reconcileEchoOutboundInTx(
+        const rec = await reconcileEchoOutboundInTx(
           tx,
           correlated.msg.id,
           externalMessageId,
@@ -158,7 +174,9 @@ export async function handleConflictingApiOriginEvent(
           kind: "echo",
           conversationId: correlated.msg.conversationId,
           messageId: correlated.msg.id,
-          reconciled,
+          reconciled: rec.reconciled,
+          failedError: rec.failedError,
+          attempt: rec.attempt,
         };
       }
 
@@ -168,6 +186,7 @@ export async function handleConflictingApiOriginEvent(
       };
     },
     () => ({ kind: "revoked" }),
+    { destinationEpoch: bridgeRef.destinationEpoch, providerMessageIds: [externalMessageId] },
   );
 
   if (txResult.kind === "echo" && txResult.reconciled) {
@@ -176,6 +195,17 @@ export async function handleConflictingApiOriginEvent(
       conversationId: txResult.conversationId,
       bridgeId: bridgeRef.id,
     });
+  }
+  if (txResult.kind === "echo" && txResult.failedError) {
+    await notifyDeskDeliveryFailed(deps, {
+      workspaceId: bridgeRef.workspaceId,
+      conversationId: txResult.conversationId,
+      bridgeId: bridgeRef.id,
+      messageId: txResult.messageId,
+      attempt: txResult.attempt ?? 1,
+      status: "failed",
+      error: txResult.failedError,
+    }).catch((err) => log.warn("desk.notify_failed", { kind: "desk_delivery_failed", err }));
   }
   return txResult;
 }
@@ -246,7 +276,7 @@ export async function handleChannelFromMeEvent(
         externalMessageId,
       });
       if (correlated) {
-        const reconciled = await reconcileEchoOutboundInTx(
+        const rec = await reconcileEchoOutboundInTx(
           tx,
           correlated.msg.id,
           externalMessageId,
@@ -272,7 +302,9 @@ export async function handleChannelFromMeEvent(
           kind: "echo",
           conversationId: correlated.msg.conversationId,
           messageId: correlated.msg.id,
-          reconciled,
+          reconciled: rec.reconciled,
+          failedError: rec.failedError,
+          attempt: rec.attempt,
         };
       }
 
@@ -408,6 +440,7 @@ export async function handleChannelFromMeEvent(
       };
     },
     () => ({ kind: "revoked" }),
+    { destinationEpoch: bridgeRef.destinationEpoch, providerMessageIds: [externalMessageId] },
   );
 
   if (txResult.kind === "echo" && txResult.reconciled) {
@@ -416,6 +449,17 @@ export async function handleChannelFromMeEvent(
       conversationId: txResult.conversationId,
       bridgeId: bridgeRef.id,
     });
+  }
+  if (txResult.kind === "echo" && txResult.failedError) {
+    await notifyDeskDeliveryFailed(deps, {
+      workspaceId: bridgeRef.workspaceId,
+      conversationId: txResult.conversationId,
+      bridgeId: bridgeRef.id,
+      messageId: txResult.messageId,
+      attempt: txResult.attempt ?? 1,
+      status: "failed",
+      error: txResult.failedError,
+    }).catch((err) => log.warn("desk.notify_failed", { kind: "desk_delivery_failed", err }));
   } else if (txResult.kind === "human_reply") {
     getDeskWorkerLifecycle()?.cancelConversation(
       deps,
@@ -453,7 +497,7 @@ export async function reconcilePendingFromMeForConversation(
 ): Promise<{ matchedEcho: number; promotedHuman: number }> {
   const now = deps.now();
   const pendingIds = await deps.db
-    .select({ id: reconciliations.id })
+    .select({ id: reconciliations.id, externalMessageId: reconciliations.externalMessageId })
     .from(reconciliations)
     .where(
       and(
@@ -470,11 +514,15 @@ export async function reconcilePendingFromMeForConversation(
   let matchedEcho = 0;
   let promotedHuman = 0;
   const createdMsgIds: string[] = [];
+  const failedEchoAlerts: Array<{ messageId: string; attempt: number; error: string }> = [];
   let changed = false;
 
-  for (const { id: rowId } of pendingIds) {
+  for (const { id: rowId, externalMessageId: rowExtId } of pendingIds) {
     const step = await withLockedBridgeShareOrdered<
-      { kind: "stop" } | { kind: "skip" } | { kind: "echo" } | { kind: "human"; messageId: string | null }
+      | { kind: "stop" }
+      | { kind: "skip" }
+      | { kind: "echo"; failedAlert?: { messageId: string; attempt: number; error: string } }
+      | { kind: "human"; messageId: string | null }
     >(
       deps.db,
       input.workspaceId,
@@ -516,13 +564,23 @@ export async function reconcilePendingFromMeForConversation(
           .limit(1);
         if (!row) return { kind: "skip" };
 
-        const stillSending = await hasSendingOutboundInTx(
+        const liveSending = await hasSendingOutboundInTx(
           tx,
           input.workspaceId,
           input.bridgeId,
           conv.id,
           input.destinationEpoch,
+          sendingLeaseMs,
         );
+        const anySending =
+          liveSending ||
+          (await hasSendingOutboundInTx(
+            tx,
+            input.workspaceId,
+            input.bridgeId,
+            conv.id,
+            input.destinationEpoch,
+          ));
 
         const byId = await findCorrelatedOutboundByIdInTx(tx, {
           workspaceId: bridge.workspaceId,
@@ -531,7 +589,7 @@ export async function reconcilePendingFromMeForConversation(
           externalMessageId: row.externalMessageId,
         });
         const bodyMatch =
-          !byId && row.wasSentByApi && !stillSending
+          !byId && row.wasSentByApi && !anySending
             ? await findUnambiguousBodyFallbackInTx(tx, {
                 workspaceId: bridge.workspaceId,
                 bridgeId: bridge.id,
@@ -542,7 +600,7 @@ export async function reconcilePendingFromMeForConversation(
             : null;
         const correlated = byId ?? (bodyMatch ? { msg: bodyMatch, part: null } : null);
         if (correlated) {
-          await reconcileEchoOutboundInTx(
+          const rec = await reconcileEchoOutboundInTx(
             tx,
             correlated.msg.id,
             row.externalMessageId,
@@ -558,15 +616,27 @@ export async function reconcilePendingFromMeForConversation(
               updatedAt: sql`clock_timestamp()`,
             })
             .where(and(eq(reconciliations.id, row.id), eq(reconciliations.status, "pending")));
-          return { kind: "echo" };
+          return {
+            kind: "echo",
+            ...(rec.failedError
+              ? {
+                  failedAlert: {
+                    messageId: correlated.msg.id,
+                    attempt: rec.attempt,
+                    error: rec.failedError,
+                  },
+                }
+              : {}),
+          };
         }
 
+        if (liveSending) return { kind: "skip" };
         const [clockRow] = await tx
           .select({ expired: sql<boolean>`${reconciliations.reconcileAfter} <= clock_timestamp()` })
           .from(reconciliations)
           .where(eq(reconciliations.id, row.id));
         const expired = input.forceExpired === true || Boolean(clockRow?.expired);
-        if (stillSending && !expired) return { kind: "skip" };
+        if (anySending && !expired) return { kind: "skip" };
         if (row.wasSentByApi && input.fromSweep && !expired) return { kind: "skip" };
 
         const promoted = await promoteExternalHumanReplyInTx(
@@ -593,16 +663,30 @@ export async function reconcilePendingFromMeForConversation(
         return { kind: "human", messageId: promoted.duplicate ? null : promoted.msg.id };
       },
       () => ({ kind: "skip" }),
+      { destinationEpoch: input.destinationEpoch, providerMessageIds: [rowExtId] },
     );
     if (step.kind === "stop") break;
     if (step.kind === "echo") {
       matchedEcho++;
       changed = true;
+      if (step.failedAlert) failedEchoAlerts.push(step.failedAlert);
     } else if (step.kind === "human") {
       promotedHuman++;
       changed = true;
       if (step.messageId) createdMsgIds.push(step.messageId);
     }
+  }
+
+  for (const alert of failedEchoAlerts) {
+    await notifyDeskDeliveryFailed(deps, {
+      workspaceId: input.workspaceId,
+      conversationId: input.conversationId,
+      bridgeId: input.bridgeId,
+      messageId: alert.messageId,
+      attempt: alert.attempt,
+      status: "failed",
+      error: alert.error,
+    }).catch((err) => log.warn("desk.notify_failed", { kind: "desk_delivery_failed", err }));
   }
 
   if (promotedHuman > 0) {
