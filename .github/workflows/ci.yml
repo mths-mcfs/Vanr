@@ -245,6 +245,7 @@ jobs:
           apps/server/test/agent-primary.test.ts
           apps/server/test/plugins.test.ts
           apps/server/src/ci/evaluator.test.ts
+          apps/server/src/desk/facts.test.ts
           --test-name-pattern "on Postgres"
         env:
           VANR_TEST_POSTGRES_URL: postgres://postgres@localhost:5432/vanr_test

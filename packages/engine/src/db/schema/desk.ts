@@ -102,6 +102,19 @@ export interface DeskTurnAttemptToolCall {
   errorCode?: string;
 }
 
+export interface DeskTurnAttemptRepeatedQuestionMeta {
+  detected: boolean;
+  retried: boolean;
+  resolved: boolean;
+  matchedKeys: string[];
+  reasons: string[];
+}
+
+export interface DeskTurnAttemptMeta {
+  signals?: string[];
+  repeatedQuestion?: DeskTurnAttemptRepeatedQuestionMeta;
+}
+
 export interface DeskDeliveryAttemptRecord {
   attempt: number;
   claimToken: string;
@@ -645,6 +658,7 @@ export const deskTurnAttempts = pgTable(
     latencyMs: integer("latency_ms").notNull().default(0),
     toolCallsJson: jsonb("tool_calls_json").$type<DeskTurnAttemptToolCall[]>().notNull().default([]),
     messageIdsJson: jsonb("message_ids_json").$type<string[]>().notNull().default([]),
+    metaJson: jsonb("meta_json").$type<DeskTurnAttemptMeta>().notNull().default({}),
     createdAt: createdAt(),
   },
   (t) => [
@@ -662,6 +676,7 @@ export const deskTurnAttempts = pgTable(
       "desk_turn_attempts_metrics_chk",
       sql`${t.attemptNo} >= 1 and ${t.inputTokens} >= 0 and ${t.outputTokens} >= 0 and ${t.cacheReadTokens} >= 0 and ${t.cacheWriteTokens} >= 0 and ${t.costUsd} >= 0 and ${t.latencyMs} >= 0`,
     ),
+    check("desk_turn_attempts_meta_chk", sql`jsonb_typeof(${t.metaJson}) = 'object'`),
     index("desk_turn_attempts_turn_created_idx").on(t.workspaceId, t.turnId, t.createdAt),
   ],
 );

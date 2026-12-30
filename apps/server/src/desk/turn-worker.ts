@@ -24,6 +24,7 @@ import {
   loadDeskReplyToMap,
   resolveDeskAutoReplyDeadlineMs,
 } from "./context";
+import { buildRepeatedQuestionAttemptMeta } from "./facts";
 import { type DeskRunResult, deskFallbackTelemetry, executeDeskTurnWithHealthAndFallback } from "./health";
 import {
   closeDuplicateDeskTurn,
@@ -655,6 +656,7 @@ export async function executeClaimedDeskTurn(
       latencyMs: elapsedMs(),
       toolCalls,
       messageIds: inboundIds,
+      meta: buildRepeatedQuestionAttemptMeta(result.repeatedQuestion),
     };
 
     if (localSignal.aborted && !opts?.isShuttingDown?.()) {

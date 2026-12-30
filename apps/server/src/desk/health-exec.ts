@@ -15,7 +15,6 @@ import type { AppDeps } from "../context";
 import {
   compileDeskPrefix,
   type DeskModel,
-  deskKnownLeadFields,
   deskModelOf,
   deskReserveStep,
   deskRuntimePortsOf,
@@ -31,6 +30,7 @@ import {
   resolveDeskPrefixLimit,
   withDeskIntentsInKnown,
 } from "./context";
+import { detectRepeatedQuestion, formatDeskFactsContext, loadConversationDeskFacts } from "./facts";
 import {
   acquireCredentialExecution,
   type CredentialHealthClassification,
@@ -167,7 +167,7 @@ type BatchReplies = Parameters<typeof buildDeskTurnBatch>[3];
 
 export type DeskRunResult = Pick<
   DeskTurnResult,
-  "outcome" | "leadFields" | "stopReason" | "toolCalls" | "consult"
+  "outcome" | "leadFields" | "stopReason" | "toolCalls" | "consult" | "repeatedQuestion"
 > & {
   usage?: DeskTurnResult["usage"];
 };
@@ -227,17 +227,40 @@ async function loadRunInputs(deps: AppDeps, input: DeskTurnExecutionInput) {
     .select({ timezone: workspaces.timezone })
     .from(workspaces)
     .where(eq(workspaces.id, snap.workspaceId));
-  const [recentIntents, activeProcessIds] = await Promise.all([
+  const [recentIntents, activeProcessIds, facts] = await Promise.all([
     loadConversationDeskIntents(deps.db, snap.workspaceId, snap.conversationId, 5, snap.sectorId),
     loadActiveDeskIntentProcessIds(deps.db, snap.workspaceId, snap.conversationId, snap.sectorId),
+    loadConversationDeskFacts(deps.db, snap.workspaceId, snap.conversationId),
   ]);
+  const lastOutboundText =
+    [...input.history].reverse().find((entry) => entry.from === "support")?.text ?? null;
+  const factsContext = formatDeskFactsContext(facts);
   const tools = await deskToolsetFor(deps, bridge, snap, { activeProcessIds });
-  const run: Pick<RunInput, "tools" | "history" | "batch" | "stage" | "known" | "turnContext" | "signal"> = {
+  const run: Pick<
+    RunInput,
+    | "tools"
+    | "history"
+    | "batch"
+    | "stage"
+    | "known"
+    | "factsContext"
+    | "checkReply"
+    | "turnContext"
+    | "signal"
+  > = {
     tools: tools.toolset,
     history: input.history,
     batch: await buildDeskTurnBatch(deps, snap.workspaceId, input.batch, input.replyToByMessage),
     stage: input.stage,
-    known: withDeskIntentsInKnown(await deskKnownLeadFields(deps.db, snap), recentIntents),
+    known: withDeskIntentsInKnown(facts.leadFields, recentIntents),
+    ...(factsContext ? { factsContext } : {}),
+    checkReply: (replyText, ctx) =>
+      detectRepeatedQuestion({
+        replyText,
+        facts,
+        newlySavedLeadFields: ctx.newlySavedLeadFields,
+        lastOutboundText,
+      }),
     turnContext: buildDeskTurnContext(deps.now(), bridge.deskConfig, ws?.timezone),
     signal: input.turnSignal,
   };

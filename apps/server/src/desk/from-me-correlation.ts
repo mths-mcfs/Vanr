@@ -15,6 +15,7 @@ import {
   sanitizeProviderId,
 } from "./channel-events";
 import { applyConversationPauseInTx, resolveHumanReplyPauseTtlMs } from "./escalation";
+import { recordOutboundAskedQuestionsInTx } from "./facts";
 import { cancelConversationTurnsInTx } from "./turn-lifecycle";
 
 const {
@@ -424,6 +425,17 @@ export async function promoteExternalHumanReplyInTx(
     return { msg: existing, conv, paused: false, duplicate: true };
   }
 
+  if (inserted.body.trim()) {
+    await recordOutboundAskedQuestionsInTx(tx, {
+      workspaceId: bridge.workspaceId,
+      bridgeId: bridge.id,
+      conversationId: conv.id,
+      destinationEpoch: bridge.destinationEpoch,
+      body: inserted.body,
+      sourceMessageId: inserted.id,
+      sourceTurnId: null,
+    });
+  }
   const pauseDisabledExplicitly = bridge.deskConfig?.openPolicy?.pauseOnHumanReply === false;
   let updatedConv = conv;
   let paused = false;

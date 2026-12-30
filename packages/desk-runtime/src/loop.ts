@@ -18,10 +18,12 @@ import {
   type DeskHistoryEntry,
   type DeskInbound,
   type DeskInboundAttachment,
+  type DeskReplyRepetitionCheck,
   type DeskReplyToContext,
   type DeskToolCallSummary,
   type DeskTurnContext,
   type DeskTurnOutcome,
+  type DeskTurnRepeatedQuestionInfo,
   type DeskTurnResult,
   type FunnelStage,
   MAX_DESK_ATTACHMENT_TEXT_CHARS,
@@ -49,6 +51,11 @@ export interface DeskTurnInput {
   batch: readonly DeskInbound[];
   stage: FunnelStage;
   known?: Readonly<Record<string, string>>;
+  factsContext?: string;
+  checkReply?: (
+    replyText: string,
+    ctx: { newlySavedLeadFields: Readonly<Record<string, string>> },
+  ) => DeskReplyRepetitionCheck | null | undefined;
   turnContext?: DeskTurnContext;
   reserve: ReserveStep;
   signal: AbortSignal;
@@ -135,6 +142,7 @@ function transcript(input: DeskTurnInput, imageNote: string): string {
     return `${h.from === "customer" ? "Customer" : "Support"}: ${prefix}${neutralize(h.text)}`;
   });
   const known = Object.entries(input.known ?? {}).map(([k, v]) => `${k}: ${neutralize(v)}`);
+  const facts = input.factsContext?.trim() ?? "";
   return [
     renderTurnContext(input.turnContext),
     `<conversation>\n${history.join("\n") || "(no earlier messages)"}\n</conversation>`,
@@ -142,6 +150,7 @@ function transcript(input: DeskTurnInput, imageNote: string): string {
     collectUntrustedNotices(input.history, input.batch),
     imageNote,
     known.length ? `<known_lead_fields>\n${known.join("\n")}\n</known_lead_fields>` : "",
+    facts ? `<conversation_facts>\n${neutralize(facts)}\n</conversation_facts>` : "",
     `Funnel stage: ${input.stage}. ${stageGuidance(input.stage)}`,
     "Reply to the new customer messages.",
   ]
@@ -258,16 +267,23 @@ const CONSULT_LIMIT_CONTENT = JSON.stringify({
 const MAX_TOKENS_RETRY_PROMPT =
   "Your previous draft was cut off at the token limit. Answer the customer concisely in one short message without cutting off.";
 
-function withConciseRetryPrompt(messages: ModelMessage[]): void {
+function repetitionRetryPrompt(check: DeskReplyRepetitionCheck): string {
+  const guidance = check.guidance?.trim();
+  if (guidance) return neutralize(guidance);
+  const keys = check.matchedKeys.map(neutralize).join(", ");
+  return `Your previous draft repeated already-known facts or prior questions${keys ? ` (${keys})` : ""}. Rewrite your reply directly without asking again for confirmed facts or repeating the prior question.`;
+}
+
+function appendRetryPrompt(messages: ModelMessage[], prompt: string): void {
   const last = messages.at(-1);
   if (last?.role === "user") {
     messages[messages.length - 1] = {
       ...last,
-      content: [...last.content, { type: "text", text: MAX_TOKENS_RETRY_PROMPT }],
+      content: [...last.content, { type: "text", text: prompt }],
     };
     return;
   }
-  messages.push({ role: "user", content: [{ type: "text", text: MAX_TOKENS_RETRY_PROMPT }] });
+  messages.push({ role: "user", content: [{ type: "text", text: prompt }] });
 }
 
 export interface DeskErrorTelemetry {
@@ -295,6 +311,9 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
   let usage = emptyUsage();
   let steps = 0;
   let maxTokensRetried = false;
+  let repetitionRetried = false;
+  let repeatedQuestionInfo: DeskTurnRepeatedQuestionInfo | undefined;
+  let fallbackReplyText: string | null = null;
   let lastStopReason: string | null = null;
   let consultRequest: DeskConsultRequest | null = null;
   let pendingReplyText: string | null = null;
@@ -309,7 +328,14 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     stopReason: lastStopReason,
     toolCalls,
     ...(consultRequest ? { consult: consultRequest } : {}),
+    ...(repeatedQuestionInfo ? { repeatedQuestion: repeatedQuestionInfo } : {}),
   });
+  const fallbackOr = (outcome: DeskTurnOutcome): DeskTurnResult =>
+    finish(
+      repetitionRetried && fallbackReplyText !== null
+        ? { kind: "replied", text: fallbackReplyText }
+        : outcome,
+    );
   const recordConsult = (call: Extract<DeskCall, { tool: "consult_team" }>) => {
     if (consultRequest === null) {
       consultRequest = { question: call.question, summary: call.summary };
@@ -321,7 +347,7 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
   };
   const handleMaxTokens = (): DeskTurnResult | null => {
     if (maxTokensRetried || steps >= MAX_STEPS)
-      return finish(
+      return fallbackOr(
         runtimeHandoff(
           "max_tokens",
           "The model response was truncated by max_tokens and could not be sent.",
@@ -330,7 +356,7 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
       );
     maxTokensRetried = true;
     if (steps === maxSteps) maxSteps = Math.min(maxSteps + 1, MAX_STEPS);
-    withConciseRetryPrompt(messages);
+    appendRetryPrompt(messages, MAX_TOKENS_RETRY_PROMPT);
     return null;
   };
 
@@ -348,7 +374,9 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
       };
       const hold = await input.reserve(req, steps);
       if (!hold)
-        return finish(runtimeHandoff("budget", "The channel's budget refused the next model call.", null));
+        return fallbackOr(
+          runtimeHandoff("budget", "The channel's budget refused the next model call.", null),
+        );
       if (input.signal.aborted) {
         await hold.release();
         input.signal.throwIfAborted();
@@ -380,7 +408,7 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
 
       const text = textOf(turn.content) || null;
       if (turn.stop === "refusal")
-        return finish(runtimeHandoff("refusal", "The model declined to answer.", text));
+        return fallbackOr(runtimeHandoff("refusal", "The model declined to answer.", text));
       if (turn.stop === "max_tokens") {
         const done = handleMaxTokens();
         if (done) return done;
@@ -392,11 +420,54 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
       );
       if (!calls.length) {
         const finalText = text ?? pendingReplyText;
-        return finish(
-          finalText
-            ? { kind: "replied", text: finalText }
-            : runtimeHandoff("empty_reply", "The model ended without a reply.", null),
-        );
+        if (finalText && input.checkReply) {
+          const check = input.checkReply(finalText, { newlySavedLeadFields: leadFields });
+          if (!repetitionRetried && check?.repeated) {
+            if (steps < MAX_STEPS) {
+              repetitionRetried = true;
+              fallbackReplyText = finalText;
+              repeatedQuestionInfo = {
+                detected: true,
+                retried: true,
+                resolved: false,
+                matchedKeys: [...check.matchedKeys],
+                reasons: [...check.reasons],
+              };
+              if (steps === maxSteps) maxSteps = Math.min(maxSteps + 1, MAX_STEPS);
+              appendRetryPrompt(messages, repetitionRetryPrompt(check));
+              continue;
+            }
+            repeatedQuestionInfo = {
+              detected: true,
+              retried: false,
+              resolved: false,
+              matchedKeys: [...check.matchedKeys],
+              reasons: [...check.reasons],
+            };
+            return finish({ kind: "replied", text: finalText });
+          }
+          if (repetitionRetried) {
+            repeatedQuestionInfo = check?.repeated
+              ? {
+                  detected: true,
+                  retried: true,
+                  resolved: false,
+                  matchedKeys: [...check.matchedKeys],
+                  reasons: [...check.reasons],
+                }
+              : {
+                  detected: true,
+                  retried: true,
+                  resolved: true,
+                  matchedKeys: repeatedQuestionInfo?.matchedKeys ?? [],
+                  reasons: repeatedQuestionInfo?.reasons ?? [],
+                };
+            return finish({ kind: "replied", text: finalText });
+          }
+        }
+        return finalText
+          ? finish({ kind: "replied", text: finalText })
+          : fallbackOr(runtimeHandoff("empty_reply", "The model ended without a reply.", null));
       }
 
       for (const { call } of calls)
@@ -480,7 +551,7 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     attachErrorTelemetry(err, usage, toolCalls);
     throw err;
   }
-  return finish(
+  return fallbackOr(
     runtimeHandoff("max_steps", `The turn used all ${maxSteps} model calls without a reply.`, null),
   );
 }

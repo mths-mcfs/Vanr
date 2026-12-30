@@ -25,6 +25,7 @@ import {
   effectivePauseReason,
   resolveHumanReplyPauseTtlMs,
 } from "./escalation";
+import { recordOutboundAskedQuestionsInTx } from "./facts";
 import { cancelConversationTurnsInTx, getDeskWorkerLifecycle } from "./turn-lifecycle";
 
 const {
@@ -418,6 +419,17 @@ export function deskDecisionRelay(
               })
               .returning({ id: msgs.id });
             messageId = msg?.id ?? null;
+            if (messageId) {
+              await recordOutboundAskedQuestionsInTx(tx as unknown as typeof deps.db, {
+                workspaceId: event.workspaceId,
+                bridgeId: bridge.id,
+                conversationId: currentConv.id,
+                destinationEpoch: currentConv.destinationEpoch,
+                body: input.replyText,
+                sourceMessageId: messageId,
+                sourceTurnId: null,
+              });
+            }
             replyStatus = messageId ? "enqueued" : "skipped";
           }
         }
