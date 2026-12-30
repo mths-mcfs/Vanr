@@ -568,6 +568,7 @@ export async function escalateExpiredDeskTurn(
   claimToken: string,
   messageIds: readonly string[],
   latencyMs: number,
+  telemetry?: Partial<Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">>,
 ): Promise<void> {
   const res = await escalateClaimedDeskTurn(deps.db, {
     turn,
@@ -578,7 +579,13 @@ export async function escalateExpiredDeskTurn(
     outcomeKind: "deadline_expired",
     messageIds,
     expectedAutomationGeneration: turn.automationGeneration,
-    attempt: { status: "fatal_error", errorCode: "auto_reply_deadline_exceeded", latencyMs, messageIds },
+    attempt: {
+      ...telemetry,
+      status: "fatal_error",
+      errorCode: "auto_reply_deadline_exceeded",
+      latencyMs,
+      messageIds,
+    },
   });
   if (res.kind === "escalated") {
     await emitDeskConversationEvent(deps, turn.workspaceId, {
@@ -746,17 +753,20 @@ export async function settleProviderBlockedTurn(
   },
 ): Promise<void> {
   const { turn, claimToken, errorCode, inboundIds, latencyMs } = input;
-  if (!(await canRetryTurnBeforeDeadline(deps, turn.id, 0))) {
-    await escalateExpiredDeskTurn(deps, turn, claimToken, inboundIds, latencyMs);
-    return;
-  }
   const fallbackTelemetry =
     input.usage !== undefined || input.toolCalls !== undefined || input.costUsd !== undefined
       ? { usage: input.usage, toolCalls: input.toolCalls, costUsd: input.costUsd }
       : undefined;
-  const attempt = {
+  const metrics = {
     ...executionMetrics(deps, input.model, input.err, fallbackTelemetry),
     credentialId: input.credentialId,
+  };
+  if (!(await canRetryTurnBeforeDeadline(deps, turn.id, 0))) {
+    await escalateExpiredDeskTurn(deps, turn, claimToken, inboundIds, latencyMs, metrics);
+    return;
+  }
+  const attempt = {
+    ...metrics,
     status: "retryable_error" as const,
     stopReason: PROVIDER_BLOCKED_STOP_REASON,
     errorCode,

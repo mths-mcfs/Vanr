@@ -269,6 +269,7 @@ export interface DeskModelPort {
     sectorId: string;
     model: string | null;
     credentialId?: string | null;
+    expectedWorkspacePrimaryId?: string | null;
   }): Promise<DeskModel | { error: string }>;
 }
 
@@ -290,8 +291,14 @@ export function bindDeskRuntime(
 }
 
 const sectorModel = (deps: AppDeps): DeskModelPort => ({
-  async resolve({ workspaceId, sectorId, model, credentialId }) {
-    const provider = await deps.runtime.providerForSector(workspaceId, sectorId, model, credentialId);
+  async resolve({ workspaceId, sectorId, model, credentialId, expectedWorkspacePrimaryId }) {
+    const provider = await deps.runtime.providerForSector(
+      workspaceId,
+      sectorId,
+      model,
+      credentialId,
+      expectedWorkspacePrimaryId,
+    );
     if ("error" in provider) return { error: provider.error };
     return {
       provider,

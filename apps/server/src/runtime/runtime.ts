@@ -216,8 +216,16 @@ export class AgentRuntime implements RuntimePort {
     sectorId: string,
     model: string | null,
     credentialIdOverride?: string | null,
+    expectedWorkspacePrimaryId?: string | null,
   ): Promise<ModelProvider | { error: string }> {
-    return providerForSector(this.host, workspaceId, sectorId, model, credentialIdOverride);
+    return providerForSector(
+      this.host,
+      workspaceId,
+      sectorId,
+      model,
+      credentialIdOverride,
+      expectedWorkspacePrimaryId,
+    );
   }
 
   isBusy(agentId: string): boolean {

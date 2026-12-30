@@ -386,14 +386,32 @@ export async function executeDeskTurnWithHealthAndFallback(
     let started = false;
     input.onCandidate?.(null, cand.credentialId);
     try {
+      const inheritsWorkspacePrimary =
+        cand.explicitCredentialId === undefined && (sector.executionProfile.credentialId ?? null) === null;
       const resolved = await deskRuntimePortsOf(deps).model.resolve({
         workspaceId: snap.workspaceId,
         sectorId: snap.sectorId,
         model: cand.model,
         ...(cand.explicitCredentialId !== undefined ? { credentialId: cand.explicitCredentialId } : {}),
+        ...(inheritsWorkspacePrimary ? { expectedWorkspacePrimaryId: activeIdentity.credentialId } : {}),
       });
       if ("error" in resolved) {
         lastResolveError = resolved.error;
+        if (resolved.error === "credential_changed") {
+          await releaseProbe();
+          return {
+            kind: "provider_blocked",
+            errorCode: "credential_changed",
+            retryAfterMs: 0,
+            credentialId: lastAttemptedCredentialId,
+            model: lastModel,
+            err: lastErr,
+            blockedKeys: [],
+            ...(cumulativeUsage ? { usage: cumulativeUsage } : {}),
+            toolCalls: [...cumulativeToolCalls],
+            costUsd: cumulativeCostUsd,
+          };
+        }
         if (resolved.error !== "no_credential" && cand.usable) {
           await releaseProbe();
           continue;

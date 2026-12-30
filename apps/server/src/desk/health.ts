@@ -49,14 +49,28 @@ async function lockHealthRow(tx: Db, key: HealthKey): Promise<HealthRow | null> 
   return row ?? null;
 }
 
+async function existingCredentialIdInTx(
+  tx: Db,
+  workspaceId: string,
+  credentialId: string | null,
+): Promise<string | null> {
+  if (!credentialId) return null;
+  const [row] = await tx
+    .select({ id: credentials.id })
+    .from(credentials)
+    .where(and(eq(credentials.workspaceId, workspaceId), eq(credentials.id, credentialId)));
+  return row?.id ?? null;
+}
+
 async function ensureLockedHealthRow(tx: Db, input: HealthIdentity): Promise<HealthRow> {
+  const safeCredentialId = await existingCredentialIdInTx(tx, input.workspaceId, input.credentialId);
   await tx
     .insert(deskCredentialHealth)
     .values({
       id: newId("dch"),
       workspaceId: input.workspaceId,
       credentialKey: input.credentialKey,
-      credentialId: input.credentialId,
+      credentialId: safeCredentialId,
       credentialFingerprint: input.credentialFingerprint,
     })
     .onConflictDoNothing({ target: [deskCredentialHealth.workspaceId, deskCredentialHealth.credentialKey] });
@@ -366,6 +380,7 @@ export async function recordCredentialFailure(
         await tx.update(deskCredentialHealth).set(failure).where(where);
         return notOpened;
       }
+      const safeCredentialId = await existingCredentialIdInTx(tx, input.workspaceId, input.credentialId);
       const incidentId = newId("dci");
       const queueAtomically = Boolean(input.label);
       await tx
@@ -373,7 +388,7 @@ export async function recordCredentialFailure(
         .set({
           ...failure,
           state: "open",
-          credentialId: input.credentialId,
+          credentialId: safeCredentialId,
           openedAt: sql`clock_timestamp()`,
           cooldownUntil: afterClock(cooldownMs),
           incidentId,
@@ -384,7 +399,7 @@ export async function recordCredentialFailure(
         await insertIncidentEventInTx(tx, {
           workspaceId: input.workspaceId,
           credentialKey: input.credentialKey,
-          credentialId: input.credentialId,
+          credentialId: safeCredentialId,
           incidentId,
           label: input.label,
           sectorId: input.sectorId ?? null,
