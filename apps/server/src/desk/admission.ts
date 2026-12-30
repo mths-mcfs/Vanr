@@ -11,6 +11,8 @@ import {
   resolveOpenPolicy,
   takeOpenSenderRateLimitWithCount,
 } from "../integrations/desk-audience";
+import type { DeskTurnHooks } from "../integrations/desk-compiler";
+import { hasPendingDeskMedia } from "../integrations/desk-inbound-media-helpers";
 import { requireActiveDeskPlugin } from "../plugins/desk-adapter";
 import { sectorStopped } from "../sectors";
 import { lockBridgeSectorShare } from "./access";
@@ -19,7 +21,12 @@ import {
   lookupDuplicateInbound,
   persistInboundConversationMessage,
 } from "./delivery";
-import { type DeskTurnRow, upsertEligibleDeskTurnInTx } from "./turns";
+import {
+  type DeskTurnRow,
+  getDefaultDeskTurnHooks,
+  getDeskTurnLimits,
+  upsertEligibleDeskTurnInTx,
+} from "./turns";
 
 const {
   deskTurns,
@@ -286,6 +293,8 @@ export async function finalizePendingAdmissionInTx(
   let shouldAbortInFlight = false;
   let nudgeExistingTurn = false;
   if (decision.admissionStatus === "eligible" && input.bridge.sectorId && updatedMsg.inboundSeq !== null) {
+    const ageMs = Math.max(0, input.now.getTime() - updatedMsg.createdAt.getTime());
+    const deadlineMs = getDeskTurnLimits().autoReplyDeadlineMs - ageMs;
     const queued = await upsertEligibleDeskTurnInTx(tx, {
       workspaceId: input.bridge.workspaceId,
       sectorId: input.bridge.sectorId,
@@ -296,6 +305,7 @@ export async function finalizePendingAdmissionInTx(
       automationGeneration: input.conv.automationGeneration,
       inboundSeq: updatedMsg.inboundSeq,
       quietMs: resolveQuietMs(input.bridge),
+      deadlineMs,
     });
     turn = queued.turn;
     turnAction = queued.action;
@@ -440,7 +450,10 @@ function targetFromConversation(c: Pick<ConvRow, "platform" | "externalKey" | "c
   return { target: c.contactHandle, isGroup: false };
 }
 
-export async function recoverPendingAdmissions(deps: Pick<AppDeps, "db" | "now" | "rateLimitStore">) {
+export async function recoverPendingAdmissions(
+  deps: Pick<AppDeps, "db" | "now" | "rateLimitStore"> & Partial<Pick<AppDeps, "runtime">>,
+  opts?: { hooks?: DeskTurnHooks },
+) {
   const now = deps.now();
   const cutoff = new Date(now.getTime() - PENDING_RECOVERY_AGE_MS);
   const claimed = await deps.db.transaction(async (rawTx) => {
@@ -518,22 +531,26 @@ export async function recoverPendingAdmissions(deps: Pick<AppDeps, "db" | "now" 
             idempotencyKey: row.id,
           })
         : ({ ok: true as const } as const);
-    const done = await withLockedBridgeShare(
+    const outcome = await withLockedBridgeShare<
+      | { kind: "terminal" }
+      | { kind: "finalized"; result: Extract<PersistedInboundAdmission, { kind: "created" }> }
+      | { kind: "noop" }
+    >(
       deps.db,
       row.workspaceId,
       row.bridgeId,
       async (tx, locked) => {
         if (!locked?.enabled || locked.destinationEpoch !== row.destinationEpoch) {
           await markPendingAdmissionTerminalInTx(tx, row.id, "manual", row.claimToken);
-          return true;
+          return { kind: "terminal" as const };
         }
         if (ctx?.webhookSecretHash && locked.webhookSecretHash !== ctx.webhookSecretHash) {
           await markPendingAdmissionTerminalInTx(tx, row.id, "unauthenticated", row.claimToken);
-          return true;
+          return { kind: "terminal" as const };
         }
         if (ctx?.mailConnectionId && locked.mailConnectionId !== ctx.mailConnectionId) {
           await markPendingAdmissionTerminalInTx(tx, row.id, "manual", row.claimToken);
-          return true;
+          return { kind: "terminal" as const };
         }
         if (locked.provider === "plugin_adapter") {
           try {
@@ -547,7 +564,7 @@ export async function recoverPendingAdmissions(deps: Pick<AppDeps, "db" | "now" 
                 ? "unauthenticated"
                 : "manual";
             await markPendingAdmissionTerminalInTx(tx, row.id, status, row.claimToken);
-            return true;
+            return { kind: "terminal" as const };
           }
         }
         const [liveConv] = await tx
@@ -565,7 +582,7 @@ export async function recoverPendingAdmissions(deps: Pick<AppDeps, "db" | "now" 
               eq(msgs.deliveryClaimToken, row.claimToken),
             ),
           );
-        if (!liveConv || !liveMsg) return false;
+        if (!liveConv || !liveMsg) return { kind: "noop" as const };
         const isEmail = locked.provider === "email_imap";
         const fallback = targetFromConversation(liveConv);
         const finalized = await finalizePendingAdmissionInTx(tx, deps, {
@@ -583,11 +600,25 @@ export async function recoverPendingAdmissions(deps: Pick<AppDeps, "db" | "now" 
           rateVerdict,
           now: deps.now(),
         });
-        return finalized !== null;
+        return finalized ? { kind: "finalized" as const, result: finalized } : { kind: "noop" as const };
       },
-      () => false,
+      () => ({ kind: "noop" as const }),
     );
-    if (done) recovered++;
+    if (outcome.kind === "finalized") {
+      const { result } = outcome;
+      if (result.mediaAllowed && hasPendingDeskMedia(result.msg.attachmentsJson)) {
+        const hooks = opts?.hooks ?? getDefaultDeskTurnHooks()?.(deps as AppDeps);
+        if (hooks?.ingestMedia) {
+          const work = hooks
+            .ingestMedia(result.bridge, result.conv, result.msg.id, new AbortController().signal)
+            .catch(() => {});
+          if (deps.runtime) deps.runtime.track(work, "desk.media_ingest");
+        }
+      }
+      recovered++;
+    } else if (outcome.kind === "terminal") {
+      recovered++;
+    }
   }
   return recovered;
 }

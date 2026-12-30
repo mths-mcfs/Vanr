@@ -100,6 +100,8 @@ export function computeTransientBackoffMs(errorAttemptCount: number): number {
 const afterClock = (ms: number) =>
   sql`clock_timestamp() + ${Math.max(0, Math.trunc(ms))} * interval '1 millisecond'`;
 
+const offsetClock = (ms: number) => sql`clock_timestamp() + ${Math.trunc(ms)} * interval '1 millisecond'`;
+
 export const deskTurnLeaseLiveSql = () =>
   and(sql`${deskTurns.leaseUntil} is not null`, gt(deskTurns.leaseUntil, sql`clock_timestamp()`));
 
@@ -158,9 +160,9 @@ export async function upsertEligibleDeskTurnInTx(
         wantedSeq: input.inboundSeq,
         claimedSeq: null,
         status: "pending",
-        availableAt: afterClock(quietMs),
+        availableAt: afterClock(deadlineMs <= 0 ? 0 : quietMs),
         maxWaitAt: afterClock(maxWaitMs),
-        autoReplyDeadlineAt: afterClock(deadlineMs),
+        autoReplyDeadlineAt: offsetClock(deadlineMs),
         createdAt: sql`clock_timestamp()`,
         updatedAt: sql`clock_timestamp()`,
       })
@@ -207,9 +209,9 @@ export async function upsertEligibleDeskTurnInTx(
         leaseUntil: null,
         status: "pending",
         lastErrorCode: null,
-        availableAt: afterClock(quietMs),
+        availableAt: afterClock(deadlineMs <= 0 ? 0 : quietMs),
         maxWaitAt: afterClock(maxWaitMs),
-        autoReplyDeadlineAt: sql`least(${deskTurns.autoReplyDeadlineAt}, ${afterClock(deadlineMs)})`,
+        autoReplyDeadlineAt: sql`least(${deskTurns.autoReplyDeadlineAt}, ${offsetClock(deadlineMs)})`,
         updatedAt: sql`clock_timestamp()`,
       })
       .where(eq(deskTurns.id, existing.id))
@@ -228,6 +230,7 @@ export async function upsertEligibleDeskTurnInTx(
       firstInboundSeq: sql`least(${deskTurns.firstInboundSeq}, ${input.inboundSeq})`,
       lastInboundSeq: sql`greatest(${deskTurns.lastInboundSeq}, ${input.inboundSeq})`,
       wantedSeq: sql`greatest(${deskTurns.wantedSeq}, ${input.inboundSeq})`,
+      autoReplyDeadlineAt: sql`least(${deskTurns.autoReplyDeadlineAt}, ${offsetClock(deadlineMs)})`,
       ...(isProviderWait
         ? {}
         : {
@@ -259,7 +262,7 @@ function claimableCondition(opts?: { turnId?: string; conversationId?: string })
     lte(deskTurns.availableAt, sql`clock_timestamp()`),
     noEarlierPending,
   );
-  const expiredRunning = and(eq(deskTurns.status, "running"), deskTurnLeaseExpiredSql());
+  const expiredRunning = and(eq(deskTurns.status, "running"), deskTurnLeaseExpiredSql(), noEarlierPending);
   const expiredConfig = and(
     eq(deskTurns.status, "waiting_config"),
     lte(deskTurns.autoReplyDeadlineAt, sql`clock_timestamp()`),
@@ -313,22 +316,19 @@ export async function renewDeskTurnLease(
   claimToken: string,
   leaseMs: number,
 ): Promise<boolean> {
-  const [row] = await db
-    .update(deskTurns)
-    .set({
-      leaseUntil: afterClock(Math.max(50, Math.trunc(leaseMs))),
-      updatedAt: sql`clock_timestamp()`,
-    })
-    .where(
-      and(
-        eq(deskTurns.id, turnId),
-        eq(deskTurns.status, "running"),
-        eq(deskTurns.claimToken, claimToken),
-        deskTurnLeaseLiveSql(),
-      ),
-    )
-    .returning({ id: deskTurns.id });
-  return Boolean(row);
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const locked = await lockLiveRunningTurnInTx(tx, turnId, claimToken);
+    if (!locked) return false;
+    await tx
+      .update(deskTurns)
+      .set({
+        leaseUntil: afterClock(Math.max(50, Math.trunc(leaseMs))),
+        updatedAt: sql`clock_timestamp()`,
+      })
+      .where(eq(deskTurns.id, locked.turn.id));
+    return true;
+  });
 }
 
 export interface RecordDeskTurnAttemptInput {

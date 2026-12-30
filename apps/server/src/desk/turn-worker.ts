@@ -363,7 +363,7 @@ export async function processDueDeskTurns(
     hooks?: DeskTurnHooks;
   },
 ): Promise<number> {
-  if (!opts?.conversationId && !opts?.turnId) await recoverPendingAdmissions(deps);
+  if (!opts?.conversationId && !opts?.turnId) await recoverPendingAdmissions(deps, { hooks: opts?.hooks });
   return workerOf(deps).drain(opts);
 }
 

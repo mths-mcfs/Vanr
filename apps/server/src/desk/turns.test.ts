@@ -42,6 +42,7 @@ import {
   configureDeskTurnLimitsForTest,
   countDeskTurnErrorAttempts,
   recordDeskTurnAttempt,
+  renewDeskTurnLease,
   requeueDeskTurn,
 } from "./turns";
 
@@ -2140,6 +2141,222 @@ describe("durable desk_turns & desk_turn_attempts", () => {
       expect(a2?.errorCode).toBe("superseded");
       expect(a2?.inputTokens).toBe(BASE_USAGE.inputTokens);
       expect(a2?.outputTokens).toBe(BASE_USAGE.outputTokens);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "expired lease takeover holds until earlier pending sequence settles and renewDeskTurnLease rejects expired lease",
+    async () => {
+      const world = await deskWorld(server, model, { debounceMs: 0 });
+      const bridge = await world.bridgeRow();
+      if (!bridge) throw new Error("bridge missing");
+      const phone = "5511900000001";
+
+      const m1 = await server.deps.db.transaction((tx) =>
+        persistAndAdmitInboundMessage(tx as unknown as Db, server.deps, {
+          bridge,
+          externalMessageId: `takeover-1-${world.tag}`,
+          externalKey: `chat:${phone}`,
+          contactHandle: phone,
+          contactName: "Takeover",
+          body: "Part 1",
+          preview: "Part 1",
+          attachments: [],
+          meta: { source: `external:uazapi:${bridge.id}:${phone}` },
+          target: phone,
+          isGroup: false,
+          now: server.deps.now(),
+        }),
+      );
+      if (m1.kind !== "created" || !m1.turn) throw new Error("expected m1 turn");
+      const claim1 = await claimNextDeskTurn(server.deps.db, {
+        turnId: m1.turn.id,
+        skipPrecheck: true,
+      });
+      if (!claim1?.claimToken) throw new Error("expected claim1");
+
+      const m2 = await server.deps.db.transaction((tx) =>
+        persistInboundConversationMessage(tx as unknown as Db, {
+          bridge,
+          externalMessageId: `takeover-2-${world.tag}`,
+          externalKey: `chat:${phone}`,
+          contactHandle: phone,
+          contactName: "Takeover",
+          body: "Part 2 middle",
+          preview: "Part 2 middle",
+          attachments: [],
+          meta: { source: `external:uazapi:${bridge.id}:${phone}` },
+          admissionStatus: "pending",
+          now: server.deps.now(),
+        }),
+      );
+      if (m2.kind !== "created") throw new Error("expected m2");
+
+      const m3 = await server.deps.db.transaction((tx) =>
+        persistAndAdmitInboundMessage(tx as unknown as Db, server.deps, {
+          bridge,
+          externalMessageId: `takeover-3-${world.tag}`,
+          externalKey: `chat:${phone}`,
+          contactHandle: phone,
+          contactName: "Takeover",
+          body: "[[reply:All three seen]]",
+          preview: "Part 3",
+          attachments: [],
+          meta: { source: `external:uazapi:${bridge.id}:${phone}` },
+          target: phone,
+          isGroup: false,
+          now: server.deps.now(),
+        }),
+      );
+      if (m3.kind !== "created") throw new Error("expected m3");
+
+      await server.deps.db
+        .update(deskTurns)
+        .set({ leaseUntil: sql`clock_timestamp() - interval '60 seconds'` })
+        .where(eq(deskTurns.id, claim1.id));
+
+      expect(await renewDeskTurnLease(server.deps.db, claim1.id, claim1.claimToken, 60_000)).toBe(false);
+      expect(await claimNextDeskTurn(server.deps.db, { turnId: claim1.id, skipPrecheck: true })).toBeNull();
+
+      await server.deps.db.transaction((tx) =>
+        finalizePendingAdmissionInTx(tx as unknown as Db, server.deps, {
+          bridge,
+          conv: m2.conv,
+          msg: m2.msg,
+          target: phone,
+          isGroup: false,
+          expectedAutomationGeneration: m2.conv.automationGeneration,
+          rateVerdict: { ok: true },
+          now: server.deps.now(),
+        }),
+      );
+
+      const reclaimed = await claimNextDeskTurn(server.deps.db, {
+        turnId: claim1.id,
+        skipPrecheck: true,
+      });
+      expect(reclaimed?.id).toBe(claim1.id);
+      expect([reclaimed?.firstInboundSeq, reclaimed?.claimedSeq, reclaimed?.wantedSeq]).toEqual([1, 3, 3]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "pending recovery schedules inbound media ingestion for manual conversations",
+    async () => {
+      const world = await deskWorld(server, model, { debounceMs: 0 });
+      const bridge = await world.bridgeRow();
+      if (!bridge) throw new Error("bridge missing");
+      await server.deps.db
+        .update(schema.externalBridges)
+        .set({ audienceMode: "open", autoReplyEnabled: false })
+        .where(eq(schema.externalBridges.id, bridge.id));
+      const manualBridge = (await world.bridgeRow()) as NonNullable<typeof bridge>;
+      const phone = "5511900000001";
+      const oldAt = new Date(server.deps.now().getTime() - 60_000);
+      const persisted = await server.deps.db.transaction((tx) =>
+        persistAndAdmitInboundMessage(tx as unknown as Db, server.deps, {
+          bridge: manualBridge,
+          externalMessageId: `rec-manual-media-${world.tag}`,
+          externalKey: `chat:${phone}`,
+          contactHandle: phone,
+          contactName: "ManualMedia",
+          body: "",
+          preview: "photo.jpg",
+          attachments: [
+            {
+              id: "att_1",
+              kind: "image",
+              name: "photo.jpg",
+              mimeType: "image/jpeg",
+              url: "https://media.test/photo.jpg",
+              mediaStatus: "pending",
+            },
+          ],
+          meta: { source: `external:uazapi:${manualBridge.id}:${phone}` },
+          target: phone,
+          isGroup: false,
+          deferOpenRateLimit: true,
+          expectedWebhookSecretHash: manualBridge.webhookSecretHash,
+          now: oldAt,
+        }),
+      );
+      if (persisted.kind !== "needs_rate_limit") throw new Error("expected needs_rate_limit");
+
+      const ingested: string[] = [];
+      const recovered = await recoverPendingAdmissions(server.deps, {
+        hooks: {
+          admit: async () => ({ target: phone, isGroup: false }),
+          dispatch: async () => {},
+          ingestMedia: async (_b, _c, messageId) => {
+            ingested.push(messageId);
+          },
+        },
+      });
+      await settle(server);
+      expect(recovered).toBeGreaterThanOrEqual(1);
+      expect(ingested).toContain(persisted.msg.id);
+      const [msgRow] = await server.deps.db.select().from(msgs).where(eq(msgs.id, persisted.msg.id));
+      expect(msgRow?.admissionStatus).toBe("manual");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "pending recovery anchors auto_reply_deadline_at to original message createdAt and escalates stale post-outage inbound",
+    async () => {
+      const world = await deskWorld(server, model, { debounceMs: 0 });
+      const bridge = await world.bridgeRow();
+      if (!bridge) throw new Error("bridge missing");
+      await server.deps.db
+        .update(schema.externalBridges)
+        .set({ audienceMode: "open" })
+        .where(eq(schema.externalBridges.id, bridge.id));
+      const openBridge = (await world.bridgeRow()) as NonNullable<typeof bridge>;
+      const phone = "5511900000001";
+      const oneHourAgo = new Date(server.deps.now().getTime() - 60 * 60_000);
+      const persisted = await server.deps.db.transaction((tx) =>
+        persistAndAdmitInboundMessage(tx as unknown as Db, server.deps, {
+          bridge: openBridge,
+          externalMessageId: `rec-stale-deadline-${world.tag}`,
+          externalKey: `chat:${phone}`,
+          contactHandle: phone,
+          contactName: "StaleOutage",
+          body: "[[reply:Should never auto-reply an hour late]]",
+          preview: "Stale message",
+          attachments: [],
+          meta: { source: `external:uazapi:${openBridge.id}:${phone}` },
+          target: phone,
+          isGroup: false,
+          deferOpenRateLimit: true,
+          expectedWebhookSecretHash: openBridge.webhookSecretHash,
+          now: oneHourAgo,
+        }),
+      );
+      if (persisted.kind !== "needs_rate_limit") throw new Error("expected needs_rate_limit");
+
+      await processDueDeskTurns(server.deps, {
+        hooks: {
+          admit: async () => ({ target: phone, isGroup: false }),
+          dispatch: async () => {},
+        },
+      });
+      await settle(server);
+
+      expect(await world.outbound(persisted.conv.id)).toHaveLength(0);
+      const [turn] = await server.deps.db
+        .select()
+        .from(deskTurns)
+        .where(eq(deskTurns.conversationId, persisted.conv.id));
+      expect(turn?.status).toBe("escalated");
+      expect(turn?.lastErrorCode).toBe("auto_reply_deadline_exceeded");
+      const [attempt] = turn
+        ? await server.deps.db.select().from(deskTurnAttempts).where(eq(deskTurnAttempts.turnId, turn.id))
+        : [];
+      expect(attempt?.model).toBeNull();
+      const handoffs = await world.events("desk.handoff_requested");
+      expect(handoffs.some((e) => e.payload.errorCode === "auto_reply_deadline_exceeded")).toBe(true);
     },
     SERVER_TEST_MS,
   );
