@@ -116,6 +116,7 @@ export function QuickAnswer({
   const t = useMessages("decisions");
   const may = useMayResolve(workspaceId, item);
   const [free, setFree] = useState("");
+  if (isDeskEffectApprovalItem(item)) return null;
   if (may.state !== "yes") return <NotAnswerable may={may} />;
   const answers = answersOf(item, view);
   const send = (choice: string) =>

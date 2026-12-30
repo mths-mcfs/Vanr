@@ -1934,4 +1934,73 @@ describe("R2 hardening regressions", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "redacts sector A private output for sector B lead after bridge rebinding on both block and delivery revocation",
+    async () => {
+      const secretA = `SECTOR-A-SECRET-${newId("s")}`;
+      const secretRevoked = `SECTOR-A-REVOKED-${newId("s")}`;
+
+      const runRebindCase = async (mode: "blocked" | "revoked", secret: string) => {
+        const world = await intakeWorld();
+        const sectorBId = newId("sec");
+        await server.deps.db.insert(schema.sectors).values({
+          id: sectorBId,
+          workspaceId: world.workspaceId,
+          name: "Sector B",
+          slug: `sector-b-${sectorBId.slice(-6)}`,
+          description: "",
+          status: "active",
+        });
+        const leadB = await deskWorld(server, model);
+        await server.deps.db.insert(schema.members).values({
+          workspaceId: world.workspaceId,
+          userId: leadB.member.user.id,
+          role: "member",
+          handle: `leadb-${newId("h").toLowerCase().slice(-8)}`,
+        });
+        await server.deps.db.insert(schema.sectorMembers).values({
+          workspaceId: world.workspaceId,
+          sectorId: sectorBId,
+          userId: leadB.member.user.id,
+          role: "lead",
+        });
+        const completed = await completedRun(world, { returnMessage: secret });
+        if (mode === "revoked") {
+          await deliverDeskIntentProcessReturn(
+            server.deps,
+            { intent: completed.intent, processRunId: completed.runId, output: completed.output },
+            { dispatch: async () => true },
+          );
+          await patchBridge(world, {
+            sectorId: sectorBId,
+            intakeProcessId: null,
+            version: completed.intent.bindingRevision + 1,
+          });
+          await recoverPendingDeskDeliveries(server.deps, { forceExpired: true });
+        } else {
+          await patchBridge(world, {
+            sectorId: sectorBId,
+            intakeProcessId: null,
+            version: completed.intent.bindingRevision + 1,
+          });
+          await handleDeskProcessRunTerminal(server.deps, completed.event);
+        }
+        await settle(server);
+        const notices = await noticesOf(world, completed.cid);
+        const leadBNotice = notices.find(
+          (n) => n.userId === leadB.member.user.id && n.latest.title === "Outbound message blocked",
+        );
+        expect(leadBNotice).toBeDefined();
+        expect(leadBNotice?.latest.text).not.toContain(secret);
+        expect(leadBNotice?.latest.text).toBe(
+          "An automated outbound message could not be delivered for this conversation. Review the conversation to follow up.",
+        );
+      };
+
+      await runRebindCase("blocked", secretA);
+      await runRebindCase("revoked", secretRevoked);
+    },
+    SERVER_TEST_MS,
+  );
 });

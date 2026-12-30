@@ -9,7 +9,7 @@ import { QuickAnswer } from "./Answer.tsx";
 import { ApprovalQuick, useApproval } from "./Approval.tsx";
 import { type Decide, reloadAfterConflict, useDecide } from "./decide.ts";
 import { KindFacts } from "./kinds.tsx";
-import { isOpen, readPayload } from "./payload.ts";
+import { isDeskEffectApprovalItem, isOpen, readPayload } from "./payload.ts";
 import { ItemTile, type Processes, type Sectors, useDue, useOrigin } from "./shared.tsx";
 
 export function DecisionHead({
@@ -86,7 +86,8 @@ export function QueueItem({
       {item.kind === "action_approval" ? (
         <ApprovalQuick item={item} approval={approval} decide={decide} />
       ) : (
-        isOpen(item) && (
+        isOpen(item) &&
+        !isDeskEffectApprovalItem(item) && (
           <QuickAnswer workspaceId={workspaceId} item={item} view={readPayload(item)} decide={decide} />
         )
       )}

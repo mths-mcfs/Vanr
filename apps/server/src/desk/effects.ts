@@ -74,6 +74,7 @@ const {
   effectKeys,
   externalBridges: bridges,
   externalConversations: convs,
+  processRuns,
   processRunSteps,
 } = schema;
 
@@ -429,11 +430,30 @@ export async function sendDeskMessageWithEffect(
     let notifiedHuman = false;
     if (!txResult.alreadyBlocked && input.origin === "process" && txResult.conversationExists) {
       try {
+        let visSectorId: string | null = txResult.sectorId;
+        if (input.originSectorId !== undefined) {
+          visSectorId = input.originSectorId;
+        } else if (input.processRunId) {
+          const [runRow] = await deps.db
+            .select({ sectorId: processRuns.sectorId })
+            .from(processRuns)
+            .where(
+              and(eq(processRuns.workspaceId, input.workspaceId), eq(processRuns.id, input.processRunId)),
+            )
+            .limit(1);
+          visSectorId = runRow?.sectorId ?? null;
+        } else if (
+          txResult.reason === "binding_revision_mismatch" ||
+          txResult.reason === "bridge_sector_changed" ||
+          txResult.reason === "bridge_mismatch"
+        ) {
+          visSectorId = null;
+        }
         const recipients = await notifyDeskEffectBlocked(deps, {
           workspaceId: input.workspaceId,
           conversationId: input.conversationId,
           bridgeId: txResult.bridgeId ?? "",
-          sectorId: txResult.sectorId,
+          sectorId: visSectorId,
           effectKey,
           reason: txResult.reason,
           summary: `${txResult.reason}: ${body}`,
@@ -764,6 +784,7 @@ export async function deliverDeskIntentProcessReturn(
       expectedDestinationEpoch: input.intent.destinationEpoch,
       expectedBindingRevision: input.intent.bindingRevision,
       processRunId: input.processRunId,
+      originSectorId: input.intent.sectorId,
       intentId: input.intent.id,
     },
     opts,

@@ -93,6 +93,7 @@ export interface SendDeskMessageEffectInput {
   expectedExternalKey?: string;
   requestedTarget?: string;
   processRunId?: string | null;
+  originSectorId?: string | null;
   intentId?: string | null;
   turnId?: string | null;
   senderName?: string | null;

@@ -184,4 +184,35 @@ describe("paging", () => {
     expect(screen.getAllByRole("article", { name: "Question 50" })).toHaveLength(1);
     expect(screen.getAllByRole("article")).toHaveLength(59);
   });
+
+  test("desk effect approvals omit inline queue approve buttons until the detail page is opened", async () => {
+    await open(({ state }) => {
+      state.items = [
+        item("dec_desk_eff", "desk_handoff", {
+          title: "Approve external reply",
+          effect: "K2",
+          subjectKind: "desk_conversation",
+          subjectId: "conv_1",
+          payload: {
+            tool: "desk.send_message",
+            payloadHash: "hash_queue_1",
+            bridgeId: "br_1",
+            destination: "desk:br_1:e1:chat",
+            reason: "rule_of_two",
+            body: "Full message body with attachment",
+            attachments: [{ kind: "file", name: "quote.pdf", mimeType: "application/pdf", size: 2048 }],
+            preview: {
+              title: "Approve external reply",
+              body: "Full message body with attachment",
+              recipients: ["5511900000001"],
+            },
+          },
+        }),
+      ];
+    });
+    const card = await screen.findByRole("article", { name: "Approve external reply" });
+    expect(within(card).queryByRole("button", { name: "Approve step" })).toBeNull();
+    expect(within(card).queryByRole("button", { name: "Refuse" })).toBeNull();
+    expect(within(card).getByRole("link", { name: "Approve external reply" })).toBeDefined();
+  });
 });

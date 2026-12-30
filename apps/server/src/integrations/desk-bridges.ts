@@ -1531,10 +1531,25 @@ function scheduleOutbound(
           claimed.deliveryPayloadJson?.isAutoReply === false
         ) {
           const reason = outcome.error ?? error ?? "delivery_revoked";
+          let originSectorId: string | null = null;
+          if (claimed.runId) {
+            const [runRow] = await deps.db
+              .select({ sectorId: schema.processRuns.sectorId })
+              .from(schema.processRuns)
+              .where(
+                and(
+                  eq(schema.processRuns.workspaceId, claimed.workspaceId),
+                  eq(schema.processRuns.id, claimed.runId),
+                ),
+              )
+              .limit(1);
+            originSectorId = runRow?.sectorId ?? null;
+          }
           await notifyDeskEffectBlocked(deps, {
             workspaceId: claimed.workspaceId,
             conversationId: claimed.conversationId,
             bridgeId: claimed.bridgeId,
+            sectorId: originSectorId,
             effectKey: claimed.id,
             reason,
             summary: `${reason}: ${claimed.body}`,
