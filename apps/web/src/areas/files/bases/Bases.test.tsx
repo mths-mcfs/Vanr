@@ -44,6 +44,7 @@ describe("the list of bases", () => {
     await app.user.type(within(dialog).getByRole("textbox", { name: /Name/ }), "Suppliers");
     await app.user.click(create);
     await screen.findByRole("button", { name: "Rename Suppliers" });
+    expect(server.calls.find((call) => call.method === "createBase")?.params.titleName).toBe("Name");
     expect(await screen.findByText("No rows yet")).toBeDefined();
   });
 

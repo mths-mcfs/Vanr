@@ -14,6 +14,23 @@ describe("bases em português", () => {
     expect(screen.getByRole("button", { name: "Nova base" })).toBeDefined();
   });
 
+  test("criar uma base envia titleName Nome e exibe coluna e célula com Nome", async () => {
+    const server = newServer();
+    server.bases.bases = [];
+    const app = await renderApp({ path: `${W}/bases`, ...pt, server });
+    await app.user.click((await screen.findAllByRole("button", { name: "Nova base" }))[0] as HTMLElement);
+    const dialog = await screen.findByRole("dialog", { name: "Nova base" });
+    await app.user.type(within(dialog).getByRole("textbox", { name: /Nome/ }), "Fornecedores");
+    await app.user.click(within(dialog).getByRole("button", { name: "Criar base" }));
+    await screen.findByRole("button", { name: "Renomear Fornecedores" });
+    const createCall = server.calls.find((call) => call.method === "createBase");
+    expect(createCall?.params.titleName).toBe("Nome");
+    await app.user.click(screen.getByRole("button", { name: "Nova linha" }));
+    const grid = await screen.findByRole("table", { name: "Grid" });
+    expect(within(grid).getAllByRole("columnheader")[0]?.textContent).toBe("Nome");
+    expect(await within(grid).findByRole("textbox", { name: "Nome de Sem título" })).toBeDefined();
+  });
+
   test("a grade nomeia cada célula e o diálogo de propriedade oferece relação e rollup", async () => {
     const server = newServer();
     const tasks = server.bases.bases[0];
