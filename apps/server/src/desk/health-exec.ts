@@ -421,6 +421,10 @@ export async function executeDeskTurnWithHealthAndFallback(
       const classified = classifyCredentialHealthError(err, timeoutSignal.aborted && !localSignal.aborted);
       const neutral = isGrantRevokedError(err) || localSignal.aborted || !classified.affectsHealth;
       if (!model || !started || neutral) {
+        if (model && started) {
+          const telemetry = deskTurnErrorTelemetry(err);
+          recordTelemetry(model, telemetry?.usage ?? billedUsage(err), telemetry?.toolCalls);
+        }
         await releaseProbe();
         attachFallbackTelemetry(err);
         throw err;

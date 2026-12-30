@@ -45,7 +45,7 @@ plugin({
         const source = await Bun.file(path).text();
         const next = replaceOnce(
           source,
-          /dedupeToken: `\$\{groupKey\}:\$\{input\.incidentId\}`/g,
+          /dedupeToken: groupKey/g,
           "dedupeToken: undefined",
           "provider incident dedupeToken",
         );

@@ -737,7 +737,7 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
           and(
             eq(notifications.workspaceId, world.workspaceId),
             eq(notifications.kind, "desk_provider_recovered"),
-            eq(notifications.groupKey, `desk_provider_recovered:${key2}`),
+            sql`${notifications.source}->>'credentialKey' = ${key2}`,
           ),
         );
       expect(recForRevoked).toHaveLength(0);
@@ -1024,7 +1024,8 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
         .where(
           and(
             eq(notifications.workspaceId, world.workspaceId),
-            eq(notifications.groupKey, `desk_provider_incident:cred:${credA}`),
+            eq(notifications.kind, "desk_provider_incident"),
+            sql`${notifications.source}->>'credentialKey' = ${`cred:${credA}`}`,
           ),
         );
       expect(primaryIncidents).toHaveLength(1);

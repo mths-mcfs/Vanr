@@ -417,7 +417,7 @@ export async function closeDeskProviderIncidentNotifications(
     .where(
       and(
         eq(notifications.workspaceId, workspaceId),
-        eq(notifications.groupKey, `desk_provider_incident:${credentialKey}`),
+        eq(notifications.groupKey, `desk_provider_incident:${credentialKey}:${incidentId}`),
         sql`${notifications.source}->>'incidentId' = ${incidentId}`,
         or(isNull(notifications.doneAt), eq(notifications.waiting, true)),
       ),
@@ -447,7 +447,7 @@ async function emitDeskProviderAlert(
   },
 ): Promise<string[]> {
   const targets = await resolveDeskProviderAlertTargets(deps.db, input.workspaceId, input);
-  const groupKey = `${alert.kind}:${input.credentialKey}`;
+  const groupKey = `${alert.kind}:${input.credentialKey}:${input.incidentId}`;
   for (const target of targets) {
     await notify(deps, {
       workspaceId: input.workspaceId,
@@ -456,7 +456,7 @@ async function emitDeskProviderAlert(
       reason: alert.kind,
       priority: alert.priority,
       groupKey,
-      dedupeToken: `${groupKey}:${input.incidentId}`,
+      dedupeToken: groupKey,
       ...(alert.slaMs !== undefined
         ? { remindAt: new Date(deps.now().getTime() + alert.slaMs), autoReminder: true }
         : {}),
