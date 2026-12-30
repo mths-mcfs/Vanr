@@ -44,11 +44,7 @@ export interface DeskNotificationTarget {
   contactLabel: string;
 }
 
-export async function resolveDeskNotificationRecipients(
-  db: Db,
-  workspaceId: string,
-  conversationId: string,
-): Promise<DeskNotificationTarget | null> {
+async function loadConversationBridge(db: Db, workspaceId: string, conversationId: string) {
   const [row] = await db
     .select({
       conv: {
@@ -69,22 +65,15 @@ export async function resolveDeskNotificationRecipients(
     .innerJoin(bridges, and(eq(bridges.workspaceId, convs.workspaceId), eq(bridges.id, convs.bridgeId)))
     .where(and(eq(convs.workspaceId, workspaceId), eq(convs.id, conversationId)))
     .limit(1);
-  if (!row) return null;
+  return row ?? null;
+}
 
-  const contactLabel = row.conv.contactName?.trim() || row.conv.contactHandle;
-  const base = { sectorId: row.bridge.sectorId, bridgeId: row.bridge.id, contactLabel };
-
-  if (row.conv.assignedUserId) {
-    const allowed = await canAccessDeskConversation(
-      db,
-      { workspaceId, userId: row.conv.assignedUserId },
-      row.conv,
-      row.bridge,
-    );
-    if (allowed) return { ...base, tier: "assignee", userIds: [row.conv.assignedUserId] };
-  }
-
-  if (row.bridge.sectorId) {
+async function resolveFallbackRecipients(
+  db: Db,
+  workspaceId: string,
+  base: { sectorId: string | null; bridgeId: string; contactLabel: string },
+): Promise<DeskNotificationTarget> {
+  if (base.sectorId) {
     const leads = await db
       .select({ userId: sectorMembers.userId })
       .from(sectorMembers)
@@ -95,7 +84,7 @@ export async function resolveDeskNotificationRecipients(
       .where(
         and(
           eq(sectorMembers.workspaceId, workspaceId),
-          eq(sectorMembers.sectorId, row.bridge.sectorId),
+          eq(sectorMembers.sectorId, base.sectorId),
           eq(sectorMembers.role, "lead"),
         ),
       )
@@ -111,6 +100,45 @@ export async function resolveDeskNotificationRecipients(
     .orderBy(asc(members.userId));
   const adminIds = [...new Set(wsMembers.filter((m) => can(m.role, "configure")).map((m) => m.userId))];
   return { ...base, tier: "admin", userIds: adminIds };
+}
+
+export async function resolveDeskApprovalRecipients(
+  db: Db,
+  workspaceId: string,
+  conversationId: string,
+): Promise<DeskNotificationTarget | null> {
+  const row = await loadConversationBridge(db, workspaceId, conversationId);
+  if (!row) return null;
+  const contactLabel = row.conv.contactName?.trim() || row.conv.contactHandle;
+  return resolveFallbackRecipients(db, workspaceId, {
+    sectorId: row.bridge.sectorId,
+    bridgeId: row.bridge.id,
+    contactLabel,
+  });
+}
+
+export async function resolveDeskNotificationRecipients(
+  db: Db,
+  workspaceId: string,
+  conversationId: string,
+): Promise<DeskNotificationTarget | null> {
+  const row = await loadConversationBridge(db, workspaceId, conversationId);
+  if (!row) return null;
+
+  const contactLabel = row.conv.contactName?.trim() || row.conv.contactHandle;
+  const base = { sectorId: row.bridge.sectorId, bridgeId: row.bridge.id, contactLabel };
+
+  if (row.conv.assignedUserId) {
+    const allowed = await canAccessDeskConversation(
+      db,
+      { workspaceId, userId: row.conv.assignedUserId },
+      row.conv,
+      row.bridge,
+    );
+    if (allowed) return { ...base, tier: "assignee", userIds: [row.conv.assignedUserId] };
+  }
+
+  return resolveFallbackRecipients(db, workspaceId, base);
 }
 
 async function decisionVisibleRecipients(
@@ -565,5 +593,79 @@ export async function notifyDeskProviderRecovered(
     kind: "desk_provider_recovered",
     priority: "fyi",
     text: input.summary?.trim() || input.label,
+  });
+}
+
+export async function notifyDeskEffectApproval(
+  deps: AppDeps,
+  input: {
+    workspaceId: string;
+    conversationId: string;
+    bridgeId: string;
+    sectorId?: string | null;
+    decisionId: string;
+    effectKey: string;
+    reason: string;
+    summary?: string | null;
+    contactLabel?: string | null;
+  },
+): Promise<string[]> {
+  const target = await resolveDeskApprovalRecipients(deps.db, input.workspaceId, input.conversationId);
+  if (!target || target.userIds.length === 0) return [];
+  const visSectorId = input.sectorId === undefined ? target.sectorId : input.sectorId;
+  const visible = await decisionVisibleRecipients(deps.db, input.workspaceId, visSectorId, target.userIds);
+  const title = "Approval needed to send message";
+  const text = input.summary?.trim() || input.reason;
+  const redactedText = "A pending outbound message requires approval. Open the decision to review.";
+  return emitDeskNotification(deps, {
+    workspaceId: input.workspaceId,
+    conversationId: input.conversationId,
+    kind: "desk_handoff",
+    priority: "critical",
+    dedupeToken: `desk_effect_approval:${input.decisionId}`,
+    slaMs: DESK_HANDOFF_SLA_MS,
+    sectorId: input.sectorId,
+    decisionId: input.decisionId,
+    contactLabel: input.contactLabel,
+    title,
+    text,
+    target,
+    contentFor: (userId) => (visible.has(userId) ? { title, text } : { title, text: redactedText }),
+  });
+}
+
+export async function notifyDeskEffectBlocked(
+  deps: AppDeps,
+  input: {
+    workspaceId: string;
+    conversationId: string;
+    bridgeId: string;
+    sectorId?: string | null;
+    effectKey: string;
+    reason: string;
+    summary?: string | null;
+    contactLabel?: string | null;
+  },
+): Promise<string[]> {
+  const target = await resolveDeskNotificationRecipients(deps.db, input.workspaceId, input.conversationId);
+  if (!target || target.userIds.length === 0) return [];
+  const visSectorId = input.sectorId === undefined ? target.sectorId : input.sectorId;
+  const visible = await decisionVisibleRecipients(deps.db, input.workspaceId, visSectorId, target.userIds);
+  const title = "Outbound message blocked";
+  const text = input.summary?.trim() || input.reason;
+  const redactedText =
+    "An automated outbound message could not be delivered for this conversation. Review the conversation to follow up.";
+  return emitDeskNotification(deps, {
+    workspaceId: input.workspaceId,
+    conversationId: input.conversationId,
+    kind: "desk_handoff",
+    priority: "critical",
+    dedupeToken: `desk_effect_blocked:${input.conversationId}:${input.effectKey}`,
+    slaMs: DESK_HANDOFF_SLA_MS,
+    contactLabel: input.contactLabel,
+    title,
+    text,
+    target,
+    contentFor: (userId) => (visible.has(userId) ? { title, text } : { title, text: redactedText }),
   });
 }

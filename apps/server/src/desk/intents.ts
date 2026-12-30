@@ -7,6 +7,7 @@ import type { AppDeps } from "../context";
 import type { BusEvent } from "../events/bus";
 import { HttpError } from "../http";
 import { log } from "../logger";
+import { deliverDeskIntentProcessReturn, type SendDeskMessageEffectOpts } from "./effects";
 import {
   ACTIVE_DESK_INTENT_STATUSES,
   activeDeskIntentProcessIds,
@@ -220,7 +221,13 @@ async function releaseIntentClaim(
 
 async function reconcileIfRunTerminal(deps: AppDeps, workspaceId: string, runId: string): Promise<void> {
   const [liveRun] = await deps.db
-    .select({ status: processRuns.status, errorCode: processRuns.errorCode, error: processRuns.error })
+    .select({
+      status: processRuns.status,
+      errorCode: processRuns.errorCode,
+      error: processRuns.error,
+      output: processRuns.output,
+      mode: processRuns.mode,
+    })
     .from(processRuns)
     .where(and(eq(processRuns.workspaceId, workspaceId), eq(processRuns.id, runId)))
     .limit(1);
@@ -231,6 +238,8 @@ async function reconcileIfRunTerminal(deps: AppDeps, workspaceId: string, runId:
     runStatus: liveRun.status,
     errorCode: liveRun.errorCode,
     error: liveRun.error,
+    output: liveRun.output,
+    mode: liveRun.mode,
   });
 }
 
@@ -590,7 +599,11 @@ export async function handleDeskProcessRequested(
   }
 }
 
-export async function handleDeskProcessRunTerminal(deps: AppDeps, event: BusEvent): Promise<void> {
+export async function handleDeskProcessRunTerminal(
+  deps: AppDeps,
+  event: BusEvent,
+  opts?: SendDeskMessageEffectOpts,
+): Promise<void> {
   if (event.subjectKind !== "process_run") return;
   const runStatus =
     event.type === "process.run_completed"
@@ -604,17 +617,29 @@ export async function handleDeskProcessRunTerminal(deps: AppDeps, event: BusEven
   const processRunId = str(event.payload.processRunId) ?? event.subjectId;
   if (!processRunId) return;
   const [liveRun] = await deps.db
-    .select({ errorCode: processRuns.errorCode, error: processRuns.error })
+    .select({
+      errorCode: processRuns.errorCode,
+      error: processRuns.error,
+      output: processRuns.output,
+      mode: processRuns.mode,
+    })
     .from(processRuns)
     .where(and(eq(processRuns.workspaceId, event.workspaceId), eq(processRuns.id, processRunId)))
     .limit(1);
-  await reconcileDeskIntentRunTerminal(deps, {
-    workspaceId: event.workspaceId,
-    processRunId,
-    runStatus,
-    errorCode: liveRun?.errorCode ?? null,
-    error: liveRun?.error ?? null,
-  });
+  await reconcileDeskIntentRunTerminal(
+    deps,
+    {
+      workspaceId: event.workspaceId,
+      processRunId,
+      runStatus,
+      errorCode: liveRun?.errorCode ?? null,
+      error: liveRun?.error ?? null,
+      output: liveRun?.output ?? null,
+      mode: liveRun?.mode ?? null,
+      eventPayload: event.payload,
+    },
+    opts,
+  );
 }
 
 export async function reconcileDeskIntentRunTerminal(
@@ -625,11 +650,17 @@ export async function reconcileDeskIntentRunTerminal(
     runStatus: "succeeded" | "failed" | "canceled";
     errorCode?: string | null;
     error?: string | null;
+    output?: Record<string, unknown> | null;
+    mode?: string | null;
+    eventPayload?: Record<string, unknown> | null;
   },
+  opts?: SendDeskMessageEffectOpts,
 ): Promise<void> {
   let intent = await loadIntentByRunId(deps.db, input.workspaceId, input.processRunId);
   let fallbackErrorCode: string | null = null;
   let fallbackError: string | null = null;
+  let fallbackOutput: Record<string, unknown> | null | undefined;
+  let fallbackMode: string | null | undefined;
   if (!intent) {
     const [liveRun] = await deps.db
       .select({
@@ -638,6 +669,8 @@ export async function reconcileDeskIntentRunTerminal(
         input: processRuns.input,
         errorCode: processRuns.errorCode,
         error: processRuns.error,
+        output: processRuns.output,
+        mode: processRuns.mode,
       })
       .from(processRuns)
       .where(and(eq(processRuns.workspaceId, input.workspaceId), eq(processRuns.id, input.processRunId)))
@@ -645,6 +678,8 @@ export async function reconcileDeskIntentRunTerminal(
     if (liveRun?.trigger !== "desk") return;
     fallbackErrorCode = liveRun.errorCode;
     fallbackError = liveRun.error;
+    fallbackOutput = liveRun.output;
+    fallbackMode = liveRun.mode;
     const rawIntentId = obj(liveRun.input).intentId;
     const linkedIntentId = typeof rawIntentId === "string" ? rawIntentId.trim() : "";
     if (!linkedIntentId) return;
@@ -680,6 +715,29 @@ export async function reconcileDeskIntentRunTerminal(
           eq(deskIntents.status, "started"),
         ),
       );
+    let resolvedMode = input.mode ?? fallbackMode;
+    let resolvedOutput = input.output !== undefined ? input.output : fallbackOutput;
+    if (resolvedMode === undefined || resolvedOutput === undefined) {
+      const [runRow] = await deps.db
+        .select({ mode: processRuns.mode, output: processRuns.output })
+        .from(processRuns)
+        .where(and(eq(processRuns.workspaceId, input.workspaceId), eq(processRuns.id, input.processRunId)))
+        .limit(1);
+      if (resolvedMode === undefined) resolvedMode = runRow?.mode ?? null;
+      if (resolvedOutput === undefined) resolvedOutput = runRow?.output ?? null;
+    }
+    if (resolvedMode !== "dry_run" && (intent.status === "started" || intent.status === "completed")) {
+      await deliverDeskIntentProcessReturn(
+        deps,
+        {
+          intent,
+          processRunId: input.processRunId,
+          output: resolvedOutput ?? null,
+          eventPayload: input.eventPayload ?? null,
+        },
+        opts,
+      );
+    }
     return;
   }
   const code =

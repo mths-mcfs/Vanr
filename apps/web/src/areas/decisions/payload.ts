@@ -30,6 +30,32 @@ export const BASE_SUMMARY_MAX = 1_000;
 export const isDeskDecisionItem = (item: Pick<DecisionItem, "kind" | "subjectKind">): boolean =>
   (item.kind === "desk_handoff" || item.kind === "knowledge_gap") && item.subjectKind === "desk_conversation";
 
+export const isDeskEffectApprovalItem = (
+  item: Pick<DecisionItem, "kind" | "subjectKind" | "payload">,
+): boolean =>
+  isDeskDecisionItem(item) &&
+  item.payload.tool === "desk.send_message" &&
+  typeof item.payload.payloadHash === "string" &&
+  item.payload.payloadHash !== "";
+
+export type DeskEffectAttachmentPreview = {
+  kind: string;
+  name: string | null;
+  mimeType: string | null;
+  url: string | null;
+  size: number | null;
+};
+
+export type DeskEffectApprovalView = {
+  payloadHash: string;
+  destination: string | null;
+  reason: string | null;
+  previewBody: string | null;
+  body: string;
+  attachments: DeskEffectAttachmentPreview[];
+  recipients: string[];
+};
+
 export type KindView =
   | { kind: "action_approval"; tool: string | null; agentId: string | null }
   | { kind: "knowledge_gap"; gap: "gap_criterion" | "gap_evidence" | null; channelId: string | null }
@@ -47,7 +73,7 @@ export type KindView =
       version: number | null;
       conflicts: { pageId: string; title: string; reason: string }[];
     }
-  | { kind: "desk_handoff"; bridgeId: string | null };
+  | { kind: "desk_handoff"; bridgeId: string | null; effectApproval?: DeskEffectApprovalView };
 
 const text = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
 const count = (value: unknown): number | null =>
@@ -93,8 +119,46 @@ export function readPayload(item: Pick<DecisionItem, "kind" | "payload">): KindV
         }),
       };
     }
-    case "desk_handoff":
-      return { kind: item.kind, bridgeId: text(p.bridgeId) };
+    case "desk_handoff": {
+      const payloadHash = p.tool === "desk.send_message" ? text(p.payloadHash) : null;
+      if (payloadHash === null) return { kind: item.kind, bridgeId: text(p.bridgeId) };
+      const preview =
+        typeof p.preview === "object" && p.preview !== null && !Array.isArray(p.preview)
+          ? (p.preview as Record<string, unknown>)
+          : null;
+      const previewBody = preview ? text(preview.body) : null;
+      const attachments: DeskEffectAttachmentPreview[] = (
+        Array.isArray(p.attachments) ? p.attachments : []
+      ).flatMap((each) => {
+        if (typeof each !== "object" || each === null || Array.isArray(each)) return [];
+        const row = each as Record<string, unknown>;
+        const kind = text(row.kind);
+        return kind === null
+          ? []
+          : [
+              {
+                kind,
+                name: text(row.name),
+                mimeType: text(row.mimeType),
+                url: text(row.url),
+                size: count(row.size),
+              },
+            ];
+      });
+      return {
+        kind: item.kind,
+        bridgeId: text(p.bridgeId),
+        effectApproval: {
+          payloadHash,
+          destination: text(p.destination),
+          reason: text(p.reason),
+          previewBody,
+          body: text(p.body) ?? previewBody ?? "",
+          attachments,
+          recipients: preview ? texts(preview.recipients) : [],
+        },
+      };
+    }
   }
 }
 
@@ -103,6 +167,9 @@ export const isOpen = (item: Pick<DecisionItem, "status">) => item.status === "p
 export function answerFits(view: KindView, choice: string): boolean {
   const answer = choice.trim();
   if (answer === "" || [...answer].length > CHOICE_MAX) return false;
+  if (view.kind === "desk_handoff" && view.effectApproval !== undefined) {
+    return answer === "approve" || answer === "reject";
+  }
   if (view.kind !== "process_ask" || view.options.length === 0 || view.allowFreeText) return true;
   return view.options.includes(answer);
 }

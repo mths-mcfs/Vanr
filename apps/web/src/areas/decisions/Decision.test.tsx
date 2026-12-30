@@ -238,6 +238,81 @@ describe("an item's page, by kind", () => {
       expect(screen.getByRole("group", { name })).toBeDefined();
     expect(screen.queryByRole("group", { name: "Write it down" }) === null).toBe(true);
   });
+
+  test("a desk effect approval shows approve and refuse, hides GapResolver, and submits payloadHash", async () => {
+    const { app, state } = await openItem("dec_handoff", {
+      setup: ({ state }) => {
+        const handoff = state.items.find((each) => each.id === "dec_handoff");
+        if (handoff) {
+          handoff.effect = "K2";
+          handoff.payload = {
+            tool: "desk.send_message",
+            payloadHash: "hash_desk_1",
+            bridgeId: "br_1",
+            destination: "desk:br_1:e1:chat",
+            reason: "rule_of_two",
+            preview: {
+              title: "Send desk message",
+              body: "Private order update",
+              recipients: ["5511900000001"],
+            },
+          };
+        }
+      },
+    });
+    expect(screen.getByText("Acts outside the workspace")).toBeDefined();
+    expect(screen.getByText("5511900000001")).toBeDefined();
+    expect(screen.getByText("Private order update")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Approve step" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Refuse" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "I'm handling it" }) === null).toBe(true);
+    for (const name of ["Reply to the customer", "Update knowledge", "AI automation", "Write it down"])
+      expect(screen.queryByRole("group", { name }) === null).toBe(true);
+    await app.user.click(screen.getByRole("button", { name: "Approve step" }));
+    await waitFor(() =>
+      expect(state.resolved.at(-1)).toEqual({
+        decisionId: "dec_handoff",
+        body: { choice: "approve", payloadHash: "hash_desk_1" },
+      }),
+    );
+  });
+
+  test("a desk effect approval renders the full untruncated body over 600 chars and attachments", async () => {
+    const longBody = `${"B".repeat(690)}-TAIL-UNIQUE`;
+    await openItem("dec_handoff", {
+      setup: ({ state }) => {
+        const handoff = state.items.find((each) => each.id === "dec_handoff");
+        if (handoff) {
+          handoff.effect = "K2";
+          handoff.payload = {
+            tool: "desk.send_message",
+            payloadHash: "hash_desk_long",
+            bridgeId: "br_1",
+            destination: "desk:br_1:e1:chat",
+            reason: "rule_of_two",
+            body: longBody,
+            attachments: [
+              {
+                kind: "file",
+                name: "contract.pdf",
+                mimeType: "application/pdf",
+                size: 4096,
+              },
+            ],
+            preview: {
+              title: "Send desk message",
+              body: longBody,
+              recipients: ["5511900000001"],
+            },
+          };
+        }
+      },
+    });
+    const evidence = within(screen.getByRole("group", { name: "What would happen" }));
+    expect(evidence.getByText(longBody)).toBeDefined();
+    expect(evidence.getByText("contract.pdf")).toBeDefined();
+    expect(evidence.getByText("file · application/pdf · 4096 B")).toBeDefined();
+  });
 });
 
 describe("deciding", () => {

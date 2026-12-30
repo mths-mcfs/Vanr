@@ -5,7 +5,7 @@ import type { ReactElement, ReactNode } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useLookup, useMessages } from "../../i18n/react.tsx";
 import { gateReasons } from "./Approval.tsx";
-import { isDeskDecisionItem, type KindView } from "./payload.ts";
+import { isDeskDecisionItem, isDeskEffectApprovalItem, type KindView } from "./payload.ts";
 import { type Processes, type Sectors, sectorTone } from "./shared.tsx";
 
 export const PRESETS = {
@@ -20,19 +20,30 @@ const STEP_PRESETS = ["approve", "reject"] as const;
 type PresetKind = keyof typeof PRESETS;
 export type Preset = (typeof PRESETS)[PresetKind][number] | (typeof STEP_PRESETS)[number];
 const hasPresets = (kind: DecisionItem["kind"]): kind is PresetKind => Object.hasOwn(PRESETS, kind);
-export const presetsOf = (item: Pick<DecisionItem, "kind" | "subjectKind">): readonly Preset[] | null =>
-  item.subjectKind === "process_step" &&
-  (item.kind === "knowledge_gap" || item.kind === "cross_sector_debate")
+export const presetsOf = (
+  item: Pick<DecisionItem, "kind" | "subjectKind"> & { payload?: Record<string, unknown> },
+): readonly Preset[] | null =>
+  item.payload !== undefined &&
+  isDeskEffectApprovalItem({ kind: item.kind, subjectKind: item.subjectKind, payload: item.payload })
     ? STEP_PRESETS
-    : hasPresets(item.kind)
-      ? PRESETS[item.kind]
-      : null;
+    : item.subjectKind === "process_step" &&
+        (item.kind === "knowledge_gap" || item.kind === "cross_sector_debate")
+      ? STEP_PRESETS
+      : hasPresets(item.kind)
+        ? PRESETS[item.kind]
+        : null;
 
 export const presetAction = (preset: Preset) =>
   preset === "approve" ? "act.approve_step" : preset === "reject" ? "act.refuse" : (`act.${preset}` as const);
 
-export const capturesKnowledge = (item: Pick<DecisionItem, "kind" | "subjectKind">) =>
-  isDeskDecisionItem(item) || (item.kind !== "action_approval" && item.kind !== "desk_handoff");
+export const capturesKnowledge = (
+  item: Pick<DecisionItem, "kind" | "subjectKind"> & { payload?: Record<string, unknown> },
+) =>
+  !(
+    item.payload !== undefined &&
+    isDeskEffectApprovalItem({ kind: item.kind, subjectKind: item.subjectKind, payload: item.payload })
+  ) &&
+  (isDeskDecisionItem(item) || (item.kind !== "action_approval" && item.kind !== "desk_handoff"));
 
 function Fact({ title, value, link }: { title: string; value?: ReactNode; link?: ReactElement | undefined }) {
   const shown = value !== undefined && value !== null && value !== "";
@@ -181,6 +192,32 @@ export function KindFacts({
       );
     }
     case "desk_handoff":
+      if (view.effectApproval !== undefined) {
+        const recipients =
+          view.effectApproval.recipients.length > 0
+            ? view.effectApproval.recipients.join(", ")
+            : view.effectApproval.destination;
+        const why = onPage
+          ? ((view.effectApproval.reason ? control(`gate.${view.effectApproval.reason}`) : undefined) ??
+            view.effectApproval.reason ??
+            (item.summary === "" ? t("handoff.body") : item.summary))
+          : (view.effectApproval.previewBody ?? (item.summary === "" ? t("handoff.body") : item.summary));
+        return (
+          <>
+            {item.effect !== null && <Fact title={t("fact.effect")} value={t(`effect.${item.effect}`)} />}
+            {recipients !== null && <Fact title={t("approval.recipients")} value={recipients} />}
+            {view.effectApproval.attachments.length > 0 && (
+              <Fact
+                title={t("approval.attachments")}
+                value={String(view.effectApproval.attachments.length)}
+              />
+            )}
+            <Fact title={t("fact.why")} value={why} link={page} />
+            {process}
+            {desk}
+          </>
+        );
+      }
       return (
         <>
           <Fact
@@ -218,6 +255,30 @@ export function KindEvidence({ view, sectors }: { view: KindView; sectors: Secto
           ))}
         </Group>
       );
+    case "desk_handoff": {
+      const approval = view.effectApproval;
+      if (approval === undefined || (approval.body === "" && approval.attachments.length === 0)) return null;
+      const seen = new Map<string, number>();
+      return (
+        <Group label={t("approval.effect")} list={false}>
+          {approval.body !== "" && <pre className="decision-preview">{approval.body}</pre>}
+          {approval.attachments.map((att) => {
+            const base = `${att.kind}:${att.name ?? ""}:${att.mimeType ?? ""}:${att.size ?? ""}:${att.url ?? ""}`;
+            const count = (seen.get(base) ?? 0) + 1;
+            seen.set(base, count);
+            return (
+              <Fact
+                key={count === 1 ? base : `${base}#${count}`}
+                title={att.name ?? att.kind}
+                value={[att.kind, att.mimeType, att.size !== null ? `${att.size} B` : null, att.url]
+                  .filter(Boolean)
+                  .join(" · ")}
+              />
+            );
+          })}
+        </Group>
+      );
+    }
     default:
       return null;
   }

@@ -63,6 +63,9 @@ export const isDeskDecision = (row: Pick<DecisionRow, "kind" | "subjectKind" | "
   row.subjectKind === "desk_conversation" &&
   row.subjectId !== null;
 
+const isDeskEffectApproval = (r: Pick<DecisionRow, "kind" | "subjectKind" | "subjectId" | "payload">) =>
+  isDeskDecision(r) && r.payload.tool === "desk.send_message" && typeof r.payload.payloadHash === "string";
+
 const alreadyResolved = () => conflict("decision.already_resolved", "Already decided");
 
 export async function enqueueDecision(
@@ -371,6 +374,8 @@ async function emitDeskDecisionResolved(
       baseRecord: item.status === "resolved" ? (desk?.baseRecord ?? null) : null,
       resumeAi: item.status === "resolved" ? desk?.resumeAi === true : false,
       overrideOperatorPause: item.status === "resolved" ? desk?.overrideOperatorPause === true : false,
+      ...(typeof item.payload.tool === "string" ? { tool: item.payload.tool } : {}),
+      ...(typeof item.payload.payloadHash === "string" ? { payloadHash: item.payload.payloadHash } : {}),
     },
     dedupeKey: `desk_decision_resolved:${item.id}`,
   });
@@ -481,6 +486,9 @@ export async function resolveDecision(
   if (!mayResolve(me, await sectorRoles(db, me), row))
     throw forbidden("Only the sector's leads and workspace admins decide this");
   const deskItem = isDeskDecision(row);
+  const deskEffect = isDeskEffectApproval(row);
+  if (deskEffect && (input.wiki || input.precedent || input.desk))
+    throw badRequest("Effect approval cannot attach wiki, precedent or desk actions");
   if (input.desk && !deskItem)
     throw badRequest("Desk actions apply only to desk decisions", { field: "desk" });
   if (input.outcome === "dismissed" && (input.wiki || input.precedent || input.desk))
@@ -502,10 +510,17 @@ export async function resolveDecision(
   const options =
     row.kind === "process_ask" && Array.isArray(row.payload.options)
       ? row.payload.options
-      : stepCheck(row)
+      : stepCheck(row) || deskEffect
         ? ["approve", "reject"]
         : [];
   const choice = input.choice.trim();
+  if (
+    deskEffect &&
+    input.outcome === "resolved" &&
+    choice === "approve" &&
+    input.payloadHash !== row.payload.payloadHash
+  )
+    throw conflict("approval.changed", "What would run is not what you saw; reload and decide again");
   if (
     input.outcome === "resolved" &&
     options.length > 0 &&
