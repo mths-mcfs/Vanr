@@ -17,7 +17,7 @@ import {
   recoverPendingAdmissions,
 } from "./admission";
 import { pruneExpiredPendingStatusEvents, reconcilePendingStatusEvents } from "./channel-events";
-import { authorizeManualRetry } from "./delivery";
+import { authorizeManualRetry, settleOutboundDelivery } from "./delivery";
 import {
   applyConversationPauseInTx,
   configureDeskEscalationForTest,
@@ -1355,6 +1355,181 @@ describe("R2 blocker regressions", () => {
       expect((await t.convRow(okConvId))?.autoReplyOverride).toBe("inherit");
       const notifs = await t.notificationsOf(okConvId, "desk_handoff");
       expect(notifs.length).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("R3 blocker regressions", () => {
+  test(
+    "R3-B1 & R3-B2: incomplete multipart stays ambiguous across echo reconciliation and expired-lease settlement",
+    async () => {
+      const t = await setupWorld();
+      const b = await t.mkBridge({ label: "R3 B1+B2" });
+      const hook = b.tokenizedWebhookUrl as string;
+
+      const phone = "5511933330001";
+      const rIn = await postJson(hook, {
+        message: {
+          messageid: "r3-in-1",
+          chatid: `${phone}@s.whatsapp.net`,
+          sender: phone,
+          text: "Oi R3",
+        },
+      });
+      const { conversationId: cid } = (await rIn.json()) as { conversationId: string };
+      await settle(server);
+
+      let step = 0;
+      externalHandler = () => {
+        step++;
+        if (step === 1) return Response.json({ messageid: "r3-echo-p1" });
+        return new Response("audio failed", { status: 500 });
+      };
+      const send1 = await call(t.admin, "POST", `${t.w}/desk/conversations/${cid}/messages`, {
+        direction: "outbound",
+        body: "Parcial eco conhecido",
+        attachments: [{ kind: "audio", url: "https://files.example/r3a.ogg", name: "r3a.ogg" }],
+      });
+      expect(send1.status).toBe(201);
+      await settle(server);
+      const msg1 = (await t.msgsOf(cid)).find((m) => m.body === "Parcial eco conhecido");
+      expect(msg1?.deliveryStatus).toBe("ambiguous");
+
+      await postJson(hook, {
+        message: {
+          messageid: "r3-echo-p1",
+          chatid: `${phone}@s.whatsapp.net`,
+          fromMe: true,
+          wasSentByApi: true,
+          text: "Parcial eco conhecido",
+        },
+      });
+      expect((await t.msgRow(msg1?.id as string))?.deliveryStatus).toBe("ambiguous");
+
+      let step2 = 0;
+      externalHandler = () => {
+        step2++;
+        if (step2 === 1) return Response.json({ ok: true });
+        return new Response("audio failed 2", { status: 500 });
+      };
+      await postJson(hook, {
+        EventType: "messages_update",
+        message: { messageid: "r3-recov-p1", status: "read" },
+      });
+      const send2 = await call(t.admin, "POST", `${t.w}/desk/conversations/${cid}/messages`, {
+        direction: "outbound",
+        body: "Parcial eco recuperado",
+        attachments: [{ kind: "audio", url: "https://files.example/r3b.ogg", name: "r3b.ogg" }],
+      });
+      expect(send2.status).toBe(201);
+      await settle(server);
+      const msg2 = (await t.msgsOf(cid)).find((m) => m.body === "Parcial eco recuperado");
+      expect(msg2?.deliveryStatus).toBe("ambiguous");
+
+      await postJson(hook, {
+        message: {
+          messageid: "r3-recov-p1",
+          chatid: `${phone}@s.whatsapp.net`,
+          fromMe: true,
+          wasSentByApi: true,
+          text: "Parcial eco recuperado",
+        },
+      });
+      await sweepPendingFromMeReconciliations(server.deps, { forceExpired: true });
+      expect((await t.msgRow(msg2?.id as string))?.deliveryStatus).toBe("ambiguous");
+
+      const expId = newId("ems");
+      const now = new Date();
+      await server.deps.db.insert(schema.externalMessages).values({
+        id: expId,
+        workspaceId: t.workspaceId,
+        conversationId: cid,
+        bridgeId: b.bridge.id,
+        destinationEpoch: b.bridge.destinationEpoch,
+        direction: "outbound",
+        senderType: "person",
+        body: "Parcial lease expirado",
+        deliveryStatus: "sending",
+        deliveryAttempt: 1,
+        deliveryClaimToken: "dcl_expired",
+        deliveryClaimedAt: new Date(Date.now() - 120_000),
+        createdAt: now,
+        updatedAt: now,
+      });
+      await settleOutboundDelivery(
+        server.deps.db,
+        { messageId: expId, claimToken: "dcl_expired", attempt: 1 },
+        {
+          status: "ambiguous",
+          attempts: 1,
+          error: "HTTP 500",
+          httpStatus: 500,
+          launched: true,
+          leaseMs: 60_000,
+          recordedAt: now.toISOString(),
+          providerMessageId: "r3-expired-p1",
+          providerMessageIds: ["r3-expired-p1"],
+          expectedPartCount: 2,
+        },
+      );
+      await postJson(hook, {
+        EventType: "messages_update",
+        message: { messageid: "r3-expired-p1", status: "read" },
+      });
+      expect((await t.msgRow(expId))?.deliveryStatus).toBe("sending");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "R3-B3: expired human_reply pause never makes inbound eligible when bridge autoReplyEnabled is false",
+    async () => {
+      const t = await setupWorld();
+      const b = await t.mkBridge({
+        label: "R3 B3 AutoReply Off",
+        autoReplyEnabled: false,
+        deskConfig: { debounceMs: 5_000, humanReplyPauseTtlMinutes: 1 },
+      });
+      const hook = b.tokenizedWebhookUrl as string;
+
+      const phone = "5511933330002";
+      const convId = newId("ecv");
+      const past = new Date(Date.now() - 60_000);
+      await server.deps.db.insert(schema.externalConversations).values({
+        id: convId,
+        workspaceId: t.workspaceId,
+        bridgeId: b.bridge.id,
+        platform: "whatsapp",
+        destinationEpoch: b.bridge.destinationEpoch,
+        externalKey: `chat:${phone}`,
+        contactHandle: phone,
+        autoReplyOverride: "off",
+        pauseReason: "human_reply",
+        pausedAt: past,
+        pauseExpiresAt: new Date(Date.now() - 5_000),
+        createdAt: past,
+        updatedAt: past,
+      });
+
+      const rIn = await postJson(hook, {
+        message: {
+          messageid: "r3-b3-in",
+          chatid: `${phone}@s.whatsapp.net`,
+          sender: phone,
+          text: "[[reply:Nao deveria responder]]",
+        },
+      });
+      expect(rIn.status).toBe(200);
+      await settle(server);
+
+      const inMsg = (await t.msgsOf(convId)).find((m) => m.externalMessageId === "r3-b3-in");
+      expect(inMsg?.admissionStatus).toBe("manual");
+      const turns = await server.deps.db
+        .select()
+        .from(schema.deskTurns)
+        .where(eq(schema.deskTurns.conversationId, convId));
+      expect(turns.length).toBe(0);
     },
     SERVER_TEST_MS,
   );

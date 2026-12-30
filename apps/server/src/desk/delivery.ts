@@ -330,6 +330,7 @@ export async function settleOutboundDelivery(
         conversationId: msgs.conversationId,
         destinationEpoch: msgs.destinationEpoch,
         deliveryStatus: msgs.deliveryStatus,
+        deliveryError: msgs.deliveryError,
         deliveryAttempts: msgs.deliveryAttempts,
         deliveryAttempt: msgs.deliveryAttempt,
         deliveryClaimToken: msgs.deliveryClaimToken,
@@ -489,11 +490,31 @@ export async function settleOutboundDelivery(
 
     if (input.launched) {
       const isCurrentAttempt = cur.deliveryAttempt === ownership.attempt;
+      const reconciled =
+        isCurrentAttempt && allProviderIds.length > 0
+          ? await recordDeliveryPartsAndReconcilePendingInTx(txDb, {
+              workspaceId: cur.workspaceId,
+              bridgeId: cur.bridgeId,
+              conversationId: cur.conversationId,
+              messageId: cur.id,
+              destinationEpoch: cur.destinationEpoch,
+              deliveryAttempt: ownership.attempt,
+              providerMessageIds: allProviderIds,
+              expectedPartCount: input.expectedPartCount,
+              baseStatus: cur.deliveryStatus,
+              baseError: cur.deliveryError,
+              attemptsJson: nextAttempts,
+              recordedAt: input.recordedAt,
+            })
+          : null;
       await tx
         .update(msgs)
         .set({
           ...(isCurrentAttempt ? { providerMessageId: cur.providerMessageId ?? resolvedProviderId } : {}),
-          deliveryAttemptsJson: nextAttempts,
+          ...(reconciled?.status === "failed" && cur.deliveryStatus !== "failed"
+            ? { deliveryStatus: "failed" as const, deliveryError: reconciled.error }
+            : {}),
+          deliveryAttemptsJson: reconciled ? reconciled.attemptsJson : nextAttempts,
           updatedAt: sql`clock_timestamp()`,
         })
         .where(eq(msgs.id, ownership.messageId));

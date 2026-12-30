@@ -10,6 +10,7 @@ import {
   lockProviderStatusKeysInTx,
   normalizeComparableText,
   recordDeliveryPartsAndReconcilePendingInTx,
+  resolveExpectedPartCount,
   resolveReplyToMessageIdInTx,
   sanitizeProviderId,
 } from "./channel-events";
@@ -227,8 +228,20 @@ export async function reconcileEchoOutboundInTx(
     return { reconciled: false, failedError: null, attempt: activeAttempt };
   }
 
-  const canAdvance = canTransitionChannelDeliveryStatus(outbound.deliveryStatus, "sent");
+  const existingParts = await tx
+    .select({ id: deliveryParts.id })
+    .from(deliveryParts)
+    .where(and(eq(deliveryParts.messageId, outbound.id), eq(deliveryParts.deliveryAttempt, activeAttempt)));
+  const expectedParts = resolveExpectedPartCount(
+    outbound.deliveryAttemptsJson,
+    activeAttempt,
+    Math.max(existingParts.length, 1),
+  );
   const needsProviderId = !matchedPart && !outbound.providerMessageId;
+  const totalPartsAfter = existingParts.length + (needsProviderId ? 1 : 0);
+  const incompleteMultipart = expectedParts > 1 && totalPartsAfter < expectedParts;
+  const canAdvance =
+    !incompleteMultipart && canTransitionChannelDeliveryStatus(outbound.deliveryStatus, "sent");
   if (!canAdvance && !needsProviderId) {
     return { reconciled: false, failedError: null, attempt: activeAttempt };
   }
@@ -256,7 +269,7 @@ export async function reconcileEchoOutboundInTx(
         destinationEpoch: outbound.destinationEpoch,
         deliveryAttempt: activeAttempt,
         providerMessageIds: [externalMessageId],
-        expectedPartCount: 1,
+        expectedPartCount: expectedParts,
         baseStatus,
         baseError,
         attemptsJson: baseAttempts,

@@ -94,7 +94,7 @@ export async function lockProviderStatusKeysInTx(
   }
 }
 
-function resolveExpectedPartCount(
+export function resolveExpectedPartCount(
   attemptsJson: readonly DeliveryAttemptRecord[] | null | undefined,
   attemptNo: number,
   actualPartCount: number,
@@ -633,6 +633,24 @@ export async function applyChannelStatusEvents(
           notifyFailed: agg.status === "failed" && !wasFailed,
           error: agg.error ?? "channel_delivery_failed",
         };
+      }
+
+      const expectedParts = resolveExpectedPartCount(found.deliveryAttemptsJson, activeAttempt, 1);
+      if (expectedParts > 1 && ev.status !== "failed") {
+        const nextAttempts = appendChannelStatusRecord(found.deliveryAttemptsJson, {
+          attempt: activeAttempt,
+          claimToken: `channel:${bridge.provider}`,
+          outcome: ev.status,
+          status: null,
+          error: null,
+          providerMessageId: providerId,
+          recordedAt: deps.now().toISOString(),
+        });
+        await tx
+          .update(msgs)
+          .set({ deliveryAttemptsJson: nextAttempts, updatedAt: sql`clock_timestamp()` })
+          .where(eq(msgs.id, found.id));
+        return { kind: "noop" as const };
       }
 
       if (!canTransitionChannelDeliveryStatus(found.deliveryStatus, ev.status)) {

@@ -143,10 +143,13 @@ export async function evaluateInboundAdmissionInTx(
     return { admissionStatus: "manual", mediaAllowed: false, reason: "turn_canceled" };
   }
 
+  const effectiveConvForAutoReply = input.lazyResumeEligibleAtReceipt
+    ? { autoReplyOverride: "inherit" as const }
+    : conv;
   const wantsAutoReply =
     input.autoReplyEligibleAtReceipt !== false &&
     bridgeAutoReplies(bridge) &&
-    (autoReplyEnabledOn(bridge, conv) || Boolean(input.lazyResumeEligibleAtReceipt));
+    autoReplyEnabledOn(bridge, effectiveConvForAutoReply);
   if (bridge.audienceMode === "open" && (wantsAutoReply || hasMedia)) {
     const rate =
       input.precheckedRateLimit ??
@@ -387,7 +390,10 @@ export async function persistAndAdmitInboundMessage(
     authOk && gateOk && genOk && (await hasExpiredHumanReplyPauseInTx(tx, effectiveConv));
   const wantsAutoReply =
     bridgeAutoReplies(input.bridge) &&
-    (autoReplyEnabledOn(input.bridge, effectiveConv) || lazyResumeEligibleAtReceipt);
+    autoReplyEnabledOn(
+      input.bridge,
+      lazyResumeEligibleAtReceipt ? { autoReplyOverride: "inherit" } : effectiveConv,
+    );
   if (
     input.deferOpenRateLimit &&
     authOk &&
