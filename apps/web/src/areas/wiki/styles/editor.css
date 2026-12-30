@@ -241,7 +241,7 @@
     margin-block-start: var(--vr-space-2);
   }
 
-  .wiki-callout__body > p:first-child > .wiki-raw--callout:first-child {
+  .wiki-callout__body > p:first-child > :nth-child(1 of .wiki-raw--callout) {
     position: absolute;
     width: 1px;
     height: 1px;

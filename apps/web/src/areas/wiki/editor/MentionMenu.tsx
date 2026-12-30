@@ -254,7 +254,7 @@ export function buildMentionMenuItems(
   return items;
 }
 
-function computeMenuPosition(
+export function computeMenuPosition(
   anchor: MentionMenuAnchor,
   container: DOMRect | undefined,
   width: number,

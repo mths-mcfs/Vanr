@@ -26,7 +26,7 @@ import {
   wikiMentionNode,
 } from "@vanr/core/wiki/milkdown";
 import { Button, Callout, ConfirmDialog, Icon } from "@vanr/ui";
-import { GripVertical, type LucideIcon, Plus } from "lucide-react";
+import { GripVertical, Plus } from "lucide-react";
 import {
   type ChangeEvent,
   forwardRef,
@@ -117,7 +117,8 @@ import {
 } from "./plugins.ts";
 import { type Proposed, proposedChanges, proposedKey } from "./proposals.ts";
 import { type ProvenanceOverlay, provenanceBlocks, provenanceKey } from "./provenance.ts";
-import { filterSlash, type SlashCategory, type SlashItem } from "./slash.ts";
+import { SlashMenu, type SlashMenuItem } from "./SlashMenu.tsx";
+import { filterSlash, type SlashItem } from "./slash.ts";
 import { configureTables, tables } from "./tables.ts";
 import { toggles } from "./toggle.ts";
 import {
@@ -373,14 +374,6 @@ const selectionPlugin = (callbacks: {
         }),
       }),
   );
-
-type SlashMenuItem = {
-  kind: "slash";
-  item: SlashItem;
-  label: string;
-  description: string;
-  icon: LucideIcon;
-};
 
 const MENTION_DEBOUNCE_MS = 100;
 const MENTION_RESOLVE_BATCH = 200;
@@ -2479,17 +2472,17 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       ? !selectionUi.format.inCodeBlock
       : selectionUi.picked !== null && props.onComment !== undefined);
 
-  let slashAt: { left: number; top: number } | null = null;
+  let slashAnchor: MentionMenuAnchor | null = null;
   let mentionAnchor: MentionMenuAnchor | null = null;
   if (props.editable && trigger !== null) {
     editorRef.current?.action((ctx) => {
       try {
         const coords = ctx.get(editorViewCtx).coordsAtPos(trigger.from);
+        const anchor = { left: coords.left, top: coords.top, bottom: coords.bottom };
         if (trigger.kind === "slash" && slashItems.length > 0) {
-          const box = root.current?.getBoundingClientRect();
-          if (box !== undefined) slashAt = { left: coords.left - box.left, top: coords.bottom - box.top + 6 };
+          slashAnchor = anchor;
         } else if (trigger.kind !== "slash") {
-          mentionAnchor = { left: coords.left, top: coords.top, bottom: coords.bottom };
+          mentionAnchor = anchor;
         }
       } catch {}
     });
@@ -2675,55 +2668,17 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
             onClose={closeBlockMenu}
           />
         )}
-        {props.editable && trigger?.kind === "slash" && slashAt !== null && (
-          <div
-            ref={menuRef}
-            className="wiki-menu"
-            role="listbox"
-            aria-label={t(trigger.place === "text" ? "slash.label" : "slash.table.label")}
-            style={slashAt}
-          >
-            {(() => {
-              let lastCategory: SlashCategory | null = null;
-              const showCategories = trigger.place === "text";
-              return slashItems.map((item, index) => {
-                const categoryHeading =
-                  showCategories && item.item.category !== lastCategory ? item.item.category : null;
-                lastCategory = item.item.category;
-                const descId = `wiki-slash-desc-${item.item.id}`;
-                return (
-                  <div key={`slash:${item.item.id}`} className="wiki-menu__entry" role="presentation">
-                    {categoryHeading !== null && (
-                      <div className="wiki-menu__group" role="presentation">
-                        {t(`slash.group.${categoryHeading}`)}
-                      </div>
-                    )}
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={index === active}
-                      aria-label={item.label}
-                      aria-describedby={descId}
-                      className="wiki-menu__item"
-                      onMouseDown={(event) => {
-                        event.preventDefault();
-                        pickSlash(item);
-                      }}
-                      onMouseEnter={() => setActive(index)}
-                    >
-                      <Icon icon={item.icon} />
-                      <span className="wiki-menu__text">
-                        <span className="wiki-menu__title">{item.label}</span>
-                        <span id={descId} className="wiki-menu__desc">
-                          {item.description}
-                        </span>
-                      </span>
-                    </button>
-                  </div>
-                );
-              });
-            })()}
-          </div>
+        {props.editable && trigger?.kind === "slash" && slashAnchor !== null && (
+          <SlashMenu
+            place={trigger.place}
+            items={slashItems}
+            active={active}
+            anchor={slashAnchor}
+            containerRef={containerRef}
+            menuRef={menuRef}
+            onActiveChange={setActive}
+            onSelect={pickSlash}
+          />
         )}
         {props.editable && trigger !== null && trigger.kind !== "slash" && mentionAnchor !== null && (
           <MentionMenu
