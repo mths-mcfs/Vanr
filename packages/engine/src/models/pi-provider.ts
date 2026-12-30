@@ -413,7 +413,13 @@ export function piProvider(
         else if (event.type === "done") yield turnOf(event.message);
         else if (event.type === "error") {
           const { errorMessage, usage } = event.error;
-          throw new ModelError(errorCode(status), errorMessage ?? `The ${kind} call failed`, usageOf(usage));
+          throw new ModelError(
+            errorCode(status),
+            errorMessage ?? `The ${kind} call failed`,
+            usageOf(usage),
+            undefined,
+            status ?? undefined,
+          );
         }
       }
     },
@@ -537,6 +543,8 @@ export function customProvider(opts: CustomProviderOptions): ModelProvider {
             errorCode(status),
             blockedMessage ?? errorMessage ?? "The custom call failed",
             usageOf(usage, { allowReportedCost: false }),
+            undefined,
+            status ?? undefined,
           );
         }
       }

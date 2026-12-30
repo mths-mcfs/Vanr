@@ -13,6 +13,7 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
+import { credentials } from "./agents";
 import { users } from "./auth";
 import { createdAt, ts, updatedAt } from "./columns";
 import { mailConnections } from "./integrations";
@@ -92,6 +93,8 @@ export const DESK_TURN_ATTEMPT_STATUSES = [
   "canceled",
 ] as const;
 export type DeskTurnAttemptStatus = (typeof DESK_TURN_ATTEMPT_STATUSES)[number];
+export const DESK_CREDENTIAL_HEALTH_STATES = ["healthy", "open", "half_open"] as const;
+export type DeskCredentialHealthState = (typeof DESK_CREDENTIAL_HEALTH_STATES)[number];
 
 export interface DeskTurnAttemptToolCall {
   tool: string;
@@ -660,5 +663,45 @@ export const deskTurnAttempts = pgTable(
       sql`${t.attemptNo} >= 1 and ${t.inputTokens} >= 0 and ${t.outputTokens} >= 0 and ${t.cacheReadTokens} >= 0 and ${t.cacheWriteTokens} >= 0 and ${t.costUsd} >= 0 and ${t.latencyMs} >= 0`,
     ),
     index("desk_turn_attempts_turn_created_idx").on(t.workspaceId, t.turnId, t.createdAt),
+  ],
+);
+
+export const deskCredentialHealth = pgTable(
+  "desk_credential_health",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: wsCol(),
+    credentialKey: text("credential_key").notNull(),
+    credentialId: text("credential_id").references(() => credentials.id, { onDelete: "set null" }),
+    credentialFingerprint: text("credential_fingerprint").notNull(),
+    state: text("state", { enum: DESK_CREDENTIAL_HEALTH_STATES }).notNull().default("healthy"),
+    openedAt: ts("opened_at"),
+    cooldownUntil: ts("cooldown_until"),
+    probeToken: text("probe_token"),
+    probeLeaseUntil: ts("probe_lease_until"),
+    consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+    lastErrorCode: text("last_error_code"),
+    lastErrorStatus: integer("last_error_status"),
+    incidentId: text("incident_id"),
+    incidentNotifiedAt: ts("incident_notified_at"),
+    recoveredAt: ts("recovered_at"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    uniqueIndex("desk_credential_health_ws_key_uq").on(t.workspaceId, t.credentialKey),
+    check("desk_credential_health_state_chk", sql`${t.state} in ('healthy', 'open', 'half_open')`),
+    check("desk_credential_health_failures_chk", sql`${t.consecutiveFailures} >= 0`),
+    check(
+      "desk_credential_health_half_open_chk",
+      sql`${t.state} <> 'half_open' or (${t.probeToken} is not null and ${t.probeLeaseUntil} is not null)`,
+    ),
+    check(
+      "desk_credential_health_open_chk",
+      sql`${t.state} = 'healthy' or (${t.openedAt} is not null and ${t.incidentId} is not null)`,
+    ),
+    index("desk_credential_health_state_cooldown_idx")
+      .on(t.workspaceId, t.state, t.cooldownUntil)
+      .where(sql`${t.state} in ('open', 'half_open')`),
   ],
 );

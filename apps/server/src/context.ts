@@ -224,6 +224,7 @@ export interface RuntimePort {
     workspaceId: string,
     sectorId: string,
     model: string | null,
+    credentialIdOverride?: string | null,
   ): Promise<ModelProvider | { error: string }>;
   isBusy(agentId: string): boolean;
   busyAgents(): Set<string>;

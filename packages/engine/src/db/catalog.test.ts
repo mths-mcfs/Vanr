@@ -18,6 +18,7 @@ import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
 import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
 import deskChannelTruth from "./fixtures/catalog-desk-channel-truth.json";
+import deskCredentialHealth from "./fixtures/catalog-desk-credential-health.json";
 import hotPollingPartialIndexes from "./fixtures/catalog-hot-polling-partial-indexes.json";
 import humanProjectManagement from "./fixtures/catalog-human-project-management.json";
 import identityFirstAttempt from "./fixtures/catalog-identity-first-attempt.json";
@@ -1948,6 +1949,7 @@ const additions: MigrationDelta[] = [
   deskDeliveryOwnership,
   deskTurnsDelta,
   deskChannelTruth,
+  deskCredentialHealth,
 ];
 
 const sections = [
@@ -4078,6 +4080,114 @@ describe("the migrations", () => {
       await pg.close();
     }
   }, 20_000);
+
+  test("0036 upgrades 0035 cleanly, adds desk_credential_health and enforces state, lease, open incident and uniqueness constraints", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const journal = (await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json()) as {
+        entries: { tag: string }[];
+      };
+      const tags = journal.entries.map((e) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const target = tags.find((t) => t.startsWith("0036_")) ?? "";
+      expect(target).toStartWith("0036_");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w1', 'W1');
+        insert into credentials (id, workspace_id, label, provider, secret, key_preview)
+          values ('cred_1', 'w1', 'Primary', 'openai', 'sealed', 'sk-...1234');
+      `);
+      await run(target);
+      await pg.exec(`
+        insert into desk_credential_health (id, workspace_id, credential_key, credential_id, credential_fingerprint)
+          values ('dch_1', 'w1', 'openai:primary', 'cred_1', 'fp_1');
+      `);
+      expect(
+        (
+          await pg.query(
+            "select credential_id, state, consecutive_failures, opened_at, incident_id, probe_token, probe_lease_until from desk_credential_health where id = 'dch_1'",
+          )
+        ).rows,
+      ).toEqual([
+        {
+          credential_id: "cred_1",
+          state: "healthy",
+          consecutive_failures: 0,
+          opened_at: null,
+          incident_id: null,
+          probe_token: null,
+          probe_lease_until: null,
+        },
+      ]);
+      await pg.exec(`
+        update desk_credential_health
+        set state = 'open', opened_at = now(), cooldown_until = now() + interval '5 minutes', incident_id = 'inc_1', consecutive_failures = 3
+        where id = 'dch_1';
+      `);
+      expect(
+        (
+          await pg.query(
+            "select state, incident_id, consecutive_failures from desk_credential_health where id = 'dch_1'",
+          )
+        ).rows,
+      ).toEqual([{ state: "open", incident_id: "inc_1", consecutive_failures: 3 }]);
+      await pg.exec(`
+        update desk_credential_health
+        set state = 'half_open', probe_token = 'prb_1', probe_lease_until = now() + interval '1 minute'
+        where id = 'dch_1';
+      `);
+      expect(
+        (await pg.query("select state, probe_token from desk_credential_health where id = 'dch_1'")).rows,
+      ).toEqual([{ state: "half_open", probe_token: "prb_1" }]);
+      for (const [bad, code] of [
+        [
+          "insert into desk_credential_health (id, workspace_id, credential_key, credential_fingerprint) values ('dch_dup', 'w1', 'openai:primary', 'fp_2')",
+          "23505",
+        ],
+        ["update desk_credential_health set state = 'bogus' where id = 'dch_1'", "23514"],
+        ["update desk_credential_health set consecutive_failures = -1 where id = 'dch_1'", "23514"],
+        [
+          "update desk_credential_health set state = 'half_open', probe_token = null, probe_lease_until = now() + interval '1 minute' where id = 'dch_1'",
+          "23514",
+        ],
+        [
+          "update desk_credential_health set state = 'half_open', probe_token = 'prb_2', probe_lease_until = null where id = 'dch_1'",
+          "23514",
+        ],
+        [
+          "update desk_credential_health set state = 'open', opened_at = null, incident_id = 'inc_1' where id = 'dch_1'",
+          "23514",
+        ],
+        [
+          "update desk_credential_health set state = 'open', opened_at = now(), incident_id = null where id = 'dch_1'",
+          "23514",
+        ],
+        ["update desk_credential_health set credential_id = 'cred_missing' where id = 'dch_1'", "23503"],
+      ] as const) {
+        await expect(pg.exec(bad)).rejects.toMatchObject({ code });
+      }
+      await pg.exec("delete from credentials where id = 'cred_1'");
+      expect(
+        (await pg.query("select id, credential_id from desk_credential_health where id = 'dch_1'")).rows,
+      ).toEqual([{ id: "dch_1", credential_id: null }]);
+      await pg.exec("delete from workspaces where id = 'w1'");
+      expect((await pg.query("select id from desk_credential_health where id = 'dch_1'")).rows).toEqual([]);
+    } finally {
+      await pg.close();
+    }
+  }, 30_000);
 
   const drifts = [
     ["a disabled trigger", "alter table browser_log_entries disable trigger user"],

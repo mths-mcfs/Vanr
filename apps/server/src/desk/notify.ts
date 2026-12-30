@@ -3,7 +3,7 @@ import { storableText } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { AppDeps } from "../context";
-import { notify } from "../notify/notifications";
+import { closeNotifications, notify } from "../notify/notifications";
 import { canAccessDeskConversation } from "./access";
 
 const { externalBridges: bridges, externalConversations: convs, members, sectorMembers } = schema;
@@ -11,6 +11,7 @@ const { externalBridges: bridges, externalConversations: convs, members, sectorM
 export const DESK_HANDOFF_SLA_MS = 15 * 60_000;
 export const DESK_GAP_SLA_MS = 30 * 60_000;
 export const DESK_DELIVERY_FAILED_SLA_MS = 10 * 60_000;
+export const DESK_PROVIDER_INCIDENT_SLA_MS = 15 * 60_000;
 
 const URGENT_HANDOFF_REASONS = new Set(["sensitive", "customer_request", "budget"]);
 const EXCERPT_LIMIT = 180;
@@ -260,5 +261,109 @@ export function notifyDeskDeliveryFailed(
     dedupeToken: `desk_delivery:${input.messageId}:a${input.attempt}:${input.status}`,
     slaMs: DESK_DELIVERY_FAILED_SLA_MS,
     text: input.error?.trim() || input.status,
+  });
+}
+
+export async function resolveDeskProviderAlertRecipients(
+  db: Db,
+  workspaceId: string,
+  sectorId?: string | null,
+): Promise<string[]> {
+  const wsMembers = await db
+    .select({ userId: members.userId, role: members.role })
+    .from(members)
+    .where(eq(members.workspaceId, workspaceId));
+  const recipients = new Set(wsMembers.filter((m) => can(m.role, "configure")).map((m) => m.userId));
+  if (sectorId) {
+    const leads = await db
+      .select({ userId: sectorMembers.userId })
+      .from(sectorMembers)
+      .innerJoin(
+        members,
+        and(eq(members.workspaceId, sectorMembers.workspaceId), eq(members.userId, sectorMembers.userId)),
+      )
+      .where(
+        and(
+          eq(sectorMembers.workspaceId, workspaceId),
+          eq(sectorMembers.sectorId, sectorId),
+          eq(sectorMembers.role, "lead"),
+        ),
+      );
+    for (const lead of leads) recipients.add(lead.userId);
+  }
+  return [...recipients].sort();
+}
+
+interface DeskProviderAlertInput {
+  workspaceId: string;
+  credentialKey: string;
+  credentialId?: string | null;
+  incidentId: string;
+  label: string;
+  sectorId?: string | null;
+  summary?: string | null;
+}
+
+async function emitDeskProviderAlert(
+  deps: AppDeps,
+  input: DeskProviderAlertInput,
+  alert: {
+    kind: "desk_provider_incident" | "desk_provider_recovered";
+    priority: NotificationPriority;
+    text: string;
+    slaMs?: number;
+  },
+): Promise<string[]> {
+  const userIds = await resolveDeskProviderAlertRecipients(deps.db, input.workspaceId, input.sectorId);
+  const groupKey = `${alert.kind}:${input.credentialKey}`;
+  for (const userId of userIds) {
+    await notify(deps, {
+      workspaceId: input.workspaceId,
+      userId,
+      kind: alert.kind,
+      reason: alert.kind,
+      priority: alert.priority,
+      groupKey,
+      dedupeToken: `${groupKey}:${input.incidentId}`,
+      ...(alert.slaMs !== undefined
+        ? { remindAt: new Date(deps.now().getTime() + alert.slaMs), autoReminder: true }
+        : {}),
+      replaceSource: true,
+      source: {
+        credentialKey: input.credentialKey,
+        ...(input.credentialId ? { credentialId: input.credentialId } : {}),
+        ...(input.sectorId ? { sectorId: input.sectorId } : {}),
+        label: input.label,
+      },
+      latest: { title: input.label, text: excerpt(alert.text) },
+    });
+  }
+  return userIds;
+}
+
+export function notifyDeskProviderIncident(
+  deps: AppDeps,
+  input: DeskProviderAlertInput & { errorCode?: string | null; errorStatus?: number | null },
+): Promise<string[]> {
+  const cause = [input.errorCode, input.errorStatus ? `(${input.errorStatus})` : null]
+    .filter(Boolean)
+    .join(" ");
+  return emitDeskProviderAlert(deps, input, {
+    kind: "desk_provider_incident",
+    priority: "critical",
+    text: input.summary?.trim() || cause || input.label,
+    slaMs: DESK_PROVIDER_INCIDENT_SLA_MS,
+  });
+}
+
+export async function notifyDeskProviderRecovered(
+  deps: AppDeps,
+  input: DeskProviderAlertInput,
+): Promise<string[]> {
+  await closeNotifications(deps, input.workspaceId, `desk_provider_incident:${input.credentialKey}`);
+  return emitDeskProviderAlert(deps, input, {
+    kind: "desk_provider_recovered",
+    priority: "fyi",
+    text: input.summary?.trim() || input.label,
   });
 }

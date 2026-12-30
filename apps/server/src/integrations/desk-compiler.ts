@@ -32,10 +32,12 @@ import {
   deskPersonaBody,
   freeSlots,
   MAX_DESK_DEBOUNCE_MS,
+  resolveDeskAutoReplyDeadlineMs,
 } from "../desk/context";
 import { applyDeskOutcomePauseInTx } from "../desk/escalation";
 import { hasPendingFromMeReconciliationInTx } from "../desk/from-me";
 import {
+  getDeskTurnLimits,
   getDeskWorkerLifecycle,
   type RecordDeskTurnAttemptInput,
   recordDeskTurnAttempt,
@@ -73,6 +75,7 @@ export {
 };
 
 const {
+  credentials,
   deskTurns,
   externalBridges: bridges,
   externalConversations: convs,
@@ -142,6 +145,21 @@ async function checkDeskConfig(
       .where(and(eq(outsideCalendars.workspaceId, workspaceId), inArray(outsideCalendars.id, calendarIds)));
     if (found.length !== calendarIds.length)
       throw badRequest("A granted calendar does not exist in this workspace", { field: "deskConfig" });
+  }
+  const fallbackCredIds = [
+    ...new Set(
+      (cfg.fallbackModels ?? [])
+        .map((entry) => entry.credentialId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    ),
+  ];
+  if (fallbackCredIds.length) {
+    const foundCreds = await db
+      .select({ id: credentials.id })
+      .from(credentials)
+      .where(and(eq(credentials.workspaceId, workspaceId), inArray(credentials.id, fallbackCredIds)));
+    if (foundCreds.length !== fallbackCredIds.length)
+      throw badRequest("A fallback credential does not exist in this workspace", { field: "deskConfig" });
   }
   return bases !== undefined ? { ...cfg, bases } : (cfg as T.DeskConfig);
 }
@@ -250,6 +268,7 @@ export interface DeskModelPort {
     workspaceId: string;
     sectorId: string;
     model: string | null;
+    credentialId?: string | null;
   }): Promise<DeskModel | { error: string }>;
 }
 
@@ -271,8 +290,8 @@ export function bindDeskRuntime(
 }
 
 const sectorModel = (deps: AppDeps): DeskModelPort => ({
-  async resolve({ workspaceId, sectorId, model }) {
-    const provider = await deps.runtime.providerForSector(workspaceId, sectorId, model);
+  async resolve({ workspaceId, sectorId, model, credentialId }) {
+    const provider = await deps.runtime.providerForSector(workspaceId, sectorId, model, credentialId);
     if ("error" in provider) return { error: provider.error };
     return {
       provider,
@@ -614,7 +633,7 @@ export async function saveDeskOutcome(
               .select({
                 leaseLive: sql<boolean>`(${deskTurns.leaseUntil} is not null and ${deskTurns.leaseUntil} > clock_timestamp())`,
                 beforeMaxWait: sql<boolean>`clock_timestamp() < ${deskTurns.maxWaitAt}`,
-                deadlineExpired: sql<boolean>`clock_timestamp() > ${deskTurns.autoReplyDeadlineAt}`,
+                deadlineExpired: sql<boolean>`clock_timestamp() >= ${deskTurns.autoReplyDeadlineAt}`,
               })
               .from(deskTurns)
               .where(eq(deskTurns.id, lockedTurn.id))
@@ -660,7 +679,13 @@ export async function saveDeskOutcome(
           }
           const followUp =
             lockedTurnRow.wantedSeq > input.turn.claimedSeq
-              ? await spawnFollowUpTurnInTx(txDb, lockedTurnRow, input.turn.quietMs)
+              ? await spawnFollowUpTurnInTx(
+                  txDb,
+                  lockedTurnRow,
+                  input.turn.quietMs,
+                  undefined,
+                  resolveDeskAutoReplyDeadlineMs(b, getDeskTurnLimits().autoReplyDeadlineMs),
+                )
               : null;
           return { kind: "duplicate", ...(followUp ? { followUpTurnId: followUp.id } : {}) };
         }
@@ -832,7 +857,13 @@ export async function saveDeskOutcome(
           (finalStatus === "done" || (finalStatus === "escalated" && keepAutoReply)) &&
           lockedTurnRow.wantedSeq > input.turn.claimedSeq
         ) {
-          const followUp = await spawnFollowUpTurnInTx(txDb, lockedTurnRow, input.turn.quietMs);
+          const followUp = await spawnFollowUpTurnInTx(
+            txDb,
+            lockedTurnRow,
+            input.turn.quietMs,
+            undefined,
+            resolveDeskAutoReplyDeadlineMs(b, getDeskTurnLimits().autoReplyDeadlineMs),
+          );
           if (followUp) followUpTurnId = followUp.id;
         }
       }

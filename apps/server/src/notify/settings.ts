@@ -30,6 +30,8 @@ export const NOTIFICATION_KINDS = [
   "desk_handoff",
   "desk_gap",
   "desk_delivery_failed",
+  "desk_provider_incident",
+  "desk_provider_recovered",
 ] as const satisfies readonly NotificationKind[];
 
 const id = z.string().min(1).max(64);

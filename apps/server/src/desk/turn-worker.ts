@@ -1,41 +1,24 @@
-import { type DeskTurnResult, type FunnelStage, PrefixTooLargeError, runDeskTurn } from "@vanr/desk-runtime";
+import type { FunnelStage } from "@vanr/desk-runtime";
 import { schema } from "@vanr/engine/db";
-import type { Usage } from "@vanr/engine/models/types";
 import { and, asc, desc, eq, gte, isNotNull, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import {
   autoReplyOn,
-  compileDeskPrefix,
   type DeskModel,
   type DeskTurnHooks,
   deskAutoReplies,
   deskDebounceMs,
-  deskKnownLeadFields,
-  deskModelOf,
-  deskReserveStep,
-  deskRuntimePortsOf,
-  deskToolsetFor,
   type Snapshot,
   saveDeskOutcome,
 } from "../integrations/desk-compiler";
-import {
-  buildDeskTurnBatch,
-  formatDeskHistoryText,
-  modelSupportsVision,
-  prepareTurnInboundMedia,
-} from "../integrations/desk-inbound-media";
+import { formatDeskHistoryText, prepareTurnInboundMedia } from "../integrations/desk-inbound-media";
 import type { DeskOutboundTarget } from "../integrations/desk-turn-helpers";
 import { log } from "../logger";
 import { sectorStopped } from "../sectors";
 import { emitDeskConversationEvent } from "./access";
 import { recoverPendingAdmissions } from "./admission";
-import {
-  buildDeskHistoryEntries,
-  buildDeskTurnContext,
-  loadDeskReplyToMap,
-  prefixTooLargeOutcome,
-  resolveDeskPrefixLimit,
-} from "./context";
+import { buildDeskHistoryEntries, loadDeskReplyToMap } from "./context";
+import { type DeskRunResult, executeDeskTurnWithHealthAndFallback } from "./health";
 import {
   closeDuplicateDeskTurn,
   escalateExpiredDeskTurn,
@@ -44,6 +27,7 @@ import {
   replanOrCancelBridgeTurn,
   requeueIfSupersededBeforeMaxWait,
   settleFencedDeskTurn,
+  settleProviderBlockedTurn,
   settleUnavailableModel,
   usageCostUsd,
 } from "./turn-errors";
@@ -67,7 +51,6 @@ const {
   externalConversations: convs,
   externalMessages: msgs,
   sectors,
-  workspaces,
 } = schema;
 
 type MsgRow = typeof msgs.$inferSelect;
@@ -414,7 +397,7 @@ export async function executeClaimedDeskTurn(
 
   try {
     const [deadlineCheck] = await deps.db
-      .select({ expired: sql<boolean>`clock_timestamp() > ${deskTurns.autoReplyDeadlineAt}` })
+      .select({ expired: sql<boolean>`${lte(deskTurns.autoReplyDeadlineAt, sql`clock_timestamp()`)}` })
       .from(deskTurns)
       .where(eq(deskTurns.id, turn.id));
     if (deadlineCheck?.expired) {
@@ -483,7 +466,7 @@ export async function executeClaimedDeskTurn(
     }
     const out: DeskOutboundTarget = { ...admitted, sectorName: sector.name };
     const quietMs = deskDebounceMs(bridge);
-    const credentialId = sector.executionProfile.credentialId ?? null;
+    let credentialId = sector.executionProfile.credentialId ?? null;
     const snap: Snapshot = {
       workspaceId: bridge.workspaceId,
       bridgeId: bridge.id,
@@ -497,9 +480,7 @@ export async function executeClaimedDeskTurn(
     let inboundIds: string[] = [];
     let resolvedModel: DeskModel | null = null;
     let processIds: ReadonlyMap<string, string> = new Map();
-    let result: Pick<DeskTurnResult, "outcome" | "leadFields" | "stopReason" | "toolCalls"> & {
-      usage?: Usage;
-    };
+    let result: DeskRunResult;
     try {
       const prep = await raceWithTimeout(
         (async () => {
@@ -545,63 +526,7 @@ export async function executeClaimedDeskTurn(
           ]);
           const history = buildDeskHistoryEntries(earlier, replyToByMessage, formatDeskHistoryText);
           const stage: FunnelStage = earlier.some((m) => !isInbound(m)) ? "discovery" : "greeting";
-          const model = await deskRuntimePortsOf(deps).model.resolve({
-            workspaceId: snap.workspaceId,
-            sectorId: snap.sectorId,
-            model: deskModelOf(bridge, sector),
-          });
-          if ("error" in model) return { kind: "model_unavailable" as const, error: model.error };
-          resolvedModel = model;
-          const [ws] = await deps.db
-            .select({ timezone: workspaces.timezone })
-            .from(workspaces)
-            .where(eq(workspaces.id, snap.workspaceId));
-          const prefixResult = await compileDeskPrefix(deps, {
-            workspaceId: snap.workspaceId,
-            sector,
-            persona: bridge.outboundPersona ?? null,
-            limit: resolveDeskPrefixLimit(model, bridge.deskConfig),
-          }).then(
-            (prefix) => ({ ok: true as const, prefix }),
-            (err: unknown) => {
-              if (err instanceof PrefixTooLargeError) return { ok: false as const, error: err };
-              throw err;
-            },
-          );
-          const tools = await deskToolsetFor(deps, bridge, snap);
-          processIds = tools.processIds;
-          const runRes = prefixResult.ok
-            ? await runDeskTurn({
-                provider: model.provider,
-                model: model.model,
-                prefix: prefixResult.prefix,
-                tools: tools.toolset,
-                history,
-                batch: await buildDeskTurnBatch(deps, conv.workspaceId, batch, replyToByMessage),
-                stage,
-                known: await deskKnownLeadFields(deps.db, snap),
-                turnContext: buildDeskTurnContext(deps.now(), bridge.deskConfig, ws?.timezone),
-                reserve: deskReserveStep(deps, snap, model),
-                signal: turnSignal,
-                supportsVision: modelSupportsVision(model.model, model.provider.kind),
-              })
-            : {
-                outcome: prefixTooLargeOutcome(prefixResult.error, {
-                  bridgeId: bridge.id,
-                  sectorId: sector.id,
-                  conversationId: conv.id,
-                  model: model.model,
-                }),
-                leadFields: {},
-              };
-          return {
-            kind: "ok" as const,
-            result: runRes,
-            model,
-            inbound: batch,
-            inboundIds: ids,
-            processIds: tools.processIds,
-          };
+          return { kind: "ready" as const, batch, history, stage, replyToByMessage };
         })(),
         timeoutSignal,
       );
@@ -609,7 +534,31 @@ export async function executeClaimedDeskTurn(
         await cancelWithAttempt("empty_batch");
         return;
       }
-      if (prep.kind === "model_unavailable") {
+      const exec = await executeDeskTurnWithHealthAndFallback(deps, {
+        ...prep,
+        bridge,
+        sector,
+        snap,
+        localSignal,
+        timeoutSignal,
+        turnSignal,
+        onCandidate: (model, candidateCredentialId) => {
+          resolvedModel = model;
+          credentialId = candidateCredentialId;
+        },
+      });
+      credentialId = exec.credentialId;
+      if (exec.kind === "provider_blocked") {
+        await settleProviderBlockedTurn(deps, {
+          ...exec,
+          turn,
+          claimToken,
+          inboundIds,
+          latencyMs: elapsedMs(),
+        });
+        return;
+      }
+      if (exec.kind === "model_unavailable") {
         await settleUnavailableModel(deps, {
           turn,
           claimToken,
@@ -619,18 +568,16 @@ export async function executeClaimedDeskTurn(
           credentialId,
           inboundIds,
           latencyMs: elapsedMs(),
-          error: prep.error,
+          error: exec.error,
           expectedBridgeVersion: bridge.version,
           expectedAutomationGeneration: turn.automationGeneration,
           scheduleWake: opts?.scheduleWake,
         });
         return;
       }
-      inbound = prep.inbound;
-      inboundIds = prep.inboundIds;
-      resolvedModel = prep.model;
-      processIds = prep.processIds;
-      result = prep.result;
+      resolvedModel = exec.model;
+      processIds = exec.processIds;
+      result = exec.result;
     } catch (err) {
       await handleDeskTurnExecutionError(deps, {
         err,

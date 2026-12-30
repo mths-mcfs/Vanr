@@ -24,6 +24,7 @@ import { targetFromConversation, withLockedBridgeShare } from "./inbound-persist
 
 export { withLockedBridgeShare };
 
+import { resolveDeskAutoReplyDeadlineMs } from "./context";
 import {
   type DeskPauseNotificationTask,
   hasExpiredHumanReplyPauseInTx,
@@ -295,7 +296,8 @@ export async function finalizePendingAdmissionInTx(
   let nudgeExistingTurn = false;
   if (decision.admissionStatus === "eligible" && input.bridge.sectorId && updatedMsg.inboundSeq !== null) {
     const ageMs = Math.max(0, input.now.getTime() - updatedMsg.createdAt.getTime());
-    const deadlineMs = getDeskTurnLimits().autoReplyDeadlineMs - ageMs;
+    const deadlineMs =
+      resolveDeskAutoReplyDeadlineMs(input.bridge, getDeskTurnLimits().autoReplyDeadlineMs) - ageMs;
     const queued = await upsertEligibleDeskTurnInTx(tx, {
       workspaceId: input.bridge.workspaceId,
       sectorId: input.bridge.sectorId,

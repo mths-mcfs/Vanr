@@ -55,6 +55,10 @@ export {
 };
 
 export const MAX_DESK_DEBOUNCE_MS = 60_000;
+export const DEFAULT_DESK_AUTO_REPLY_DEADLINE_MINUTES = 30;
+export const MIN_DESK_AUTO_REPLY_DEADLINE_MINUTES = 1;
+export const MAX_DESK_AUTO_REPLY_DEADLINE_MINUTES = 1_440;
+export const MAX_DESK_FALLBACK_MODELS = 5;
 const MAX_BASES = 10;
 const MAX_VIEWS = 10;
 const MAX_COLUMNS = 50;
@@ -194,6 +198,33 @@ export const deskConfigBody = z
     model: textField(120)
       .refine((m) => findModel(m) !== null, { message: "is not a known model" })
       .optional(),
+    fallbackModels: z
+      .array(
+        z
+          .object({
+            credentialId: textField(80).nullable().optional(),
+            model: textField(120),
+          })
+          .strict()
+          .refine((entry) => Boolean(entry.credentialId) || findModel(entry.model) !== null, {
+            message: "is not a known model",
+            path: ["model"],
+          }),
+      )
+      .max(MAX_DESK_FALLBACK_MODELS)
+      .refine(
+        (entries) =>
+          new Set(entries.map((entry) => `${entry.credentialId ?? ""}:${entry.model}`)).size ===
+          entries.length,
+        { message: "must not repeat credential/model fallback entries" },
+      )
+      .optional(),
+    autoReplyDeadlineMinutes: z
+      .number()
+      .int()
+      .min(MIN_DESK_AUTO_REPLY_DEADLINE_MINUTES)
+      .max(MAX_DESK_AUTO_REPLY_DEADLINE_MINUTES)
+      .optional(),
     tools: z
       .array(z.enum(DESK_TOOL_NAMES))
       .max(DESK_TOOL_NAMES.length)
@@ -223,6 +254,23 @@ export const deskConfigBody = z
     autoGreetingPatterns: z.array(textField(200)).max(20).optional(),
   })
   .strict();
+
+export function resolveDeskAutoReplyDeadlineMs(
+  bridge: { platform?: T.DeskPlatform; deskConfig?: Pick<T.DeskConfig, "autoReplyDeadlineMinutes"> | null },
+  fallbackDefaultMs: number,
+): number {
+  const maxMs = MAX_DESK_AUTO_REPLY_DEADLINE_MINUTES * 60_000;
+  const configuredMinutes = bridge.deskConfig?.autoReplyDeadlineMinutes;
+  const rawMs =
+    typeof configuredMinutes === "number" && Number.isFinite(configuredMinutes) && configuredMinutes > 0
+      ? Math.min(
+          Math.max(Math.trunc(configuredMinutes), MIN_DESK_AUTO_REPLY_DEADLINE_MINUTES),
+          MAX_DESK_AUTO_REPLY_DEADLINE_MINUTES,
+        ) * 60_000
+      : fallbackDefaultMs;
+  if (bridge.platform === "whatsapp") return Math.min(rawMs, maxMs);
+  return Math.min(rawMs, maxMs);
+}
 
 export interface ResolvedDeskBusinessHours {
   timezone: string;

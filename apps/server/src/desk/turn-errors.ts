@@ -18,6 +18,7 @@ import {
   type DeskTurnRow,
   escalateClaimedDeskTurn,
   getDeskTurnLimits,
+  PROVIDER_BLOCKED_STOP_REASON,
   type RecordDeskTurnAttemptInput,
   recordDeskTurnAttempt,
   requeueDeskTurn,
@@ -243,6 +244,27 @@ export async function settleEscalationResult(
   }
 }
 
+type ExecutionModel = Parameters<typeof usageCostUsd>[0];
+
+function executionMetrics(
+  deps: AppDeps,
+  model: ExecutionModel | null,
+  err: unknown,
+  fallback?: { usage?: Usage; toolCalls?: readonly DeskToolCallSummary[] },
+) {
+  const telemetry = deskTurnErrorTelemetry(err);
+  const billed = fallback?.usage ?? telemetry?.usage ?? billedUsage(err);
+  return {
+    model: model?.model ?? null,
+    inputTokens: billed?.inputTokens ?? 0,
+    outputTokens: billed?.outputTokens ?? 0,
+    cacheReadTokens: billed?.cachedTokens ?? 0,
+    cacheWriteTokens: billed?.cacheWriteTokens ?? 0,
+    costUsd: model && billed ? usageCostUsd(model, billed, deps.now()) : 0,
+    toolCalls: fallback?.toolCalls ?? telemetry?.toolCalls ?? [],
+  };
+}
+
 export async function handleDeskTurnExecutionError(
   deps: AppDeps,
   input: {
@@ -252,11 +274,7 @@ export async function handleDeskTurnExecutionError(
     claimedSeq: number;
     quietMs: number;
     hooks: DeskTurnHooks;
-    model: {
-      model: string;
-      test: boolean;
-      provider: { priceBook?: typeof PRICES; keySource?: "platform" | "workspace" | "plan" };
-    } | null;
+    model: ExecutionModel | null;
     credentialId: string | null;
     inboundIds: readonly string[];
     latencyMs: number;
@@ -272,19 +290,10 @@ export async function handleDeskTurnExecutionError(
   const { err, turn, claimToken, claimedSeq, quietMs, hooks, model, credentialId, inboundIds } = input;
   const limits = getDeskTurnLimits();
   const modelName = model?.model ?? null;
-  const errTelemetry = deskTurnErrorTelemetry(err);
-  const billed = input.fallbackTelemetry?.usage ?? errTelemetry?.usage ?? billedUsage(err);
-  const toolCalls = input.fallbackTelemetry?.toolCalls ?? errTelemetry?.toolCalls ?? [];
   const baseMetrics = {
-    model: modelName,
+    ...executionMetrics(deps, model, err, input.fallbackTelemetry),
     credentialId,
-    inputTokens: billed?.inputTokens ?? 0,
-    outputTokens: billed?.outputTokens ?? 0,
-    cacheReadTokens: billed?.cachedTokens ?? 0,
-    cacheWriteTokens: billed?.cacheWriteTokens ?? 0,
-    costUsd: model && billed ? usageCostUsd(model, billed, deps.now()) : 0,
     latencyMs: input.latencyMs,
-    toolCalls,
     messageIds: inboundIds,
   };
 
@@ -377,17 +386,18 @@ export async function handleDeskTurnExecutionError(
   };
 
   if (errorCode === "auth") {
-    if (await canRetryTurnBeforeDeadline(deps, turn.id, limits.providerRetryDelayMs)) {
+    if (await canRetryTurnBeforeDeadline(deps, turn.id, 0)) {
       await requeueDeskTurn(deps.db, {
         turnId: turn.id,
         claimToken,
         status: "waiting_provider",
         delayMs: limits.providerRetryDelayMs,
+        capAtDeadline: true,
         lastErrorCode: errorCode,
         attempt: { status: "retryable_error", ...attemptMetrics },
       });
     } else {
-      await escalateWith("provider_error", `Provider authentication failed (${errorCode}).`);
+      await escalateExpiredDeskTurn(deps, turn, claimToken, inboundIds, input.latencyMs);
     }
     return;
   }
@@ -502,6 +512,7 @@ export async function settleFencedDeskTurn(
       reason: "auto_reply_deadline",
       summary: "Auto-reply deadline elapsed before this turn could be answered.",
       errorCode: "auto_reply_deadline_exceeded",
+      outcomeKind: "deadline_expired",
       messageIds: input.inboundIds,
       attempt,
     });
@@ -559,6 +570,7 @@ export async function escalateExpiredDeskTurn(
     reason: "auto_reply_deadline",
     summary: "Auto-reply deadline elapsed before this turn could be answered.",
     errorCode: "auto_reply_deadline_exceeded",
+    outcomeKind: "deadline_expired",
     messageIds,
     expectedAutomationGeneration: turn.automationGeneration,
     attempt: { status: "fatal_error", errorCode: "auto_reply_deadline_exceeded", latencyMs, messageIds },
@@ -697,5 +709,43 @@ export async function settleUnavailableModel(
     latencyMs: input.latencyMs,
     attempt,
     scheduleWake: input.scheduleWake,
+  });
+}
+
+export async function settleProviderBlockedTurn(
+  deps: AppDeps,
+  input: {
+    turn: DeskTurnRow;
+    claimToken: string;
+    errorCode: string;
+    retryAfterMs: number;
+    credentialId: string | null;
+    model: ExecutionModel | null;
+    err: unknown;
+    inboundIds: readonly string[];
+    latencyMs: number;
+  },
+): Promise<void> {
+  const { turn, claimToken, errorCode, inboundIds, latencyMs } = input;
+  if (!(await canRetryTurnBeforeDeadline(deps, turn.id, 0))) {
+    await escalateExpiredDeskTurn(deps, turn, claimToken, inboundIds, latencyMs);
+    return;
+  }
+  await requeueDeskTurn(deps.db, {
+    turnId: turn.id,
+    claimToken,
+    status: "waiting_provider",
+    delayMs: Math.max(50, input.retryAfterMs),
+    capAtDeadline: true,
+    lastErrorCode: errorCode,
+    attempt: {
+      ...executionMetrics(deps, input.model, input.err),
+      credentialId: input.credentialId,
+      status: "retryable_error",
+      stopReason: PROVIDER_BLOCKED_STOP_REASON,
+      errorCode,
+      latencyMs,
+      messageIds: inboundIds,
+    },
   });
 }

@@ -378,6 +378,8 @@ const KIND_ICON: Partial<Record<NotificationKind, LucideIcon>> = {
   desk_handoff: Headphones,
   desk_gap: HelpCircle,
   desk_delivery_failed: AlertTriangle,
+  desk_provider_incident: AlertTriangle,
+  desk_provider_recovered: Server,
 };
 
 const LABEL_IN_SENTENCE: ReadonlySet<NotificationKind> = new Set([
@@ -386,6 +388,8 @@ const LABEL_IN_SENTENCE: ReadonlySet<NotificationKind> = new Set([
   "desk_handoff",
   "desk_gap",
   "desk_delivery_failed",
+  "desk_provider_incident",
+  "desk_provider_recovered",
 ]);
 
 function NoticeRow({ notice, workspaceId }: { notice: AppNotification; workspaceId: string }) {

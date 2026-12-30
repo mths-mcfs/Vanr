@@ -1,7 +1,7 @@
 import { batchIdempotencyKey } from "@vanr/desk-runtime";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, eq, gt, gte, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNull, lte, notInArray, or, type SQL, sql } from "drizzle-orm";
 
 const {
   deskFromMeReconciliations,
@@ -41,6 +41,8 @@ export const CLAIMABLE_DESK_TURN_STATUSES = ["pending", "waiting_provider"] as c
 
 export const TRANSIENT_DESK_ERROR_CODES = new Set(["overloaded", "network", "rate_limit", "timeout"]);
 export const PROVIDER_WAIT_ERROR_CODES = new Set(["auth", "model_unavailable"]);
+
+export const PROVIDER_BLOCKED_STOP_REASON = "provider_blocked";
 
 export type DeskEscalationResult =
   | { kind: "escalated" }
@@ -98,7 +100,7 @@ export function computeTransientBackoffMs(errorAttemptCount: number): number {
   return Math.min(max, base * 2 ** Math.max(0, errorAttemptCount - 1));
 }
 
-const afterClock = (ms: number) =>
+export const afterClock = (ms: number) =>
   sql`clock_timestamp() + ${Math.max(0, Math.trunc(ms))} * interval '1 millisecond'`;
 
 const offsetClock = (ms: number) => sql`clock_timestamp() + ${Math.trunc(ms)} * interval '1 millisecond'`;
@@ -279,7 +281,11 @@ function claimableCondition(opts?: { turnId?: string; conversationId?: string })
     eq(deskTurns.status, "waiting_config"),
     lte(deskTurns.autoReplyDeadlineAt, sql`clock_timestamp()`),
   );
-  const parts: (SQL | undefined)[] = [or(dueReady, expiredRunning, expiredConfig)];
+  const expiredProviderWait = and(
+    eq(deskTurns.status, "waiting_provider"),
+    lte(deskTurns.autoReplyDeadlineAt, sql`clock_timestamp()`),
+  );
+  const parts: (SQL | undefined)[] = [or(dueReady, expiredRunning, expiredConfig, expiredProviderWait)];
   if (opts?.turnId) parts.push(eq(deskTurns.id, opts.turnId));
   if (opts?.conversationId) parts.push(eq(deskTurns.conversationId, opts.conversationId));
   return and(...parts) as SQL;
@@ -397,13 +403,23 @@ export async function recordDeskTurnAttempt(db: Db, input: RecordDeskTurnAttempt
     .onConflictDoNothing({ target: [deskTurnAttempts.turnId, deskTurnAttempts.attemptNo] });
 }
 
+type DeskTurnAttemptDetails = Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">;
+
+const recordTurnAttempt = (db: Db, turn: DeskTurnRow, attempt: DeskTurnAttemptDetails) =>
+  recordDeskTurnAttempt(db, {
+    workspaceId: turn.workspaceId,
+    turnId: turn.id,
+    attemptNo: turn.attempts,
+    ...attempt,
+  });
+
 export async function countDeskTurnErrorAttempts(
   db: Db,
   turnId: string,
   kind: "transient" | "fatal",
 ): Promise<number> {
   const rows = await db
-    .select({ errorCode: deskTurnAttempts.errorCode, status: deskTurnAttempts.status })
+    .select({ errorCode: deskTurnAttempts.errorCode, stopReason: deskTurnAttempts.stopReason })
     .from(deskTurnAttempts)
     .where(
       and(
@@ -413,6 +429,7 @@ export async function countDeskTurnErrorAttempts(
     );
   let count = 0;
   for (const r of rows) {
+    if (r.stopReason === PROVIDER_BLOCKED_STOP_REASON) continue;
     if (r.errorCode !== null && PROVIDER_WAIT_ERROR_CODES.has(r.errorCode)) continue;
     const isTransient = r.errorCode !== null && TRANSIENT_DESK_ERROR_CODES.has(r.errorCode);
     if (kind === "transient" ? isTransient : !isTransient) count++;
@@ -451,12 +468,15 @@ export async function requeueDeskTurn(
     bindingRevision?: number;
     sectorId?: string | null;
     capAtMaxWait?: boolean;
-    attempt?: Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">;
+    capAtDeadline?: boolean;
+    attempt?: DeskTurnAttemptDetails;
   },
 ): Promise<boolean> {
   const nextAvailable = input.capAtMaxWait
     ? sql`least(${afterClock(input.delayMs)}, ${deskTurns.maxWaitAt})`
-    : afterClock(input.delayMs);
+    : input.capAtDeadline
+      ? sql`least(${afterClock(input.delayMs)}, ${deskTurns.autoReplyDeadlineAt})`
+      : afterClock(input.delayMs);
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     const live = await lockLiveRunningTurnInTx(tx, input.turnId, input.claimToken);
@@ -476,14 +496,7 @@ export async function requeueDeskTurn(
         updatedAt: sql`clock_timestamp()`,
       })
       .where(eq(deskTurns.id, live.turn.id));
-    if (input.attempt) {
-      await recordDeskTurnAttempt(tx, {
-        workspaceId: live.turn.workspaceId,
-        turnId: live.turn.id,
-        attemptNo: live.turn.attempts,
-        ...input.attempt,
-      });
-    }
+    if (input.attempt) await recordTurnAttempt(tx, live.turn, input.attempt);
     return true;
   });
 }
@@ -494,7 +507,7 @@ export async function cancelClaimedDeskTurn(
     turnId: string;
     claimToken: string;
     reason: string;
-    attempt?: Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">;
+    attempt?: DeskTurnAttemptDetails;
   },
 ): Promise<boolean> {
   return db.transaction(async (rawTx) => {
@@ -511,14 +524,7 @@ export async function cancelClaimedDeskTurn(
         updatedAt: sql`clock_timestamp()`,
       })
       .where(eq(deskTurns.id, live.turn.id));
-    if (input.attempt) {
-      await recordDeskTurnAttempt(tx, {
-        workspaceId: live.turn.workspaceId,
-        turnId: live.turn.id,
-        attemptNo: live.turn.attempts,
-        ...input.attempt,
-      });
-    }
+    if (input.attempt) await recordTurnAttempt(tx, live.turn, input.attempt);
     return true;
   });
 }
@@ -531,10 +537,11 @@ export async function escalateClaimedDeskTurn(
     reason: string;
     summary: string;
     errorCode: string;
+    outcomeKind?: string;
     messageIds: readonly string[];
     expectedBridgeVersion?: number;
     expectedAutomationGeneration?: number;
-    attempt?: Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">;
+    attempt?: DeskTurnAttemptDetails;
   },
 ): Promise<DeskEscalationResult> {
   const { turn } = input;
@@ -566,6 +573,7 @@ export async function escalateClaimedDeskTurn(
         destinationEpoch: convs.destinationEpoch,
         automationGeneration: convs.automationGeneration,
         autoReplyOverride: convs.autoReplyOverride,
+        pauseReason: convs.pauseReason,
       })
       .from(convs)
       .where(and(eq(convs.workspaceId, turn.workspaceId), eq(convs.id, turn.conversationId)))
@@ -589,20 +597,52 @@ export async function escalateClaimedDeskTurn(
       c.automationGeneration === expectedGen &&
       autoOn &&
       sectorActive;
-    if (!compatible) {
-      const cancelReason = !b
-        ? "bridge_deleted"
-        : !b.enabled
-          ? "bridge_paused"
-          : b.sectorId !== locked.sectorId || b.destinationEpoch !== locked.destinationEpoch
-            ? "bridge_config_changed"
-            : !c || c.bridgeId !== b.id || c.destinationEpoch !== locked.destinationEpoch
-              ? "conversation_deleted"
-              : c.automationGeneration !== expectedGen
-                ? "turn_canceled"
-                : !autoOn
-                  ? "auto_reply_disabled"
-                  : "sector_paused";
+    const allEligible = await tx
+      .select({ id: msgs.id, createdAt: msgs.createdAt })
+      .from(msgs)
+      .where(
+        and(
+          eq(msgs.workspaceId, turn.workspaceId),
+          eq(msgs.conversationId, turn.conversationId),
+          eq(msgs.direction, "inbound"),
+          eq(msgs.admissionStatus, "eligible"),
+          gte(msgs.inboundSeq, locked.firstInboundSeq),
+          lte(msgs.inboundSeq, locked.wantedSeq),
+        ),
+      )
+      .orderBy(asc(msgs.inboundSeq), asc(msgs.id));
+    const latestInboundAt = allEligible.at(-1)?.createdAt ?? locked.createdAt;
+    const [humanReplied] = await tx
+      .select({ id: msgs.id })
+      .from(msgs)
+      .where(
+        and(
+          eq(msgs.workspaceId, turn.workspaceId),
+          eq(msgs.conversationId, turn.conversationId),
+          eq(msgs.direction, "outbound"),
+          eq(msgs.senderType, "person"),
+          notInArray(msgs.deliveryStatus, ["failed", "revoked"]),
+          gte(msgs.createdAt, latestInboundAt),
+        ),
+      )
+      .limit(1);
+    const humanHandled = Boolean(c?.pauseReason) || Boolean(humanReplied);
+    if (!compatible || humanHandled) {
+      const cancelReason = humanHandled
+        ? "human_handled"
+        : !b
+          ? "bridge_deleted"
+          : !b.enabled
+            ? "bridge_paused"
+            : b.sectorId !== locked.sectorId || b.destinationEpoch !== locked.destinationEpoch
+              ? "bridge_config_changed"
+              : !c || c.bridgeId !== b.id || c.destinationEpoch !== locked.destinationEpoch
+                ? "conversation_deleted"
+                : c.automationGeneration !== expectedGen
+                  ? "turn_canceled"
+                  : !autoOn
+                    ? "auto_reply_disabled"
+                    : "sector_paused";
       await tx
         .update(deskTurns)
         .set({
@@ -614,14 +654,8 @@ export async function escalateClaimedDeskTurn(
         })
         .where(eq(deskTurns.id, locked.id));
       if (input.attempt) {
-        await recordDeskTurnAttempt(txDb, {
-          workspaceId: turn.workspaceId,
-          turnId: locked.id,
-          attemptNo: locked.attempts,
-          ...input.attempt,
-          status: "canceled",
-          errorCode: cancelReason,
-        });
+        const attempt = { ...input.attempt, status: "canceled" as const, errorCode: cancelReason };
+        await recordTurnAttempt(txDb, locked, attempt);
       }
       return { kind: "canceled" as const };
     }
@@ -636,20 +670,6 @@ export async function escalateClaimedDeskTurn(
     ) {
       return { kind: "superseded" as const };
     }
-    const allEligible = await tx
-      .select({ id: msgs.id })
-      .from(msgs)
-      .where(
-        and(
-          eq(msgs.workspaceId, turn.workspaceId),
-          eq(msgs.conversationId, turn.conversationId),
-          eq(msgs.direction, "inbound"),
-          eq(msgs.admissionStatus, "eligible"),
-          gte(msgs.inboundSeq, locked.firstInboundSeq),
-          lte(msgs.inboundSeq, locked.wantedSeq),
-        ),
-      )
-      .orderBy(asc(msgs.inboundSeq), asc(msgs.id));
     const messageIds = allEligible.length > 0 ? allEligible.map((m) => m.id) : [...input.messageIds];
     const batchKey =
       messageIds.length > 0 ? batchIdempotencyKey(turn.conversationId, messageIds) : `desk-turn:${locked.id}`;
@@ -657,7 +677,7 @@ export async function escalateClaimedDeskTurn(
       .update(deskTurns)
       .set({
         status: "escalated",
-        outcomeKind: "handoff",
+        outcomeKind: input.outcomeKind ?? "handoff",
         lastErrorCode: input.errorCode.slice(0, 120),
         batchKey,
         claimToken: null,
@@ -693,15 +713,7 @@ export async function escalateClaimedDeskTurn(
         },
       });
     }
-    if (input.attempt) {
-      await recordDeskTurnAttempt(txDb, {
-        workspaceId: turn.workspaceId,
-        turnId: locked.id,
-        attemptNo: locked.attempts,
-        ...input.attempt,
-        messageIds,
-      });
-    }
+    if (input.attempt) await recordTurnAttempt(txDb, locked, { ...input.attempt, messageIds });
     return { kind: "escalated" as const };
   });
 }
