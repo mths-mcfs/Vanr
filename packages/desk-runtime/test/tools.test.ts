@@ -17,11 +17,13 @@ describe("the toolset", () => {
       "catalog_search",
       "calendar_check",
       "save_lead_field",
+      "consult_team",
       "handoff_human",
+      "no_reply",
       "trigger_sector_process",
     ]);
     const bare = new DeskToolset({ ports: {}, leadFields: [], processes: [] });
-    expect(bare.names).toEqual(["handoff_human"]);
+    expect(bare.names).toEqual(["consult_team", "handoff_human", "no_reply"]);
     expect(bare.parse("catalog_search", { query: "bread" })).toEqual({
       tool: null,
       error: "The tool catalog_search is not available.",
@@ -243,5 +245,34 @@ describe("the toolset", () => {
         filters: { unknown: "x" },
       }).tool,
     ).toBeNull();
+  });
+
+  test("validates consult_team and no_reply strictly", () => {
+    expect(
+      full.parse("consult_team", { question: " Do you have parking? ", summary: " Parking question " }),
+    ).toEqual({
+      tool: "consult_team",
+      question: "Do you have parking?",
+      summary: "Parking question",
+    });
+    expect(full.parse("consult_team", { question: "   ", summary: "x" }).tool).toBeNull();
+    expect(full.parse("consult_team", { question: "x", summary: "y", extra: true }).tool).toBeNull();
+
+    for (const reason of [
+      "acknowledgment_only",
+      "conversation_closed",
+      "duplicate_followup",
+      "waiting_customer_info",
+      "spam_or_noise",
+    ] as const) {
+      expect(full.parse("no_reply", { reason, summary: " No response needed " })).toEqual({
+        tool: "no_reply",
+        reason,
+        summary: "No response needed",
+      });
+    }
+    expect(full.parse("no_reply", { reason: "lazy", summary: "skip" }).tool).toBeNull();
+    expect(full.parse("no_reply", { reason: "spam_or_noise", summary: "  " }).tool).toBeNull();
+    expect(full.parse("no_reply", { reason: "spam_or_noise", summary: "spam", extra: 1 }).tool).toBeNull();
   });
 });

@@ -26,6 +26,7 @@ import type { AppDeps } from "../context";
 import { checkDeskCalendarAvailability } from "../desk/calendar";
 import { searchDeskCatalog } from "../desk/catalog";
 import { captureDeskBaseGrants, DeskCatalogUnavailableError } from "../desk/catalog-projection";
+import { deskConsultAndNoReplyEvents, deskTurnOutcomeKind } from "../desk/consult";
 import {
   deskConfigBody,
   deskOutcomeReply,
@@ -35,6 +36,7 @@ import {
   resolveDeskAutoReplyDeadlineMs,
 } from "../desk/context";
 import { applyDeskOutcomePauseInTx } from "../desk/escalation";
+import { formatPolicyEntry } from "../desk/faq-budget";
 import { hasPendingFromMeReconciliationInTx } from "../desk/from-me";
 import { createDeskIntentInTx } from "../desk/intents";
 import {
@@ -47,7 +49,7 @@ import {
 import { badRequest } from "../http";
 import { log } from "../logger";
 import { sectorBudget, sectorStopped } from "../sectors";
-import { faqCompiler } from "../wiki/official";
+import { faqCompiler, publishablePolicyPages } from "../wiki/official";
 import {
   DESK_CACHE_WRITE_FACTOR,
   type DeskFenceReason,
@@ -335,17 +337,17 @@ export async function compileDeskPrefix(
   },
 ): Promise<CompiledPrefix> {
   const ports = portsOf(deps);
-  const faq = await ports.faq.compileExternalFaqPackage({
-    workspaceId: input.workspaceId,
-    sectorId: input.sector.id,
-  });
-  const [ws] = await deps.db
-    .select({ name: workspaces.name })
-    .from(workspaces)
-    .where(eq(workspaces.id, input.workspaceId));
-  const business = `${ws?.name ?? "the business"} (${input.sector.name})`;
+  const [faq, wsRows, policyPages] = await Promise.all([
+    ports.faq.compileExternalFaqPackage({
+      workspaceId: input.workspaceId,
+      sectorId: input.sector.id,
+    }),
+    deps.db.select({ name: workspaces.name }).from(workspaces).where(eq(workspaces.id, input.workspaceId)),
+    publishablePolicyPages(deps, { workspaceId: input.workspaceId, sectorId: input.sector.id }),
+  ]);
+  const business = `${wsRows[0]?.name ?? "the business"} (${input.sector.name})`;
   const persona = personaText(input.persona);
-  const policies: string[] = [];
+  const policies = policyPages.map(formatPolicyEntry);
   const key = [
     input.workspaceId,
     input.sector.id,
@@ -567,7 +569,7 @@ export async function saveDeskOutcome(
     snap: Snapshot;
     out: DeskOutboundTarget;
     batch: readonly (Pick<MsgRow, "id" | "createdAt" | "senderId"> & { inboundSeq?: number | null })[];
-    result: Pick<DeskTurnResult, "outcome" | "leadFields">;
+    result: Pick<DeskTurnResult, "outcome" | "leadFields" | "consult">;
     processIds: ReadonlyMap<string, string>;
     signal?: AbortSignal;
     turn?: DeskTurnCommitFence;
@@ -672,7 +674,7 @@ export async function saveDeskOutcome(
             .update(deskTurns)
             .set({
               status: "done",
-              outcomeKind: result.outcome.kind,
+              outcomeKind: deskTurnOutcomeKind(result.outcome),
               batchKey: key,
               claimToken: null,
               leaseUntil: null,
@@ -850,7 +852,7 @@ export async function saveDeskOutcome(
           .update(deskTurns)
           .set({
             status: finalStatus,
-            outcomeKind: o.kind,
+            outcomeKind: deskTurnOutcomeKind(o),
             batchKey: key,
             lastErrorCode: o.kind === "configuration_error" ? o.code : null,
             claimToken: null,
@@ -894,7 +896,7 @@ async function insertOutcomeEvents(
     snap: Snapshot;
     key: string;
     batchIds: string[];
-    result: Pick<DeskTurnResult, "outcome" | "leadFields">;
+    result: Pick<DeskTurnResult, "outcome" | "leadFields" | "consult">;
     processIds: ReadonlyMap<string, string>;
     turnId?: string | null;
     signal?: AbortSignal;
@@ -982,6 +984,15 @@ async function insertOutcomeEvents(
       },
     });
   }
+  events.push(
+    ...deskConsultAndNoReplyEvents({
+      base,
+      meta,
+      key,
+      turnId: input.turnId ?? null,
+      result,
+    }),
+  );
   if (Object.keys(leadFields).length)
     events.push({
       ...base,

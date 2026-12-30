@@ -428,4 +428,230 @@ describe("a desk turn", () => {
       expect(Object.keys(block).sort()).toEqual(["content", "isError", "toolUseId", "type"]);
     }
   });
+
+  test("consult_team is non-terminal, allows replying in the same turn, and enforces max 1 per turn", async () => {
+    const first = {
+      type: "turn" as const,
+      content: [
+        {
+          type: "tool_use" as const,
+          id: "c1",
+          name: "consult_team",
+          input: { question: "Do you offer valet parking?", summary: "Asked about valet" },
+        },
+        {
+          type: "tool_use" as const,
+          id: "c2",
+          name: "consult_team",
+          input: { question: "Do you have EV charging?", summary: "Second consult same step" },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(20, 15),
+    };
+    const second = {
+      type: "turn" as const,
+      content: [
+        {
+          type: "tool_use" as const,
+          id: "c3",
+          name: "consult_team",
+          input: { question: "Do you allow pets?", summary: "Third consult next step" },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(30, 15),
+    };
+    const final = {
+      type: "turn" as const,
+      content: [{ type: "text" as const, text: "We open at 8am; checking valet with our team." }],
+      raw: null,
+      stop: "end_turn" as const,
+      usage: usage(40, 12),
+    };
+    const { log, reserve } = ledger();
+    const r = await runDeskTurn({
+      provider: scripted(first, second, final),
+      model: "claude-haiku-5-5",
+      prefix,
+      tools: toolset,
+      history: [],
+      batch: [inbound("m1", "What time do you open and do you have valet?")],
+      stage: "greeting",
+      reserve,
+      signal: new AbortController().signal,
+    });
+    expect(r.outcome).toEqual({
+      kind: "replied",
+      text: "We open at 8am; checking valet with our team.",
+    });
+    expect(r.stage).toBe("discovery");
+    expect(r.steps).toBe(3);
+    expect(r.consult).toEqual({ question: "Do you offer valet parking?", summary: "Asked about valet" });
+    expect(r.toolCalls).toEqual([
+      { tool: "consult_team", ok: true },
+      { tool: "consult_team", ok: false, errorCode: "consult_limit_reached" },
+      { tool: "consult_team", ok: false, errorCode: "consult_limit_reached" },
+    ]);
+    const step1Results = log.requests[1]?.messages.at(-1)?.content ?? [];
+    expect(step1Results).toMatchObject([
+      { type: "tool_result", toolUseId: "c1", isError: false, content: expect.stringContaining('"queued"') },
+      {
+        type: "tool_result",
+        toolUseId: "c2",
+        isError: true,
+        content: expect.stringContaining("consult_limit_reached"),
+      },
+    ]);
+    const step2Results = log.requests[2]?.messages.at(-1)?.content ?? [];
+    expect(step2Results).toMatchObject([
+      {
+        type: "tool_result",
+        toolUseId: "c3",
+        isError: true,
+        content: expect.stringContaining("consult_limit_reached"),
+      },
+    ]);
+  });
+
+  test("consult_team preserves the first request with terminal tools and never masks empty_reply", async () => {
+    const withHandoff = {
+      type: "turn" as const,
+      content: [
+        {
+          type: "tool_use" as const,
+          id: "c1",
+          name: "consult_team",
+          input: { question: "First question?", summary: "First" },
+        },
+        {
+          type: "tool_use" as const,
+          id: "c2",
+          name: "consult_team",
+          input: { question: "Second question?", summary: "Second" },
+        },
+        {
+          type: "tool_use" as const,
+          id: "h1",
+          name: "handoff_human",
+          input: { reason: "customer_request", summary: "Wants human" },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(20, 15),
+    };
+    const r1 = await turn("human please", { provider: scripted(withHandoff) }).result;
+    expect(r1.outcome).toMatchObject({ kind: "handoff", reason: "customer_request" });
+    expect(r1.consult).toEqual({ question: "First question?", summary: "First" });
+    expect(r1.toolCalls).toEqual([
+      { tool: "consult_team", ok: true },
+      { tool: "consult_team", ok: false, errorCode: "consult_limit_reached" },
+      { tool: "handoff_human", ok: true },
+    ]);
+
+    const consultOnly = {
+      type: "turn" as const,
+      content: [
+        {
+          type: "tool_use" as const,
+          id: "c1",
+          name: "consult_team",
+          input: { question: "Price?", summary: "Price check" },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(20, 10),
+    };
+    const emptyEnd = {
+      type: "turn" as const,
+      content: [],
+      raw: null,
+      stop: "end_turn" as const,
+      usage: usage(10, 0),
+    };
+    const r2 = await turn("price?", { provider: scripted(consultOnly, emptyEnd) }).result;
+    expect(r2.outcome).toMatchObject({ kind: "handoff", reason: "empty_reply", text: null });
+    expect(r2.consult).toEqual({ question: "Price?", summary: "Price check" });
+  });
+
+  test("no_reply is an audited terminal outcome that drops free text, keeps stage, and loses to handoff or process", async () => {
+    const ack = {
+      type: "turn" as const,
+      content: [
+        { type: "text" as const, text: "This text must never be sent" },
+        {
+          type: "tool_use" as const,
+          id: "nr1",
+          name: "no_reply",
+          input: { reason: "acknowledgment_only", summary: "Customer thanked and closed." },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(15, 10),
+    };
+    const r = await turn("thanks!", { provider: scripted(ack) }).result;
+    expect(r.outcome).toEqual({
+      kind: "no_reply",
+      reason: "acknowledgment_only",
+      summary: "Customer thanked and closed.",
+      text: null,
+    });
+    expect(r.stage).toBe("greeting");
+    expect(r.toolCalls).toEqual([{ tool: "no_reply", ok: true }]);
+
+    const nrAndHandoff = {
+      type: "turn" as const,
+      content: [
+        {
+          type: "tool_use" as const,
+          id: "nr1",
+          name: "no_reply",
+          input: { reason: "spam_or_noise", summary: "noise" },
+        },
+        {
+          type: "tool_use" as const,
+          id: "h1",
+          name: "handoff_human",
+          input: { reason: "sensitive", summary: "urgent" },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(15, 10),
+    };
+    expect((await turn("x", { provider: scripted(nrAndHandoff) }).result).outcome).toMatchObject({
+      kind: "handoff",
+      reason: "sensitive",
+    });
+
+    const nrAndProcess = {
+      type: "turn" as const,
+      content: [
+        {
+          type: "tool_use" as const,
+          id: "nr1",
+          name: "no_reply",
+          input: { reason: "duplicate_followup", summary: "dup" },
+        },
+        {
+          type: "tool_use" as const,
+          id: "p1",
+          name: "trigger_sector_process",
+          input: { process: "quote", summary: "Quote" },
+        },
+      ],
+      raw: null,
+      stop: "tool_use" as const,
+      usage: usage(15, 10),
+    };
+    expect((await turn("x", { provider: scripted(nrAndProcess) }).result).outcome).toMatchObject({
+      kind: "triggered_process",
+      process: "quote",
+    });
+  });
 });

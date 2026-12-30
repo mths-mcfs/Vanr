@@ -197,6 +197,12 @@ describe("desk context & guardrails", () => {
     expect(deskOutcomeReply(triggered, { processReplyTemplate: "Recebi seu pedido de visita." })).toBe(
       "Recebi seu pedido de visita.",
     );
+    expect(
+      deskOutcomeReply(
+        { kind: "no_reply", reason: "acknowledgment_only", summary: "Thanks only", text: null },
+        { handoffFallbackText: "Passando para o time." },
+      ),
+    ).toBeNull();
     expect(deskOutcomeReply(prefixTooLargeOutcome(new PrefixTooLargeError(9000, 8000)), {})).toBeNull();
   });
 
@@ -342,6 +348,30 @@ describe("desk context & guardrails", () => {
     expect(withLongTone.overBudget).toBe(true);
     expect(withLongTone.overflowSectorIds).toEqual(["sec_1"]);
 
+    const combinedOverflow = evaluateExternalFaqBudget({
+      pages: [
+        {
+          id: "pol1",
+          slug: "return-policy",
+          title: "Return Policy",
+          body: "p".repeat(1_800),
+          sectorId: "sec_1",
+          docKind: "policy",
+        },
+      ],
+      candidate: {
+        id: "faq1",
+        slug: "hours",
+        title: "Hours",
+        body: "f".repeat(1_500),
+        sectorId: "sec_1",
+        docKind: "faq_external",
+      },
+      limit: 1_000,
+    });
+    expect(combinedOverflow.overBudget).toBe(true);
+    expect(combinedOverflow.overflowSectorIds).toEqual(["sec_1"]);
+
     const smallBridge = evaluateExternalFaqBudget({
       pages: [],
       candidate: { id: "p1", slug: "faq", title: "FAQ", body: "b".repeat(2_100), sectorId: "sec_small" },
@@ -370,6 +400,14 @@ describe("desk context & guardrails", () => {
         docKind: "faq_external",
         restrictedAccess: false,
         resourceId: "pg_1",
+      },
+      {
+        kind: "policy_official_publishable" as const,
+        official: true,
+        docKind: "policy",
+        publishable: true,
+        restrictedAccess: false,
+        resourceId: "pg_pol_1",
       },
       {
         kind: "base_external_projection" as const,
@@ -407,6 +445,46 @@ describe("desk context & guardrails", () => {
         restrictedAccess: true,
       },
       { kind: "faq_external_official" as const, official: true, docKind: "faq_external" },
+      {
+        kind: "policy_official_publishable" as const,
+        official: true,
+        docKind: "policy",
+        publishable: false,
+        restrictedAccess: false,
+      },
+      {
+        kind: "policy_official_publishable" as const,
+        official: true,
+        docKind: "policy",
+        restrictedAccess: false,
+      },
+      {
+        kind: "policy_official_publishable" as const,
+        official: false,
+        docKind: "policy",
+        publishable: true,
+        restrictedAccess: false,
+      },
+      {
+        kind: "policy_official_publishable" as const,
+        official: true,
+        docKind: "faq_external",
+        publishable: true,
+        restrictedAccess: false,
+      },
+      {
+        kind: "policy_official_publishable" as const,
+        official: true,
+        docKind: "policy",
+        publishable: true,
+        restrictedAccess: true,
+      },
+      {
+        kind: "policy_official_publishable" as const,
+        official: true,
+        docKind: "policy",
+        publishable: true,
+      },
       { kind: "base_external_projection" as const, approvedViewGrant: false, derivedColumnsExcluded: true },
       { kind: "base_external_projection" as const, approvedViewGrant: true, derivedColumnsExcluded: false },
       { kind: "calendar_availability" as const, freeBusyOnly: false },

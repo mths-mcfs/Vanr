@@ -63,12 +63,27 @@ export type FunnelStage = (typeof FUNNEL_STAGES)[number];
 export const HANDOFF_REASONS = ["out_of_scope", "knowledge_gap", "customer_request", "sensitive"] as const;
 export type HandoffReason = (typeof HANDOFF_REASONS)[number];
 
+export const NO_REPLY_REASONS = [
+  "acknowledgment_only",
+  "conversation_closed",
+  "duplicate_followup",
+  "waiting_customer_info",
+  "spam_or_noise",
+] as const;
+export type NoReplyReason = (typeof NO_REPLY_REASONS)[number];
+
+export interface DeskConsultRequest {
+  question: string;
+  summary: string;
+}
+
 export type RuntimeHandoffReason = "budget" | "max_steps" | "max_tokens" | "refusal" | "empty_reply";
 
 export type DeskConfigErrorCode = "prefix_too_large";
 
 export type DeskTurnOutcome =
   | { kind: "replied"; text: string }
+  | { kind: "no_reply"; reason: NoReplyReason; summary: string; text: null }
   | { kind: "handoff"; reason: HandoffReason | RuntimeHandoffReason; summary: string; text: string | null }
   | { kind: "gap"; question: string; summary: string; text: string | null }
   | {
@@ -102,4 +117,5 @@ export interface DeskTurnResult {
   usage: Usage;
   stopReason?: string | null;
   toolCalls?: readonly DeskToolCallSummary[];
+  consult?: DeskConsultRequest | null;
 }

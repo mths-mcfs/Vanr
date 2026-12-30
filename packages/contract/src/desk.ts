@@ -109,10 +109,12 @@ export const DESK_DATA_CLASSIFICATIONS = ["published", "private"] as const;
 
 export type DeskPublishedSourceKind =
   | "faq_external_official"
+  | "policy_official_publishable"
   | "base_external_projection"
   | "calendar_availability";
 export const DESK_PUBLISHED_SOURCE_KINDS = [
   "faq_external_official",
+  "policy_official_publishable",
   "base_external_projection",
   "calendar_availability",
 ] as const;

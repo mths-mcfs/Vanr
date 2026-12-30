@@ -165,7 +165,10 @@ type RunInput = Parameters<typeof runDeskTurn>[0];
 type BatchMessages = Parameters<typeof buildDeskTurnBatch>[2];
 type BatchReplies = Parameters<typeof buildDeskTurnBatch>[3];
 
-export type DeskRunResult = Pick<DeskTurnResult, "outcome" | "leadFields" | "stopReason" | "toolCalls"> & {
+export type DeskRunResult = Pick<
+  DeskTurnResult,
+  "outcome" | "leadFields" | "stopReason" | "toolCalls" | "consult"
+> & {
   usage?: DeskTurnResult["usage"];
 };
 

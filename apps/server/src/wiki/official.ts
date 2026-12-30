@@ -640,7 +640,10 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
           max: MAX_BODY,
         });
       const at = deps.now();
-      if (input.docStatus === "official" && (input.docKind === "faq_external" || input.pageId !== null)) {
+      if (
+        input.docStatus === "official" &&
+        (input.pageId !== null || input.docKind === "faq_external" || input.docKind === "policy")
+      ) {
         await lockWorkspaceWikiPromotions(tx, input.workspaceId);
       }
       let row: WikiRow;
@@ -684,7 +687,7 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
         row = saved.row;
       }
       const written = row;
-      if (written.docKind === "faq_external" && isTipOfficial(written))
+      if ((written.docKind === "faq_external" || written.docKind === "policy") && isTipOfficial(written))
         await enforceExternalFaqBudget(tx, written);
       const recheckLive =
         doc.docKind !== undefined || doc.docStatus !== undefined || doc.sectorId !== undefined;
@@ -703,9 +706,11 @@ export function faqCompiler(deps: AppDeps): FaqCompilerPort {
   return { compileExternalFaqPackage: (input) => compileExternalFaqPackage(deps, input) };
 }
 
-export async function externalFaqPages(
+async function officialPages(
   deps: AppDeps,
   input: { workspaceId: string; sectorId: string | null },
+  kind: "faq_external" | "policy",
+  extra?: ReturnType<typeof sql>,
 ): Promise<{ id: string; title: string; body: string }[]> {
   if (input.sectorId) {
     const [sector] = await deps.db
@@ -730,8 +735,9 @@ export async function externalFaqPages(
         isNull(knowledgePages.deletedAt),
         isNull(knowledgePages.access),
         hasActiveOfficialSql(),
-        officialDocKindIs("faq_external"),
+        officialDocKindIs(kind),
         input.sectorId ? officialSectorScope(input.sectorId) : officialSectorIsNull(),
+        extra,
       ),
     );
   const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -740,43 +746,13 @@ export async function externalFaqPages(
     .map((p) => ({ id: p.id, title: p.title, body: p.body.trim() }));
 }
 
-export async function publishablePolicyPages(
+export const externalFaqPages = (deps: AppDeps, input: { workspaceId: string; sectorId: string | null }) =>
+  officialPages(deps, input, "faq_external");
+
+export const publishablePolicyPages = (
   deps: AppDeps,
   input: { workspaceId: string; sectorId: string | null },
-): Promise<{ id: string; title: string; body: string }[]> {
-  if (input.sectorId) {
-    const [sector] = await deps.db
-      .select({ id: sectors.id })
-      .from(sectors)
-      .where(and(eq(sectors.workspaceId, input.workspaceId), eq(sectors.id, input.sectorId)));
-    if (!sector) throw notFound("Sector not found");
-  }
-  const rows = await deps.db
-    .select({
-      id: knowledgePages.id,
-      slug: knowledgePages.slug,
-      title: officialColumns.title,
-      body: officialColumns.body,
-      sectorId: officialColumns.sectorId,
-    })
-    .from(knowledgePages)
-    .leftJoin(officialRev, officialRevisionJoinOn())
-    .where(
-      and(
-        eq(knowledgePages.workspaceId, input.workspaceId),
-        isNull(knowledgePages.deletedAt),
-        isNull(knowledgePages.access),
-        hasActiveOfficialSql(),
-        officialDocKindIs("policy"),
-        input.sectorId ? officialSectorScope(input.sectorId) : officialSectorIsNull(),
-        sql`(${officialColumns.policySpec}->>'publishable' = 'true' or ${officialColumns.policySpec}->>'audience' = 'external')`,
-      ),
-    );
-  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-  return rows
-    .sort((a, b) => Number(!!a.sectorId) - Number(!!b.sectorId) || cmp(a.slug, b.slug) || cmp(a.id, b.id))
-    .map((p) => ({ id: p.id, title: p.title, body: p.body.trim() }));
-}
+) => officialPages(deps, input, "policy", sql`${officialColumns.policySpec}->'publishable' = 'true'::jsonb`);
 
 export { checkExternalFaqBudgetForPage };
 

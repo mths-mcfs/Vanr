@@ -14,6 +14,7 @@ import { advance, type FunnelEvent, stageGuidance } from "./funnel";
 import { type CompiledPrefix, neutralize } from "./prompt-cache";
 import type { DeskCall, DeskToolset } from "./tools";
 import {
+  type DeskConsultRequest,
   type DeskHistoryEntry,
   type DeskInbound,
   type DeskInboundAttachment,
@@ -205,9 +206,12 @@ const runtimeHandoff = (
   text,
 });
 
-type Terminal = Extract<DeskCall, { tool: "handoff_human" | "trigger_sector_process" }>;
+type Terminal = Extract<DeskCall, { tool: "handoff_human" | "trigger_sector_process" | "no_reply" }>;
 
 function outcomeOf(call: Terminal, text: string | null): DeskTurnOutcome {
+  if (call.tool === "no_reply") {
+    return { kind: "no_reply", reason: call.reason, summary: call.summary, text: null };
+  }
   if (call.tool === "trigger_sector_process")
     return {
       kind: "triggered_process",
@@ -221,13 +225,29 @@ function outcomeOf(call: Terminal, text: string | null): DeskTurnOutcome {
   return { kind: "handoff", reason: call.reason, summary: call.summary, text };
 }
 
-const EVENT_OF: Record<DeskTurnOutcome["kind"], FunnelEvent> = {
+const EVENT_OF: Record<Exclude<DeskTurnOutcome["kind"], "no_reply">, FunnelEvent> = {
   replied: "reply",
   handoff: "handoff",
   gap: "handoff",
   triggered_process: "process",
   configuration_error: "handoff",
 };
+
+const CONSULT_QUEUED_CONTENT = JSON.stringify({
+  status: "queued",
+  consultLimitPerTurn: 1,
+  automationPaused: false,
+  message:
+    "Team consultation queued without pausing automation. Continue replying to the customer about anything you already know.",
+});
+
+const CONSULT_LIMIT_CONTENT = JSON.stringify({
+  status: "limit_reached",
+  errorCode: "consult_limit_reached",
+  consultLimitPerTurn: 1,
+  message:
+    "Only one consult_team call is allowed per turn. The first consultation is already queued; do not create duplicates. Finish replying to the customer about what you already know.",
+});
 
 const MAX_TOKENS_RETRY_PROMPT =
   "Your previous draft was cut off at the token limit. Answer the customer concisely in one short message without cutting off.";
@@ -270,16 +290,27 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
   let steps = 0;
   let maxTokensRetried = false;
   let lastStopReason: string | null = null;
+  let consultRequest: DeskConsultRequest | null = null;
   const toolCalls: DeskToolCallSummary[] = [];
   const finish = (outcome: DeskTurnOutcome): DeskTurnResult => ({
     outcome,
     leadFields,
-    stage: advance(stage, EVENT_OF[outcome.kind]),
+    stage: outcome.kind === "no_reply" ? stage : advance(stage, EVENT_OF[outcome.kind]),
     steps,
     usage,
     stopReason: lastStopReason,
     toolCalls,
+    ...(consultRequest ? { consult: consultRequest } : {}),
   });
+  const recordConsult = (call: Extract<DeskCall, { tool: "consult_team" }>) => {
+    if (consultRequest === null) {
+      consultRequest = { question: call.question, summary: call.summary };
+      toolCalls.push({ tool: call.tool, ok: true });
+      return { content: CONSULT_QUEUED_CONTENT, isError: false };
+    }
+    toolCalls.push({ tool: call.tool, ok: false, errorCode: "consult_limit_reached" });
+    return { content: CONSULT_LIMIT_CONTENT, isError: true };
+  };
   const handleMaxTokens = (): DeskTurnResult | null => {
     if (maxTokensRetried || steps >= MAX_STEPS)
       return finish(
@@ -366,10 +397,12 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
       const parsed = calls.map((c) => c.call);
       const terminal =
         parsed.find((c): c is Terminal => c.tool === "handoff_human") ??
-        parsed.find((c): c is Terminal => c.tool === "trigger_sector_process");
+        parsed.find((c): c is Terminal => c.tool === "trigger_sector_process") ??
+        parsed.find((c): c is Terminal => c.tool === "no_reply");
       if (terminal) {
         for (const { call } of calls) {
           if (call.tool === "save_lead_field") toolCalls.push({ tool: call.tool, ok: true });
+          else if (call.tool === "consult_team") recordConsult(call);
         }
         toolCalls.push({ tool: terminal.tool, ok: true });
         return finish(outcomeOf(terminal, text));
@@ -383,6 +416,14 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
         } else if (call.tool === "save_lead_field") {
           toolCalls.push({ tool: call.tool, ok: true });
           results.push({ type: "tool_result", toolUseId: id, content: "Saved.", isError: false });
+        } else if (call.tool === "consult_team") {
+          const consultResult = recordConsult(call);
+          results.push({
+            type: "tool_result",
+            toolUseId: id,
+            content: consultResult.content,
+            isError: consultResult.isError,
+          });
         } else if (call.tool === "catalog_search" || call.tool === "calendar_check") {
           const result = await input.tools.lookup(call, input.signal);
           toolCalls.push({
