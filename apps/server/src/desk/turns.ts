@@ -1,7 +1,8 @@
 import { batchIdempotencyKey } from "@vanr/desk-runtime";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, eq, gt, gte, inArray, isNull, lte, notInArray, or, type SQL, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
+import { hasHumanReplySinceInTx } from "./turn-lifecycle";
 
 const {
   deskFromMeReconciliations,
@@ -280,10 +281,14 @@ function claimableCondition(opts?: { turnId?: string; conversationId?: string })
   const expiredConfig = and(
     eq(deskTurns.status, "waiting_config"),
     lte(deskTurns.autoReplyDeadlineAt, sql`clock_timestamp()`),
+    noEarlierPending,
+    noPendingFromMe,
   );
   const expiredProviderWait = and(
     eq(deskTurns.status, "waiting_provider"),
     lte(deskTurns.autoReplyDeadlineAt, sql`clock_timestamp()`),
+    noEarlierPending,
+    noPendingFromMe,
   );
   const parts: (SQL | undefined)[] = [or(dueReady, expiredRunning, expiredConfig, expiredProviderWait)];
   if (opts?.turnId) parts.push(eq(deskTurns.id, opts.turnId));
@@ -574,6 +579,7 @@ export async function escalateClaimedDeskTurn(
         automationGeneration: convs.automationGeneration,
         autoReplyOverride: convs.autoReplyOverride,
         pauseReason: convs.pauseReason,
+        status: convs.status,
       })
       .from(convs)
       .where(and(eq(convs.workspaceId, turn.workspaceId), eq(convs.id, turn.conversationId)))
@@ -612,37 +618,32 @@ export async function escalateClaimedDeskTurn(
       )
       .orderBy(asc(msgs.inboundSeq), asc(msgs.id));
     const latestInboundAt = allEligible.at(-1)?.createdAt ?? locked.createdAt;
-    const [humanReplied] = await tx
-      .select({ id: msgs.id })
-      .from(msgs)
-      .where(
-        and(
-          eq(msgs.workspaceId, turn.workspaceId),
-          eq(msgs.conversationId, turn.conversationId),
-          eq(msgs.direction, "outbound"),
-          eq(msgs.senderType, "person"),
-          notInArray(msgs.deliveryStatus, ["failed", "revoked"]),
-          gte(msgs.createdAt, latestInboundAt),
-        ),
-      )
-      .limit(1);
-    const humanHandled = Boolean(c?.pauseReason) || Boolean(humanReplied);
-    if (!compatible || humanHandled) {
-      const cancelReason = humanHandled
-        ? "human_handled"
-        : !b
-          ? "bridge_deleted"
-          : !b.enabled
-            ? "bridge_paused"
-            : b.sectorId !== locked.sectorId || b.destinationEpoch !== locked.destinationEpoch
-              ? "bridge_config_changed"
-              : !c || c.bridgeId !== b.id || c.destinationEpoch !== locked.destinationEpoch
-                ? "conversation_deleted"
-                : c.automationGeneration !== expectedGen
-                  ? "turn_canceled"
-                  : !autoOn
-                    ? "auto_reply_disabled"
-                    : "sector_paused";
+    const humanReplied = await hasHumanReplySinceInTx(
+      txDb,
+      turn.workspaceId,
+      turn.conversationId,
+      latestInboundAt,
+    );
+    const resolved = c?.status === "resolved";
+    const humanHandled = Boolean(c?.pauseReason) || humanReplied;
+    if (!compatible || resolved || humanHandled) {
+      const cancelReason = resolved
+        ? "conversation_resolved"
+        : humanHandled
+          ? "human_handled"
+          : !b
+            ? "bridge_deleted"
+            : !b.enabled
+              ? "bridge_paused"
+              : b.sectorId !== locked.sectorId || b.destinationEpoch !== locked.destinationEpoch
+                ? "bridge_config_changed"
+                : !c || c.bridgeId !== b.id || c.destinationEpoch !== locked.destinationEpoch
+                  ? "conversation_deleted"
+                  : c.automationGeneration !== expectedGen
+                    ? "turn_canceled"
+                    : !autoOn
+                      ? "auto_reply_disabled"
+                      : "sector_paused";
       await tx
         .update(deskTurns)
         .set({
@@ -728,7 +729,7 @@ export async function spawnFollowUpTurnInTx(
   const claimedSeq = completedTurn.claimedSeq ?? completedTurn.lastInboundSeq;
   if (completedTurn.wantedSeq <= claimedSeq) return null;
   const [nextMsg] = await tx
-    .select({ seq: msgs.inboundSeq })
+    .select({ seq: msgs.inboundSeq, createdAt: msgs.createdAt })
     .from(msgs)
     .where(
       and(
@@ -742,7 +743,8 @@ export async function spawnFollowUpTurnInTx(
     .orderBy(asc(msgs.inboundSeq))
     .limit(1);
   const firstSeq = nextMsg?.seq;
-  if (firstSeq === null || firstSeq === undefined) return null;
+  const firstCreatedAt = nextMsg?.createdAt;
+  if (firstSeq === null || firstSeq === undefined || !firstCreatedAt) return null;
   const q = Math.max(0, Math.trunc(quietMs));
   const mw = maxWaitMs ?? computeDeskMaxWaitMs(q);
   const dl = deadlineMs ?? activeLimits.autoReplyDeadlineMs;
@@ -765,7 +767,7 @@ export async function spawnFollowUpTurnInTx(
       status: "pending",
       availableAt: afterClock(q),
       maxWaitAt: afterClock(mw),
-      autoReplyDeadlineAt: afterClock(dl),
+      autoReplyDeadlineAt: sql`${firstCreatedAt.toISOString()}::timestamptz + ${Math.trunc(dl)} * interval '1 millisecond'`,
       createdAt: sql`clock_timestamp()`,
       updatedAt: sql`clock_timestamp()`,
     })

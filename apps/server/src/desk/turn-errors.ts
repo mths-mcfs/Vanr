@@ -3,7 +3,7 @@ import { type DeskToolCallSummary, deskTurnErrorTelemetry } from "@vanr/desk-run
 import { schema } from "@vanr/engine/db";
 import { PRICES } from "@vanr/engine/models/prices";
 import { billedUsage, ModelError, type Usage } from "@vanr/engine/models/types";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { autoReplyOn, type DeskTurnHooks, isGrantRevokedError } from "../integrations/desk-compiler";
 import type { DeskFenceReason } from "../integrations/desk-turn-helpers";
@@ -26,7 +26,13 @@ import {
   TRANSIENT_DESK_ERROR_CODES,
 } from "./turns";
 
-const { deskTurns, externalBridges: bridges, externalConversations: convs, sectors } = schema;
+const {
+  deskCredentialHealth,
+  deskTurns,
+  externalBridges: bridges,
+  externalConversations: convs,
+  sectors,
+} = schema;
 
 export const MAX_TRACKED_DELAY_MS = 5_000;
 
@@ -591,6 +597,7 @@ export async function closeDuplicateDeskTurn(
     claimToken: string;
     claimedSeq: number;
     quietMs: number;
+    deadlineMs?: number;
     outcomeKind: string;
     configErrorCode: string | null;
     attemptPayload: Omit<RecordDeskTurnAttemptInput, "workspaceId" | "turnId" | "attemptNo">;
@@ -632,7 +639,15 @@ export async function closeDuplicateDeskTurn(
       });
       if (finalStatus === "done" && closed.wantedSeq > input.claimedSeq) {
         followUpId =
-          (await spawnFollowUpTurnInTx(tx as unknown as typeof deps.db, closed, input.quietMs))?.id ?? null;
+          (
+            await spawnFollowUpTurnInTx(
+              tx as unknown as typeof deps.db,
+              closed,
+              input.quietMs,
+              undefined,
+              input.deadlineMs,
+            )
+          )?.id ?? null;
       }
     }
   });
@@ -722,14 +737,56 @@ export async function settleProviderBlockedTurn(
     credentialId: string | null;
     model: ExecutionModel | null;
     err: unknown;
+    blockedKeys?: readonly string[];
+    usage?: Usage;
+    toolCalls?: readonly DeskToolCallSummary[];
     inboundIds: readonly string[];
     latencyMs: number;
+    scheduleWake?: (conversationId: string, delayMs: number, track?: boolean) => void;
   },
 ): Promise<void> {
   const { turn, claimToken, errorCode, inboundIds, latencyMs } = input;
   if (!(await canRetryTurnBeforeDeadline(deps, turn.id, 0))) {
     await escalateExpiredDeskTurn(deps, turn, claimToken, inboundIds, latencyMs);
     return;
+  }
+  const fallbackTelemetry =
+    input.usage !== undefined || input.toolCalls !== undefined
+      ? { usage: input.usage, toolCalls: input.toolCalls }
+      : undefined;
+  const attempt = {
+    ...executionMetrics(deps, input.model, input.err, fallbackTelemetry),
+    credentialId: input.credentialId,
+    status: "retryable_error" as const,
+    stopReason: PROVIDER_BLOCKED_STOP_REASON,
+    errorCode,
+    latencyMs,
+    messageIds: inboundIds,
+  };
+  if (input.blockedKeys && input.blockedKeys.length > 0) {
+    const [recovered] = await deps.db
+      .select({ id: deskCredentialHealth.id })
+      .from(deskCredentialHealth)
+      .where(
+        and(
+          eq(deskCredentialHealth.workspaceId, turn.workspaceId),
+          inArray(deskCredentialHealth.credentialKey, [...input.blockedKeys]),
+          eq(deskCredentialHealth.state, "healthy"),
+        ),
+      )
+      .limit(1);
+    if (recovered) {
+      const requeued = await requeueDeskTurn(deps.db, {
+        turnId: turn.id,
+        claimToken,
+        status: "pending",
+        delayMs: 0,
+        lastErrorCode: null,
+        attempt,
+      });
+      if (requeued) input.scheduleWake?.(turn.conversationId, 0, true);
+      return;
+    }
   }
   await requeueDeskTurn(deps.db, {
     turnId: turn.id,
@@ -738,14 +795,6 @@ export async function settleProviderBlockedTurn(
     delayMs: Math.max(50, input.retryAfterMs),
     capAtDeadline: true,
     lastErrorCode: errorCode,
-    attempt: {
-      ...executionMetrics(deps, input.model, input.err),
-      credentialId: input.credentialId,
-      status: "retryable_error",
-      stopReason: PROVIDER_BLOCKED_STOP_REASON,
-      errorCode,
-      latencyMs,
-      messageIds: inboundIds,
-    },
+    attempt,
   });
 }

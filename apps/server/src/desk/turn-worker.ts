@@ -17,7 +17,7 @@ import { log } from "../logger";
 import { sectorStopped } from "../sectors";
 import { emitDeskConversationEvent } from "./access";
 import { recoverPendingAdmissions } from "./admission";
-import { buildDeskHistoryEntries, loadDeskReplyToMap } from "./context";
+import { buildDeskHistoryEntries, loadDeskReplyToMap, resolveDeskAutoReplyDeadlineMs } from "./context";
 import { type DeskRunResult, executeDeskTurnWithHealthAndFallback } from "./health";
 import {
   closeDuplicateDeskTurn,
@@ -31,7 +31,7 @@ import {
   settleUnavailableModel,
   usageCostUsd,
 } from "./turn-errors";
-import { raceWithTimeout } from "./turn-lifecycle";
+import { hasHumanReplySinceInTx, raceWithTimeout } from "./turn-lifecycle";
 import {
   cancelClaimedDeskTurn,
   claimNextDeskTurn,
@@ -447,6 +447,10 @@ export async function executeClaimedDeskTurn(
       await cancelWithAttempt("auto_reply_disabled");
       return;
     }
+    if (conv.status === "resolved") {
+      await cancelWithAttempt("conversation_resolved");
+      return;
+    }
     if (conv.automationGeneration !== turn.automationGeneration) {
       await cancelWithAttempt("turn_canceled");
       return;
@@ -496,6 +500,9 @@ export async function executeClaimedDeskTurn(
           inbound = batch;
           const ids = batch.map((m) => m.id);
           inboundIds = ids;
+          if (await hasHumanReplySinceInTx(deps.db, conv.workspaceId, conv.id, last.createdAt)) {
+            return { kind: "human_handled" as const, ids };
+          }
           const earlier = (
             await deps.db
               .select()
@@ -534,6 +541,10 @@ export async function executeClaimedDeskTurn(
         await cancelWithAttempt("empty_batch");
         return;
       }
+      if (prep.kind === "human_handled") {
+        await cancelWithAttempt("human_handled", prep.ids);
+        return;
+      }
       const exec = await executeDeskTurnWithHealthAndFallback(deps, {
         ...prep,
         bridge,
@@ -555,6 +566,7 @@ export async function executeClaimedDeskTurn(
           claimToken,
           inboundIds,
           latencyMs: elapsedMs(),
+          scheduleWake: opts?.scheduleWake,
         });
         return;
       }
@@ -711,6 +723,7 @@ export async function executeClaimedDeskTurn(
         claimToken,
         claimedSeq,
         quietMs,
+        deadlineMs: resolveDeskAutoReplyDeadlineMs(bridge, limits.autoReplyDeadlineMs),
         outcomeKind: result.outcome.kind,
         configErrorCode: result.outcome.kind === "configuration_error" ? result.outcome.code : null,
         attemptPayload,

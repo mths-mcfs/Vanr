@@ -46,7 +46,8 @@ export function accessibleSourceSql(workspaceId: string, userId: string): SQL {
     )
     or (
       jsonb_typeof(${notifications.source} -> 'sectorId') = 'string'
-      and btrim(${notifications.source} ->> 'sectorId') <> ''
+      and btrim(${notifications.source} ->> 'sectorId') = ${notifications.source} ->> 'sectorId'
+      and ${notifications.source} ->> 'sectorId' <> ''
       and exists (
         select 1 from ${sectorMembers}
         inner join ${members}
@@ -108,7 +109,11 @@ export async function seesNotificationSource(
       .limit(1);
     if (!m) return { ok: false, reason: "desk_access" };
     if (!can(m.role, "configure")) {
-      const sectorId = typeof row.source.sectorId === "string" ? row.source.sectorId.trim() : "";
+      const rawSectorId = row.source.sectorId;
+      const sectorId =
+        typeof rawSectorId === "string" && rawSectorId.length > 0 && rawSectorId === rawSectorId.trim()
+          ? rawSectorId
+          : "";
       if (!sectorId) return { ok: false, reason: "desk_access" };
       const [lead] = await db
         .select({ userId: sectorMembers.userId })

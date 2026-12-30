@@ -2,7 +2,7 @@ import type { UsageReport, Workspace, WorkspaceOverview, WorkspaceSettings } fro
 import { can } from "@vanr/contract";
 import { ROLES } from "@vanr/core/roles";
 import { HANDLE_RE } from "@vanr/core/text";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { randomId } from "@vanr/engine/ids";
 import { and, count, eq, isNull } from "drizzle-orm";
 import type { Hono } from "hono";
@@ -22,6 +22,7 @@ import { type AppEnv, type Ctx, requireUser } from "../context";
 import { approvalsWaitingFor } from "../control";
 import { isUniqueViolation } from "../db-errors";
 import { releaseSeats } from "../debates";
+import { clearWorkspacePrimaryRevokedInTx } from "../desk/health";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { decodeImage, imageResponse } from "../images";
 import {
@@ -130,7 +131,14 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
     );
     const { db } = c.get("deps");
     await requireCredential(db, workspaceId, input.primaryCredentialId);
-    if (hasChanges(input)) await db.update(workspaces).set(input).where(eq(workspaces.id, workspaceId));
+    if (hasChanges(input)) {
+      await db.transaction(async (tx) => {
+        await tx.update(workspaces).set(input).where(eq(workspaces.id, workspaceId));
+        if (input.primaryCredentialId !== undefined) {
+          await clearWorkspacePrimaryRevokedInTx(tx as unknown as Db, workspaceId);
+        }
+      });
+    }
     return c.json(toSettings(await loadWorkspace(c), seesSpend(me)), 200, { "cache-control": "no-store" });
   });
 

@@ -102,6 +102,10 @@ const EnvSchema = z.object({
     .optional(),
   DESK_TRANSCRIPTION_API_KEY: z.string().optional(),
   DESK_TRANSCRIPTION_MODEL: z.string().trim().min(1).max(120).default("whisper-1"),
+  DESK_CREDENTIAL_FAILURE_THRESHOLD: z.coerce.number().int().min(1).max(20).default(3),
+  DESK_CREDENTIAL_AUTH_COOLDOWN_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(60_000),
+  DESK_CREDENTIAL_PROVIDER_COOLDOWN_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(30_000),
+  DESK_CREDENTIAL_PROBE_LEASE_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
   COMPOSIO_API_KEY: z.string().optional(),
   COMPOSIO_API_URL: z.string().url().default("https://backend.composio.dev"),
   COMPOSIO_GMAIL_AUTH_CONFIG: z.string().optional(),
@@ -185,7 +189,15 @@ export interface Config {
     reranker: { kind: "local"; url: string; model: string | null; protocol: LocalRerankProtocol } | null;
   };
   drive: { gotenbergUrl: string | null; whisperUrl: string | null };
-  desk: { transcription: { url: string; apiKey: string | null; model: string } | null };
+  desk: {
+    transcription: { url: string; apiKey: string | null; model: string } | null;
+    credentialHealth: {
+      failureThreshold: number;
+      authCooldownMs: number;
+      providerCooldownMs: number;
+      probeLeaseMs: number;
+    };
+  };
   cloud: { provider: "e2b"; apiKey: string; template: string } | null;
   runnerSigning: { seed: string; publicKey: string } | null;
   integrations: {
@@ -392,6 +404,12 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
             model: e.DESK_TRANSCRIPTION_MODEL,
           }
         : null,
+      credentialHealth: {
+        failureThreshold: e.DESK_CREDENTIAL_FAILURE_THRESHOLD,
+        authCooldownMs: e.DESK_CREDENTIAL_AUTH_COOLDOWN_MS,
+        providerCooldownMs: e.DESK_CREDENTIAL_PROVIDER_COOLDOWN_MS,
+        probeLeaseMs: e.DESK_CREDENTIAL_PROBE_LEASE_MS,
+      },
     },
     cloud: e.E2B_API_KEY ? { provider: "e2b", apiKey: e.E2B_API_KEY, template: e.E2B_TEMPLATE } : null,
     runnerSigning: e.RUNNER_SIGNING_KEY

@@ -19,7 +19,7 @@ plugin({
         source = replaceOnce(source, /if \(cred\?\.revokedAt\)/g, "if (false)", "revoked credential guard");
         source = replaceOnce(
           source,
-          /if \(agent\.credentialId && !cred\)/g,
+          /if \(effectiveId && !cred\)/g,
           "if (false)",
           "missing credential guard",
         );

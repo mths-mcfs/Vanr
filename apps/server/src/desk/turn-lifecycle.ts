@@ -1,13 +1,36 @@
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import type { DeskTurnHooks } from "../integrations/desk-compiler";
 
-const { deskTurns, externalBridges: bridges, externalConversations: convs } = schema;
+const { deskTurns, externalBridges: bridges, externalConversations: convs, externalMessages: msgs } = schema;
 
 type BridgeRow = typeof bridges.$inferSelect;
 
 const ACTIVE_STATUSES = ["pending", "running", "waiting_provider", "waiting_config"] as const;
+
+export async function hasHumanReplySinceInTx(
+  tx: Db,
+  workspaceId: string,
+  conversationId: string,
+  since: Date,
+): Promise<boolean> {
+  const [row] = await tx
+    .select({ id: msgs.id })
+    .from(msgs)
+    .where(
+      and(
+        eq(msgs.workspaceId, workspaceId),
+        eq(msgs.conversationId, conversationId),
+        eq(msgs.direction, "outbound"),
+        eq(msgs.senderType, "person"),
+        notInArray(msgs.deliveryStatus, ["failed", "revoked"]),
+        gte(msgs.createdAt, since),
+      ),
+    )
+    .limit(1);
+  return row !== undefined;
+}
 
 export async function cancelConversationTurnsInTx(
   tx: Db,

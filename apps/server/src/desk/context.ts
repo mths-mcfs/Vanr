@@ -268,7 +268,6 @@ export function resolveDeskAutoReplyDeadlineMs(
           MAX_DESK_AUTO_REPLY_DEADLINE_MINUTES,
         ) * 60_000
       : fallbackDefaultMs;
-  if (bridge.platform === "whatsapp") return Math.min(rawMs, maxMs);
   return Math.min(rawMs, maxMs);
 }
 

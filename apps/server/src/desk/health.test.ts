@@ -15,26 +15,44 @@ import { deskWorld } from "../../test/desk-runtime-scenarios";
 import { SERVER_TEST_MS, settle, type signedIn, startTestServer } from "../../test/harness";
 import { call, ws } from "../../test/route-calls";
 import { memberOf } from "../../test/seed";
+import { loadConfig } from "../config";
 import { toBusEvent } from "../events/bus";
-import { bindDeskRuntime, type DeskModelPort, resetDeskRuntimeForTest } from "../integrations/desk-compiler";
+import {
+  bindDeskRuntime,
+  type DeskModelPort,
+  resetDeskRuntimeForTest,
+  saveDeskOutcome,
+} from "../integrations/desk-compiler";
 import { createProviderLookup } from "../models";
+import { seesNotificationSource } from "../notify/access";
 import { listNotifications } from "../notify/notifications";
 import type { RunningServer } from "../server";
 import { persistAndAdmitInboundMessage } from "./admission";
 import { resolveDeskAutoReplyDeadlineMs } from "./context";
+import { updateDeskConversationWithProvenance } from "./escalation";
 import {
   acquireCredentialExecution,
   classifyCredentialHealthError,
   computeCredentialFingerprint,
   configureDeskCredentialHealthForTest,
+  DESK_PROVIDER_INCIDENT,
+  DESK_PROVIDER_RECOVERED,
   emitCredentialIncidentAlertOnce,
   emitCredentialRecoveredAlert,
   recordCredentialFailure,
   recordCredentialSuccess,
+  WORKSPACE_PRIMARY_CREDENTIAL_KEY,
+  wakeWaitingProviderTurnsInTx,
 } from "./health";
 import { deskOutcomes } from "./outcomes";
+import { settleProviderBlockedTurn } from "./turn-errors";
 import { processDueDeskTurns } from "./turn-worker";
-import { configureDeskTurnLimitsForTest } from "./turns";
+import {
+  claimNextDeskTurn,
+  configureDeskTurnLimitsForTest,
+  escalateClaimedDeskTurn,
+  spawnFollowUpTurnInTx,
+} from "./turns";
 
 const {
   credentials,
@@ -1377,6 +1395,848 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
         "desk_provider_incident",
         "desk_provider_recovered",
       ]);
+
+      const wsPadded = await memberOf(
+        server,
+        world.workspaceId,
+        "Lead Padded",
+        `acl-pad-${world.tag}@health.test`,
+      );
+      await server.deps.db.insert(sectorMembers).values({
+        workspaceId: world.workspaceId,
+        sectorId: world.sectorId,
+        userId: wsPadded.user.id,
+        role: "lead",
+      });
+      await server.deps.db.insert(notifications).values({
+        id: newId("ntf"),
+        workspaceId: world.workspaceId,
+        userId: wsPadded.user.id,
+        kind: "desk_provider_incident",
+        reason: "desk_provider_incident",
+        groupKey: `desk_provider_incident:cred:pad-${world.tag}`,
+        tab: "action_needed",
+        waiting: true,
+        critical: true,
+        source: {
+          credentialKey: `cred:pad-${world.tag}`,
+          sectorId: ` ${world.sectorId} `,
+          label: "Padded",
+        },
+        latest: { title: "Padded", text: "auth" },
+        actors: [],
+      });
+      const paddedListed = await listNotifications(server.deps.db, {
+        workspaceId: world.workspaceId,
+        userId: wsPadded.user.id,
+        filter: "all",
+        limit: 50,
+        now: server.deps.now(),
+      });
+      expect(paddedListed.items).toHaveLength(0);
+      expect(
+        await seesNotificationSource(server.deps.db, {
+          workspaceId: world.workspaceId,
+          userId: wsPadded.user.id,
+          kind: "desk_provider_incident",
+          source: { sectorId: ` ${world.sectorId} ` },
+        }),
+      ).toEqual({ ok: false, reason: "desk_access" });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "HTTP DELETE revoking or purging workspace primary credential and dangling primaryCredentialId never hit platform key until PATCH /settings",
+    async () => {
+      const platformCalls: string[] = [];
+      const realFetch = globalThis.fetch;
+      const platformServer = await startTestServer({
+        realModels: true,
+        fetchExternal: Object.assign(
+          async (input: string | URL | Request, init?: RequestInit) => {
+            const url =
+              typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            if (
+              url.includes("anthropic") ||
+              new Headers(init?.headers).get("x-api-key") === "sk-ant-plat-b1"
+            ) {
+              platformCalls.push(url);
+            }
+            return Response.json({ ok: true });
+          },
+          { preconnect: () => {} },
+        ),
+        env: {
+          MODEL_PROVIDER: "anthropic",
+          ANTHROPIC_API_KEY: "sk-ant-plat-b1",
+          ALLOW_PRIVATE_NETWORKS: "true",
+          ALLOW_PLAINTEXT_INTEGRATIONS: "true",
+        },
+      });
+      globalThis.fetch = Object.assign(
+        async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.startsWith(platformServer.url)) return realFetch(input, init);
+          if (url.includes("anthropic.com")) {
+            platformCalls.push(url);
+            return Response.json({ error: { message: "must not call" } }, { status: 401 });
+          }
+          return realFetch(input, init);
+        },
+        { preconnect: () => {} },
+      );
+
+      try {
+        for (const purge of [false, true]) {
+          const world = await deskWorld(platformServer, model, { debounceMs: 0 });
+          expect((await world.patch({ audienceMode: "open" })).status).toBe(200);
+          const credId = await createAndGrantCredential(
+            platformServer,
+            world.admin,
+            world.workspaceId,
+            world.sectorId,
+            { label: `Primary ${purge ? "Purge" : "Soft"}`, apiKey: `sk-ant-b1-${purge}`, grant: false },
+          );
+          expect(
+            (await call(world.admin, "PATCH", `${world.w}/settings`, { primaryCredentialId: credId })).status,
+          ).toBe(200);
+
+          const del = await call(
+            world.admin,
+            "DELETE",
+            `${world.w}/credentials/${credId}${purge ? "?purge=true" : ""}`,
+          );
+          expect(del.status).toBe(204);
+          await settle(platformServer);
+
+          expect(
+            await platformServer.deps.runtime.providerForSector(
+              world.workspaceId,
+              world.sectorId,
+              "claude-haiku-5-5",
+            ),
+          ).toEqual({ error: "no_credential" });
+          const bridge = await world.bridgeRow();
+          if (!bridge) throw new Error("bridge missing");
+          const p = await admitInbound(platformServer, bridge, {
+            phone: `55119880000${purge ? "2" : "1"}`,
+            id: `b1-${purge}-${world.tag}`,
+            body: "No platform fallback",
+          });
+          await platformServer.deps.db
+            .update(deskTurns)
+            .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+            .where(eq(deskTurns.id, p.turn.id));
+          await processDueDeskTurns(platformServer.deps, { conversationId: p.conv.id });
+          await settle(platformServer);
+
+          expect(platformCalls).toHaveLength(0);
+          expect(
+            (await platformServer.deps.db.select().from(deskTurns).where(eq(deskTurns.id, p.turn.id)))[0]
+              ?.status,
+          ).toBe("waiting_provider");
+          const openPrimary = await healthRow(
+            platformServer,
+            world.workspaceId,
+            WORKSPACE_PRIMARY_CREDENTIAL_KEY,
+          );
+          expect(openPrimary?.state).toBe("open");
+          expect(openPrimary?.lastErrorCode).toBe("no_credential");
+          const alerts = await platformServer.deps.db
+            .select()
+            .from(notifications)
+            .where(
+              and(
+                eq(notifications.workspaceId, world.workspaceId),
+                eq(notifications.kind, "desk_provider_incident"),
+              ),
+            );
+          expect(alerts.length).toBeGreaterThanOrEqual(1);
+
+          expect(
+            (await call(world.admin, "PATCH", `${world.w}/settings`, { primaryCredentialId: null })).status,
+          ).toBe(200);
+          const cleared = await healthRow(
+            platformServer,
+            world.workspaceId,
+            WORKSPACE_PRIMARY_CREDENTIAL_KEY,
+          );
+          expect(cleared?.state).toBe("healthy");
+          const afterOptIn = await platformServer.deps.runtime.providerForSector(
+            world.workspaceId,
+            world.sectorId,
+            "claude-haiku-5-5",
+          );
+          expect("error" in afterOptIn).toBe(false);
+        }
+
+        const worldDangling = await deskWorld(platformServer, model, { debounceMs: 0 });
+        await platformServer.deps.db
+          .update(workspaces)
+          .set({ primaryCredentialId: "crd_missing_dangling" })
+          .where(eq(workspaces.id, worldDangling.workspaceId));
+        expect(
+          await platformServer.deps.runtime.providerForSector(
+            worldDangling.workspaceId,
+            worldDangling.sectorId,
+            "claude-haiku-5-5",
+          ),
+        ).toEqual({ error: "no_credential" });
+        expect(platformCalls).toHaveLength(0);
+      } finally {
+        globalThis.fetch = realFetch;
+        await platformServer.stop();
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "stale probe fencing prevents reopening recovered circuit, displacing active probe, or clearing failures",
+    async () => {
+      configureDeskCredentialHealthForTest({
+        failureThreshold: 3,
+        authCooldownMs: 60_000,
+        providerCooldownMs: 30_000,
+        probeLeaseMs: 30_000,
+      });
+      const world = await deskWorld(server, model, { debounceMs: 0 });
+      const credId = await createAndGrantCredential(server, world.admin, world.workspaceId, world.sectorId, {
+        label: "Fence Key",
+        apiKey: "sk-ant-fence-001",
+      });
+      const row = await credentialRow(server, credId);
+      const credentialKey = `cred:${credId}`;
+      const identity = {
+        workspaceId: world.workspaceId,
+        credentialKey,
+        credentialId: credId,
+        credentialFingerprint: computeCredentialFingerprint({ kind: "credential", row }),
+      };
+
+      await recordCredentialFailure(server.deps.db, {
+        ...identity,
+        errorCode: "auth",
+        errorStatus: 401,
+        immediateOpen: true,
+        probeToken: null,
+      });
+      await server.deps.db
+        .update(deskCredentialHealth)
+        .set({ cooldownUntil: sql`clock_timestamp() - interval '1 second'` })
+        .where(
+          and(
+            eq(deskCredentialHealth.workspaceId, world.workspaceId),
+            eq(deskCredentialHealth.credentialKey, credentialKey),
+          ),
+        );
+      const probeA = await acquireCredentialExecution(server.deps.db, identity);
+      if (probeA.kind !== "proceed" || probeA.mode !== "half_open_probe") throw new Error("expected probeA");
+
+      const tokenlessDuringProbe = await recordCredentialFailure(server.deps.db, {
+        ...identity,
+        errorCode: "overloaded",
+        errorStatus: 503,
+        immediateOpen: false,
+        probeToken: null,
+      });
+      expect(tokenlessDuringProbe.shouldNotifyIncident).toBe(false);
+      const intact = await healthRow(server, world.workspaceId, credentialKey);
+      expect(intact?.state).toBe("half_open");
+      expect(intact?.probeToken).toBe(probeA.probeToken);
+
+      await server.deps.db
+        .update(deskCredentialHealth)
+        .set({ probeLeaseUntil: sql`clock_timestamp() - interval '1 second'` })
+        .where(
+          and(
+            eq(deskCredentialHealth.workspaceId, world.workspaceId),
+            eq(deskCredentialHealth.credentialKey, credentialKey),
+          ),
+        );
+      const probeB = await acquireCredentialExecution(server.deps.db, identity);
+      if (probeB.kind !== "proceed" || probeB.mode !== "half_open_probe") throw new Error("expected probeB");
+
+      expect(
+        await recordCredentialSuccess(server.deps.db, { ...identity, probeToken: probeB.probeToken }),
+      ).toMatchObject({ recovered: true });
+      expect((await healthRow(server, world.workspaceId, credentialKey))?.state).toBe("healthy");
+
+      const staleFailAfterRecovery = await recordCredentialFailure(server.deps.db, {
+        ...identity,
+        errorCode: "auth",
+        errorStatus: 401,
+        immediateOpen: true,
+        probeToken: probeA.probeToken,
+      });
+      expect(staleFailAfterRecovery).toEqual({
+        opened: false,
+        shouldNotifyIncident: false,
+        incidentId: null,
+        retryAfterMs: 0,
+      });
+      expect((await healthRow(server, world.workspaceId, credentialKey))?.state).toBe("healthy");
+
+      await recordCredentialFailure(server.deps.db, {
+        ...identity,
+        errorCode: "overloaded",
+        errorStatus: 503,
+        immediateOpen: false,
+        probeToken: null,
+      });
+      expect((await healthRow(server, world.workspaceId, credentialKey))?.consecutiveFailures).toBe(1);
+      expect(
+        await recordCredentialSuccess(server.deps.db, { ...identity, probeToken: probeA.probeToken }),
+      ).toEqual({ recovered: false, incidentId: null });
+      expect((await healthRow(server, world.workspaceId, credentialKey))?.consecutiveFailures).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "human reply with pauseOnHumanReply=false and conversation resolution cancel active and racing turns",
+    async () => {
+      const world = await deskWorld(server, model, { debounceMs: 0 });
+      expect(
+        (
+          await world.patch({
+            audienceMode: "open",
+            deskConfig: { debounceMs: 0, openPolicy: { pauseOnHumanReply: false } },
+          })
+        ).status,
+      ).toBe(200);
+      const bridge = await world.bridgeRow();
+      if (!bridge) throw new Error("bridge missing");
+      const credId = await createAndGrantCredential(server, world.admin, world.workspaceId, world.sectorId, {
+        label: "Cancel Key",
+        apiKey: "sk-ant-cancel-001",
+      });
+      await setSectorCredential(server, world.sectorId, credId);
+
+      let llmCalls = 0;
+      let outage = true;
+      bindDeskRuntime(server.deps, {
+        model: scriptedPort(() => {
+          if (outage) throw new ModelError("auth", "401 Outage", undefined, undefined, 401);
+          llmCalls++;
+          return "Zombie reply";
+        }),
+      });
+
+      const p1 = await admitInbound(server, bridge, {
+        phone: "5511977000001",
+        id: `hr-no-pause-${world.tag}`,
+        body: "Waiting while outage",
+      });
+      await server.deps.db
+        .update(deskTurns)
+        .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(deskTurns.id, p1.turn.id));
+      await processDueDeskTurns(server.deps, { conversationId: p1.conv.id });
+      await settle(server);
+      expect(
+        (await server.deps.db.select().from(deskTurns).where(eq(deskTurns.id, p1.turn.id)))[0]?.status,
+      ).toBe("waiting_provider");
+
+      await server.deps.db.insert(msgs).values({
+        id: newId("ems"),
+        workspaceId: world.workspaceId,
+        conversationId: p1.conv.id,
+        bridgeId: bridge.id,
+        destinationEpoch: bridge.destinationEpoch,
+        direction: "outbound",
+        senderType: "person",
+        senderId: world.admin.user.id,
+        body: "Human already replied",
+        deliveryStatus: "sent",
+        createdAt: new Date(Date.now() + 1_000),
+        updatedAt: new Date(Date.now() + 1_000),
+      });
+
+      outage = false;
+      await server.deps.db
+        .update(deskCredentialHealth)
+        .set({ cooldownUntil: sql`clock_timestamp() - interval '1 second'` })
+        .where(
+          and(
+            eq(deskCredentialHealth.workspaceId, world.workspaceId),
+            eq(deskCredentialHealth.credentialKey, `cred:${credId}`),
+          ),
+        );
+      await server.deps.db
+        .update(deskTurns)
+        .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(deskTurns.id, p1.turn.id));
+      await processDueDeskTurns(server.deps, { conversationId: p1.conv.id });
+      await settle(server);
+
+      expect(llmCalls).toBe(0);
+      expect((await world.outbound(p1.conv.id)).filter((m) => m.senderType === "agent")).toHaveLength(0);
+      const [t1] = await server.deps.db.select().from(deskTurns).where(eq(deskTurns.id, p1.turn.id));
+      expect(t1?.status).toBe("canceled");
+      expect(t1?.lastErrorCode).toBe("human_handled");
+
+      const p2 = await admitInbound(server, bridge, {
+        phone: "5511977000002",
+        id: `res-turn-${world.tag}`,
+        body: "Resolve cancels active turn",
+      });
+      const resolved = await updateDeskConversationWithProvenance(
+        server.deps,
+        { workspaceId: world.workspaceId, userId: world.admin.user.id, role: "owner", handle: "owner" },
+        p2.conv.id,
+        { status: "resolved" },
+      );
+      expect(resolved.canceledTurns).toBe(true);
+      const [t2] = await server.deps.db.select().from(deskTurns).where(eq(deskTurns.id, p2.turn.id));
+      expect(t2?.status).toBe("canceled");
+      expect(t2?.lastErrorCode).toBe("conversation_resolved");
+
+      const p3 = await admitInbound(server, bridge, {
+        phone: "5511977000003",
+        id: `res-race-${world.tag}`,
+        body: "Claimed before resolve",
+      });
+      await server.deps.db
+        .update(deskTurns)
+        .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(deskTurns.id, p3.turn.id));
+      const claimed = await claimNextDeskTurn(server.deps.db, { turnId: p3.turn.id });
+      if (!claimed?.claimToken) throw new Error("expected claimed turn");
+      await server.deps.db.update(convs).set({ status: "resolved" }).where(eq(convs.id, p3.conv.id));
+      const esc = await escalateClaimedDeskTurn(server.deps.db, {
+        turn: claimed,
+        claimToken: claimed.claimToken,
+        reason: "auto_reply_deadline",
+        summary: "expired",
+        errorCode: "auto_reply_deadline_exceeded",
+        messageIds: [p3.msg.id],
+      });
+      expect(esc).toEqual({ kind: "canceled" });
+      expect((await server.deps.db.select().from(convs).where(eq(convs.id, p3.conv.id)))[0]?.status).toBe(
+        "resolved",
+      );
+      expect(
+        await server.deps.db
+          .select()
+          .from(domainEvents)
+          .where(
+            and(
+              eq(domainEvents.workspaceId, world.workspaceId),
+              eq(domainEvents.subjectId, p3.conv.id),
+              eq(domainEvents.type, "desk.handoff_requested"),
+            ),
+          ),
+      ).toHaveLength(0);
+
+      const savedFenced = await saveDeskOutcome(server.deps, {
+        snap: {
+          workspaceId: world.workspaceId,
+          bridgeId: bridge.id,
+          version: bridge.version,
+          epoch: bridge.destinationEpoch,
+          sectorId: world.sectorId,
+          conversationId: p3.conv.id,
+        },
+        out: { target: "5511977000003", isGroup: false, sectorName: "Desk" },
+        batch: [{ id: p3.msg.id, createdAt: p3.msg.createdAt, senderId: p3.msg.senderId }],
+        result: { outcome: { kind: "replied", text: "Late reply" }, leadFields: {} },
+        processIds: new Map(),
+      });
+      expect(savedFenced).toEqual({ kind: "fenced", reason: "turn_canceled" });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "revoking an open credential never resets health or wakes waiters, wakes are scoped, and recovery closes only matching incident",
+    async () => {
+      const world = await deskWorld(server, model, { debounceMs: 0 });
+      expect((await world.patch({ audienceMode: "open" })).status).toBe(200);
+      const bridgeA = await world.bridgeRow();
+      if (!bridgeA) throw new Error("bridgeA missing");
+      const credA = await createAndGrantCredential(server, world.admin, world.workspaceId, world.sectorId, {
+        label: "Cred A",
+        apiKey: "sk-ant-s1-cred-a",
+      });
+      await setSectorCredential(server, world.sectorId, credA);
+      const rowA = await credentialRow(server, credA);
+      const fpA = computeCredentialFingerprint({ kind: "credential", row: rowA });
+      const keyA = `cred:${credA}`;
+      const incA1 = await recordCredentialFailure(server.deps.db, {
+        workspaceId: world.workspaceId,
+        credentialKey: keyA,
+        credentialId: credA,
+        credentialFingerprint: fpA,
+        errorCode: "auth",
+        errorStatus: 401,
+        immediateOpen: true,
+        probeToken: null,
+      });
+      if (!incA1.incidentId) throw new Error("expected incA1");
+      await emitCredentialIncidentAlertOnce(server.deps, {
+        workspaceId: world.workspaceId,
+        credentialKey: keyA,
+        credentialId: credA,
+        incidentId: incA1.incidentId,
+        label: "Cred A",
+        sectorId: world.sectorId,
+        errorCode: "auth",
+        errorStatus: 401,
+      });
+
+      const waitingA = await admitInbound(server, bridgeA, {
+        phone: "5511966000001",
+        id: `s1-a-${world.tag}`,
+        body: "Wait A",
+      });
+      await server.deps.db
+        .update(deskTurns)
+        .set({
+          status: "waiting_provider",
+          availableAt: sql`clock_timestamp() + interval '10 minutes'`,
+        })
+        .where(eq(deskTurns.id, waitingA.turn.id));
+
+      await server.deps.db
+        .update(credentials)
+        .set({ revokedAt: server.deps.now() })
+        .where(eq(credentials.id, credA));
+      const acqRevoked = await acquireCredentialExecution(server.deps.db, {
+        workspaceId: world.workspaceId,
+        credentialKey: keyA,
+        credentialId: credA,
+        credentialFingerprint: fpA,
+      });
+      expect(acqRevoked.kind).toBe("blocked");
+      expect((await healthRow(server, world.workspaceId, keyA))?.state).toBe("open");
+      const [stillWaitingA] = await server.deps.db
+        .select()
+        .from(deskTurns)
+        .where(eq(deskTurns.id, waitingA.turn.id));
+      expect(stillWaitingA && stillWaitingA.availableAt.getTime() > Date.now() + 60_000).toBe(true);
+
+      const sectorBId = newId("sec");
+      await server.deps.db.insert(sectors).values({
+        id: sectorBId,
+        workspaceId: world.workspaceId,
+        name: "Sector B",
+        slug: `sec-b-${world.tag}`,
+        executionProfile: {},
+      });
+      const credB = await createAndGrantCredential(server, world.admin, world.workspaceId, sectorBId, {
+        label: "Cred B",
+        apiKey: "sk-ant-s2-cred-b",
+      });
+      await setSectorCredential(server, sectorBId, credB);
+      const waitingBId = newId("dtn");
+      const convBId = newId("ecv");
+      await server.deps.db.insert(convs).values({
+        id: convBId,
+        workspaceId: world.workspaceId,
+        bridgeId: bridgeA.id,
+        platform: bridgeA.platform,
+        destinationEpoch: bridgeA.destinationEpoch,
+        externalKey: `chat:b-${world.tag}`,
+        contactHandle: "5511966000002",
+        status: "open",
+      });
+      await server.deps.db.insert(deskTurns).values({
+        id: waitingBId,
+        workspaceId: world.workspaceId,
+        sectorId: sectorBId,
+        bridgeId: bridgeA.id,
+        conversationId: convBId,
+        destinationEpoch: bridgeA.destinationEpoch,
+        bindingRevision: bridgeA.version,
+        automationGeneration: 1,
+        firstInboundSeq: 1,
+        lastInboundSeq: 1,
+        wantedSeq: 1,
+        status: "waiting_provider",
+        availableAt: sql`clock_timestamp() + interval '10 minutes'`,
+        maxWaitAt: sql`clock_timestamp() + interval '11 minutes'`,
+        autoReplyDeadlineAt: sql`clock_timestamp() + interval '30 minutes'`,
+      });
+      await server.deps.db.transaction((tx) =>
+        wakeWaitingProviderTurnsInTx(tx as unknown as Db, world.workspaceId, keyA),
+      );
+      const [wokenA] = await server.deps.db
+        .select()
+        .from(deskTurns)
+        .where(eq(deskTurns.id, waitingA.turn.id));
+      const [untouchedB] = await server.deps.db.select().from(deskTurns).where(eq(deskTurns.id, waitingBId));
+      expect(wokenA && wokenA.availableAt.getTime() <= Date.now() + 2_000).toBe(true);
+      expect(untouchedB && untouchedB.availableAt.getTime() > Date.now() + 60_000).toBe(true);
+
+      await server.deps.db
+        .update(deskCredentialHealth)
+        .set({
+          state: "healthy",
+          openedAt: null,
+          cooldownUntil: null,
+          incidentId: null,
+          incidentNotifiedAt: null,
+        })
+        .where(
+          and(
+            eq(deskCredentialHealth.workspaceId, world.workspaceId),
+            eq(deskCredentialHealth.credentialKey, keyA),
+          ),
+        );
+      await server.deps.db
+        .update(deskTurns)
+        .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(deskTurns.id, waitingA.turn.id));
+      const claimedA = await claimNextDeskTurn(server.deps.db, { turnId: waitingA.turn.id });
+      if (!claimedA?.claimToken) throw new Error("expected claimedA");
+      await settleProviderBlockedTurn(server.deps, {
+        turn: claimedA,
+        claimToken: claimedA.claimToken,
+        errorCode: "auth",
+        retryAfterMs: 60_000,
+        credentialId: credA,
+        model: null,
+        err: null,
+        blockedKeys: [keyA],
+        inboundIds: [waitingA.msg.id],
+        latencyMs: 5,
+      });
+      const [requeuedA] = await server.deps.db
+        .select()
+        .from(deskTurns)
+        .where(eq(deskTurns.id, waitingA.turn.id));
+      expect(requeuedA?.status).toBe("pending");
+
+      await emitCredentialRecoveredAlert(server.deps, {
+        workspaceId: world.workspaceId,
+        credentialKey: keyA,
+        credentialId: credA,
+        incidentId: incA1.incidentId,
+        label: "Cred A",
+        sectorId: world.sectorId,
+      });
+      const revokedRowA = await credentialRow(server, credA);
+      const revokedFpA = computeCredentialFingerprint({ kind: "credential", row: revokedRowA });
+      const incA2 = await recordCredentialFailure(server.deps.db, {
+        workspaceId: world.workspaceId,
+        credentialKey: keyA,
+        credentialId: credA,
+        credentialFingerprint: revokedFpA,
+        errorCode: "auth",
+        errorStatus: 401,
+        immediateOpen: true,
+        probeToken: null,
+      });
+      if (!incA2.incidentId) throw new Error("expected incA2");
+      await emitCredentialIncidentAlertOnce(server.deps, {
+        workspaceId: world.workspaceId,
+        credentialKey: keyA,
+        credentialId: credA,
+        incidentId: incA2.incidentId,
+        label: "Cred A",
+        sectorId: world.sectorId,
+        errorCode: "auth",
+        errorStatus: 401,
+      });
+      await emitCredentialRecoveredAlert(server.deps, {
+        workspaceId: world.workspaceId,
+        credentialKey: keyA,
+        credentialId: credA,
+        incidentId: incA1.incidentId,
+        label: "Cred A",
+        sectorId: world.sectorId,
+      });
+      const activeInc2 = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.workspaceId, world.workspaceId),
+            eq(notifications.kind, "desk_provider_incident"),
+            sql`${notifications.source}->>'incidentId' = ${incA2.incidentId}`,
+          ),
+        );
+      expect(activeInc2.length).toBeGreaterThanOrEqual(1);
+      expect(activeInc2.every((n) => n.doneAt === null)).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "rotation delivers both incident and recovery to affected sector lead via outbox, fallback merges telemetry and candidate id, and config parses env vars",
+    async () => {
+      const cfg = loadConfig({
+        DESK_CREDENTIAL_FAILURE_THRESHOLD: "5",
+        DESK_CREDENTIAL_AUTH_COOLDOWN_MS: "90000",
+        DESK_CREDENTIAL_PROVIDER_COOLDOWN_MS: "45000",
+        DESK_CREDENTIAL_PROBE_LEASE_MS: "15000",
+      });
+      expect(cfg.desk.credentialHealth).toEqual({
+        failureThreshold: 5,
+        authCooldownMs: 90_000,
+        providerCooldownMs: 45_000,
+        probeLeaseMs: 15_000,
+      });
+
+      const world = await deskWorld(server, model, { debounceMs: 0 });
+      const lead = await memberOf(server, world.workspaceId, "Lead S7", `s7-lead-${world.tag}@health.test`);
+      await server.deps.db.insert(sectorMembers).values({
+        workspaceId: world.workspaceId,
+        sectorId: world.sectorId,
+        userId: lead.user.id,
+        role: "lead",
+      });
+      const credA = await createAndGrantCredential(server, world.admin, world.workspaceId, world.sectorId, {
+        label: "S7 Primary",
+        apiKey: "sk-ant-s7-a",
+      });
+      const credB = await createAndGrantCredential(server, world.admin, world.workspaceId, world.sectorId, {
+        label: "S7 Fallback",
+        apiKey: "sk-ant-s7-b",
+      });
+      await setSectorCredential(server, world.sectorId, credA);
+      expect(
+        (
+          await world.patch({
+            audienceMode: "open",
+            deskConfig: {
+              debounceMs: 0,
+              fallbackModels: [{ credentialId: credB, model: "claude-haiku-5-5" }],
+            },
+          })
+        ).status,
+      ).toBe(200);
+      const bridge = await world.bridgeRow();
+      if (!bridge) throw new Error("bridge missing");
+
+      bindDeskRuntime(server.deps, {
+        model: {
+          async resolve({ model, credentialId }) {
+            const provider: ModelProvider = {
+              kind: "anthropic",
+              keySource: "workspace",
+              stream() {
+                const activeCred = credentialId ?? credA;
+                const err = new ModelError(
+                  "auth",
+                  activeCred === credA ? "401 Primary" : "401 Fallback",
+                  {
+                    inputTokens: activeCred === credA ? 11 : 22,
+                    cachedTokens: 0,
+                    cacheWriteTokens: 0,
+                    outputTokens: 5,
+                  },
+                  undefined,
+                  401,
+                );
+                return {
+                  [Symbol.asyncIterator]() {
+                    return {
+                      async next() {
+                        throw err;
+                      },
+                    };
+                  },
+                };
+              },
+            };
+            return { provider, model: model ?? "claude-haiku-5-5", test: true };
+          },
+        },
+      });
+      const p1 = await admitInbound(server, bridge, {
+        phone: "5511955000001",
+        id: `s9-${world.tag}`,
+        body: "Both fail with usage",
+      });
+      await server.deps.db
+        .update(deskTurns)
+        .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(deskTurns.id, p1.turn.id));
+      await processDueDeskTurns(server.deps, { conversationId: p1.conv.id });
+      await settle(server);
+
+      const [attempt] = await server.deps.db
+        .select()
+        .from(deskTurnAttempts)
+        .where(eq(deskTurnAttempts.turnId, p1.turn.id));
+      expect(attempt?.credentialId).toBe(credB);
+      expect(attempt?.inputTokens).toBe(33);
+      expect(attempt?.outputTokens).toBe(10);
+
+      bindDeskRuntime(server.deps, {
+        model: scriptedPort(() => "Recovered after rotation"),
+      });
+      const rotated = await call(world.admin, "POST", `${world.w}/credentials/${credA}/rotate`, {
+        apiKey: "sk-ant-s7-a-rotated",
+      });
+      expect(rotated.status).toBe(200);
+      await settle(server);
+
+      const outboxEvents = await server.deps.db
+        .select()
+        .from(domainEvents)
+        .where(
+          and(
+            eq(domainEvents.workspaceId, world.workspaceId),
+            eq(domainEvents.subjectKind, "desk_credential"),
+            eq(domainEvents.subjectId, `cred:${credA}`),
+          ),
+        );
+      expect(outboxEvents.map((e) => e.type).sort()).toEqual([
+        DESK_PROVIDER_INCIDENT,
+        DESK_PROVIDER_RECOVERED,
+      ]);
+      const sub = deskOutcomes(server.deps, noopLauncher);
+      for (const ev of outboxEvents) await sub.handle(toBusEvent(ev));
+
+      const leadNotices = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.workspaceId, world.workspaceId),
+            eq(notifications.userId, lead.user.id),
+            sql`${notifications.source}->>'credentialKey' = ${`cred:${credA}`}`,
+          ),
+        );
+      expect(leadNotices.map((n) => n.kind).sort()).toEqual([
+        "desk_provider_incident",
+        "desk_provider_recovered",
+      ]);
+
+      const earlyTime = new Date("2026-01-01T00:00:00.000Z");
+      const [secondMsg] = await server.deps.db
+        .insert(msgs)
+        .values({
+          id: newId("ems"),
+          workspaceId: world.workspaceId,
+          conversationId: p1.conv.id,
+          bridgeId: bridge.id,
+          destinationEpoch: bridge.destinationEpoch,
+          direction: "inbound",
+          senderType: "contact",
+          admissionStatus: "eligible",
+          deliveryStatus: "received",
+          inboundSeq: 2,
+          body: "Follow up",
+          createdAt: earlyTime,
+          updatedAt: earlyTime,
+        })
+        .returning();
+      if (!secondMsg) throw new Error("secondMsg missing");
+      const followUp = await server.deps.db.transaction((tx) =>
+        spawnFollowUpTurnInTx(
+          tx as unknown as Db,
+          { ...p1.turn, claimedSeq: 1, lastInboundSeq: 1, wantedSeq: 2 },
+          0,
+          1_000,
+          15 * 60_000,
+        ),
+      );
+      expect(followUp?.autoReplyDeadlineAt.toISOString()).toBe("2026-01-01T00:15:00.000Z");
     },
     SERVER_TEST_MS,
   );

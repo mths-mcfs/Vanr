@@ -179,6 +179,7 @@ export interface AppNotification {
     debateId?: string;
     decisionId?: string;
     dmId?: string;
+    incidentId?: string;
     interventionId?: string;
     issueId?: string;
     issueSeq?: number;

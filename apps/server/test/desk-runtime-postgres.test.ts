@@ -855,12 +855,24 @@ describe.skipIf(!TEST_POSTGRES_URL)(
       "forced: two workers contending for an expired open credential grant exactly one half_open probe on Postgres",
       async () => {
         const world = await deskWorld(server, model, { debounceMs: 0 });
-        const credentialKey = `cred:pg-probe-${world.tag}`;
+        const created = await call(world.admin, "POST", `${world.w}/credentials`, {
+          label: `PG Probe ${world.tag}`,
+          provider: "anthropic",
+          apiKey: `sk-ant-pg-probe-${world.tag}`,
+        });
+        expect(created.status).toBe(201);
+        const credId = created.body.id as string;
+        const [credRow] = await server.deps.db
+          .select()
+          .from(schema.credentials)
+          .where(eq(schema.credentials.id, credId));
+        if (!credRow) throw new Error("credential missing");
+        const credentialKey = `cred:${credId}`;
         const identity = {
           workspaceId: world.workspaceId,
           credentialKey,
-          credentialId: null,
-          credentialFingerprint: `fp-pg-${world.tag}`,
+          credentialId: credId,
+          credentialFingerprint: computeCredentialFingerprint({ kind: "credential", row: credRow }),
         };
         const opened = await recordCredentialFailure(server.deps.db, {
           ...identity,

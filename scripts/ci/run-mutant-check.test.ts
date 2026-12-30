@@ -45,6 +45,8 @@ const EXPECTED_CHECK_IDS = [
   "joined-locks",
   "desk-delivery-fence",
   "desk-turn-claim-fence",
+  "desk-health-probe-lock",
+  "desk-health-invariants",
 ] as const;
 
 function checkById(id: string): MutantCheck {
@@ -107,11 +109,11 @@ const BROKEN_CASES = ALL_RUNS.flatMap(([name, run]) =>
 );
 
 describe("MUTANT_CHECKS", () => {
-  test("pins the complete ordered inventory of 32 checks and 34 runs", () => {
+  test("pins the complete ordered inventory of 34 checks and 38 runs", () => {
     const ids = MUTANT_CHECKS.map((check) => check.id);
     expect(ids).toEqual([...EXPECTED_CHECK_IDS]);
-    expect(new Set(ids).size).toBe(32);
-    expect(ALL_RUNS).toHaveLength(34);
+    expect(new Set(ids).size).toBe(34);
+    expect(ALL_RUNS).toHaveLength(38);
   });
 
   test("references existing test files and preloads", () => {
@@ -506,7 +508,7 @@ describe("runMutantCheck", () => {
 });
 
 describe("runCli", () => {
-  test("runs all 34 invocations for --all and prints group headers on success", async () => {
+  test("runs all 38 invocations for --all and prints group headers on success", async () => {
     const executed: MutantRun[] = [];
     const chunks: string[] = [];
     const code = await runCli(["--all"], {
@@ -517,7 +519,7 @@ describe("runCli", () => {
       write: (text) => chunks.push(text),
     });
     expect(code).toBe(0);
-    expect(executed).toHaveLength(34);
+    expect(executed).toHaveLength(38);
     const out = chunks.join("");
     for (const check of MUTANT_CHECKS) {
       expect(out).toContain(`::group::${check.name}\n`);
