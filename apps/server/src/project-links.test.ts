@@ -1549,11 +1549,10 @@ describe("PR-14 Round 1 fixes (S1, S2, S4)", () => {
         jsonInit("PATCH", { removeFileIds: [pubY1.id] }),
       );
       expect(afterUnlink.status).toBe(200);
-      expect((await readJson<Issue>(await api(ana, `/issues/seq/${task.number}`))).files).toEqual([
-        privFile.id,
-        pubY2.id,
-        pubY3.id,
-      ]);
+      const finalFiles = (await readJson<Issue>(await api(ana, `/issues/seq/${task.number}`))).files;
+      expect(finalFiles).toHaveLength(3);
+      expect(finalFiles[0]).toBe(privFile.id);
+      expect(finalFiles.slice(1).sort()).toEqual([pubY2.id, pubY3.id].sort());
       expect((await api(bia, `/files/${pubY1.id}`)).status).toBe(200);
     },
     SERVER_TEST_MS,

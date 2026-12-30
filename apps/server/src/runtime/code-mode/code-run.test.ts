@@ -1078,7 +1078,7 @@ describe("code_run: server workspace integration (PGlite)", () => {
       const lia = await seedAgent(server, workspaceId, ana, { channels: [general] });
       const wApi = wikiApi(ana.browser);
 
-      const markerParts = ["SYNTH", "REDACT", "VALUE", "01"];
+      const markerParts = ["SYNTH", "REDACT", "VEX", "QZXK"];
       const marker = markerParts.join("-");
       await wApi.createWikiPage(workspaceId, {
         title: "Boundary Audit Note",

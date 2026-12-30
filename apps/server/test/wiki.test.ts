@@ -10,6 +10,7 @@ import * as Y from "yjs";
 import { channelInWorkspace } from "../src/channels";
 import { createFile, purgeTrash } from "../src/drive/drive";
 import { HttpError } from "../src/http";
+import { getLogContext } from "../src/log-context";
 import { postMessage } from "../src/messages";
 import { reindex } from "../src/search-index";
 import type { RunningServer } from "../src/server";
@@ -1073,6 +1074,7 @@ function holdNextTransaction(srv: RunningServer) {
     release = r;
   });
   db.transaction = (async (...args: Parameters<typeof original>) => {
+    if (!getLogContext()?.requestId) return original(...args);
     db.transaction = original;
     begun();
     await gate;
