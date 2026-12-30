@@ -18,7 +18,7 @@ import { sectorStopped } from "../sectors";
 import { emitDeskConversationEvent } from "./access";
 import { recoverPendingAdmissions } from "./admission";
 import { buildDeskHistoryEntries, loadDeskReplyToMap, resolveDeskAutoReplyDeadlineMs } from "./context";
-import { type DeskRunResult, executeDeskTurnWithHealthAndFallback } from "./health";
+import { type DeskRunResult, deskFallbackTelemetry, executeDeskTurnWithHealthAndFallback } from "./health";
 import {
   closeDuplicateDeskTurn,
   escalateExpiredDeskTurn,
@@ -29,9 +29,8 @@ import {
   settleFencedDeskTurn,
   settleProviderBlockedTurn,
   settleUnavailableModel,
-  usageCostUsd,
 } from "./turn-errors";
-import { hasHumanReplySinceInTx, raceWithTimeout } from "./turn-lifecycle";
+import { raceWithTimeout } from "./turn-lifecycle";
 import {
   cancelClaimedDeskTurn,
   claimNextDeskTurn,
@@ -485,6 +484,7 @@ export async function executeClaimedDeskTurn(
     let resolvedModel: DeskModel | null = null;
     let processIds: ReadonlyMap<string, string> = new Map();
     let result: DeskRunResult;
+    let execCostUsd = 0;
     try {
       const prep = await raceWithTimeout(
         (async () => {
@@ -500,9 +500,6 @@ export async function executeClaimedDeskTurn(
           inbound = batch;
           const ids = batch.map((m) => m.id);
           inboundIds = ids;
-          if (await hasHumanReplySinceInTx(deps.db, conv.workspaceId, conv.id, last.createdAt)) {
-            return { kind: "human_handled" as const, ids };
-          }
           const earlier = (
             await deps.db
               .select()
@@ -539,10 +536,6 @@ export async function executeClaimedDeskTurn(
       );
       if (prep.kind === "empty") {
         await cancelWithAttempt("empty_batch");
-        return;
-      }
-      if (prep.kind === "human_handled") {
-        await cancelWithAttempt("human_handled", prep.ids);
         return;
       }
       const exec = await executeDeskTurnWithHealthAndFallback(deps, {
@@ -590,6 +583,7 @@ export async function executeClaimedDeskTurn(
       resolvedModel = exec.model;
       processIds = exec.processIds;
       result = exec.result;
+      execCostUsd = exec.costUsd;
     } catch (err) {
       await handleDeskTurnExecutionError(deps, {
         err,
@@ -606,6 +600,7 @@ export async function executeClaimedDeskTurn(
         timeoutSignal,
         expectedBridgeVersion: bridge.version,
         expectedAutomationGeneration: turn.automationGeneration,
+        fallbackTelemetry: deskFallbackTelemetry(err) ?? undefined,
         isShuttingDown: opts?.isShuttingDown,
         scheduleWake: opts?.scheduleWake,
       });
@@ -628,7 +623,7 @@ export async function executeClaimedDeskTurn(
         timeoutSignal,
         expectedBridgeVersion: bridge.version,
         expectedAutomationGeneration: turn.automationGeneration,
-        fallbackTelemetry: { usage: result.usage, toolCalls: result.toolCalls },
+        fallbackTelemetry: { usage: result.usage, toolCalls: result.toolCalls, costUsd: execCostUsd },
         isShuttingDown: opts?.isShuttingDown,
         scheduleWake: opts?.scheduleWake,
       });
@@ -649,7 +644,7 @@ export async function executeClaimedDeskTurn(
       outputTokens: usage?.outputTokens ?? 0,
       cacheReadTokens: usage?.cachedTokens ?? 0,
       cacheWriteTokens: usage?.cacheWriteTokens ?? 0,
-      costUsd: usage ? usageCostUsd(model, usage, deps.now()) : 0,
+      costUsd: execCostUsd,
       latencyMs: elapsedMs(),
       toolCalls,
       messageIds: inboundIds,

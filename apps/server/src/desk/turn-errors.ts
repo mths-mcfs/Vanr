@@ -3,7 +3,7 @@ import { type DeskToolCallSummary, deskTurnErrorTelemetry } from "@vanr/desk-run
 import { schema } from "@vanr/engine/db";
 import { PRICES } from "@vanr/engine/models/prices";
 import { billedUsage, ModelError, type Usage } from "@vanr/engine/models/types";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { autoReplyOn, type DeskTurnHooks, isGrantRevokedError } from "../integrations/desk-compiler";
 import type { DeskFenceReason } from "../integrations/desk-turn-helpers";
@@ -26,13 +26,7 @@ import {
   TRANSIENT_DESK_ERROR_CODES,
 } from "./turns";
 
-const {
-  deskCredentialHealth,
-  deskTurns,
-  externalBridges: bridges,
-  externalConversations: convs,
-  sectors,
-} = schema;
+const { deskTurns, externalBridges: bridges, externalConversations: convs, sectors } = schema;
 
 export const MAX_TRACKED_DELAY_MS = 5_000;
 
@@ -256,7 +250,7 @@ function executionMetrics(
   deps: AppDeps,
   model: ExecutionModel | null,
   err: unknown,
-  fallback?: { usage?: Usage; toolCalls?: readonly DeskToolCallSummary[] },
+  fallback?: { usage?: Usage; toolCalls?: readonly DeskToolCallSummary[]; costUsd?: number },
 ) {
   const telemetry = deskTurnErrorTelemetry(err);
   const billed = fallback?.usage ?? telemetry?.usage ?? billedUsage(err);
@@ -266,7 +260,12 @@ function executionMetrics(
     outputTokens: billed?.outputTokens ?? 0,
     cacheReadTokens: billed?.cachedTokens ?? 0,
     cacheWriteTokens: billed?.cacheWriteTokens ?? 0,
-    costUsd: model && billed ? usageCostUsd(model, billed, deps.now()) : 0,
+    costUsd:
+      fallback?.costUsd !== undefined
+        ? fallback.costUsd
+        : model && billed
+          ? usageCostUsd(model, billed, deps.now())
+          : 0,
     toolCalls: fallback?.toolCalls ?? telemetry?.toolCalls ?? [],
   };
 }
@@ -288,7 +287,7 @@ export async function handleDeskTurnExecutionError(
     timeoutSignal: AbortSignal;
     expectedBridgeVersion?: number;
     expectedAutomationGeneration?: number;
-    fallbackTelemetry?: { usage?: Usage; toolCalls?: readonly DeskToolCallSummary[] };
+    fallbackTelemetry?: { usage?: Usage; toolCalls?: readonly DeskToolCallSummary[]; costUsd?: number };
     isShuttingDown?: () => boolean;
     scheduleWake?: (conversationId: string, delayMs: number, track?: boolean) => void;
   },
@@ -740,6 +739,7 @@ export async function settleProviderBlockedTurn(
     blockedKeys?: readonly string[];
     usage?: Usage;
     toolCalls?: readonly DeskToolCallSummary[];
+    costUsd?: number;
     inboundIds: readonly string[];
     latencyMs: number;
     scheduleWake?: (conversationId: string, delayMs: number, track?: boolean) => void;
@@ -751,8 +751,8 @@ export async function settleProviderBlockedTurn(
     return;
   }
   const fallbackTelemetry =
-    input.usage !== undefined || input.toolCalls !== undefined
-      ? { usage: input.usage, toolCalls: input.toolCalls }
+    input.usage !== undefined || input.toolCalls !== undefined || input.costUsd !== undefined
+      ? { usage: input.usage, toolCalls: input.toolCalls, costUsd: input.costUsd }
       : undefined;
   const attempt = {
     ...executionMetrics(deps, input.model, input.err, fallbackTelemetry),
@@ -763,31 +763,7 @@ export async function settleProviderBlockedTurn(
     latencyMs,
     messageIds: inboundIds,
   };
-  if (input.blockedKeys && input.blockedKeys.length > 0) {
-    const [recovered] = await deps.db
-      .select({ id: deskCredentialHealth.id })
-      .from(deskCredentialHealth)
-      .where(
-        and(
-          eq(deskCredentialHealth.workspaceId, turn.workspaceId),
-          inArray(deskCredentialHealth.credentialKey, [...input.blockedKeys]),
-          eq(deskCredentialHealth.state, "healthy"),
-        ),
-      )
-      .limit(1);
-    if (recovered) {
-      const requeued = await requeueDeskTurn(deps.db, {
-        turnId: turn.id,
-        claimToken,
-        status: "pending",
-        delayMs: 0,
-        lastErrorCode: null,
-        attempt,
-      });
-      if (requeued) input.scheduleWake?.(turn.conversationId, 0, true);
-      return;
-    }
-  }
+  let recovered = false;
   await requeueDeskTurn(deps.db, {
     turnId: turn.id,
     claimToken,
@@ -795,6 +771,12 @@ export async function settleProviderBlockedTurn(
     delayMs: Math.max(50, input.retryAfterMs),
     capAtDeadline: true,
     lastErrorCode: errorCode,
+    workspaceId: turn.workspaceId,
+    blockedCredentialKeys: input.blockedKeys,
+    onRecovered: () => {
+      recovered = true;
+    },
     attempt,
   });
+  if (recovered) input.scheduleWake?.(turn.conversationId, 0, true);
 }

@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { ProcessLaunchPort } from "@vanr/contract";
+import { datedPriceBook } from "@vanr/core/usage";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import {
@@ -44,6 +45,7 @@ import {
   WORKSPACE_PRIMARY_CREDENTIAL_KEY,
   wakeWaitingProviderTurnsInTx,
 } from "./health";
+import { notifyDeskProviderIncident } from "./notify";
 import { deskOutcomes } from "./outcomes";
 import { settleProviderBlockedTurn } from "./turn-errors";
 import { processDueDeskTurns } from "./turn-worker";
@@ -1563,6 +1565,29 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
             WORKSPACE_PRIMARY_CREDENTIAL_KEY,
           );
           expect(cleared?.state).toBe("healthy");
+          const closedAlerts = await platformServer.deps.db
+            .select()
+            .from(notifications)
+            .where(
+              and(
+                eq(notifications.workspaceId, world.workspaceId),
+                eq(notifications.kind, "desk_provider_incident"),
+              ),
+            );
+          expect(closedAlerts.length).toBeGreaterThanOrEqual(1);
+          expect(closedAlerts.every((n) => n.doneAt !== null)).toBe(true);
+          const recoveryEvents = await platformServer.deps.db
+            .select()
+            .from(domainEvents)
+            .where(
+              and(
+                eq(domainEvents.workspaceId, world.workspaceId),
+                eq(domainEvents.subjectKind, "desk_credential"),
+                eq(domainEvents.subjectId, WORKSPACE_PRIMARY_CREDENTIAL_KEY),
+                eq(domainEvents.type, DESK_PROVIDER_RECOVERED),
+              ),
+            );
+          expect(recoveryEvents.length).toBeGreaterThanOrEqual(1);
           const afterOptIn = await platformServer.deps.runtime.providerForSector(
             world.workspaceId,
             world.sectorId,
@@ -1673,6 +1698,7 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
       expect(staleFailAfterRecovery).toEqual({
         opened: false,
         shouldNotifyIncident: false,
+        incidentEventQueued: false,
         incidentId: null,
         retryAfterMs: 0,
       });
@@ -1695,14 +1721,14 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
   );
 
   test(
-    "human reply with pauseOnHumanReply=false and conversation resolution cancel active and racing turns",
+    "human reply pauses under pauseOnHumanReply=true, expired turns cancel as human_handled under pauseOnHumanReply=false, non-expired follow-ups spawn, and resolution cancels active and racing turns",
     async () => {
       const world = await deskWorld(server, model, { debounceMs: 0 });
       expect(
         (
           await world.patch({
             audienceMode: "open",
-            deskConfig: { debounceMs: 0, openPolicy: { pauseOnHumanReply: false } },
+            deskConfig: { debounceMs: 0, openPolicy: { pauseOnHumanReply: true } },
           })
         ).status,
       ).toBe(200);
@@ -1720,31 +1746,66 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
         model: scriptedPort(() => {
           if (outage) throw new ModelError("auth", "401 Outage", undefined, undefined, 401);
           llmCalls++;
-          return "Zombie reply";
+          return "AI reply";
         }),
       });
 
-      const p1 = await admitInbound(server, bridge, {
-        phone: "5511977000001",
-        id: `hr-no-pause-${world.tag}`,
+      const pPause = await admitInbound(server, bridge, {
+        phone: "5511977000000",
+        id: `hr-pause-${world.tag}`,
         body: "Waiting while outage",
       });
       await server.deps.db
         .update(deskTurns)
         .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
-        .where(eq(deskTurns.id, p1.turn.id));
-      await processDueDeskTurns(server.deps, { conversationId: p1.conv.id });
+        .where(eq(deskTurns.id, pPause.turn.id));
+      await processDueDeskTurns(server.deps, { conversationId: pPause.conv.id });
       await settle(server);
       expect(
-        (await server.deps.db.select().from(deskTurns).where(eq(deskTurns.id, p1.turn.id)))[0]?.status,
+        (await server.deps.db.select().from(deskTurns).where(eq(deskTurns.id, pPause.turn.id)))[0]?.status,
       ).toBe("waiting_provider");
 
+      expect(
+        (
+          await call(world.admin, "POST", `${world.w}/desk/conversations/${pPause.conv.id}/messages`, {
+            direction: "outbound",
+            body: "Human took over",
+          })
+        ).status,
+      ).toBe(201);
+      const [tPause] = await server.deps.db.select().from(deskTurns).where(eq(deskTurns.id, pPause.turn.id));
+      expect(tPause?.status).toBe("canceled");
+      expect((await world.outbound(pPause.conv.id)).filter((m) => m.senderType === "agent")).toHaveLength(0);
+
+      expect(
+        (
+          await world.patch({
+            audienceMode: "open",
+            deskConfig: { debounceMs: 0, openPolicy: { pauseOnHumanReply: false } },
+          })
+        ).status,
+      ).toBe(200);
+      const freshBridge = await world.bridgeRow();
+      if (!freshBridge) throw new Error("bridge missing");
+
+      const p1 = await admitInbound(server, freshBridge, {
+        phone: "5511977000001",
+        id: `hr-no-pause-exp-${world.tag}`,
+        body: "Expired after human reply",
+      });
+      await server.deps.db
+        .update(deskTurns)
+        .set({
+          availableAt: sql`clock_timestamp() - interval '1 second'`,
+          autoReplyDeadlineAt: sql`clock_timestamp() - interval '1 second'`,
+        })
+        .where(eq(deskTurns.id, p1.turn.id));
       await server.deps.db.insert(msgs).values({
         id: newId("ems"),
         workspaceId: world.workspaceId,
         conversationId: p1.conv.id,
-        bridgeId: bridge.id,
-        destinationEpoch: bridge.destinationEpoch,
+        bridgeId: freshBridge.id,
+        destinationEpoch: freshBridge.destinationEpoch,
         direction: "outbound",
         senderType: "person",
         senderId: world.admin.user.id,
@@ -1753,7 +1814,6 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
         createdAt: new Date(Date.now() + 1_000),
         updatedAt: new Date(Date.now() + 1_000),
       });
-
       outage = false;
       await server.deps.db
         .update(deskCredentialHealth)
@@ -1764,10 +1824,6 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
             eq(deskCredentialHealth.credentialKey, `cred:${credId}`),
           ),
         );
-      await server.deps.db
-        .update(deskTurns)
-        .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
-        .where(eq(deskTurns.id, p1.turn.id));
       await processDueDeskTurns(server.deps, { conversationId: p1.conv.id });
       await settle(server);
 
@@ -1776,8 +1832,100 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
       const [t1] = await server.deps.db.select().from(deskTurns).where(eq(deskTurns.id, p1.turn.id));
       expect(t1?.status).toBe("canceled");
       expect(t1?.lastErrorCode).toBe("human_handled");
+      expect(
+        await server.deps.db
+          .select()
+          .from(domainEvents)
+          .where(
+            and(
+              eq(domainEvents.workspaceId, world.workspaceId),
+              eq(domainEvents.subjectId, p1.conv.id),
+              eq(domainEvents.type, "desk.handoff_requested"),
+            ),
+          ),
+      ).toHaveLength(0);
 
-      const p2 = await admitInbound(server, bridge, {
+      const pFollow = await admitInbound(server, freshBridge, {
+        phone: "5511977000004",
+        id: `hr-follow-1-${world.tag}`,
+        body: "First inbound",
+      });
+      await server.deps.db
+        .update(deskTurns)
+        .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(deskTurns.id, pFollow.turn.id));
+      const claimedFollow = await claimNextDeskTurn(server.deps.db, { turnId: pFollow.turn.id });
+      if (!claimedFollow?.claimToken) throw new Error("expected claimed follow-up turn");
+      await server.deps.db.insert(msgs).values({
+        id: newId("ems"),
+        workspaceId: world.workspaceId,
+        conversationId: pFollow.conv.id,
+        bridgeId: freshBridge.id,
+        destinationEpoch: freshBridge.destinationEpoch,
+        direction: "outbound",
+        senderType: "person",
+        senderId: world.admin.user.id,
+        body: "Human note while turn ran",
+        deliveryStatus: "sent",
+        createdAt: new Date(Date.now() + 500),
+        updatedAt: new Date(Date.now() + 500),
+      });
+      const [inbound2] = await server.deps.db
+        .insert(msgs)
+        .values({
+          id: newId("ems"),
+          workspaceId: world.workspaceId,
+          conversationId: pFollow.conv.id,
+          bridgeId: freshBridge.id,
+          destinationEpoch: freshBridge.destinationEpoch,
+          direction: "inbound",
+          senderType: "contact",
+          admissionStatus: "eligible",
+          deliveryStatus: "received",
+          inboundSeq: 2,
+          body: "Second inbound",
+          createdAt: new Date(Date.now() + 1_000),
+          updatedAt: new Date(Date.now() + 1_000),
+        })
+        .returning();
+      if (!inbound2) throw new Error("expected inbound2");
+      await server.deps.db
+        .update(deskTurns)
+        .set({ wantedSeq: 2, maxWaitAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(deskTurns.id, claimedFollow.id));
+      const savedFollow = await saveDeskOutcome(server.deps, {
+        snap: {
+          workspaceId: world.workspaceId,
+          bridgeId: freshBridge.id,
+          version: freshBridge.version,
+          epoch: freshBridge.destinationEpoch,
+          sectorId: world.sectorId,
+          conversationId: pFollow.conv.id,
+        },
+        out: { target: "5511977000004", isGroup: false, sectorName: "Desk" },
+        batch: [{ id: pFollow.msg.id, createdAt: pFollow.msg.createdAt, senderId: pFollow.msg.senderId }],
+        result: { outcome: { kind: "replied", text: "Answer to first" }, leadFields: {} },
+        processIds: new Map(),
+        turn: {
+          turnId: claimedFollow.id,
+          claimToken: claimedFollow.claimToken,
+          claimedSeq: 1,
+          automationGeneration: claimedFollow.automationGeneration,
+          quietMs: 0,
+        },
+      });
+      expect(savedFollow.kind).toBe("saved");
+      if (savedFollow.kind === "saved") {
+        expect(savedFollow.followUpTurnId).toBeTruthy();
+        const [fu] = await server.deps.db
+          .select()
+          .from(deskTurns)
+          .where(eq(deskTurns.id, savedFollow.followUpTurnId ?? ""));
+        expect(fu?.firstInboundSeq).toBe(2);
+        expect(fu?.wantedSeq).toBe(2);
+      }
+
+      const p2 = await admitInbound(server, freshBridge, {
         phone: "5511977000002",
         id: `res-turn-${world.tag}`,
         body: "Resolve cancels active turn",
@@ -1793,7 +1941,7 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
       expect(t2?.status).toBe("canceled");
       expect(t2?.lastErrorCode).toBe("conversation_resolved");
 
-      const p3 = await admitInbound(server, bridge, {
+      const p3 = await admitInbound(server, freshBridge, {
         phone: "5511977000003",
         id: `res-race-${world.tag}`,
         body: "Claimed before resolve",
@@ -1833,9 +1981,9 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
       const savedFenced = await saveDeskOutcome(server.deps, {
         snap: {
           workspaceId: world.workspaceId,
-          bridgeId: bridge.id,
-          version: bridge.version,
-          epoch: bridge.destinationEpoch,
+          bridgeId: freshBridge.id,
+          version: freshBridge.version,
+          epoch: freshBridge.destinationEpoch,
           sectorId: world.sectorId,
           conversationId: p3.conv.id,
         },
@@ -1991,6 +2139,7 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
         .where(eq(deskTurns.id, waitingA.turn.id));
       const claimedA = await claimNextDeskTurn(server.deps.db, { turnId: waitingA.turn.id });
       if (!claimedA?.claimToken) throw new Error("expected claimedA");
+      const wokenViaCallback: [string, number, boolean | undefined][] = [];
       await settleProviderBlockedTurn(server.deps, {
         turn: claimedA,
         claimToken: claimedA.claimToken,
@@ -2002,12 +2151,14 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
         blockedKeys: [keyA],
         inboundIds: [waitingA.msg.id],
         latencyMs: 5,
+        scheduleWake: (convId, delayMs, track) => wokenViaCallback.push([convId, delayMs, track]),
       });
       const [requeuedA] = await server.deps.db
         .select()
         .from(deskTurns)
         .where(eq(deskTurns.id, waitingA.turn.id));
       expect(requeuedA?.status).toBe("pending");
+      expect(wokenViaCallback).toEqual([[waitingA.conv.id, 0, true]]);
 
       await emitCredentialRecoveredAlert(server.deps, {
         workspaceId: world.workspaceId,
@@ -2237,6 +2388,371 @@ describe("desk credential health, opt-in fallback, alerts, and autoReplyDeadline
         ),
       );
       expect(followUp?.autoReplyDeadlineAt.toISOString()).toBe("2026-01-01T00:15:00.000Z");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "in-flight half-open probe cannot recover a revoked credential via direct revoke or HTTP DELETE",
+    async () => {
+      configureDeskCredentialHealthForTest({
+        failureThreshold: 3,
+        authCooldownMs: 60_000,
+        providerCooldownMs: 30_000,
+        probeLeaseMs: 30_000,
+      });
+      const world = await deskWorld(server, model, { debounceMs: 0 });
+      const credDirect = await createAndGrantCredential(
+        server,
+        world.admin,
+        world.workspaceId,
+        world.sectorId,
+        { label: "Probe Revoke Direct", apiKey: "sk-ant-b2-direct" },
+      );
+      const rowDirect = await credentialRow(server, credDirect);
+      const keyDirect = `cred:${credDirect}`;
+      const fpDirect = computeCredentialFingerprint({ kind: "credential", row: rowDirect });
+      const idDirect = {
+        workspaceId: world.workspaceId,
+        credentialKey: keyDirect,
+        credentialId: credDirect,
+        credentialFingerprint: fpDirect,
+      };
+      await recordCredentialFailure(server.deps.db, {
+        ...idDirect,
+        errorCode: "auth",
+        errorStatus: 401,
+        immediateOpen: true,
+        probeToken: null,
+      });
+      await server.deps.db
+        .update(deskCredentialHealth)
+        .set({ cooldownUntil: sql`clock_timestamp() - interval '1 second'` })
+        .where(
+          and(
+            eq(deskCredentialHealth.workspaceId, world.workspaceId),
+            eq(deskCredentialHealth.credentialKey, keyDirect),
+          ),
+        );
+      const probeDirect = await acquireCredentialExecution(server.deps.db, idDirect);
+      if (probeDirect.kind !== "proceed" || !probeDirect.probeToken)
+        throw new Error("expected half-open probe");
+      await server.deps.db
+        .update(credentials)
+        .set({ revokedAt: new Date() })
+        .where(eq(credentials.id, credDirect));
+      const directSuccess = await recordCredentialSuccess(server.deps.db, {
+        ...idDirect,
+        probeToken: probeDirect.probeToken,
+        config: server.deps.config,
+      });
+      expect(directSuccess).toEqual({ recovered: false, incidentId: null });
+      const afterDirect = await healthRow(server, world.workspaceId, keyDirect);
+      expect(afterDirect?.state).toBe("open");
+      expect(afterDirect?.probeToken).toBeNull();
+      expect(afterDirect?.lastErrorCode).toBe("no_credential");
+
+      const credHttp = await createAndGrantCredential(
+        server,
+        world.admin,
+        world.workspaceId,
+        world.sectorId,
+        { label: "Probe Revoke HTTP", apiKey: "sk-ant-b2-http" },
+      );
+      const rowHttp = await credentialRow(server, credHttp);
+      const keyHttp = `cred:${credHttp}`;
+      const fpHttp = computeCredentialFingerprint({ kind: "credential", row: rowHttp });
+      const idHttp = {
+        workspaceId: world.workspaceId,
+        credentialKey: keyHttp,
+        credentialId: credHttp,
+        credentialFingerprint: fpHttp,
+      };
+      await recordCredentialFailure(server.deps.db, {
+        ...idHttp,
+        errorCode: "auth",
+        errorStatus: 401,
+        immediateOpen: true,
+        probeToken: null,
+      });
+      await server.deps.db
+        .update(deskCredentialHealth)
+        .set({ cooldownUntil: sql`clock_timestamp() - interval '1 second'` })
+        .where(
+          and(
+            eq(deskCredentialHealth.workspaceId, world.workspaceId),
+            eq(deskCredentialHealth.credentialKey, keyHttp),
+          ),
+        );
+      const probeHttp = await acquireCredentialExecution(server.deps.db, idHttp);
+      if (probeHttp.kind !== "proceed" || !probeHttp.probeToken) throw new Error("expected half-open probe");
+      expect((await call(world.admin, "DELETE", `${world.w}/credentials/${credHttp}`)).status).toBe(204);
+      await settle(server);
+      const afterDelete = await healthRow(server, world.workspaceId, keyHttp);
+      expect(afterDelete?.state).toBe("open");
+      expect(afterDelete?.probeToken).toBeNull();
+      expect(afterDelete?.probeLeaseUntil).toBeNull();
+      const httpSuccess = await recordCredentialSuccess(server.deps.db, {
+        ...idHttp,
+        probeToken: probeHttp.probeToken,
+        config: server.deps.config,
+      });
+      expect(httpSuccess).toEqual({ recovered: false, incidentId: null });
+      expect((await healthRow(server, world.workspaceId, keyHttp))?.state).toBe("open");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "revoking a previously healthy credential opens an incident and stale incident notifications are fenced",
+    async () => {
+      const world = await deskWorld(server, model, { debounceMs: 0 });
+      expect((await world.patch({ audienceMode: "open" })).status).toBe(200);
+      const bridge = await world.bridgeRow();
+      if (!bridge) throw new Error("bridge missing");
+      const credA = await createAndGrantCredential(server, world.admin, world.workspaceId, world.sectorId, {
+        label: "Healthy Then Revoked",
+        apiKey: "sk-ant-s1-a",
+      });
+      await setSectorCredential(server, world.sectorId, credA);
+      const rowA = await credentialRow(server, credA);
+      const keyA = `cred:${credA}`;
+      const fpA = computeCredentialFingerprint({ kind: "credential", row: rowA });
+      await server.deps.db.insert(deskCredentialHealth).values({
+        id: newId("dch"),
+        workspaceId: world.workspaceId,
+        credentialKey: keyA,
+        credentialId: credA,
+        credentialFingerprint: fpA,
+        state: "healthy",
+      });
+
+      const staleRes = await notifyDeskProviderIncident(server.deps, {
+        workspaceId: world.workspaceId,
+        credentialKey: keyA,
+        credentialId: credA,
+        incidentId: "dci_stale_healthy",
+        label: "Healthy Then Revoked",
+        sectorId: world.sectorId,
+        errorCode: "auth",
+        errorStatus: 401,
+      });
+      expect(staleRes).toEqual([]);
+
+      expect((await call(world.admin, "DELETE", `${world.w}/credentials/${credA}`)).status).toBe(204);
+      await settle(server);
+      bindDeskRuntime(server.deps, {
+        model: {
+          async resolve({ workspaceId, model: modelId }) {
+            const [cred] = await server.deps.db
+              .select({ revokedAt: credentials.revokedAt })
+              .from(credentials)
+              .where(and(eq(credentials.workspaceId, workspaceId), eq(credentials.id, credA)));
+            if (!cred || cred.revokedAt) return { error: "no_credential" };
+            return { provider: model.provider, model: modelId ?? "claude-haiku-5-5", test: true };
+          },
+        },
+      });
+      const p1 = await admitInbound(server, bridge, {
+        phone: "5511966000001",
+        id: `s1-${world.tag}`,
+        body: "Use revoked healthy credential",
+      });
+      await server.deps.db
+        .update(deskTurns)
+        .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(deskTurns.id, p1.turn.id));
+      await processDueDeskTurns(server.deps, { conversationId: p1.conv.id });
+      await settle(server);
+
+      const opened = await healthRow(server, world.workspaceId, keyA);
+      expect(opened?.state).toBe("open");
+      expect(opened?.lastErrorCode).toBe("no_credential");
+      expect(opened?.incidentId).not.toBeNull();
+      expect(opened?.incidentNotifiedAt).not.toBeNull();
+      const staleMismatch = await notifyDeskProviderIncident(server.deps, {
+        workspaceId: world.workspaceId,
+        credentialKey: keyA,
+        credentialId: credA,
+        incidentId: "dci_wrong_id",
+        label: "Healthy Then Revoked",
+        sectorId: world.sectorId,
+        errorCode: "auth",
+        errorStatus: 401,
+      });
+      expect(staleMismatch).toEqual([]);
+      const alerts = await server.deps.db
+        .select()
+        .from(notifications)
+        .where(
+          and(
+            eq(notifications.workspaceId, world.workspaceId),
+            eq(notifications.kind, "desk_provider_incident"),
+            sql`${notifications.source}->>'credentialKey' = ${keyA}`,
+          ),
+        );
+      expect(alerts.length).toBeGreaterThanOrEqual(1);
+      expect(alerts.every((n) => n.source.incidentId === opened?.incidentId)).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "mixed-price fallback deducts tool+follow-up steps, prices per candidate, and keeps cumulative telemetry on final thrown error",
+    async () => {
+      configureDeskCredentialHealthForTest({
+        failureThreshold: 5,
+        authCooldownMs: 60_000,
+        providerCooldownMs: 30_000,
+        probeLeaseMs: 30_000,
+      });
+      configureDeskTurnLimitsForTest({ maxTransientRetries: 0 });
+      const world = await deskWorld(server, model, { debounceMs: 0 });
+      const credA = await createAndGrantCredential(server, world.admin, world.workspaceId, world.sectorId, {
+        label: "Cost A",
+        apiKey: "sk-ant-cost-a",
+      });
+      const credB = await createAndGrantCredential(server, world.admin, world.workspaceId, world.sectorId, {
+        label: "Cost B",
+        apiKey: "sk-ant-cost-b",
+      });
+      await setSectorCredential(server, world.sectorId, credA);
+      expect(
+        (
+          await world.patch({
+            audienceMode: "open",
+            deskConfig: {
+              debounceMs: 0,
+              tools: ["save_lead_field"],
+              fallbackModels: [{ credentialId: credB, model: "model-b" }],
+            },
+          })
+        ).status,
+      ).toBe(200);
+      const bridge = await world.bridgeRow();
+      if (!bridge) throw new Error("bridge missing");
+
+      const priceA = datedPriceBook([
+        {
+          model: "model-a",
+          from: "2020-01-01",
+          price: { input: 10, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 },
+        },
+      ]);
+      const priceB = datedPriceBook([
+        {
+          model: "model-b",
+          from: "2020-01-01",
+          price: { input: 100, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 },
+        },
+      ]);
+      let callsA = 0;
+      let callsB = 0;
+      let failB = false;
+
+      const streamEvents = (events: ModelEvent[], throwErr?: unknown) => ({
+        async *[Symbol.asyncIterator]() {
+          for (const ev of events) yield ev;
+          if (throwErr) throw throwErr;
+        },
+      });
+
+      const toolTurn = (id: string, value: string): ModelEvent => ({
+        type: "turn",
+        content: [{ type: "tool_use", id, name: "save_lead_field", input: { field: "name", value } }],
+        raw: null,
+        stop: "tool_use",
+        usage: { inputTokens: 1_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+      });
+
+      bindDeskRuntime(server.deps, {
+        model: {
+          async resolve({ model: modelId, credentialId }) {
+            const isB = credentialId === credB;
+            const resolvedModel = isB ? "model-b" : (modelId ?? "model-a");
+            const provider: ModelProvider = {
+              kind: "anthropic",
+              keySource: "workspace",
+              priceBook: isB ? priceB : priceA,
+              stream() {
+                if (!isB) {
+                  callsA++;
+                  if (callsA === 1) return streamEvents([toolTurn("tc-1", "Ana")]);
+                  return streamEvents(
+                    [],
+                    new ModelError(
+                      "overloaded",
+                      "503 A follow-up failed",
+                      { inputTokens: 1_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+                      undefined,
+                      503,
+                    ),
+                  );
+                }
+                callsB++;
+                if (failB) {
+                  return streamEvents(
+                    [],
+                    new ModelError(
+                      "overloaded",
+                      "503 B failed",
+                      { inputTokens: 1_000, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0 },
+                      undefined,
+                      503,
+                    ),
+                  );
+                }
+                return streamEvents([toolTurn(`tc-b-${callsB}`, `Ana ${callsB}`)]);
+              },
+            };
+            return { provider, model: resolvedModel, test: false };
+          },
+        },
+      });
+
+      const p1 = await admitInbound(server, bridge, {
+        phone: "5511955000010",
+        id: `s9-ok-${world.tag}`,
+        body: "Run tool on A then exhaust B",
+      });
+      await server.deps.db
+        .update(deskTurns)
+        .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(deskTurns.id, p1.turn.id));
+      await processDueDeskTurns(server.deps, { conversationId: p1.conv.id });
+      await settle(server);
+
+      expect(callsA).toBe(2);
+      expect(callsB).toBe(2);
+      const [attempt1] = await server.deps.db
+        .select()
+        .from(deskTurnAttempts)
+        .where(eq(deskTurnAttempts.turnId, p1.turn.id));
+      expect(attempt1?.inputTokens).toBe(4_000);
+      expect(attempt1?.costUsd).toBeCloseTo(0.22, 6);
+
+      callsA = 0;
+      callsB = 0;
+      failB = true;
+      const p2 = await admitInbound(server, bridge, {
+        phone: "5511955000011",
+        id: `s9-err-${world.tag}`,
+        body: "Both throw transient",
+      });
+      await server.deps.db
+        .update(deskTurns)
+        .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(deskTurns.id, p2.turn.id));
+      await processDueDeskTurns(server.deps, { conversationId: p2.conv.id });
+      await settle(server);
+
+      const [attempt2] = await server.deps.db
+        .select()
+        .from(deskTurnAttempts)
+        .where(eq(deskTurnAttempts.turnId, p2.turn.id));
+      expect(attempt2?.inputTokens).toBe(3_000);
+      expect(attempt2?.costUsd).toBeCloseTo(0.12, 6);
+      expect(attempt2?.toolCallsJson.length).toBeGreaterThanOrEqual(1);
     },
     SERVER_TEST_MS,
   );

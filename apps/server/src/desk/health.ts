@@ -1,4 +1,4 @@
-import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
@@ -14,6 +14,7 @@ import {
   type HealthIdentity,
   type HealthKey,
   healthyState,
+  insertIncidentEventInTx,
   insertRecoveredEventInTx,
   readGateClockInTx,
   resolveCredentialLabelInTx,
@@ -115,7 +116,14 @@ export async function acquireCredentialExecution(
     });
     if (auth.usable && locked.credentialFingerprint !== auth.credentialFingerprint) {
       const rotatedRecovery = await resetForRotationInTx(tx, locked, auth, input.sectorId ?? null);
-      return { kind: "proceed", mode: "healthy", probeToken: null, rotatedRecovery };
+      return {
+        kind: "proceed",
+        mode: "healthy",
+        probeToken: null,
+        rotatedRecovery,
+        credentialId: auth.credentialId,
+        credentialFingerprint: auth.credentialFingerprint,
+      };
     }
     const blockedOf = (state: "open" | "half_open", retryAfterMs: number): CredentialAcquisition => ({
       kind: "blocked",
@@ -127,8 +135,6 @@ export async function acquireCredentialExecution(
       lastErrorStatus: locked.lastErrorStatus,
     });
     if (!auth.usable) {
-      if (locked.state === "healthy")
-        return { kind: "proceed", mode: "healthy", probeToken: null, rotatedRecovery: null };
       if (
         locked.credentialFingerprint !== auth.credentialFingerprint ||
         locked.credentialId !== auth.credentialId
@@ -142,13 +148,29 @@ export async function acquireCredentialExecution(
           })
           .where(eq(deskCredentialHealth.id, locked.id));
       }
+      if (locked.state === "healthy")
+        return {
+          kind: "proceed",
+          mode: "healthy",
+          probeToken: null,
+          rotatedRecovery: null,
+          credentialId: auth.credentialId,
+          credentialFingerprint: auth.credentialFingerprint,
+        };
       const gate =
         locked.state === "open" ? deskCredentialHealth.cooldownUntil : deskCredentialHealth.probeLeaseUntil;
       const clock = await readGateClockInTx(tx, locked.id, gate);
       return blockedOf(locked.state, clock.remainingMs > 0 ? clock.remainingMs : limits.authCooldownMs);
     }
     if (locked.state === "healthy")
-      return { kind: "proceed", mode: "healthy", probeToken: null, rotatedRecovery: null };
+      return {
+        kind: "proceed",
+        mode: "healthy",
+        probeToken: null,
+        rotatedRecovery: null,
+        credentialId: auth.credentialId,
+        credentialFingerprint: auth.credentialFingerprint,
+      };
     const gate =
       locked.state === "open" ? deskCredentialHealth.cooldownUntil : deskCredentialHealth.probeLeaseUntil;
     const clock = await readGateClockInTx(tx, locked.id, gate);
@@ -169,6 +191,8 @@ export async function acquireCredentialExecution(
       probeToken,
       incidentId: locked.incidentId,
       rotatedRecovery: null,
+      credentialId: auth.credentialId,
+      credentialFingerprint: auth.credentialFingerprint,
     };
   });
 }
@@ -203,6 +227,7 @@ export async function recordCredentialSuccess(
     label?: string;
     sectorId?: string | null;
     summary?: string | null;
+    config?: Pick<AppDeps["config"], "desk" | "model">;
   },
 ): Promise<CredentialSuccessResult> {
   const { probeToken, credentialFingerprint } = input;
@@ -219,6 +244,30 @@ export async function recordCredentialSuccess(
         lease.elapsed
       )
         return { recovered: false, incidentId: null };
+      const auth = await revalidateAuthoritativeCredentialInTx(tx, {
+        workspaceId: input.workspaceId,
+        credentialKey: input.credentialKey,
+        credentialId: locked.credentialId,
+        credentialFingerprint: locked.credentialFingerprint,
+        configModel: input.config?.model,
+        label: input.label,
+      });
+      if (!auth.usable) {
+        await tx
+          .update(deskCredentialHealth)
+          .set({
+            state: "open",
+            probeToken: null,
+            probeLeaseUntil: null,
+            credentialId: auth.credentialId,
+            credentialFingerprint: auth.credentialFingerprint,
+            lastErrorCode: "no_credential",
+            lastErrorStatus: 401,
+            updatedAt: clockNow,
+          })
+          .where(eq(deskCredentialHealth.id, locked.id));
+        return { recovered: false, incidentId: null };
+      }
       await tx.update(deskCredentialHealth).set(healthyState()).where(eq(deskCredentialHealth.id, locked.id));
       await wakeWaitingProviderTurnsInTx(tx, input.workspaceId, input.credentialKey);
       const incidentId = notifiedIncidentOf(locked);
@@ -264,6 +313,9 @@ export async function recordCredentialFailure(
     errorStatus: number | null;
     immediateOpen: boolean;
     probeToken: string | null;
+    label?: string;
+    sectorId?: string | null;
+    summary?: string | null;
     config?: Pick<AppDeps["config"], "desk">;
   },
 ): Promise<CredentialFailureResult> {
@@ -271,7 +323,13 @@ export async function recordCredentialFailure(
   return db.transaction(async (rawTx): Promise<CredentialFailureResult> => {
     const tx = rawTx as unknown as Db;
     const locked = await ensureLockedHealthRow(tx, input);
-    const notOpened = { opened: false, shouldNotifyIncident: false, incidentId: null, retryAfterMs: 0 };
+    const notOpened: CredentialFailureResult = {
+      opened: false,
+      shouldNotifyIncident: false,
+      incidentEventQueued: false,
+      incidentId: null,
+      retryAfterMs: 0,
+    };
     if (locked.credentialFingerprint !== input.credentialFingerprint) return notOpened;
     const cooldownMs = input.immediateOpen ? limits.authCooldownMs : limits.providerCooldownMs;
     if (input.probeToken !== null) {
@@ -280,6 +338,7 @@ export async function recordCredentialFailure(
         return {
           opened: locked.state !== "healthy",
           shouldNotifyIncident: false,
+          incidentEventQueued: false,
           incidentId: locked.incidentId,
           retryAfterMs: 0,
         };
@@ -290,6 +349,7 @@ export async function recordCredentialFailure(
         return {
           opened: true,
           shouldNotifyIncident: false,
+          incidentEventQueued: false,
           incidentId: locked.incidentId,
           retryAfterMs: lease.remainingMs,
         };
@@ -307,6 +367,7 @@ export async function recordCredentialFailure(
         return notOpened;
       }
       const incidentId = newId("dci");
+      const queueAtomically = Boolean(input.label);
       await tx
         .update(deskCredentialHealth)
         .set({
@@ -316,10 +377,29 @@ export async function recordCredentialFailure(
           openedAt: sql`clock_timestamp()`,
           cooldownUntil: afterClock(cooldownMs),
           incidentId,
-          incidentNotifiedAt: null,
+          incidentNotifiedAt: queueAtomically ? sql`clock_timestamp()` : null,
         })
         .where(where);
-      return { opened: true, shouldNotifyIncident: true, incidentId, retryAfterMs: cooldownMs };
+      if (queueAtomically && input.label) {
+        await insertIncidentEventInTx(tx, {
+          workspaceId: input.workspaceId,
+          credentialKey: input.credentialKey,
+          credentialId: input.credentialId,
+          incidentId,
+          label: input.label,
+          sectorId: input.sectorId ?? null,
+          summary: input.summary ?? null,
+          errorCode: input.errorCode,
+          errorStatus: input.errorStatus,
+        });
+      }
+      return {
+        opened: true,
+        shouldNotifyIncident: true,
+        incidentEventQueued: queueAtomically,
+        incidentId,
+        retryAfterMs: cooldownMs,
+      };
     }
     const halfOpen = locked.state === "half_open";
     const cooldownUntil = halfOpen
@@ -332,10 +412,43 @@ export async function recordCredentialFailure(
     return {
       opened: true,
       shouldNotifyIncident: locked.incidentNotifiedAt === null,
+      incidentEventQueued: false,
       incidentId: locked.incidentId,
       retryAfterMs: cooldownMs,
     };
   });
+}
+
+export async function deliverCredentialIncidentAlert(
+  deps: AppDeps,
+  input: {
+    workspaceId: string;
+    credentialKey: string;
+    credentialId?: string | null;
+    incidentId: string;
+    label: string;
+    sectorId?: string | null;
+    summary?: string | null;
+    errorCode?: string | null;
+    errorStatus?: number | null;
+  },
+): Promise<void> {
+  try {
+    await notifyDeskProviderIncident(deps, input);
+    const [live] = await deps.db
+      .select({ state: deskCredentialHealth.state, incidentId: deskCredentialHealth.incidentId })
+      .from(deskCredentialHealth)
+      .where(healthKeyWhere(input));
+    if (!live || live.state === "healthy" || live.incidentId !== input.incidentId)
+      await closeDeskProviderIncidentNotifications(
+        deps,
+        input.workspaceId,
+        input.credentialKey,
+        input.incidentId,
+      );
+  } catch (err) {
+    log.warn("desk.provider_incident_notify_failed", { incidentId: input.incidentId, err });
+  }
 }
 
 export async function emitCredentialIncidentAlertOnce(
@@ -366,46 +479,11 @@ export async function emitCredentialIncidentAlertOnce(
       )
       .returning({ incidentId: deskCredentialHealth.incidentId });
     if (!claimed) return null;
-    await insertDomainEvent(tx, {
-      workspaceId: input.workspaceId,
-      sectorId: input.sectorId ?? null,
-      type: DESK_PROVIDER_INCIDENT,
-      subjectKind: "desk_credential",
-      subjectId: input.credentialKey,
-      actor: null,
-      untrusted: false,
-      source: "desk:health",
-      dedupeKey: `desk_provider_incident:${input.credentialKey}:${input.incidentId}`,
-      payload: {
-        credentialKey: input.credentialKey,
-        credentialId: input.credentialId ?? null,
-        incidentId: input.incidentId,
-        label: input.label,
-        sectorId: input.sectorId ?? null,
-        summary: input.summary ?? null,
-        errorCode: input.errorCode ?? null,
-        errorStatus: input.errorStatus ?? null,
-      },
-    });
+    await insertIncidentEventInTx(tx, input);
     return claimed.incidentId;
   });
   if (!claimedIncident) return false;
-  try {
-    await notifyDeskProviderIncident(deps, input);
-    const [live] = await deps.db
-      .select({ state: deskCredentialHealth.state, incidentId: deskCredentialHealth.incidentId })
-      .from(deskCredentialHealth)
-      .where(healthKeyWhere(input));
-    if (!live || live.state === "healthy" || live.incidentId !== input.incidentId)
-      await closeDeskProviderIncidentNotifications(
-        deps,
-        input.workspaceId,
-        input.credentialKey,
-        input.incidentId,
-      );
-  } catch (err) {
-    log.warn("desk.provider_incident_notify_failed", { incidentId: input.incidentId, err });
-  }
+  await deliverCredentialIncidentAlert(deps, input);
   return true;
 }
 
@@ -452,6 +530,42 @@ export async function onCredentialRotatedOrRevoked(deps: AppDeps, credentialId: 
     .select({ workspaceId: credentials.workspaceId, revokedAt: credentials.revokedAt })
     .from(credentials)
     .where(eq(credentials.id, credentialId));
-  if (!row || row.revokedAt !== null) return;
+  if (!row || row.revokedAt !== null) {
+    const credentialKey = `cred:${credentialId}`;
+    const workspaceIds = row
+      ? [row.workspaceId]
+      : (
+          await deps.db
+            .select({ workspaceId: deskCredentialHealth.workspaceId })
+            .from(deskCredentialHealth)
+            .where(eq(deskCredentialHealth.credentialKey, credentialKey))
+        ).map((r) => r.workspaceId);
+    for (const workspaceId of workspaceIds) {
+      await deps.db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as Db;
+        const locked = await lockHealthRow(tx, { workspaceId, credentialKey });
+        if (!locked || locked.state !== "half_open") return;
+        const [credRow] = await tx
+          .select()
+          .from(credentials)
+          .where(and(eq(credentials.workspaceId, workspaceId), eq(credentials.id, credentialId)));
+        if (credRow && credRow.revokedAt === null) return;
+        await tx
+          .update(deskCredentialHealth)
+          .set({
+            state: "open",
+            probeToken: null,
+            probeLeaseUntil: null,
+            credentialId: credRow?.id ?? null,
+            credentialFingerprint: computeCredentialFingerprint(
+              credRow ? { kind: "credential", row: credRow } : { kind: "missing", credentialId },
+            ),
+            updatedAt: clockNow,
+          })
+          .where(eq(deskCredentialHealth.id, locked.id));
+      });
+    }
+    return;
+  }
   await invalidateCredentialHealthOnRotation(deps, row.workspaceId, credentialId);
 }

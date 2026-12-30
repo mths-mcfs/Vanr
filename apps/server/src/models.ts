@@ -14,7 +14,7 @@ import {
 import { fakeProvider } from "@vanr/engine/models/fake";
 import { customProvider, type PiProviderKind, piProvider } from "@vanr/engine/models/pi-provider";
 import type { ModelProvider } from "@vanr/engine/models/types";
-import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { AgentRow } from "./agents";
 import type { Config } from "./config";
 import type { AppDeps } from "./context";
@@ -218,19 +218,30 @@ export function guardedCustomFetch(
 
 export async function credentialResolutionOf(db: Db, payer: Payer) {
   let effectiveId = payer.credentialId;
+  let primaryRevoked = false;
   if (!effectiveId) {
     const [workspace] = await db
-      .select({ id: workspaces.primaryCredentialId })
+      .select({
+        id: workspaces.primaryCredentialId,
+        primaryRevoked: sql<boolean>`exists (
+          select 1 from ${deskCredentialHealth} h
+          where h.workspace_id = ${payer.workspaceId}
+            and h.credential_key = ${WORKSPACE_PRIMARY_CREDENTIAL_KEY}
+            and h.state <> 'healthy'
+            and h.last_error_code = 'no_credential'
+        )`,
+      })
       .from(workspaces)
       .where(eq(workspaces.id, payer.workspaceId));
     effectiveId = workspace?.id ?? null;
+    primaryRevoked = Boolean(workspace?.primaryRevoked);
   }
-  if (!effectiveId) return { effectiveId: null, cred: undefined };
+  if (!effectiveId) return { effectiveId: null, cred: undefined, primaryRevoked };
   const [cred] = await db
     .select()
     .from(credentials)
     .where(and(eq(credentials.id, effectiveId), eq(credentials.workspaceId, payer.workspaceId)));
-  return { effectiveId, cred };
+  return { effectiveId, cred, primaryRevoked };
 }
 
 export async function credentialOf(db: Db, payer: Payer) {
@@ -309,7 +320,7 @@ export function createProviderLookup(
     const runsNative = (kind: NativeCredentialProvider) =>
       agent.model === undefined || findModel(agent.model)?.provider === kind;
     const startGen = evictGen;
-    const { effectiveId, cred } = await credentialResolutionOf(deps.db, agent);
+    const { effectiveId, cred, primaryRevoked } = await credentialResolutionOf(deps.db, agent);
     if (cred?.revokedAt) {
       if (startGen === evictGen) evictEntry(cred.id);
       return { error: "no_credential" };
@@ -356,21 +367,7 @@ export function createProviderLookup(
       if (!provider) return { error: "no_credential" };
       return { ...provider, keySource: "workspace" };
     }
-    if (!effectiveId) {
-      const [revokedPrimary] = await deps.db
-        .select({ id: deskCredentialHealth.id })
-        .from(deskCredentialHealth)
-        .where(
-          and(
-            eq(deskCredentialHealth.workspaceId, agent.workspaceId),
-            eq(deskCredentialHealth.credentialKey, WORKSPACE_PRIMARY_CREDENTIAL_KEY),
-            ne(deskCredentialHealth.state, "healthy"),
-            eq(deskCredentialHealth.lastErrorCode, "no_credential"),
-          ),
-        )
-        .limit(1);
-      if (revokedPrimary) return { error: "no_credential" };
-    }
+    if (!effectiveId && primaryRevoked && platform) return { error: "no_credential" };
     if (platform) return runsNative("anthropic") ? platform : { error: "unsupported_provider" };
     if (config.model.provider === "fake") return fake;
     return { error: "no_credential" };

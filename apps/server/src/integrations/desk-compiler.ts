@@ -36,7 +36,6 @@ import {
 } from "../desk/context";
 import { applyDeskOutcomePauseInTx } from "../desk/escalation";
 import { hasPendingFromMeReconciliationInTx } from "../desk/from-me";
-import { hasHumanReplySinceInTx } from "../desk/turn-lifecycle";
 import {
   getDeskTurnLimits,
   getDeskWorkerLifecycle,
@@ -693,9 +692,6 @@ export async function saveDeskOutcome(
         if (input.signal?.aborted) return fenced("turn_canceled");
         if (!autoReplyOn(b, c)) return fenced("auto_reply_disabled");
         if (c.status === "resolved") return fenced("turn_canceled");
-        if (await hasHumanReplySinceInTx(txDb, snap.workspaceId, c.id, last.createdAt)) {
-          return fenced("turn_canceled");
-        }
         if (await hasPendingFromMeReconciliationInTx(txDb, c.id)) return fenced("superseded");
         if (turnClock.deadlineExpired && result.outcome.kind !== "configuration_error") {
           return fenced("deadline_exceeded");
@@ -713,9 +709,6 @@ export async function saveDeskOutcome(
         if (input.signal?.aborted) return fenced("turn_canceled");
         if (!autoReplyOn(b, c)) return fenced("auto_reply_disabled");
         if (c.status === "resolved") return fenced("turn_canceled");
-        if (await hasHumanReplySinceInTx(txDb, snap.workspaceId, c.id, last.createdAt)) {
-          return fenced("turn_canceled");
-        }
         const eligibleInbound = or(isNull(msgs.admissionStatus), eq(msgs.admissionStatus, "eligible"));
         const [newer] = await tx
           .select({ id: msgs.id })

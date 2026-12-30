@@ -7,6 +7,7 @@ import { notify, publishNotifications } from "../notify/notifications";
 import { canAccessDeskConversation } from "./access";
 
 const {
+  deskCredentialHealth,
   externalBridges: bridges,
   externalConversations: convs,
   members,
@@ -473,10 +474,20 @@ async function emitDeskProviderAlert(
   return targets.map((t) => t.userId);
 }
 
-export function notifyDeskProviderIncident(
+export async function notifyDeskProviderIncident(
   deps: AppDeps,
   input: DeskProviderAlertInput & { errorCode?: string | null; errorStatus?: number | null },
 ): Promise<string[]> {
+  const [live] = await deps.db
+    .select({ state: deskCredentialHealth.state, incidentId: deskCredentialHealth.incidentId })
+    .from(deskCredentialHealth)
+    .where(
+      and(
+        eq(deskCredentialHealth.workspaceId, input.workspaceId),
+        eq(deskCredentialHealth.credentialKey, input.credentialKey),
+      ),
+    );
+  if (!live || live.state === "healthy" || live.incidentId !== input.incidentId) return [];
   const cause = [input.errorCode, input.errorStatus ? `(${input.errorStatus})` : null]
     .filter(Boolean)
     .join(" ");

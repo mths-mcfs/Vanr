@@ -6,7 +6,7 @@ import { and, eq, gt, ne, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
 import { WORKSPACE_PRIMARY_CREDENTIAL_KEY } from "../models";
-import { DESK_PROVIDER_RECOVERED, notifyDeskProviderRecovered } from "./notify";
+import { DESK_PROVIDER_INCIDENT, DESK_PROVIDER_RECOVERED, notifyDeskProviderRecovered } from "./notify";
 import { afterClock } from "./turns";
 
 const { credentials, deskCredentialHealth, deskTurns, externalBridges, sectors, workspaces } = schema;
@@ -195,6 +195,43 @@ export async function resolveCredentialLabelInTx(
   return credentialKey.startsWith("cred:") ? credentialKey.slice(5) : credentialKey;
 }
 
+export async function insertIncidentEventInTx(
+  tx: Db,
+  input: {
+    workspaceId: string;
+    credentialKey: string;
+    credentialId?: string | null;
+    incidentId: string;
+    label: string;
+    sectorId?: string | null;
+    summary?: string | null;
+    errorCode?: string | null;
+    errorStatus?: number | null;
+  },
+): Promise<void> {
+  await insertDomainEvent(tx, {
+    workspaceId: input.workspaceId,
+    sectorId: input.sectorId ?? null,
+    type: DESK_PROVIDER_INCIDENT,
+    subjectKind: "desk_credential",
+    subjectId: input.credentialKey,
+    actor: null,
+    untrusted: false,
+    source: "desk:health",
+    dedupeKey: `desk_provider_incident:${input.credentialKey}:${input.incidentId}`,
+    payload: {
+      credentialKey: input.credentialKey,
+      credentialId: input.credentialId ?? null,
+      incidentId: input.incidentId,
+      label: input.label,
+      sectorId: input.sectorId ?? null,
+      summary: input.summary ?? null,
+      errorCode: input.errorCode ?? null,
+      errorStatus: input.errorStatus ?? null,
+    },
+  });
+}
+
 export async function insertRecoveredEventInTx(
   tx: Db,
   input: {
@@ -358,13 +395,22 @@ export async function emitCredentialRecoveredAlert(
 }
 
 export type CredentialAcquisition =
-  | { kind: "proceed"; mode: "healthy"; probeToken: null; rotatedRecovery: { incidentId: string } | null }
+  | {
+      kind: "proceed";
+      mode: "healthy";
+      probeToken: null;
+      rotatedRecovery: { incidentId: string } | null;
+      credentialId: string | null;
+      credentialFingerprint: string;
+    }
   | {
       kind: "proceed";
       mode: "half_open_probe";
       probeToken: string;
       incidentId: string | null;
       rotatedRecovery: null;
+      credentialId: string | null;
+      credentialFingerprint: string;
     }
   | {
       kind: "blocked";
@@ -381,22 +427,43 @@ export type CredentialSuccessResult = { recovered: boolean; incidentId: string |
 export interface CredentialFailureResult {
   opened: boolean;
   shouldNotifyIncident: boolean;
+  incidentEventQueued: boolean;
   incidentId: string | null;
   retryAfterMs: number;
 }
 
-export async function clearWorkspacePrimaryRevokedInTx(tx: Db, workspaceId: string): Promise<void> {
-  const cleared = await tx
-    .update(deskCredentialHealth)
-    .set(healthyState())
+export async function clearWorkspacePrimaryRevokedInTx(
+  tx: Db,
+  workspaceId: string,
+): Promise<{ incidentId: string } | null> {
+  const [existing] = await tx
+    .select({
+      id: deskCredentialHealth.id,
+      state: deskCredentialHealth.state,
+      incidentId: deskCredentialHealth.incidentId,
+    })
+    .from(deskCredentialHealth)
     .where(
       and(
         eq(deskCredentialHealth.workspaceId, workspaceId),
         eq(deskCredentialHealth.credentialKey, WORKSPACE_PRIMARY_CREDENTIAL_KEY),
-        ne(deskCredentialHealth.state, "healthy"),
       ),
-    )
+    );
+  if (!existing || existing.state === "healthy") return null;
+  const [cleared] = await tx
+    .update(deskCredentialHealth)
+    .set(healthyState())
+    .where(and(eq(deskCredentialHealth.id, existing.id), ne(deskCredentialHealth.state, "healthy")))
     .returning({ id: deskCredentialHealth.id });
-  if (cleared.length > 0)
-    await wakeWaitingProviderTurnsInTx(tx, workspaceId, WORKSPACE_PRIMARY_CREDENTIAL_KEY);
+  if (!cleared) return null;
+  await wakeWaitingProviderTurnsInTx(tx, workspaceId, WORKSPACE_PRIMARY_CREDENTIAL_KEY);
+  if (!existing.incidentId) return null;
+  await insertRecoveredEventInTx(tx, {
+    workspaceId,
+    credentialKey: WORKSPACE_PRIMARY_CREDENTIAL_KEY,
+    credentialId: null,
+    incidentId: existing.incidentId,
+    label: WORKSPACE_PRIMARY_LABEL,
+  });
+  return { incidentId: existing.incidentId };
 }

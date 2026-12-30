@@ -2,7 +2,7 @@ import { batchIdempotencyKey } from "@vanr/desk-runtime";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, gt, gte, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
-import { hasHumanReplySinceInTx } from "./turn-lifecycle";
+import { hasHealthyCredentialShareLockInTx, hasHumanReplySinceInTx } from "./turn-lifecycle";
 
 const {
   deskFromMeReconciliations,
@@ -45,12 +45,9 @@ export const PROVIDER_WAIT_ERROR_CODES = new Set(["auth", "model_unavailable"]);
 
 export const PROVIDER_BLOCKED_STOP_REASON = "provider_blocked";
 
-export type DeskEscalationResult =
-  | { kind: "escalated" }
-  | { kind: "bridge_changed" }
-  | { kind: "canceled" }
-  | { kind: "superseded" }
-  | { kind: "ownership_lost" };
+export type DeskEscalationResult = {
+  kind: "escalated" | "bridge_changed" | "canceled" | "superseded" | "ownership_lost";
+};
 
 export interface DeskTurnLimits {
   leaseMs: number;
@@ -474,6 +471,9 @@ export async function requeueDeskTurn(
     sectorId?: string | null;
     capAtMaxWait?: boolean;
     capAtDeadline?: boolean;
+    workspaceId?: string;
+    blockedCredentialKeys?: readonly string[];
+    onRecovered?: () => void;
     attempt?: DeskTurnAttemptDetails;
   },
 ): Promise<boolean> {
@@ -482,28 +482,36 @@ export async function requeueDeskTurn(
     : input.capAtDeadline
       ? sql`least(${afterClock(input.delayMs)}, ${deskTurns.autoReplyDeadlineAt})`
       : afterClock(input.delayMs);
-  return db.transaction(async (rawTx) => {
+  const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
+    const recovered =
+      input.status === "waiting_provider" && input.workspaceId && input.blockedCredentialKeys?.length
+        ? await hasHealthyCredentialShareLockInTx(tx, input.workspaceId, input.blockedCredentialKeys)
+        : false;
     const live = await lockLiveRunningTurnInTx(tx, input.turnId, input.claimToken);
-    if (!live) return false;
+    if (!live) return null;
+    const lastErrorCode = recovered ? null : input.lastErrorCode;
     await tx
       .update(deskTurns)
       .set({
-        status: input.status,
+        status: recovered ? "pending" : input.status,
         claimToken: null,
         leaseUntil: null,
         claimedSeq: null,
         lastInboundSeq: sql`${deskTurns.wantedSeq}`,
-        availableAt: nextAvailable,
-        ...(input.lastErrorCode !== undefined ? { lastErrorCode: input.lastErrorCode } : {}),
+        availableAt: recovered ? afterClock(0) : nextAvailable,
+        ...(lastErrorCode !== undefined ? { lastErrorCode } : {}),
         ...(input.bindingRevision !== undefined ? { bindingRevision: input.bindingRevision } : {}),
         ...(input.sectorId !== undefined ? { sectorId: input.sectorId } : {}),
         updatedAt: sql`clock_timestamp()`,
       })
       .where(eq(deskTurns.id, live.turn.id));
     if (input.attempt) await recordTurnAttempt(tx, live.turn, input.attempt);
-    return true;
+    return { recovered };
   });
+  if (!res) return false;
+  if (res.recovered) input.onRecovered?.();
+  return true;
 }
 
 export async function cancelClaimedDeskTurn(

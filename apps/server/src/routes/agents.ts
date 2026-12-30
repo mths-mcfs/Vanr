@@ -1227,7 +1227,7 @@ export function registerAgents(app: Hono<AppEnv>) {
         .where(and(eq(workspaces.id, me.workspaceId), eq(workspaces.primaryCredentialId, id)))
         .returning({ id: workspaces.id });
       if (clearedWs.length > 0)
-        await markWorkspacePrimaryRevokedInTx(tx as unknown as Db, me.workspaceId, id);
+        await markWorkspacePrimaryRevokedInTx(tx as unknown as Db, me.workspaceId, id, c.get("deps").config);
       if (purge === "true") await tx.delete(credentials).where(eq(credentials.id, id));
       else await tx.update(credentials).set({ revokedAt: now() }).where(eq(credentials.id, id));
     });

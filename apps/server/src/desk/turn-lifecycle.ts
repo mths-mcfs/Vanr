@@ -1,13 +1,38 @@
 import { type Db, schema } from "@vanr/engine/db";
-import { and, eq, gte, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import type { DeskTurnHooks } from "../integrations/desk-compiler";
 
-const { deskTurns, externalBridges: bridges, externalConversations: convs, externalMessages: msgs } = schema;
+const {
+  deskCredentialHealth,
+  deskTurns,
+  externalBridges: bridges,
+  externalConversations: convs,
+  externalMessages: msgs,
+} = schema;
 
 type BridgeRow = typeof bridges.$inferSelect;
 
 const ACTIVE_STATUSES = ["pending", "running", "waiting_provider", "waiting_config"] as const;
+
+export async function hasHealthyCredentialShareLockInTx(
+  tx: Db,
+  workspaceId: string,
+  blockedCredentialKeys: readonly string[],
+): Promise<boolean> {
+  const rows = await tx
+    .select({ state: deskCredentialHealth.state })
+    .from(deskCredentialHealth)
+    .where(
+      and(
+        eq(deskCredentialHealth.workspaceId, workspaceId),
+        inArray(deskCredentialHealth.credentialKey, [...blockedCredentialKeys]),
+      ),
+    )
+    .orderBy(asc(deskCredentialHealth.credentialKey))
+    .for("share");
+  return rows.some((r) => r.state === "healthy");
+}
 
 export async function hasHumanReplySinceInTx(
   tx: Db,

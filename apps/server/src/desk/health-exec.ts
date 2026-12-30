@@ -31,6 +31,7 @@ import {
   type CredentialHealthClassification,
   classifyCredentialHealthError,
   computeCredentialFingerprint,
+  deliverCredentialIncidentAlert,
   emitCredentialIncidentAlertOnce,
   emitCredentialRecoveredAlert,
   PLATFORM_LABEL,
@@ -40,6 +41,7 @@ import {
   WORKSPACE_PRIMARY_CREDENTIAL_KEY,
   WORKSPACE_PRIMARY_LABEL,
 } from "./health";
+import { usageCostUsd } from "./turn-errors";
 import { raceWithTimeout } from "./turn-lifecycle";
 import { nudgeDeskBridgeTurns } from "./turn-worker";
 import { computeTransientBackoffMs } from "./turns";
@@ -175,6 +177,18 @@ export interface DeskTurnExecutionInput {
   onCandidate?: (model: DeskModel | null, credentialId: string | null) => void;
 }
 
+export interface DeskFallbackTelemetry {
+  usage?: Usage;
+  toolCalls: readonly DeskToolCallSummary[];
+  costUsd: number;
+}
+
+const fallbackTelemetryMap = new WeakMap<object, DeskFallbackTelemetry>();
+
+export function deskFallbackTelemetry(err: unknown): DeskFallbackTelemetry | null {
+  return err !== null && typeof err === "object" ? (fallbackTelemetryMap.get(err) ?? null) : null;
+}
+
 export type DeskTurnExecution =
   | {
       kind: "ok";
@@ -182,6 +196,7 @@ export type DeskTurnExecution =
       model: DeskModel;
       credentialId: string | null;
       processIds: ReadonlyMap<string, string>;
+      costUsd: number;
     }
   | {
       kind: "provider_blocked";
@@ -193,6 +208,7 @@ export type DeskTurnExecution =
       blockedKeys: string[];
       usage?: Usage;
       toolCalls: DeskToolCallSummary[];
+      costUsd: number;
     }
   | { kind: "model_unavailable"; error: string; credentialId: string | null };
 
@@ -272,14 +288,32 @@ export async function executeDeskTurnWithHealthAndFallback(
   let hasAttempted = false;
   let remainingSteps = DEFAULT_STEPS;
   let cumulativeUsage: Usage | undefined;
+  let cumulativeCostUsd = 0;
   const cumulativeToolCalls: DeskToolCallSummary[] = [];
 
-  const mergeUsage = (next?: Usage) => {
-    if (!next) return;
-    cumulativeUsage = addUsage(cumulativeUsage ?? emptyUsage(), next);
-  };
-  const mergeToolCalls = (calls?: readonly DeskToolCallSummary[]) => {
+  const recordTelemetry = (
+    candidateModel: DeskModel,
+    usage?: Usage,
+    calls?: readonly DeskToolCallSummary[],
+  ) => {
+    if (usage) {
+      cumulativeUsage = addUsage(cumulativeUsage ?? emptyUsage(), usage);
+      cumulativeCostUsd += usageCostUsd(candidateModel, usage, deps.now());
+    }
     if (calls?.length) cumulativeToolCalls.push(...calls);
+  };
+  const attachFallbackTelemetry = (err: unknown) => {
+    if (
+      err !== null &&
+      typeof err === "object" &&
+      (cumulativeUsage || cumulativeToolCalls.length > 0 || cumulativeCostUsd > 0)
+    ) {
+      fallbackTelemetryMap.set(err, {
+        ...(cumulativeUsage ? { usage: cumulativeUsage } : {}),
+        toolCalls: [...cumulativeToolCalls],
+        costUsd: cumulativeCostUsd,
+      });
+    }
   };
   const trackBlocked = (credentialKey: string, errorCode: string, retryAfterMs: number) => {
     const soonest = Math.min(state.blocked?.retryAfterMs ?? retryAfterMs, retryAfterMs);
@@ -306,24 +340,43 @@ export async function executeDeskTurnWithHealthAndFallback(
       trackBlocked(cand.credentialKey, gate.lastErrorCode ?? "provider_unavailable", gate.retryAfterMs);
       continue;
     }
+    const activeIdentity = {
+      ...identity,
+      credentialId: gate.credentialId,
+      credentialFingerprint: gate.credentialFingerprint,
+    };
     if (gate.rotatedRecovery && cand.usable) {
-      await emitCredentialRecoveredAlert(deps, { ...identity, incidentId: gate.rotatedRecovery.incidentId });
+      await emitCredentialRecoveredAlert(deps, {
+        ...activeIdentity,
+        incidentId: gate.rotatedRecovery.incidentId,
+      });
       nudgeDeskBridgeTurns(deps);
     }
     const { probeToken } = gate;
     const warn = (err: unknown) => log.warn("desk.provider_health_failed", { key: cand.credentialKey, err });
     const releaseProbe = async () => {
-      if (probeToken) await releaseCredentialProbe(deps.db, { ...identity, probeToken }).catch(warn);
+      if (probeToken) await releaseCredentialProbe(deps.db, { ...activeIdentity, probeToken }).catch(warn);
     };
     const recordFailure = async (failure: Omit<CredentialHealthClassification, "affectsHealth">) => {
       const res = await recordCredentialFailure(deps.db, {
-        ...identity,
+        ...activeIdentity,
         ...failure,
         probeToken,
         config: deps.config,
       });
-      if (res.shouldNotifyIncident && res.incidentId)
-        await emitCredentialIncidentAlertOnce(deps, { ...identity, ...failure, incidentId: res.incidentId });
+      if (res.incidentEventQueued && res.incidentId) {
+        await deliverCredentialIncidentAlert(deps, {
+          ...activeIdentity,
+          ...failure,
+          incidentId: res.incidentId,
+        });
+      } else if (res.shouldNotifyIncident && res.incidentId) {
+        await emitCredentialIncidentAlertOnce(deps, {
+          ...activeIdentity,
+          ...failure,
+          incidentId: res.incidentId,
+        });
+      }
       return res;
     };
 
@@ -369,19 +422,23 @@ export async function executeDeskTurnWithHealthAndFallback(
       const neutral = isGrantRevokedError(err) || localSignal.aborted || !classified.affectsHealth;
       if (!model || !started || neutral) {
         await releaseProbe();
+        attachFallbackTelemetry(err);
         throw err;
       }
       const telemetry = deskTurnErrorTelemetry(err);
-      mergeUsage(telemetry?.usage ?? billedUsage(err));
-      mergeToolCalls(telemetry?.toolCalls);
-      remainingSteps -= Math.max(1, telemetry?.toolCalls.length ?? 0);
+      recordTelemetry(model, telemetry?.usage ?? billedUsage(err), telemetry?.toolCalls);
+      const toolCount = telemetry?.toolCalls.length ?? 0;
+      remainingSteps -= toolCount > 0 ? toolCount + 1 : 1;
       lastErr = err;
       const { affectsHealth: _, ...failure } = classified;
       const res = await recordFailure(failure);
       const hasNext = index < candidates.length - 1 && !turnSignal.aborted && remainingSteps > 0;
       if (res.opened) trackBlocked(cand.credentialKey, failure.errorCode, res.retryAfterMs);
       else if (hasNext) state.transient = { err, model, credentialId: cand.credentialId };
-      else throw err;
+      else {
+        attachFallbackTelemetry(err);
+        throw err;
+      }
       if (!hasNext) break;
       log.warn("desk.model_fallback", { bridgeId: bridge.id, errorCode: failure.errorCode });
       continue;
@@ -389,18 +446,21 @@ export async function executeDeskTurnWithHealthAndFallback(
 
     if (!ran.providerAnswered) await releaseProbe();
     else {
-      const success = await recordCredentialSuccess(deps.db, { ...identity, probeToken }).catch((err) => {
+      const success = await recordCredentialSuccess(deps.db, {
+        ...activeIdentity,
+        probeToken,
+        config: deps.config,
+      }).catch((err) => {
         warn(err);
         return { recovered: false, incidentId: null };
       });
       if (success.recovered) {
         if (success.incidentId)
-          await emitCredentialRecoveredAlert(deps, { ...identity, incidentId: success.incidentId });
+          await emitCredentialRecoveredAlert(deps, { ...activeIdentity, incidentId: success.incidentId });
         nudgeDeskBridgeTurns(deps);
       }
     }
-    mergeUsage(ran.result.usage);
-    mergeToolCalls(ran.result.toolCalls);
+    recordTelemetry(model, ran.result.usage, ran.result.toolCalls);
     return {
       kind: "ok",
       result: {
@@ -411,6 +471,7 @@ export async function executeDeskTurnWithHealthAndFallback(
       model,
       credentialId: cand.credentialId,
       processIds,
+      costUsd: cumulativeCostUsd,
     };
   }
 
@@ -426,9 +487,11 @@ export async function executeDeskTurnWithHealthAndFallback(
       blockedKeys: [...blocked.keys],
       ...(cumulativeUsage ? { usage: cumulativeUsage } : {}),
       toolCalls: [...cumulativeToolCalls],
+      costUsd: cumulativeCostUsd,
     };
   if (transient) {
     input.onCandidate?.(transient.model, transient.credentialId);
+    attachFallbackTelemetry(transient.err);
     throw transient.err;
   }
   return {
