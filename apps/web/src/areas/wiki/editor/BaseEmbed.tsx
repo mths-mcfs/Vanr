@@ -657,21 +657,37 @@ export function BaseEmbedPortal({
   );
 }
 
-export function BasePickerDialog({
-  workspaceId,
-  mode,
-  initial,
-  editable,
-  onSelect,
-  onClose,
-}: {
+type BasePickerDialogProps = {
   workspaceId: string;
   mode: "insert" | "edit";
   initial: BaseEmbedRef | null;
   editable: boolean;
   onSelect: (ref: BaseEmbedRef) => void;
   onClose: () => void;
-}) {
+};
+
+export function BasePickerDialog(props: BasePickerDialogProps) {
+  useEffect(() => {
+    if (!props.editable) props.onClose();
+  }, [props.editable, props.onClose]);
+
+  if (!props.editable) return null;
+
+  return (
+    <Suspense fallback={null}>
+      <BasePickerDialogContent {...props} />
+    </Suspense>
+  );
+}
+
+function BasePickerDialogContent({
+  workspaceId,
+  mode,
+  initial,
+  editable,
+  onSelect,
+  onClose,
+}: BasePickerDialogProps) {
   const t = useMessages("wiki");
   const filesT = useMessages("files");
   const common = useMessages("common");
@@ -744,10 +760,6 @@ export function BasePickerDialog({
       setMissingNotice("view");
     }
   }, [loadedBase, selectedViewId, mode, initial]);
-
-  useEffect(() => {
-    if (!editable) onClose();
-  }, [editable, onClose]);
 
   const canSubmit =
     editable &&

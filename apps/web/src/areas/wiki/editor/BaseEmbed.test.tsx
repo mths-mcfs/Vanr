@@ -1,18 +1,20 @@
-import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
 import { Editor as Milkdown, parserCtx, serializerCtx } from "@milkdown/kit/core";
 import type { Node } from "@milkdown/kit/prose/model";
 import { RouterContextProvider } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QUERY_RETRIES } from "@vanr/client/react";
 import { configureWikiMarkdown, wikiMarkdownPlugins } from "@vanr/core/wiki/milkdown";
-import { createRef } from "react";
+import { createRef, Suspense } from "react";
 import { prosemirrorToYXmlFragment, yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
 import * as Y from "yjs";
 import { newServer, newTestRuntime, renderApp } from "../../../../test/app.tsx";
 import { FakeCollabSocket } from "../../../../test/live-socket.ts";
 import { AppProviders } from "../../../app/context.tsx";
+import * as catalogs from "../../../i18n/catalogs.ts";
+import type { Catalog } from "../../../i18n/format.ts";
 import type { Live } from "../page/collab.ts";
-import { parseBaseEmbed, serializeBaseEmbed } from "./BaseEmbed.tsx";
+import { BasePickerDialog, parseBaseEmbed, serializeBaseEmbed } from "./BaseEmbed.tsx";
 import { Editor, type EditorHandle } from "./Editor.tsx";
 
 const WIKI = "/workspace/workspace_birchwood/wiki";
@@ -935,6 +937,164 @@ describe("/base picker, stale-request protection, double-click guard, and 4409 l
       expect(alert.textContent?.trim().length).toBeGreaterThan(0);
     } finally {
       app.unmount();
+    }
+  });
+
+  async function deferFilesCatalog() {
+    const originalLoadCatalog = catalogs.loadCatalog;
+    const realFilesCatalog = await originalLoadCatalog("files", "en");
+    let releaseFiles = (_catalog: Catalog) => {};
+    const pendingFiles = new Promise<Catalog>((resolve) => {
+      releaseFiles = resolve;
+    });
+    let calls = 0;
+    const spy = spyOn(catalogs, "loadCatalog").mockImplementation((namespace, locale) => {
+      if (namespace === "files" && locale === "en") {
+        calls += 1;
+        return pendingFiles;
+      }
+      return originalLoadCatalog(namespace, locale);
+    });
+    return {
+      get calls() {
+        return calls;
+      },
+      resolve: () =>
+        act(async () => {
+          releaseFiles(realFilesCatalog);
+          await pendingFiles;
+        }),
+      restore: () => spy.mockRestore(),
+    };
+  }
+
+  test("cold files catalog keeps editor mounted without triggering outer Suspense fallback when /base opens", async () => {
+    const filesCatalog = await deferFilesCatalog();
+    const server = newServer();
+    const body = "Keep me alive\n";
+    const doc = new Y.Doc();
+    prosemirrorToYXmlFragment(parse(body), textOf(doc));
+    const source = { kind: "live" as const, live: { doc, provider: { awareness: null } } as unknown as Live };
+    const ref = createRef<EditorHandle>();
+    const { runtime } = newTestRuntime({
+      path: PAGE,
+      signedInAs: "usr_ana",
+      server,
+    });
+    let fallbackRenders = 0;
+    function OuterFallback() {
+      fallbackRenders += 1;
+      return <div data-testid="outer-route-fallback" />;
+    }
+
+    const view = await act(async () =>
+      render(
+        <AppProviders runtime={runtime}>
+          <RouterContextProvider router={runtime.router}>
+            <Suspense fallback={<OuterFallback />}>
+              <Editor
+                ref={ref}
+                workspaceId="workspace_birchwood"
+                source={source}
+                editable
+                label="Live page"
+                pages={[]}
+                hooks={editorHooks}
+                proposed={{ body, changes: [] }}
+                renderChange={() => null}
+              />
+            </Suspense>
+          </RouterContextProvider>
+        </AppProviders>,
+      ),
+    );
+    try {
+      const initialTextbox = await within(view.container).findByRole("textbox", { name: "Live page" });
+      await waitFor(() => expect(ref.current).not.toBeNull());
+
+      await act(async () => {
+        ref.current?.selectRange(14, 14);
+        ref.current?.insertText(" /base");
+      });
+      const option = await within(view.container).findByRole("option", { name: "Base view" });
+      await act(async () => {
+        fireEvent.mouseDown(option);
+      });
+
+      expect(filesCatalog.calls).toBeGreaterThan(0);
+      expect(fallbackRenders).toBe(0);
+      expect(screen.queryByTestId("outer-route-fallback")).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "Embed a Base view" })).toBeNull();
+      expect(within(view.container).getByRole("textbox", { name: "Live page", hidden: true })).toBe(
+        initialTextbox,
+      );
+      expect(markdownOf(doc)).toContain("Keep me alive");
+
+      await filesCatalog.resolve();
+
+      const dialog = await screen.findByRole("dialog", { name: "Embed a Base view" });
+      expect(dialog).toBeDefined();
+      expect(fallbackRenders).toBe(0);
+      expect(within(view.container).getByRole("textbox", { name: "Live page", hidden: true })).toBe(
+        initialTextbox,
+      );
+      expect(markdownOf(doc)).toContain("Keep me alive");
+    } finally {
+      filesCatalog.restore();
+      view.unmount();
+    }
+  });
+
+  test("BasePickerDialog closes cleanly when editable becomes false while files catalog is suspended", async () => {
+    const filesCatalog = await deferFilesCatalog();
+    const server = newServer();
+    const { runtime } = newTestRuntime({
+      path: PAGE,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const onClose = mock(() => {});
+    let fallbackRenders = 0;
+    function OuterFallback() {
+      fallbackRenders += 1;
+      return <div data-testid="outer-route-fallback" />;
+    }
+
+    const renderPicker = (editable: boolean) => (
+      <AppProviders runtime={runtime}>
+        <RouterContextProvider router={runtime.router}>
+          <Suspense fallback={<OuterFallback />}>
+            <BasePickerDialog
+              workspaceId="workspace_birchwood"
+              mode="insert"
+              initial={null}
+              editable={editable}
+              onSelect={() => {}}
+              onClose={onClose}
+            />
+          </Suspense>
+        </RouterContextProvider>
+      </AppProviders>
+    );
+
+    const view = await act(async () => render(renderPicker(true)));
+    try {
+      expect(filesCatalog.calls).toBeGreaterThan(0);
+      expect(fallbackRenders).toBe(0);
+      expect(onClose).not.toHaveBeenCalled();
+
+      await act(async () => {
+        view.rerender(renderPicker(false));
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(fallbackRenders).toBe(0);
+
+      await filesCatalog.resolve();
+      expect(screen.queryByRole("dialog", { name: "Embed a Base view" })).toBeNull();
+      expect(fallbackRenders).toBe(0);
+    } finally {
+      filesCatalog.restore();
+      view.unmount();
     }
   });
 });
