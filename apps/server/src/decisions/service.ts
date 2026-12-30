@@ -63,6 +63,9 @@ export const isDeskDecision = (row: Pick<DecisionRow, "kind" | "subjectKind" | "
   row.subjectKind === "desk_conversation" &&
   row.subjectId !== null;
 
+const isDeskEffectApproval = (r: Pick<DecisionRow, "kind" | "subjectKind" | "subjectId" | "payload">) =>
+  isDeskDecision(r) && r.payload.tool === "desk.send_message" && typeof r.payload.payloadHash === "string";
+
 const alreadyResolved = () => conflict("decision.already_resolved", "Already decided");
 
 export async function enqueueDecision(
@@ -483,6 +486,9 @@ export async function resolveDecision(
   if (!mayResolve(me, await sectorRoles(db, me), row))
     throw forbidden("Only the sector's leads and workspace admins decide this");
   const deskItem = isDeskDecision(row);
+  const deskEffect = isDeskEffectApproval(row);
+  if (deskEffect && (input.wiki || input.precedent || input.desk))
+    throw badRequest("Effect approval cannot attach wiki, precedent or desk actions");
   if (input.desk && !deskItem)
     throw badRequest("Desk actions apply only to desk decisions", { field: "desk" });
   if (input.outcome === "dismissed" && (input.wiki || input.precedent || input.desk))
@@ -504,14 +510,12 @@ export async function resolveDecision(
   const options =
     row.kind === "process_ask" && Array.isArray(row.payload.options)
       ? row.payload.options
-      : stepCheck(row)
+      : stepCheck(row) || deskEffect
         ? ["approve", "reject"]
         : [];
   const choice = input.choice.trim();
   if (
-    deskItem &&
-    row.payload.tool === "desk.send_message" &&
-    typeof row.payload.payloadHash === "string" &&
+    deskEffect &&
     input.outcome === "resolved" &&
     choice === "approve" &&
     input.payloadHash !== row.payload.payloadHash

@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { diffLines, diffStats } from "./diff.ts";
 import { seedItems } from "./fixtures.ts";
-import { answerFits, captureProblem, DECISION_KINDS, readPayload, resolveBody } from "./payload.ts";
+import {
+  answerFits,
+  captureProblem,
+  DECISION_KINDS,
+  isDeskEffectApprovalItem,
+  readPayload,
+  resolveBody,
+} from "./payload.ts";
 
 describe("reading an item's payload", () => {
   test("every kind of the contract has its view, and the seed has one item of each", () => {
@@ -47,6 +54,39 @@ describe("an answer", () => {
     expect(answerFits(ask(false), "Gloss")).toBe(true);
     expect(answerFits(ask(false), "Linen")).toBe(false);
     expect(answerFits(ask(true), "Linen")).toBe(true);
+  });
+
+  test("a desk effect approval reads preview details and accepts only approve or reject", () => {
+    const item = {
+      kind: "desk_handoff" as const,
+      subjectKind: "desk_conversation",
+      payload: {
+        tool: "desk.send_message",
+        payloadHash: "abc123",
+        bridgeId: "br_1",
+        destination: "desk:br_1:e1:chat",
+        reason: "rule_of_two",
+        preview: { title: "Send desk message", body: "Hello customer", recipients: ["5511900000001"] },
+      },
+    };
+    expect(isDeskEffectApprovalItem(item)).toBe(true);
+    expect(isDeskEffectApprovalItem({ ...item, payload: { bridgeId: "br_1" } })).toBe(false);
+    const view = readPayload(item);
+    expect(view).toEqual({
+      kind: "desk_handoff",
+      bridgeId: "br_1",
+      effectApproval: {
+        payloadHash: "abc123",
+        destination: "desk:br_1:e1:chat",
+        reason: "rule_of_two",
+        previewBody: "Hello customer",
+        recipients: ["5511900000001"],
+      },
+    });
+    expect(answerFits(view, "approve")).toBe(true);
+    expect(answerFits(view, "reject")).toBe(true);
+    expect(answerFits(view, "taken")).toBe(false);
+    expect(answerFits(view, "free answer")).toBe(false);
   });
 
   test("is never empty nor longer than the server takes", () => {

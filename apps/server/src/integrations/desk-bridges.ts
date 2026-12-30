@@ -44,7 +44,7 @@ import {
   reconcilePendingFromMeForConversation,
   setFromMeSendingLeaseMs,
 } from "../desk/from-me";
-import { notifyDeskDeliveryFailed } from "../desk/notify";
+import { notifyDeskDeliveryFailed, notifyDeskEffectBlocked } from "../desk/notify";
 import { nudgeDeskBridgeTurns, nudgeDeskTurnWorker } from "../desk/turn-worker";
 import { reconcileDeskTurnsOnBridgeUpdateInTx, registerDefaultDeskTurnHooks } from "../desk/turns";
 import { badRequest, conflict, HttpError, notFound } from "../http";
@@ -1520,6 +1520,27 @@ function scheduleOutbound(
           }).catch((err) =>
             log.warn("desk.notify_failed", {
               kind: "desk_delivery_failed",
+              messageId: claimed.id,
+              err,
+            }),
+          );
+        }
+        if (
+          outcome.status === "revoked" &&
+          claimed.senderType === "system" &&
+          claimed.deliveryPayloadJson?.isAutoReply === false
+        ) {
+          const reason = outcome.error ?? error ?? "delivery_revoked";
+          await notifyDeskEffectBlocked(deps, {
+            workspaceId: claimed.workspaceId,
+            conversationId: claimed.conversationId,
+            bridgeId: claimed.bridgeId,
+            effectKey: claimed.id,
+            reason,
+            summary: `${reason}: ${claimed.body}`,
+          }).catch((err) =>
+            log.warn("desk.notify_failed", {
+              kind: "desk_effect_blocked",
               messageId: claimed.id,
               err,
             }),

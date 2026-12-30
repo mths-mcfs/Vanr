@@ -21,6 +21,7 @@ import {
   captureProblem,
   deskCaptureProblem,
   isDeskDecisionItem,
+  isDeskEffectApprovalItem,
   type KindView,
   NOTE_MAX,
   resolveBody,
@@ -33,7 +34,11 @@ function answersOf(item: DecisionItem, view: KindView): Answers {
   const presets = presetsOf(item) ?? [];
   const options = view.kind === "process_ask" ? view.options : [];
   const takesFree =
-    view.kind === "process_ask" ? options.length === 0 || view.allowFreeText : presets.length === 0;
+    view.kind === "desk_handoff" && view.effectApproval !== undefined
+      ? false
+      : view.kind === "process_ask"
+        ? options.length === 0 || view.allowFreeText
+        : presets.length === 0;
   return { presets, options, takesFree };
 }
 
@@ -114,7 +119,15 @@ export function QuickAnswer({
   if (may.state !== "yes") return <NotAnswerable may={may} />;
   const answers = answersOf(item, view);
   const send = (choice: string) =>
-    decide.resolve(resolveBody({ choice, note: "", payloadHash: null, precedent: null, wiki: null }));
+    decide.resolve(
+      resolveBody({
+        choice,
+        note: "",
+        payloadHash: view.kind === "desk_handoff" ? (view.effectApproval?.payloadHash ?? null) : null,
+        precedent: null,
+        wiki: null,
+      }),
+    );
   const fixed = answers.presets.length + answers.options.length > 0;
   // With fixed answers the buttons are the answer; a free answer besides them is given on the item's page.
   if (fixed)
@@ -190,7 +203,8 @@ function AnswerForm({
   const fixed = answers.presets.length + answers.options.length > 0;
 
   const submit = (choice: string) => {
-    const desk = isDeskDecisionItem(item);
+    const effectApproval = isDeskEffectApprovalItem(item);
+    const desk = isDeskDecisionItem(item) && !effectApproval;
     const drafts = capturesKnowledge(item) ? draftsOf(capture, desk) : { precedent: null, wiki: null };
     const missing = !answerFits(view, choice)
       ? "answer"
@@ -203,7 +217,7 @@ function AnswerForm({
       resolveBody({
         choice,
         note,
-        payloadHash: null,
+        payloadHash: view.kind === "desk_handoff" ? (view.effectApproval?.payloadHash ?? null) : null,
         precedent: drafts.precedent,
         wiki: drafts.wiki,
         desk: desk ? deskActionsOf(capture) : null,

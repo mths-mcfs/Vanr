@@ -96,7 +96,7 @@ export interface SendDeskMessageEffectInput {
   intentId?: string | null;
   turnId?: string | null;
   senderName?: string | null;
-  approval?: { decisionId?: string; approvedHash: string; approverUserId: string };
+  approval?: { decisionId: string; approvedHash: string; approverUserId: string };
 }
 
 export interface SendDeskMessageEffectOpts {
@@ -155,6 +155,14 @@ export type TxResult =
       decision: Extract<GateDecision, { kind: "ask" }>;
       destination: Extract<Destination, { kind: "external" }>;
       payload: DeskSendCanonicalPayload;
+      bridgeId: string;
+      sectorId: string | null;
+      conversationId: string;
+      contactLabel: string;
+    }
+  | {
+      kind: "existing_pending";
+      pending: Extract<StoredDeskEffect, { kind: "pending" }>;
       bridgeId: string;
       sectorId: string | null;
       conversationId: string;
@@ -314,7 +322,31 @@ export function buildEffectiveRunRisk(input: SendDeskMessageEffectInput): RunRis
   return { flags: new Set(merged.flags), reasons: merged.reasons.map((r) => ({ ...r })) };
 }
 
-export async function readDoneEffect(db: Db, workspaceId: string, storageKey: string) {
+export type StoredDeskEffect =
+  | { kind: "done"; messageId: string; payloadHash: string; flags: RiskFlag[] | null }
+  | {
+      kind: "pending";
+      decisionId: string;
+      payloadHash: string;
+      flags: RiskFlag[];
+      reason: T.GateReason;
+      preview: Preview;
+    };
+
+export const denyResult = (reason: string, flags: RiskFlag[]): SendDeskMessageEffectResult => ({
+  kind: "denied",
+  reason,
+  gateReason: "rule_of_two",
+  flags,
+  effect: "K2",
+  notifiedHuman: false,
+});
+
+export async function readEffectState(
+  db: Db,
+  workspaceId: string,
+  storageKey: string,
+): Promise<StoredDeskEffect | null> {
   const [row] = await db
     .select({
       workspaceId: effectKeys.workspaceId,
@@ -329,21 +361,64 @@ export async function readDoneEffect(db: Db, workspaceId: string, storageKey: st
   if (row.workspaceId !== workspaceId || row.tool !== DESK_SEND_MESSAGE_TOOL) {
     throw conflict("effect.key_conflict", "Effect key belongs to another record");
   }
-  if (row.status !== "done" || !row.output || row.output.isError) return null;
+  if (!row.output || row.output.isError) {
+    throw conflict("effect.key_conflict", "Effect key already exists");
+  }
+  let p: Record<string, unknown>;
   try {
-    const p = JSON.parse(row.output.content) as Record<string, unknown>;
-    if (typeof p.messageId !== "string" || !p.messageId.trim()) return null;
-    const flags = Array.isArray(p.flags)
-      ? p.flags.filter((f): f is RiskFlag => f === "A" || f === "B" || f === "C")
-      : null;
+    const parsed: unknown = JSON.parse(row.output.content);
+    if (!isObj(parsed)) throw new Error("invalid effect payload");
+    p = parsed;
+  } catch {
+    throw conflict("effect.key_conflict", "Effect key already exists");
+  }
+  const flags = Array.isArray(p.flags)
+    ? p.flags.filter((f): f is RiskFlag => f === "A" || f === "B" || f === "C")
+    : [];
+  if (row.status === "done") {
+    if (typeof p.messageId !== "string" || !p.messageId.trim()) {
+      throw conflict("effect.key_conflict", "Effect key already exists");
+    }
     return {
+      kind: "done",
       messageId: p.messageId,
       payloadHash: typeof p.payloadHash === "string" ? p.payloadHash : "",
-      flags: flags?.length ? flags : null,
+      flags: flags.length ? flags : null,
     };
-  } catch {
-    return null;
   }
+  if (row.status === "pending") {
+    const previewObj = p.preview;
+    if (
+      p.state !== "pending_approval" ||
+      typeof p.decisionId !== "string" ||
+      !p.decisionId.trim() ||
+      typeof p.payloadHash !== "string" ||
+      !p.payloadHash.trim() ||
+      !isObj(previewObj) ||
+      typeof previewObj.title !== "string"
+    ) {
+      throw conflict("effect.key_conflict", "Effect key already exists");
+    }
+    const reason = (typeof p.reason === "string" ? p.reason : "rule_of_two") as T.GateReason;
+    return {
+      kind: "pending",
+      decisionId: p.decisionId,
+      payloadHash: p.payloadHash,
+      flags: flags.length ? flags : ["A", "B", "C"],
+      reason,
+      preview: {
+        title: previewObj.title,
+        ...(typeof previewObj.body === "string" ? { body: previewObj.body } : {}),
+        ...(Array.isArray(previewObj.recipients)
+          ? { recipients: previewObj.recipients.filter((r): r is string => typeof r === "string") }
+          : {}),
+        ...(Array.isArray(previewObj.links)
+          ? { links: previewObj.links.filter((l): l is string => typeof l === "string") }
+          : {}),
+      },
+    };
+  }
+  throw conflict("effect.key_conflict", "Effect key already exists");
 }
 
 export async function checkBridgeAvailable(
@@ -411,56 +486,27 @@ export async function canApproveInTx(
   return sm?.role === "lead";
 }
 
-export async function settlePendingDecision(
-  deps: AppDeps,
-  wsId: string,
-  approval: NonNullable<SendDeskMessageEffectInput["approval"]>,
-  wasPending: boolean,
-): Promise<void> {
-  if (!approval.decisionId || !wasPending) return;
-  const at = deps.now();
-  await deps.db.transaction(async (tx) => {
-    await tx
-      .update(decisionItems)
-      .set({
-        status: "resolved",
-        resolution: { choice: "approve", note: null },
-        resolvedBy: approval.approverUserId,
-        resolvedAt: at,
-        updatedAt: at,
-      })
-      .where(
-        and(
-          eq(decisionItems.workspaceId, wsId),
-          eq(decisionItems.id, approval.decisionId ?? ""),
-          eq(decisionItems.status, "pending"),
-        ),
-      );
-  });
-}
-
-export async function loadApprovalCheck(
-  deps: AppDeps,
-  input: SendDeskMessageEffectInput,
-  opts?: { db?: Db; lock?: "share" },
-) {
-  if (!input.approval?.decisionId) return { ok: true as const, wasPending: false };
-  const query = (opts?.db ?? deps.db)
+export async function loadApprovalCheck(deps: AppDeps, input: SendDeskMessageEffectInput) {
+  if (!input.approval) return { ok: true as const };
+  const decisionId = typeof input.approval.decisionId === "string" ? input.approval.decisionId.trim() : "";
+  const approverUserId =
+    typeof input.approval.approverUserId === "string" ? input.approval.approverUserId.trim() : "";
+  if (!decisionId || !approverUserId) return { ok: false as const };
+  const [dec] = await deps.db
     .select()
     .from(decisionItems)
-    .where(
-      and(eq(decisionItems.id, input.approval.decisionId), eq(decisionItems.workspaceId, input.workspaceId)),
-    )
+    .where(and(eq(decisionItems.id, decisionId), eq(decisionItems.workspaceId, input.workspaceId)))
     .limit(1);
-  const [dec] = opts?.lock === "share" ? await query.for("share") : await query;
   const ok =
     Boolean(dec) &&
     dec?.subjectKind === "desk_conversation" &&
     dec.subjectId === input.conversationId &&
     dec.payload.tool === DESK_SEND_MESSAGE_TOOL &&
     dec.payload.payloadHash === input.approval.approvedHash &&
-    (dec.status === "pending" || (dec.status === "resolved" && dec.resolution?.choice === "approve"));
-  return ok ? { ok: true as const, wasPending: dec.status === "pending" } : { ok: false as const };
+    dec.status === "resolved" &&
+    dec.resolution?.choice === "approve" &&
+    dec.resolvedBy === approverUserId;
+  return ok ? { ok: true as const } : { ok: false as const };
 }
 
 export function destMismatch(
@@ -500,7 +546,7 @@ export function denyUnauthorized(
   attachments: T.DeskAttachment[],
   reason: string,
   meta: DenyMeta,
-): TxResult {
+): Extract<TxResult, { kind: "denied" }> {
   const target = input.requestedTarget?.trim() || "desk:unauthorized";
   const { decision } = evaluateDeskSendGate({
     risk: runRisk,
@@ -542,14 +588,26 @@ function pickReturnMessage(value: unknown): string | null {
 export function extractProcessReturnMessage(
   output: Record<string, unknown> | null | undefined,
   eventPayload?: Record<string, unknown> | null,
+  stepOrder?: readonly string[],
 ): string | null {
   const top = pickReturnMessage(eventPayload) ?? pickReturnMessage(output);
   if (top) return top;
   if (isObj(output) && isObj(output.steps)) {
-    for (const key of Object.keys(output.steps).reverse()) {
-      const found = pickReturnMessage(output.steps[key]);
-      if (found) return found;
+    if (stepOrder) {
+      for (let i = stepOrder.length - 1; i >= 0; i -= 1) {
+        const key = stepOrder[i];
+        if (!key || !Object.hasOwn(output.steps, key)) continue;
+        const found = pickReturnMessage(output.steps[key]);
+        if (found) return found;
+      }
+      return null;
     }
+    const found = new Set<string>();
+    for (const key of Object.keys(output.steps)) {
+      const msg = pickReturnMessage(output.steps[key]);
+      if (msg) found.add(msg);
+    }
+    return found.size === 1 ? ([...found][0] ?? null) : null;
   }
   return null;
 }

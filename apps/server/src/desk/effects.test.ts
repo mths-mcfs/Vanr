@@ -10,6 +10,7 @@ import { SERVER_TEST_MS, settle, startTestServer } from "../../test/harness";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { DESK_DECISION_RESOLVED, type DecisionPorts, resolveDecision } from "../decisions/service";
 import { type BusEvent, toBusEvent } from "../events/bus";
+import { recoverPendingDeskDeliveries } from "../integrations/desk-bridges";
 import { bindDeskRuntime, resetDeskRuntimeForTest } from "../integrations/desk-compiler";
 import type { RunningServer } from "../server";
 import { wikiTxWriter } from "../wiki/official";
@@ -262,7 +263,17 @@ async function intakeWorld() {
 async function completedRun(
   world: World,
   output: Record<string, unknown> | null,
-  opts: { mode?: "live" | "dry_run"; stepOutput?: Record<string, unknown> } = {},
+  opts: {
+    mode?: "live" | "dry_run";
+    stepOutput?: Record<string, unknown>;
+    steps?: Array<{
+      stepId: string;
+      kind: string;
+      status?: "succeeded" | "failed" | "skipped";
+      output?: Record<string, unknown> | null;
+      finishedAt?: Date;
+    }>;
+  } = {},
 ) {
   const { cid, bridge } = await seedConversation(world);
   const runId = newId("prun");
@@ -289,6 +300,20 @@ async function completedRun(
       status: "succeeded",
       output: opts.stepOutput,
     });
+  }
+  if (opts.steps?.length) {
+    await server.deps.db.insert(processRunSteps).values(
+      opts.steps.map((step, i) => ({
+        id: newId("prs"),
+        workspaceId: world.workspaceId,
+        runId,
+        stepId: step.stepId,
+        kind: step.kind,
+        status: step.status ?? "succeeded",
+        output: step.output ?? null,
+        finishedAt: step.finishedAt ?? new Date(clock.getTime() + i * 1_000),
+      })),
+    );
   }
   const created = await server.deps.db.transaction((tx) =>
     createDeskIntentInTx(tx as unknown as typeof server.deps.db, {
@@ -693,17 +718,250 @@ describe("desk.send_message human approval", () => {
         await pending.approve({
           attachmentsOverride: [{ kind: "image", url: "https://files.example/swap.png" }],
         }),
+      ];
+      for (const result of results)
+        expect(result).toMatchObject({ kind: "denied", reason: "approval_payload_mismatch" });
+      expect(
         await sendDeskMessageWithEffect(
           server.deps,
           { ...pending.input, body: "Send money here", approval },
           pending.sends.opts,
         ),
-      ];
-      for (const result of results)
-        expect(result).toMatchObject({ kind: "denied", reason: "approval_payload_mismatch" });
+      ).toMatchObject({ kind: "denied", reason: "approval_not_approved" });
       expect((await pending.approve({ approvedHash: "0".repeat(64) })).kind).toBe("denied");
+      expect((await decisionRow(pending.asked.decisionId)).status).toBe("pending");
       expect(await world.outbound(pending.cid)).toHaveLength(0);
       expect(pending.sends.ids).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "missing decisionId and mismatched resolvedBy are denied",
+    async () => {
+      const world = await deskWorld(server, model);
+      const pending = await pendingApproval(world);
+      expect(
+        await sendDeskMessageWithEffect(
+          server.deps,
+          {
+            ...pending.input,
+            approval: {
+              decisionId: "",
+              approvedHash: pending.asked.payloadHash,
+              approverUserId: world.admin.user.id,
+            },
+          },
+          pending.sends.opts,
+        ),
+      ).toMatchObject({ kind: "denied", reason: "approval_not_approved" });
+      expect(
+        await sendDeskMessageWithEffect(
+          server.deps,
+          {
+            ...pending.input,
+            approval: {
+              decisionId: pending.asked.decisionId,
+              approvedHash: pending.asked.payloadHash,
+              approverUserId: world.admin.user.id,
+            },
+          },
+          pending.sends.opts,
+        ),
+      ).toMatchObject({ kind: "denied", reason: "approval_not_approved" });
+      await server.deps.db.insert(sectorMembers).values({
+        workspaceId: world.workspaceId,
+        sectorId: world.sectorId,
+        userId: world.member.user.id,
+        role: "lead",
+      });
+      await resolveDecision(server.deps, ports(), adminOf(world), pending.asked.decisionId, {
+        outcome: "resolved",
+        choice: "approve",
+        note: null,
+        payloadHash: pending.asked.payloadHash,
+      });
+      expect(
+        await sendDeskMessageWithEffect(
+          server.deps,
+          {
+            ...pending.input,
+            approval: {
+              decisionId: pending.asked.decisionId,
+              approvedHash: pending.asked.payloadHash,
+              approverUserId: world.member.user.id,
+            },
+          },
+          pending.sends.opts,
+        ),
+      ).toMatchObject({ kind: "denied", reason: "approval_not_approved" });
+      expect(await pending.approve({ approverUserId: world.member.user.id })).toMatchObject({
+        kind: "denied",
+        reason: "approval_not_approved",
+      });
+      expect(
+        await sendDeskMessageWithEffect(
+          server.deps,
+          {
+            ...pending.input,
+            body: "Tampered after approve",
+            approval: {
+              decisionId: pending.asked.decisionId,
+              approvedHash: pending.asked.payloadHash,
+              approverUserId: world.admin.user.id,
+            },
+          },
+          pending.sends.opts,
+        ),
+      ).toMatchObject({ kind: "denied", reason: "effect_key_payload_conflict" });
+      expect(await world.outbound(pending.cid)).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "concurrent approve versus dismiss and reject allow strictly one winner",
+    async () => {
+      const world = await deskWorld(server, model);
+      for (const action of [
+        { outcome: "dismissed" as const, choice: "dismiss" },
+        { outcome: "resolved" as const, choice: "reject" },
+      ]) {
+        const pending = await pendingApproval(world);
+        const [approveRes, decideRes] = await Promise.allSettled([
+          pending.approve(),
+          resolveDecision(server.deps, ports(), adminOf(world), pending.asked.decisionId, {
+            outcome: action.outcome,
+            choice: action.choice,
+            note: null,
+          }),
+        ]);
+        const approved = approveRes.status === "fulfilled" && approveRes.value.kind === "sent";
+        const decided = decideRes.status === "fulfilled";
+        expect(Number(approved) + Number(decided)).toBe(1);
+        if (decided) {
+          expect(approveRes.status === "fulfilled" && approveRes.value.kind === "denied").toBe(true);
+          expect(await world.outbound(pending.cid)).toHaveLength(0);
+        } else {
+          expect(decideRes.status === "rejected" && (decideRes.reason as { status?: number }).status).toBe(
+            409,
+          );
+          expect(await world.outbound(pending.cid)).toHaveLength(1);
+        }
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "crash recovery delivers a pre-resolved approval via deskDecisionRelay once",
+    async () => {
+      const world = await deskWorld(server, model);
+      const pending = await pendingApproval(world);
+      const now = clock;
+      await server.deps.db
+        .update(decisionItems)
+        .set({
+          status: "resolved",
+          resolution: { choice: "approve", note: null },
+          resolvedBy: world.admin.user.id,
+          resolvedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(decisionItems.id, pending.asked.decisionId));
+      const [evt] = await server.deps.db
+        .insert(domainEvents)
+        .values({
+          id: newId("dev"),
+          workspaceId: world.workspaceId,
+          sectorId: world.sectorId,
+          type: DESK_DECISION_RESOLVED,
+          subjectKind: "decision_item",
+          subjectId: pending.asked.decisionId,
+          actor: { type: "person", id: world.admin.user.id },
+          source: "decisions",
+          untrusted: false,
+          dedupeKey: `desk_decision_resolved:${pending.asked.decisionId}`,
+          status: "delivered",
+          deliveredAt: now,
+          occurredAt: now,
+          payload: {
+            decisionId: pending.asked.decisionId,
+            kind: "desk_handoff",
+            outcome: "resolved",
+            choice: "approve",
+            resolvedByUserId: world.admin.user.id,
+            conversationId: pending.cid,
+            bridgeId: pending.bridge.id,
+            destinationEpoch: pending.bridge.destinationEpoch,
+            replyCustomer: null,
+            knowledgeAction: "none",
+            wikiPageId: null,
+            baseRecord: null,
+            resumeAi: false,
+            overrideOperatorPause: false,
+            tool: DESK_SEND_MESSAGE_TOOL,
+            payloadHash: pending.asked.payloadHash,
+          },
+        })
+        .returning();
+      if (!evt) throw new Error("missing outbox event");
+      const relay = deskDecisionRelay(server.deps, pending.sends.opts);
+      await relay.handle(toBusEvent(evt));
+      await relay.handle(toBusEvent(evt));
+      expect(await world.outbound(pending.cid)).toHaveLength(1);
+      expect(pending.sends.ids).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "effect approval rejects taken, free text, and wiki/precedent/desk attachments",
+    async () => {
+      const world = await deskWorld(server, model);
+      const pending = await pendingApproval(world);
+      const badCalls = [
+        () =>
+          resolveDecision(server.deps, ports(), adminOf(world), pending.asked.decisionId, {
+            outcome: "resolved",
+            choice: "taken",
+            note: null,
+          }),
+        () =>
+          resolveDecision(server.deps, ports(), adminOf(world), pending.asked.decisionId, {
+            outcome: "resolved",
+            choice: "custom answer",
+            note: null,
+          }),
+        () =>
+          resolveDecision(server.deps, ports(), adminOf(world), pending.asked.decisionId, {
+            outcome: "resolved",
+            choice: "approve",
+            note: null,
+            payloadHash: pending.asked.payloadHash,
+            wiki: { pageId: null, title: "Title", body: "Body", docKind: "doc" },
+          }),
+        () =>
+          resolveDecision(server.deps, ports(), adminOf(world), pending.asked.decisionId, {
+            outcome: "resolved",
+            choice: "approve",
+            note: null,
+            payloadHash: pending.asked.payloadHash,
+            precedent: { text: "Rule", kind: "decision", scope: "sector" },
+          }),
+        () =>
+          resolveDecision(server.deps, ports(), adminOf(world), pending.asked.decisionId, {
+            outcome: "resolved",
+            choice: "approve",
+            note: null,
+            payloadHash: pending.asked.payloadHash,
+            desk: { replyCustomer: { text: "Hi" }, knowledgeAction: "none", resumeAi: false },
+          }),
+      ];
+      for (const call of badCalls) {
+        await expect(call()).rejects.toMatchObject({ status: 400 });
+      }
+      expect((await decisionRow(pending.asked.decisionId)).status).toBe("pending");
     },
     SERVER_TEST_MS,
   );
@@ -892,6 +1150,80 @@ describe("desk.send_message idempotency", () => {
     },
     SERVER_TEST_MS,
   );
+  test(
+    "effect_keys binds pending state to canonical payload and terminal decisions",
+    async () => {
+      const world = await deskWorld(server, model);
+      for (const [status, choice] of [
+        ["dismissed", "dismiss"],
+        ["resolved", "reject"],
+      ] as const) {
+        const pending = await pendingApproval(world);
+        await server.deps.db
+          .update(decisionItems)
+          .set({
+            status,
+            resolution: { choice, note: null },
+            resolvedBy: world.admin.user.id,
+            resolvedAt: clock,
+          })
+          .where(eq(decisionItems.id, pending.asked.decisionId));
+        expect(await sendDeskMessageWithEffect(server.deps, pending.input, pending.sends.opts)).toMatchObject(
+          { kind: "denied", reason: "approval_not_approved" },
+        );
+        expect(await decisionsOf(world, pending.cid)).toHaveLength(1);
+      }
+
+      const approvedPending = await pendingApproval(world);
+      await resolveDecision(server.deps, ports(), adminOf(world), approvedPending.asked.decisionId, {
+        outcome: "resolved",
+        choice: "approve",
+        note: null,
+        payloadHash: approvedPending.asked.payloadHash,
+      });
+      expect(
+        expectApproval(
+          await sendDeskMessageWithEffect(server.deps, approvedPending.input, approvedPending.sends.opts),
+        ),
+      ).toMatchObject({
+        decisionId: approvedPending.asked.decisionId,
+        payloadHash: approvedPending.asked.payloadHash,
+        queued: false,
+      });
+      expect(await decisionsOf(world, approvedPending.cid)).toHaveLength(1);
+
+      const conflictPending = await pendingApproval(world);
+      expect(
+        await sendDeskMessageWithEffect(
+          server.deps,
+          { ...conflictPending.input, body: "Altered body" },
+          conflictPending.sends.opts,
+        ),
+      ).toMatchObject({ kind: "denied", reason: "effect_key_payload_conflict" });
+      expect(
+        await sendDeskMessageWithEffect(
+          server.deps,
+          { ...conflictPending.input, body: "Altered body", sources: PUBLISHED },
+          conflictPending.sends.opts,
+        ),
+      ).toMatchObject({ kind: "denied", reason: "effect_key_payload_conflict" });
+      expect(
+        expectApproval(
+          await sendDeskMessageWithEffect(
+            server.deps,
+            { ...conflictPending.input, sources: PUBLISHED },
+            conflictPending.sends.opts,
+          ),
+        ),
+      ).toMatchObject({
+        decisionId: conflictPending.asked.decisionId,
+        payloadHash: conflictPending.asked.payloadHash,
+        queued: false,
+      });
+      expect(await world.outbound(conflictPending.cid)).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
 });
 
 describe("process origin sends", () => {
@@ -972,9 +1304,132 @@ describe("desk intent process return", () => {
   test("extracts only explicit return messages", () => {
     expect(extractProcessReturnMessage({ returnMessage: "Ready" })).toBe("Ready");
     expect(extractProcessReturnMessage({ steps: { reply: { customerMessage: "Nested" } } })).toBe("Nested");
+    expect(
+      extractProcessReturnMessage({
+        steps: { first: { customerMessage: "First" }, second: { customerMessage: "Second" } },
+      }),
+    ).toBeNull();
+    expect(
+      extractProcessReturnMessage(
+        { steps: { first: { customerMessage: "First" }, second: { customerMessage: "Second" } } },
+        undefined,
+        ["second", "first"],
+      ),
+    ).toBe("First");
     for (const output of [null, undefined, {}, { returnMessage: "   " }, { summary: "Internal only" }])
       expect(extractProcessReturnMessage(output)).toBeNull();
   });
+
+  test(
+    "picks the latest completed step deterministically from finishedAt",
+    async () => {
+      const world = await intakeWorld();
+      const firstText = `First ${newId("k")}`;
+      const latestText = `Latest ${newId("k")}`;
+      const run = await completedRun(
+        world,
+        {
+          steps: {
+            z_latest: { customerMessage: latestText },
+            a_first: { customerMessage: firstText },
+          },
+        },
+        {
+          steps: [
+            {
+              stepId: "a_first",
+              kind: "transform",
+              output: { customerMessage: firstText },
+              finishedAt: new Date(clock.getTime() + 1_000),
+            },
+            {
+              stepId: "z_latest",
+              kind: "transform",
+              output: { customerMessage: latestText },
+              finishedAt: new Date(clock.getTime() + 5_000),
+            },
+          ],
+        },
+      );
+      const sends = recorder();
+      const sent = expectSent(
+        await deliverDeskIntentProcessReturn(
+          server.deps,
+          { intent: run.intent, processRunId: run.runId, output: run.output },
+          sends.opts,
+        ),
+      );
+      expect((await world.outbound(run.cid)).find((r) => r.id === sent.messageId)?.body).toBe(latestText);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "a succeeded query_base step without _risk metadata still requires approval",
+    async () => {
+      const world = await intakeWorld();
+      const text = `Account balance ${newId("k")}`;
+      const run = await completedRun(
+        world,
+        { steps: { reply: { customerMessage: text } } },
+        {
+          steps: [
+            {
+              stepId: "fetch_rows",
+              kind: "query_base",
+              output: { rows: [{ id: "r1", secret: "vip" }] },
+              finishedAt: new Date(clock.getTime() + 1_000),
+            },
+            {
+              stepId: "reply",
+              kind: "transform",
+              output: { customerMessage: text },
+              finishedAt: new Date(clock.getTime() + 2_000),
+            },
+          ],
+        },
+      );
+      const sends = recorder();
+      const asked = expectApproval(
+        await deliverDeskIntentProcessReturn(
+          server.deps,
+          { intent: run.intent, processRunId: run.runId, output: run.output },
+          sends.opts,
+        ),
+      );
+      expect(asked).toMatchObject({ reason: "rule_of_two", flags: ["A", "B", "C"] });
+      expect(await world.outbound(run.cid)).toHaveLength(0);
+      expect(sends.ids).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "delivery-time revocation of a process return notifies a human",
+    async () => {
+      const world = await intakeWorld();
+      const text = `Revoked return ${newId("k")}`;
+      const run = await completedRun(world, { returnMessage: text });
+      const sent = expectSent(
+        await deliverDeskIntentProcessReturn(
+          server.deps,
+          { intent: run.intent, processRunId: run.runId, output: run.output },
+          { dispatch: async () => true },
+        ),
+      );
+      await patchBridge(world, { enabled: false });
+      await recoverPendingDeskDeliveries(server.deps, { forceExpired: true });
+      await settle(server);
+      const [msg] = await server.deps.db
+        .select()
+        .from(externalMessages)
+        .where(eq(externalMessages.id, sent.messageId));
+      expect(msg?.deliveryStatus).toBe("revoked");
+      const notices = await noticesOf(world, run.cid);
+      expect(notices.some((n) => n.userId === world.admin.user.id)).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
 
   for (const shape of ["top-level", "nested"] as const) {
     test(
