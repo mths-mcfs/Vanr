@@ -138,27 +138,6 @@ const FILLER_QUERY_WORDS = new Set([
   "num",
 ]);
 
-const EXTRA_NON_CODE_PREFIXES = new Set([
-  "ate",
-  "max",
-  "min",
-  "rua",
-  "av",
-  "tel",
-  "cel",
-  "cep",
-  "piso",
-  "loja",
-  "box",
-  "qtd",
-  "und",
-  "sob",
-  "aos",
-  "all",
-  "per",
-  "up",
-]);
-
 const URL_QUERY_CODE_KEYS = new Set([
   "id",
   "ref",
@@ -176,24 +155,49 @@ const BARE_URL_RE = /(?:^|[\s,(])([a-z0-9-]+(?:\.[a-z0-9-]+)+)(\/[^\s<>"{}|\\^`]
 const EXPLICIT_REF_RE =
   /(?:^|[\s,(;/#])(?:ref(?:erencia)?|cod(?:igo)?|code|sku|id)(?:\s*[:=#-]\s*|\s+)([a-z0-9][a-z0-9_-]{0,31})/gi;
 const HASH_CODE_RE = /(?:^|[\s,(])#([a-z0-9][a-z0-9_-]{0,31})/gi;
-const SEPARATED_CODE_RE = /\b([a-z]{1,4})([\s_-]+)(\d{1,10}[a-z0-9]{0,4})\b/gi;
+const DELIMITED_CODE_RE = /\b([a-z]{1,6})[-_]+(\d{1,10}[a-z0-9]{0,4})\b/gi;
 const COMPACT_ALPHA_NUM_RE = /\b([a-z]{1,8}\d{1,10}[a-z0-9]*|\d{1,10}[a-z]{1,4}\d*)\b/gi;
+const SPACE_CODE_RE = /\b([a-z]{1,4})\s+(\d{1,10}[a-z0-9]{0,4})\b/gi;
 const UNIT_SUFFIX_RE = /^\d+(?:q|qt|qts|d|m|m2|v|k|h|hs|x)$/;
 export const STANDALONE_NUMERIC_RE = /^\d{1,12}$/;
 
-const MAX_PRICE_RE =
-  /(?:^|[\s,])(?:ate|max(?:imo)?|abaixo\s+de|no\s+max(?:imo)?|under|below)\s*(?:r\$\s*)?(\d+(?:[.,]\d+)*)\s*(milhoes|milhao|mi|mil|k)?(?=$|[\s,.;!?])/i;
-const MIN_PRICE_RE =
-  /(?:^|[\s,])(?:a\s+partir\s+de|acima\s+de|min(?:imo)?|pelo\s+menos|over|above)\s*(?:r\$\s*)?(\d+(?:[.,]\d+)*)\s*(milhoes|milhao|mi|mil|k)?(?=$|[\s,.;!?])/i;
+const NON_PRICE_UNIT_LOOKAHEAD =
+  "(?!\\s*(?:quartos?|dorms?|dormitorios?|suites?|banheiros?|vagas?|m2|sqm|metros?(?:\\s+quadrados?)?|unidades?|pessoas?|anos?|meses?|dias?|km|kg|cm|mm|horas?|bedrooms?|rooms?|andares?|polegadas?|litros?|l\\b))";
+const MAX_PRICE_RE = new RegExp(
+  `(?:^|[\\s,])(?:ate|no\\s+max(?:imo)?|max(?:imo)?|abaixo\\s+de|under|below)\\s*(?:r\\$\\s*)?(\\d+(?:[.,]\\d+)*)\\s*(milhoes|milhao|mi|mil|k)?${NON_PRICE_UNIT_LOOKAHEAD}(?=$|[\\s,.;!?])`,
+  "i",
+);
+const MIN_PRICE_RE = new RegExp(
+  `(?:^|[\\s,])(?:a\\s+partir\\s+de|acima\\s+de|no\\s+min(?:imo)?|min(?:imo)?|pelo\\s+menos|over|above)\\s*(?:r\\$\\s*)?(\\d+(?:[.,]\\d+)*)\\s*(milhoes|milhao|mi|mil|k)?${NON_PRICE_UNIT_LOOKAHEAD}(?=$|[\\s,.;!?])`,
+  "i",
+);
+const RANGE_ROOMS_RE =
+  /(?:^|[\s,])(\d{1,2})\s*(?:a|ate|-)\s*(\d{1,2})\s*(?:quartos?|dormitorios?|dorms?|bedrooms?|rooms?)(?=$|[\s,.;!?])/i;
+const MAX_ROOMS_RE =
+  /(?:^|[\s,])(?:ate|no\s+max(?:imo)?|max(?:imo)?|abaixo\s+de|under|below)\s*(\d{1,2})\s*(?:quartos?|dormitorios?|dorms?|bedrooms?|rooms?)(?=$|[\s,.;!?])/i;
+const MIN_ROOMS_RE =
+  /(?:^|[\s,])(?:a\s+partir\s+de|acima\s+de|no\s+min(?:imo)?|min(?:imo)?|pelo\s+menos|over|above)\s*(\d{1,2})\s*(?:quartos?|dormitorios?|dorms?|bedrooms?|rooms?)(?=$|[\s,.;!?])/i;
 const ROOMS_RE =
   /(?:^|[\s,])(\d{1,2})\s*(ou\s+mais|\+|mais)?\s*(?:quartos?|dormitorios?|dorms?|bedrooms?|rooms?)(?=$|[\s,.;!?])/i;
+const RANGE_AREA_RE =
+  /(?:^|[\s,])(\d+(?:[.,]\d+)?)\s*(?:a|ate|-)\s*(\d+(?:[.,]\d+)?)\s*(?:m2|sqm|metros?\s+quadrados?|metros?)(?=$|[\s,.;!?])/i;
+const MAX_AREA_RE =
+  /(?:^|[\s,])(?:ate|no\s+max(?:imo)?|max(?:imo)?|abaixo\s+de|under|below)\s*(\d+(?:[.,]\d+)?)\s*(?:m2|sqm|metros?\s+quadrados?|metros?)(?=$|[\s,.;!?])/i;
+const MIN_AREA_RE =
+  /(?:^|[\s,])(?:a\s+partir\s+de|acima\s+de|no\s+min(?:imo)?|min(?:imo)?|pelo\s+menos|over|above)\s*(\d+(?:[.,]\d+)?)\s*(?:m2|sqm|metros?\s+quadrados?|metros?)(?=$|[\s,.;!?])/i;
 const EXPLICIT_TYPE_RE =
   /(?:^|[\s,])tipo\s*[:=]\s*([a-z0-9][a-z0-9 -]{0,40}?)(?=$|[,.;!?]|(?:\s+(?:bairro|regiao|ate|max|min)\b))/i;
 const EXPLICIT_LOC_RE =
   /(?:^|[\s,])(?:bairro|regiao|cidade)\s*[:=]\s*([a-z0-9][a-z0-9 -]{0,60}?)(?=$|[,.;!?]|(?:\s+(?:tipo|ate|max|min)\b))/i;
 
+const PRICE_SUFFIX_RE = /(?:\s*(?:\/|\bpor\b|\bao\b)\s*(?:mes|ano|m|dia)|\s+(?:mensal|anual))$/i;
+const AREA_SUFFIX_RE = /\s*(?:m2|sqm|metros?\s+quadrados?|metros?|m)$/i;
+const ROOMS_SUFFIX_RE = /\s*(?:quartos?|dormitorios?|dorms?|suites?|bedrooms?|rooms?)$/i;
+
+export type NumericFilterRole = "price" | "rooms" | "area";
+
 export function stripDiacritics(input: string): string {
-  return input.normalize("NFD").replace(/\p{Diacritic}+/gu, "");
+  return input.normalize("NFKD").replace(/\p{Diacritic}+/gu, "");
 }
 
 export function normalizeCatalogText(input: string): string {
@@ -238,30 +242,47 @@ export function parseUrlToken(rawUrl: string): ParsedUrlInfo | null {
   const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   let host = "";
   let path = "";
-  let queryCodes: string[] = [];
+  const idParams: [string, string][] = [];
+  const queryCodes: string[] = [];
   try {
     const parsed = new URL(withScheme);
     host = parsed.hostname.toLowerCase().replace(/^www\./, "");
     path = parsed.pathname.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
     for (const [k, v] of parsed.searchParams.entries()) {
-      if (!URL_QUERY_CODE_KEYS.has(stripDiacritics(k).toLowerCase())) continue;
+      const key = stripDiacritics(k).toLowerCase();
+      if (!URL_QUERY_CODE_KEYS.has(key)) continue;
       const compact = compactCatalogCode(v);
-      if (compact) queryCodes.push(compact);
+      if (!compact) continue;
+      idParams.push([key, compact]);
+      queryCodes.push(compact);
     }
   } catch {
     const stripped =
       withScheme
         .replace(/^https?:\/\//i, "")
         .replace(/^www\./i, "")
-        .split(/[?#]/)[0] ?? "";
-    const slashIdx = stripped.indexOf("/");
+        .split("#")[0] ?? "";
+    const qIdx = stripped.indexOf("?");
+    const beforeQuery = qIdx >= 0 ? stripped.slice(0, qIdx) : stripped;
+    const rawQuery = qIdx >= 0 ? stripped.slice(qIdx + 1) : "";
+    const slashIdx = beforeQuery.indexOf("/");
     if (slashIdx < 0) return null;
-    host = stripDiacritics(stripped.slice(0, slashIdx)).toLowerCase();
-    path = stripDiacritics(stripped.slice(slashIdx))
+    host = stripDiacritics(beforeQuery.slice(0, slashIdx)).toLowerCase();
+    path = stripDiacritics(beforeQuery.slice(slashIdx))
       .toLowerCase()
       .replace(/\/{2,}/g, "/")
       .replace(/\/+$/, "");
-    queryCodes = [];
+    if (rawQuery) {
+      const params = new URLSearchParams(rawQuery);
+      for (const [k, v] of params.entries()) {
+        const key = stripDiacritics(k).toLowerCase();
+        if (!URL_QUERY_CODE_KEYS.has(key)) continue;
+        const compact = compactCatalogCode(v);
+        if (!compact) continue;
+        idParams.push([key, compact]);
+        queryCodes.push(compact);
+      }
+    }
   }
   if (!host) return null;
   const decodedPath = (() => {
@@ -275,7 +296,9 @@ export function parseUrlToken(rawUrl: string): ParsedUrlInfo | null {
     .toLowerCase()
     .replace(/\/{2,}/g, "/")
     .replace(/\/+$/, "");
-  const canonical = `${host}${normPath}`;
+  idParams.sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : a[0] < b[0] ? -1 : 1));
+  const canonicalQuery = idParams.length ? `?${idParams.map(([k, v]) => `${k}=${v}`).join("&")}` : "";
+  const canonical = `${host}${normPath}${canonicalQuery}`;
   const codes = new Set<string>(queryCodes);
   const weakNumericCodes = new Set<string>();
   const segments = normPath.split("/").filter(Boolean);
@@ -285,21 +308,13 @@ export function parseUrlToken(rawUrl: string): ParsedUrlInfo | null {
     const compact = compactCatalogCode(seg);
     if (!compact || NON_CODE_UNITS.has(compact) || UNIT_SUFFIX_RE.test(compact)) continue;
     codes.add(compact);
-    const num = numericSuffixOf(compact);
-    if (num && num !== compact) weakNumericCodes.add(num);
     if (STANDALONE_NUMERIC_RE.test(compact)) weakNumericCodes.add(compact);
     break;
   }
   for (const qc of queryCodes) {
-    const num = numericSuffixOf(qc);
-    if (num && num !== qc) weakNumericCodes.add(num);
+    if (STANDALONE_NUMERIC_RE.test(qc)) weakNumericCodes.add(qc);
   }
-  return {
-    rawMatch: trimmed,
-    canonical,
-    codes: [...codes],
-    weakNumericCodes: [...weakNumericCodes],
-  };
+  return { rawMatch: trimmed, canonical, codes: [...codes], weakNumericCodes: [...weakNumericCodes] };
 }
 
 function extractUrls(raw: string): ParsedUrlInfo[] {
@@ -338,11 +353,14 @@ function isValidMixedCode(raw: string): boolean {
   return !NON_CODE_UNITS.has(compact);
 }
 
-export function parseCatalogNumber(raw: unknown): number | null {
+export function parseCatalogNumber(raw: unknown, role?: NumericFilterRole): number | null {
   if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
   if (typeof raw !== "string") return null;
-  const cleaned = stripDiacritics(raw).toLowerCase().trim();
+  let cleaned = stripDiacritics(raw).toLowerCase().trim();
   if (!cleaned) return null;
+  if (role === "price") cleaned = cleaned.replace(PRICE_SUFFIX_RE, "").trim();
+  else if (role === "area") cleaned = cleaned.replace(AREA_SUFFIX_RE, "").trim();
+  else if (role === "rooms") cleaned = cleaned.replace(ROOMS_SUFFIX_RE, "").trim();
   const m =
     /^(?:r\$|brl|\$|usd|eur)?\s*(\d+(?:[.,]\d{1,3})*(?:[.,]\d+)?)\s*(milhoes|milhao|mi|mil|k)?$/i.exec(
       cleaned,
@@ -387,9 +405,77 @@ export function extractQueryHints(raw: string): QueryHints {
   let working = stripDiacritics(raw).toLowerCase();
   const filters: CatalogFilters = {};
   let exactRooms: number | undefined;
+
+  const rangeRooms = RANGE_ROOMS_RE.exec(working);
+  if (rangeRooms) {
+    const a = Number(rangeRooms[1]);
+    const b = Number(rangeRooms[2]);
+    if (Number.isSafeInteger(a) && Number.isSafeInteger(b) && a <= b) {
+      filters.minRooms = a;
+      filters.maxRooms = b;
+      working = working.replace(rangeRooms[0], " ");
+    }
+  } else {
+    const maxRooms = MAX_ROOMS_RE.exec(working);
+    if (maxRooms) {
+      const n = Number(maxRooms[1]);
+      if (Number.isSafeInteger(n) && n >= 0 && n <= 100) {
+        filters.maxRooms = n;
+        working = working.replace(maxRooms[0], " ");
+      }
+    }
+    const minRooms = MIN_ROOMS_RE.exec(working);
+    if (minRooms) {
+      const n = Number(minRooms[1]);
+      if (Number.isSafeInteger(n) && n >= 0 && n <= 100) {
+        filters.minRooms = n;
+        working = working.replace(minRooms[0], " ");
+      }
+    }
+    if (filters.maxRooms === undefined && filters.minRooms === undefined) {
+      const roomsMatch = ROOMS_RE.exec(working);
+      if (roomsMatch) {
+        const count = Number(roomsMatch[1]);
+        if (Number.isSafeInteger(count) && count >= 0 && count <= 100) {
+          if (roomsMatch[2]) filters.minRooms = count;
+          else exactRooms = count;
+          working = working.replace(roomsMatch[0], " ");
+        }
+      }
+    }
+  }
+
+  const rangeArea = RANGE_AREA_RE.exec(working);
+  if (rangeArea) {
+    const a = parseCatalogNumber(rangeArea[1], "area");
+    const b = parseCatalogNumber(rangeArea[2], "area");
+    if (a !== null && b !== null && a <= b) {
+      filters.minArea = a;
+      filters.maxArea = b;
+      working = working.replace(rangeArea[0], " ");
+    }
+  } else {
+    const maxArea = MAX_AREA_RE.exec(working);
+    if (maxArea) {
+      const val = parseCatalogNumber(maxArea[1], "area");
+      if (val !== null) {
+        filters.maxArea = val;
+        working = working.replace(maxArea[0], " ");
+      }
+    }
+    const minArea = MIN_AREA_RE.exec(working);
+    if (minArea) {
+      const val = parseCatalogNumber(minArea[1], "area");
+      if (val !== null) {
+        filters.minArea = val;
+        working = working.replace(minArea[0], " ");
+      }
+    }
+  }
+
   const maxMatch = MAX_PRICE_RE.exec(working);
   if (maxMatch) {
-    const val = parseCatalogNumber(`${maxMatch[1] ?? ""} ${maxMatch[2] ?? ""}`.trim());
+    const val = parseCatalogNumber(`${maxMatch[1] ?? ""} ${maxMatch[2] ?? ""}`.trim(), "price");
     if (val !== null) {
       filters.maxPrice = val;
       working = working.replace(maxMatch[0], " ");
@@ -397,21 +483,13 @@ export function extractQueryHints(raw: string): QueryHints {
   }
   const minMatch = MIN_PRICE_RE.exec(working);
   if (minMatch) {
-    const val = parseCatalogNumber(`${minMatch[1] ?? ""} ${minMatch[2] ?? ""}`.trim());
+    const val = parseCatalogNumber(`${minMatch[1] ?? ""} ${minMatch[2] ?? ""}`.trim(), "price");
     if (val !== null) {
       filters.minPrice = val;
       working = working.replace(minMatch[0], " ");
     }
   }
-  const roomsMatch = ROOMS_RE.exec(working);
-  if (roomsMatch) {
-    const count = Number(roomsMatch[1]);
-    if (Number.isSafeInteger(count) && count >= 0 && count <= 100) {
-      if (roomsMatch[2]) filters.minRooms = count;
-      else exactRooms = count;
-      working = working.replace(roomsMatch[0], " ");
-    }
-  }
+
   const typeMatch = EXPLICIT_TYPE_RE.exec(working);
   if (typeMatch?.[1]?.trim()) {
     filters.type = typeMatch[1].trim();
@@ -430,6 +508,18 @@ export function extractQueryHints(raw: string): QueryHints {
     delete filters.minPrice;
     delete filters.maxPrice;
   }
+  if (
+    filters.minRooms !== undefined &&
+    filters.maxRooms !== undefined &&
+    filters.minRooms > filters.maxRooms
+  ) {
+    delete filters.minRooms;
+    delete filters.maxRooms;
+  }
+  if (filters.minArea !== undefined && filters.maxArea !== undefined && filters.minArea > filters.maxArea) {
+    delete filters.minArea;
+    delete filters.maxArea;
+  }
   return { filters, ...(exactRooms !== undefined ? { exactRooms } : {}), residualText: working.trim() };
 }
 
@@ -437,18 +527,29 @@ export interface ExtractedIdentifiers {
   urls: string[];
   strongCodes: string[];
   textCodes: string[];
+  spaceCodes: string[];
   weakNumericCodes: string[];
+  hasPrefixedQueryCode: boolean;
   strippedFromUrls: string;
 }
 
-export function extractIdentifiers(raw: string): ExtractedIdentifiers {
+export function extractIdentifiers(raw: string, mode: "query" | "document"): ExtractedIdentifiers {
   const urls = extractUrls(raw);
   const urlSet = new Set(urls.map((u) => u.canonical));
   const strongCodes = new Set<string>();
   const textCodes = new Set<string>();
+  const spaceCodes = new Set<string>();
   const weakNumericCodes = new Set<string>();
+  let hasPrefixedQueryCode = false;
   for (const u of urls) {
-    for (const c of u.codes) strongCodes.add(c);
+    for (const c of u.codes) {
+      strongCodes.add(c);
+      if (/[a-z]/.test(c)) hasPrefixedQueryCode = true;
+      if (mode === "document") {
+        const num = numericSuffixOf(c);
+        if (num) weakNumericCodes.add(num);
+      }
+    }
     for (const w of u.weakNumericCodes) weakNumericCodes.add(w);
   }
   let strippedFromUrls = raw;
@@ -462,8 +563,11 @@ export function extractIdentifiers(raw: string): ExtractedIdentifiers {
     strongCodes.add(candidate);
     if (STANDALONE_NUMERIC_RE.test(candidate)) weakNumericCodes.add(candidate);
     else {
-      const num = numericSuffixOf(candidate);
-      if (num) weakNumericCodes.add(num);
+      hasPrefixedQueryCode = true;
+      if (mode === "document") {
+        const num = numericSuffixOf(candidate);
+        if (num) weakNumericCodes.add(num);
+      }
     }
   }
   for (const m of folded.matchAll(HASH_CODE_RE)) {
@@ -471,55 +575,74 @@ export function extractIdentifiers(raw: string): ExtractedIdentifiers {
     if (!candidate || !/\d/.test(candidate) || NON_CODE_UNITS.has(candidate)) continue;
     strongCodes.add(candidate);
     if (STANDALONE_NUMERIC_RE.test(candidate)) weakNumericCodes.add(candidate);
+    else hasPrefixedQueryCode = true;
   }
   const codeScanText = stripDiacritics(extractQueryHints(strippedFromUrls).residualText).toLowerCase();
-  for (const m of codeScanText.matchAll(SEPARATED_CODE_RE)) {
+  for (const m of codeScanText.matchAll(DELIMITED_CODE_RE)) {
     const prefix = m[1] ?? "";
-    const sep = m[2] ?? "";
-    const suffix = m[3] ?? "";
-    if (
-      NON_CODE_UNITS.has(prefix) ||
-      FILLER_QUERY_WORDS.has(prefix) ||
-      STOPWORDS.has(prefix) ||
-      (!/[-_]/.test(sep) && EXTRA_NON_CODE_PREFIXES.has(prefix))
-    ) {
-      continue;
-    }
+    const suffix = m[2] ?? "";
+    if (NON_CODE_UNITS.has(prefix) || FILLER_QUERY_WORDS.has(prefix) || STOPWORDS.has(prefix)) continue;
     const candidate = `${prefix}${suffix}`;
     if (!isValidMixedCode(candidate)) continue;
     textCodes.add(candidate);
-    const num = numericSuffixOf(candidate);
-    if (num) weakNumericCodes.add(num);
+    hasPrefixedQueryCode = true;
+    if (mode === "document") {
+      const num = numericSuffixOf(candidate);
+      if (num) weakNumericCodes.add(num);
+    }
   }
   for (const m of codeScanText.matchAll(COMPACT_ALPHA_NUM_RE)) {
     const token = m[1] ?? "";
     if (!isValidMixedCode(token)) continue;
     textCodes.add(token);
-    const num = numericSuffixOf(token);
-    if (num) weakNumericCodes.add(num);
+    hasPrefixedQueryCode = true;
+    if (mode === "document") {
+      const num = numericSuffixOf(token);
+      if (num) weakNumericCodes.add(num);
+    }
   }
+  if (mode === "query") {
+    for (const m of codeScanText.matchAll(SPACE_CODE_RE)) {
+      const prefix = m[1] ?? "";
+      const suffix = m[2] ?? "";
+      if (NON_CODE_UNITS.has(prefix) || FILLER_QUERY_WORDS.has(prefix) || STOPWORDS.has(prefix)) continue;
+      const candidate = `${prefix}${suffix}`;
+      if (!isValidMixedCode(candidate)) continue;
+      spaceCodes.add(candidate);
+    }
+  }
+  if (mode === "query" && hasPrefixedQueryCode) weakNumericCodes.clear();
   return {
     urls: [...urlSet],
     strongCodes: [...strongCodes],
     textCodes: [...textCodes],
+    spaceCodes: [...spaceCodes],
     weakNumericCodes: [...weakNumericCodes],
+    hasPrefixedQueryCode,
     strippedFromUrls,
   };
 }
 
-export function isIdentifierOnlyQuery(rawQuery: string, ids: ExtractedIdentifiers): boolean {
-  const hasId =
-    ids.urls.length > 0 ||
-    ids.strongCodes.length > 0 ||
-    ids.textCodes.length > 0 ||
-    STANDALONE_NUMERIC_RE.test(rawQuery.trim());
-  if (!hasId) return false;
+export function isIdentifierOnlyQuery(ids: ExtractedIdentifiers): boolean {
+  const hasStrongId = ids.urls.length > 0 || ids.strongCodes.length > 0 || ids.textCodes.length > 0;
+  if (!hasStrongId) return false;
   const residual = tokenizeAll(normalizeCatalogText(ids.strippedFromUrls)).filter((token) => {
     if (STOPWORDS.has(token) || FILLER_QUERY_WORDS.has(token)) return false;
     if (STANDALONE_NUMERIC_RE.test(token)) return false;
     const compact = compactCatalogCode(token);
     if (ids.strongCodes.includes(compact) || ids.textCodes.includes(compact)) return false;
     return !ids.textCodes.some((code) => code.includes(token));
+  });
+  return residual.length === 0;
+}
+
+export function isSpaceOrNumericQuery(rawQuery: string, ids: ExtractedIdentifiers): boolean {
+  if (STANDALONE_NUMERIC_RE.test(rawQuery.trim())) return true;
+  if (ids.spaceCodes.length === 0) return false;
+  const residual = tokenizeAll(normalizeCatalogText(ids.strippedFromUrls)).filter((token) => {
+    if (STOPWORDS.has(token) || FILLER_QUERY_WORDS.has(token)) return false;
+    if (STANDALONE_NUMERIC_RE.test(token)) return false;
+    return !ids.spaceCodes.some((code) => code.startsWith(token));
   });
   return residual.length === 0;
 }

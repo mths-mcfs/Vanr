@@ -7,6 +7,7 @@ import { type ScriptedDesk, scriptedDesk } from "../../test/desk-kit";
 import { deskWorld } from "../../test/desk-runtime-scenarios";
 import { SERVER_TEST_MS, startTestServer } from "../../test/harness";
 import { createDatabase } from "../bases/write";
+import { BUSY_LIMIT } from "../calendar/calendar";
 import {
   bindDeskRuntime,
   deskCalendarCheck,
@@ -21,11 +22,20 @@ import {
   type DeskCatalogProjectedEntry,
   type DeskCatalogSnapshot,
   DeskCatalogUnavailableError,
-  searchDeskCatalogProjection,
+  loadDeskCatalogSnapshot,
 } from "./catalog-projection";
 
-const { dbDatabases, dbTables, dbViews, externalBridges, outsideBusyTimes, outsideCalendars, sectorMembers } =
-  schema;
+const {
+  calendarEntries,
+  dbDatabases,
+  dbTables,
+  dbViews,
+  externalBridges,
+  outsideBusyTimes,
+  outsideCalendars,
+  sectorGrants,
+  sectorMembers,
+} = schema;
 
 const signal = () => new AbortController().signal;
 
@@ -179,7 +189,163 @@ describe("searchCatalogSnapshot", () => {
     expect(accentTitleRes.items.map((i) => i.Código)).toEqual(["CA-104"]);
   });
 
-  test("returns ambiguous when multiple codes tie on weak numeric suffix", () => {
+  test("does not fall back from a missing prefixed code to another item sharing the numeric suffix", () => {
+    const snap: DeskCatalogSnapshot = {
+      truncatedSource: false,
+      entries: [
+        entry(
+          "r1",
+          {
+            code: "CA-104",
+            title: "Casa Pinheiros",
+            url: "https://x.com/imovel/CA-104",
+            type: "Casa",
+            neighborhood: "Pinheiros",
+            price: 900_000,
+            rooms: 4,
+            area: 180,
+          },
+          0,
+        ),
+        entry(
+          "r2",
+          {
+            code: "AP-205",
+            title: "Apartamento Moema",
+            url: "https://x.com/imovel/AP-205",
+            type: "Apartamento",
+            neighborhood: "Moema",
+            price: 480_000,
+            rooms: 2,
+            area: 72,
+          },
+          1,
+        ),
+      ],
+    };
+    for (const q of ["AP-104", "ref AP-104", "https://x.com/imovel/AP-104"]) {
+      expect(searchCatalogSnapshot(snap, { query: q, limit: 5 })).toMatchObject({
+        status: "not_found",
+        items: [],
+        totalMatches: 0,
+      });
+    }
+    const carSnap: DeskCatalogSnapshot = {
+      truncatedSource: false,
+      entries: [
+        {
+          databaseId: "db_cars",
+          rowId: "c1",
+          columns: [{ id: "p_name", name: "Name", type: "text", searchable: true }],
+          values: { Name: "Fiat Uno 2020" },
+          searchableText: { Name: "Fiat Uno 2020" },
+          viewOrder: 0,
+        },
+      ],
+    };
+    expect(searchCatalogSnapshot(carSnap, { query: "gol 2020", limit: 5 })).toMatchObject({
+      status: "not_found",
+      items: [],
+      totalMatches: 0,
+    });
+  });
+
+  test("preserves identifier query params in canonical URLs", () => {
+    const snap: DeskCatalogSnapshot = {
+      truncatedSource: false,
+      entries: [
+        entry(
+          "r1",
+          {
+            code: "C1",
+            title: "Item 104",
+            url: "https://x.com/imovel?id=104",
+            type: "Casa",
+            neighborhood: "Centro",
+            price: 100_000,
+            rooms: 2,
+            area: 60,
+          },
+          0,
+        ),
+        entry(
+          "r2",
+          {
+            code: "C2",
+            title: "Item 205",
+            url: "https://x.com/imovel?id=205",
+            type: "Casa",
+            neighborhood: "Centro",
+            price: 200_000,
+            rooms: 3,
+            area: 80,
+          },
+          1,
+        ),
+      ],
+    };
+    const hit = searchCatalogSnapshot(snap, {
+      query: "https://x.com/imovel?id=205&utm_source=wa",
+      limit: 5,
+    });
+    expect(hit.status).toBe("exact");
+    expect(hit.items.map((i) => i.Código)).toEqual(["C2"]);
+
+    expect(searchCatalogSnapshot(snap, { query: "https://x.com/imovel?id=999", limit: 5 })).toMatchObject({
+      status: "not_found",
+      items: [],
+    });
+
+    const singleSnap = { ...snap, entries: [snap.entries[0] as DeskCatalogProjectedEntry] };
+    expect(
+      searchCatalogSnapshot(singleSnap, { query: "https://x.com/imovel?id=999", limit: 5 }),
+    ).toMatchObject({ status: "not_found", items: [] });
+  });
+
+  test("finds ordinary product queries with numbers while keeping AP 999 not_found", () => {
+    const products: DeskCatalogSnapshot = {
+      truncatedSource: false,
+      entries: [
+        {
+          databaseId: "db_p",
+          rowId: "p1",
+          columns: [{ id: "p_name", name: "Name", type: "text", searchable: true }],
+          values: { Name: "TV Samsung 55 polegadas" },
+          searchableText: { Name: "TV Samsung 55 polegadas" },
+          viewOrder: 0,
+        },
+        {
+          databaseId: "db_p",
+          rowId: "p2",
+          columns: [{ id: "p_name", name: "Name", type: "text", searchable: true }],
+          values: { Name: "Volkswagen Gol 1.6 2020" },
+          searchableText: { Name: "Volkswagen Gol 1.6 2020" },
+          viewOrder: 1,
+        },
+        {
+          databaseId: "db_p",
+          rowId: "p3",
+          columns: [{ id: "p_name", name: "Name", type: "text", searchable: true }],
+          values: { Name: "Honda Civic 2020" },
+          searchableText: { Name: "Honda Civic 2020" },
+          viewOrder: 2,
+        },
+      ],
+    };
+    expect(searchCatalogSnapshot(products, { query: "tv 55", limit: 5 }).items.map((i) => i.Name)).toEqual([
+      "TV Samsung 55 polegadas",
+    ]);
+    expect(searchCatalogSnapshot(products, { query: "gol 2020", limit: 5 }).items.map((i) => i.Name)).toEqual(
+      ["Volkswagen Gol 1.6 2020"],
+    );
+    expect(searchCatalogSnapshot(products, { query: "2020", limit: 5 }).items).toHaveLength(2);
+    expect(searchCatalogSnapshot(realEstateSnapshot(), { query: "AP 999", limit: 5 })).toMatchObject({
+      status: "not_found",
+      items: [],
+    });
+  });
+
+  test("returns ambiguous when multiple codes tie on bare numeric ref", () => {
     const res = searchCatalogSnapshot(realEstateSnapshot(), { query: "ref 104", limit: 5 });
     expect(res.status).toBe("ambiguous");
     expect(res.totalMatches).toBe(2);
@@ -203,9 +369,71 @@ describe("searchCatalogSnapshot", () => {
     });
   });
 
+  test("does not confuse room/area bounds with prices and ignores price per square meter", () => {
+    const oneApt: DeskCatalogSnapshot = {
+      truncatedSource: false,
+      entries: [
+        entry(
+          "r3",
+          {
+            code: "AP-205",
+            title: "Apartamento Moema",
+            url: "https://a4imov.com.br/imovel/ap-205",
+            type: "Apartamento",
+            neighborhood: "Moema",
+            price: 480_000,
+            rooms: 2,
+            area: 72,
+          },
+          0,
+        ),
+      ],
+    };
+    expect(
+      searchCatalogSnapshot(oneApt, { query: "apartamento ate 3 quartos", limit: 5 }).items.map(
+        (i) => i.Código,
+      ),
+    ).toEqual(["AP-205"]);
+    expect(
+      searchCatalogSnapshot(oneApt, { query: "apartamento ate 100 m2", limit: 5 }).items.map((i) => i.Código),
+    ).toEqual(["AP-205"]);
+    expect(
+      searchCatalogSnapshot(oneApt, { query: "apartamento no minimo 3 quartos", limit: 5 }),
+    ).toMatchObject({ status: "not_found", items: [] });
+    expect(
+      searchCatalogSnapshot(oneApt, { query: "apartamento acima de 3 quartos", limit: 5 }),
+    ).toMatchObject({ status: "not_found", items: [] });
+    expect(searchCatalogSnapshot(oneApt, { query: "apartamento acima de 80 m²", limit: 5 })).toMatchObject({
+      status: "not_found",
+      items: [],
+    });
+
+    const perSqmSnap: DeskCatalogSnapshot = {
+      truncatedSource: false,
+      entries: [
+        {
+          databaseId: "db_m2",
+          rowId: "x1",
+          columns: [
+            { id: "p_title", name: "Título", type: "text", searchable: true },
+            { id: "p_pm2", name: "Preço m²", type: "number", searchable: false },
+          ],
+          values: { Título: "Cobertura Luxo", "Preço m²": 9_000 },
+          searchableText: { Título: "Cobertura Luxo" },
+          viewOrder: 0,
+        },
+      ],
+    };
+    expect(
+      searchCatalogSnapshot(perSqmSnap, { query: "cobertura", limit: 5, filters: { maxPrice: 500_000 } }),
+    ).toEqual({ status: "unavailable", items: [], reason: "filter_not_supported" });
+    expect(
+      searchCatalogSnapshot(perSqmSnap, { query: "cobertura", limit: 5, filters: { maxArea: 100 } }),
+    ).toEqual({ status: "unavailable", items: [], reason: "filter_not_supported" });
+  });
+
   test("does not misfire on prose containing id substrings, hashtags without digits or unit phrases", () => {
-    const snap = realEstateSnapshot();
-    const res = searchCatalogSnapshot(snap, {
+    const res = searchCatalogSnapshot(realEstateSnapshot(), {
       query: "apartamento ideal ate 500 mil #promocao",
       limit: 5,
     });
@@ -213,7 +441,7 @@ describe("searchCatalogSnapshot", () => {
     expect(res.items.map((i) => i.Código)).toEqual(["AP-205"]);
   });
 
-  test("applies explicit and implicit structured filters over projected columns", () => {
+  test("applies explicit and implicit structured filters, handles text units and rejects unsupported filters", () => {
     const snap = realEstateSnapshot();
     const explicit = searchCatalogSnapshot(snap, {
       query: "apartamento",
@@ -230,31 +458,45 @@ describe("searchCatalogSnapshot", () => {
     expect(implicit.status).toBe("matches");
     expect(implicit.items.map((i) => i.Código)).toEqual(["AP-205"]);
 
-    const genericSnap: DeskCatalogSnapshot = {
+    const textUnitsSnap: DeskCatalogSnapshot = {
       truncatedSource: false,
       entries: [
         {
-          databaseId: "db_menu",
-          rowId: "m1",
+          databaseId: "db_txt",
+          rowId: "t1",
           columns: [
-            { id: "p_name", name: "Name", type: "text", searchable: true },
-            { id: "p_price", name: "Price", type: "number", searchable: false },
+            { id: "p_title", name: "Título", type: "text", searchable: true },
+            { id: "p_price", name: "Preço", type: "text", searchable: true },
+            { id: "p_rooms", name: "Quartos", type: "text", searchable: true },
+            { id: "p_area", name: "Área", type: "text", searchable: true },
           ],
-          values: { Name: "Combo 2 quartos temático", Price: 45 },
-          searchableText: { Name: "Combo 2 quartos temático" },
+          values: { Título: "Studio Centro", Preço: "R$ 2.500/mês", Quartos: "2 quartos", Área: "72 m²" },
+          searchableText: {
+            Título: "Studio Centro",
+            Preço: "R$ 2.500/mês",
+            Quartos: "2 quartos",
+            Área: "72 m²",
+          },
           viewOrder: 0,
         },
       ],
     };
-    const genericRes = searchCatalogSnapshot(genericSnap, { query: "combo 2 quartos", limit: 5 });
-    expect(genericRes.status).toBe("matches");
-    expect(genericRes.items).toHaveLength(1);
-    expect(parseCatalogNumber("R$ 1.250.000,50")).toBe(1_250_000.5);
+    const textHit = searchCatalogSnapshot(textUnitsSnap, {
+      query: "studio",
+      limit: 5,
+      filters: { maxPrice: 3_000, minRooms: 2, maxArea: 80 },
+    });
+    expect(textHit.status).toBe("matches");
+    expect(textHit.items).toHaveLength(1);
+    expect(parseCatalogNumber("R$ 1.250.000,50", "price")).toBe(1_250_000.5);
+    expect(parseCatalogNumber("R$ 2.500/mês", "price")).toBe(2_500);
+    expect(parseCatalogNumber("72 m²", "area")).toBe(72);
+    expect(parseCatalogNumber("2 quartos", "rooms")).toBe(2);
     expect(parseCatalogNumber("500 mil")).toBe(500_000);
     expect(parseCatalogNumber("1,5 milhão")).toBe(1_500_000);
   });
 
-  test("ranks by lexical coverage and title bonus, and truncates with totalMatches", () => {
+  test("ranks by lexical coverage and title bonus, truncates with totalMatches, and surfaces partial unavailability", () => {
     const snap = realEstateSnapshot();
     const ranked = searchCatalogSnapshot(snap, { query: "apartamento jardins", limit: 5 });
     expect(ranked.status).toBe("matches");
@@ -276,6 +518,18 @@ describe("searchCatalogSnapshot", () => {
       totalMatches: 0,
       reason: "catalog_scan_limit",
     });
+
+    const partialMiss = searchCatalogSnapshot(
+      { ...snap, partialUnavailableReason: "grant_revoked" },
+      { query: "inexistente", limit: 5 },
+    );
+    expect(partialMiss).toEqual({ status: "unavailable", items: [], reason: "grant_revoked" });
+
+    const partialHit = searchCatalogSnapshot(
+      { ...snap, partialUnavailableReason: "grant_revoked" },
+      { query: "moema", limit: 5 },
+    );
+    expect(partialHit).toMatchObject({ status: "truncated", reason: "grant_revoked", totalMatches: 1 });
 
     const unavailable = searchCatalogSnapshot(
       { entries: [], truncatedSource: false, unavailableReason: "grant_revoked" },
@@ -310,11 +564,13 @@ describe("desk catalog & calendar integration", () => {
       { id: "p_code", name: "Código", type: "text" as const },
       { id: "p_title", name: "Título", type: "text" as const },
       { id: "p_url", name: "URL", type: "url" as const },
+      { id: "p_desc", name: "Descrição", type: "text" as const },
       { id: "p_status", name: "Status", type: "text" as const },
       { id: "p_price", name: "Preço", type: "number" as const },
       { id: "p_commission", name: "Comissão Privada", type: "text" as const },
       { id: "p_owner", name: "Telefone Dono", type: "text" as const },
     ];
+    const longDesc = `${"Texto ".repeat(110)}TERMO_LONGO_APOS_500`;
     const base = await createDatabase(server.deps, {
       workspaceId: world.workspaceId,
       title: "Imóveis",
@@ -326,6 +582,7 @@ describe("desk catalog & calendar integration", () => {
           p_code: "AP-104",
           p_title: "Apartamento São Paulo Jardins",
           p_url: "https://a4imov.com.br/imovel/AP-104",
+          p_desc: longDesc,
           p_status: "public",
           p_price: 850_000,
           p_commission: "COMISSAO-SECRETA-77",
@@ -335,6 +592,7 @@ describe("desk catalog & calendar integration", () => {
           p_code: "AP-205",
           p_title: "Apartamento Vila Nova",
           p_url: "https://a4imov.com.br/imovel/AP-205",
+          p_desc: "Próximo ao parque",
           p_status: "public",
           p_price: 600_000,
           p_commission: "COMISSAO-SECRETA-88",
@@ -344,6 +602,7 @@ describe("desk catalog & calendar integration", () => {
           p_code: "AP-306",
           p_title: "Apartamento Itaim",
           p_url: "https://a4imov.com.br/imovel/AP-306",
+          p_desc: "Varanda gourmet",
           p_status: "public",
           p_price: 950_000,
           p_commission: "COMISSAO-SECRETA-99",
@@ -353,6 +612,7 @@ describe("desk catalog & calendar integration", () => {
           p_code: "AP-900",
           p_title: "Apartamento Vendido Privado",
           p_url: "https://a4imov.com.br/imovel/AP-900",
+          p_desc: "Vendido",
           p_status: "sold",
           p_price: 400_000,
           p_commission: "COMISSAO-SOLD-11",
@@ -385,7 +645,7 @@ describe("desk catalog & calendar integration", () => {
           {
             databaseId: base.id,
             viewIds: [publicViewId],
-            columns: ["p_code", "p_title", "p_url", "p_price"],
+            columns: ["p_code", "p_title", "p_url", "p_desc", "p_price"],
           },
         ],
       },
@@ -405,7 +665,7 @@ describe("desk catalog & calendar integration", () => {
   }
 
   test(
-    "finds exact items via double-slash URL, accents and code without hyphen, never leaks private columns or filtered rows, and truncates over limit",
+    "finds exact items via double-slash URL, accents and code without hyphen, searches past char 500, never leaks private columns or filtered rows, and truncates over limit",
     async () => {
       const f = await seedPropertyCatalog();
       const byUrl = await deskCatalogSearch(
@@ -415,14 +675,17 @@ describe("desk catalog & calendar integration", () => {
         signal(),
       );
       expect(byUrl.status).toBe("exact");
-      expect(byUrl.items).toEqual([
-        {
-          Código: "AP-104",
-          Título: "Apartamento São Paulo Jardins",
-          URL: "https://a4imov.com.br/imovel/AP-104",
-          Preço: 850_000,
-        },
-      ]);
+      expect(byUrl.items[0]?.Código).toBe("AP-104");
+      expect(String(byUrl.items[0]?.Descrição ?? "").length).toBeLessThanOrEqual(500);
+
+      const byLateTerm = await deskCatalogSearch(
+        server.deps,
+        f.snap,
+        { query: "TERMO_LONGO_APOS_500", limit: 5 },
+        signal(),
+      );
+      expect(byLateTerm.status).toBe("matches");
+      expect(byLateTerm.items.map((i) => i.Código)).toEqual(["AP-104"]);
 
       const byCode = await deskCatalogSearch(server.deps, f.snap, { query: "ap104", limit: 5 }, signal());
       expect(byCode.status).toBe("exact");
@@ -463,21 +726,80 @@ describe("desk catalog & calendar integration", () => {
   );
 
   test(
-    "returns unavailable instead of not_found on invalid view filters, while projection layer still throws",
+    "returns unavailable instead of not_found on partial grant revocation and invalid view filters",
     async () => {
       const f = await seedPropertyCatalog();
+      const baseB = await createDatabase(server.deps, {
+        workspaceId: f.world.workspaceId,
+        title: "Imóveis B",
+        actor: { type: "person", id: f.world.admin.user.id },
+        defs: [{ id: "p_name", name: "Título", type: "text" }],
+        titlePropId: "p_name",
+        rows: [{ p_name: "Exclusivo Base B" }],
+      });
+      const [tableB] = await server.deps.db.select().from(dbTables).where(eq(dbTables.databaseId, baseB.id));
+      if (!tableB) throw new Error("missing tableB");
+      const viewB = newId("dbv");
+      await server.deps.db.insert(dbViews).values({
+        id: viewB,
+        workspaceId: f.world.workspaceId,
+        databaseId: baseB.id,
+        tableId: tableB.id,
+        name: "Público B",
+        type: "table",
+        position: "z",
+        config: { filter: null },
+      });
+      const grantId = newId("sgr");
+      await server.deps.db.insert(sectorGrants).values({
+        id: grantId,
+        workspaceId: f.world.workspaceId,
+        sectorId: f.world.sectorId,
+        resourceKind: "database",
+        resourceId: baseB.id,
+        mode: "read",
+      });
+      const patched = await f.world.patch({
+        deskConfig: {
+          debounceMs: 0,
+          tools: ["catalog_search"],
+          bases: [
+            {
+              databaseId: f.base.id,
+              viewIds: [f.publicViewId],
+              columns: ["p_code", "p_title", "p_url", "p_desc", "p_price"],
+            },
+            { databaseId: baseB.id, viewIds: [viewB], columns: ["p_name"] },
+          ],
+        },
+      });
+      expect(patched.status).toBe(200);
+      const twoBaseBridge = await f.world.bridgeRow();
+      if (!twoBaseBridge) throw new Error("missing twoBaseBridge");
+      const twoBaseSnap: Snapshot = { ...f.snap, version: twoBaseBridge.version };
+
+      await server.deps.db
+        .update(sectorGrants)
+        .set({ revokedAt: new Date() })
+        .where(eq(sectorGrants.id, grantId));
+      expect(
+        await deskCatalogSearch(server.deps, twoBaseSnap, { query: "Exclusivo Base B", limit: 5 }, signal()),
+      ).toEqual({ status: "unavailable", items: [], reason: "grant_revoked" });
+      expect(
+        await deskCatalogSearch(server.deps, twoBaseSnap, { query: "AP-104", limit: 5 }, signal()),
+      ).toMatchObject({ status: "truncated", reason: "grant_revoked", totalMatches: 1 });
+
       const withoutStatus = f.table.defs.filter((d) => d.id !== "p_status");
       await server.deps.db.update(dbTables).set({ defs: withoutStatus }).where(eq(dbTables.id, f.table.id));
-
       await expect(
-        searchDeskCatalogProjection(server.deps, f.bridge, f.snap, { query: "AP-104", limit: 5 }, signal()),
+        loadDeskCatalogSnapshot(server.deps, twoBaseBridge, twoBaseSnap, signal()),
       ).rejects.toThrow(DeskCatalogUnavailableError);
 
-      const res = await deskCatalogSearch(server.deps, f.snap, { query: "AP-104", limit: 5 }, signal());
+      const res = await deskCatalogSearch(server.deps, twoBaseSnap, { query: "AP-104", limit: 5 }, signal());
       expect(res).toEqual({ status: "unavailable", items: [], reason: "filter_invalid" });
 
       const tools = new DeskToolset({
-        ports: { catalogSearch: (q, s) => deskCatalogSearch(server.deps, f.snap, q, s) },
+        ports: { catalogSearch: (q, s) => deskCatalogSearch(server.deps, twoBaseSnap, q, s) },
         leadFields: [],
         processes: [],
       });
@@ -493,17 +815,15 @@ describe("desk catalog & calendar integration", () => {
         .update(externalBridges)
         .set({ deskConfig: { tools: ["catalog_search"], bases: [] } })
         .where(eq(externalBridges.id, f.bridge.id));
-      expect(await deskCatalogSearch(server.deps, f.snap, { query: "AP-104", limit: 5 }, signal())).toEqual({
-        status: "unavailable",
-        items: [],
-        reason: "no_bases_granted",
-      });
+      expect(
+        await deskCatalogSearch(server.deps, twoBaseSnap, { query: "AP-104", limit: 5 }, signal()),
+      ).toEqual({ status: "unavailable", items: [], reason: "no_bases_granted" });
     },
     SERVER_TEST_MS,
   );
 
   test(
-    "calendar_check returns unavailable on revoked or unread calendar and truncated when over slot cap",
+    "calendar_check returns unavailable on revoked, unread, busy overflow and events overflow, and truncated when over slot cap",
     async () => {
       const world = await deskWorld(server, model);
       const owner = world.admin.user.id;
@@ -593,16 +913,62 @@ describe("desk catalog & calendar integration", () => {
       expect(truncated.timezone).toBe("America/Sao_Paulo");
       expect(truncated.slots).toHaveLength(50);
 
+      await server.deps.db.update(outsideCalendars).set({ readAt: null }).where(eq(outsideCalendars.id, cal));
+      expect(await deskCalendarCheck(server.deps, snap, { from: startDay, to: endDay }, signal())).toEqual({
+        status: "unavailable",
+        slots: [],
+        timezone: "America/Sao_Paulo",
+        reason: "calendar_unread",
+      });
+      await server.deps.db
+        .update(outsideCalendars)
+        .set({ readAt: new Date() })
+        .where(eq(outsideCalendars.id, cal));
+
+      const eventsOverflow = Array.from({ length: 501 }, (_, i) => ({
+        id: newId("cev"),
+        workspaceId: world.workspaceId,
+        title: `Ev ${i}`,
+        start: new Date(`${startDay}T12:00:00Z`),
+        end: new Date(`${startDay}T12:01:00Z`),
+        participants: [{ type: "person" as const, id: owner }],
+        createdBy: { type: "person" as const, id: owner },
+      }));
+      await server.deps.db.insert(calendarEntries).values(eventsOverflow);
+      expect(await deskCalendarCheck(server.deps, snap, { from: startDay, to: endDay }, signal())).toEqual({
+        status: "unavailable",
+        slots: [],
+        timezone: "America/Sao_Paulo",
+        reason: "calendar_events_overflow",
+      });
+      await server.deps.db.delete(calendarEntries).where(eq(calendarEntries.workspaceId, world.workspaceId));
+
+      const busyOverflow = Array.from({ length: BUSY_LIMIT + 1 }, (_, i) => ({
+        calendarId: cal,
+        workspaceId: world.workspaceId,
+        userId: owner,
+        start: new Date(Date.parse(`${startDay}T11:00:00Z`) + i * 1_000),
+        end: new Date(Date.parse(`${startDay}T11:00:00Z`) + i * 1_000 + 500),
+      }));
+      await server.deps.db.insert(outsideBusyTimes).values(busyOverflow);
+      expect(await deskCalendarCheck(server.deps, snap, { from: startDay, to: endDay }, signal())).toEqual({
+        status: "unavailable",
+        slots: [],
+        timezone: "America/Sao_Paulo",
+        reason: "calendar_busy_overflow",
+      });
+
       await server.deps.db
         .delete(sectorMembers)
         .where(and(eq(sectorMembers.sectorId, world.sectorId), eq(sectorMembers.userId, owner)));
-      const revoked = await deskCalendarCheck(
-        server.deps,
-        snap,
-        { from: startDay, to: endDay, durationMinutes: 30 },
-        signal(),
-      );
-      expect(revoked).toEqual({
+      expect(
+        await deskCalendarCheck(
+          server.deps,
+          snap,
+          { from: startDay, to: endDay, durationMinutes: 30 },
+          signal(),
+        ),
+      ).toEqual({
         status: "unavailable",
         slots: [],
         reason: "calendar_access_revoked",

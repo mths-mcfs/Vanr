@@ -13,7 +13,7 @@ import {
   type Sort,
 } from "@vanr/core/bases/view";
 import type { PropDef } from "@vanr/core/props";
-import type { CatalogQuery, DeskRow } from "@vanr/desk-runtime";
+import type { DeskRow } from "@vanr/desk-runtime";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { cellText, namesOf } from "../bases/core";
@@ -29,6 +29,7 @@ type TableRow = typeof dbTables.$inferSelect;
 type ViewRow = typeof dbViews.$inferSelect;
 
 const CELL_MAX = 500;
+const SEARCH_TEXT_MAX = 20_000;
 const CATALOG_SCAN_PAGE_LIMIT = 500;
 const MAX_CATALOG_SCAN_ROWS = 2_000;
 
@@ -60,6 +61,7 @@ export interface DeskCatalogSnapshot {
   entries: DeskCatalogProjectedEntry[];
   truncatedSource: boolean;
   unavailableReason?: DeskCatalogUnavailableReason;
+  partialUnavailableReason?: DeskCatalogUnavailableReason;
 }
 
 const isDerivedDeskColumn = (d: PropDef): boolean =>
@@ -437,10 +439,7 @@ export async function loadDeskCatalogSnapshot(
     }
     plans.push({ databaseId: base.id, table, cols, match, views: plannedViews });
   }
-  if (!plans.length) {
-    if (sawValidBaseWithoutSearchableCols) {
-      return { entries: [], truncatedSource: false, unavailableReason: "no_searchable_columns" };
-    }
+  const resolveUnreachableReason = async (): Promise<DeskCatalogUnavailableReason> => {
     if (unreachableDatabaseIds.length > 0) {
       const [revoked] = await deps.db
         .select({ id: sectorGrants.id })
@@ -455,14 +454,21 @@ export async function loadDeskCatalogSnapshot(
           ),
         )
         .limit(1);
-      return {
-        entries: [],
-        truncatedSource: false,
-        unavailableReason: revoked ? "grant_revoked" : "grant_missing",
-      };
+      return revoked ? "grant_revoked" : "grant_missing";
     }
-    return { entries: [], truncatedSource: false, unavailableReason: "grant_missing" };
+    return "no_searchable_columns";
+  };
+  if (!plans.length) {
+    return {
+      entries: [],
+      truncatedSource: false,
+      unavailableReason: await resolveUnreachableReason(),
+    };
   }
+  const partialUnavailableReason =
+    unreachableDatabaseIds.length > 0 || sawValidBaseWithoutSearchableCols
+      ? await resolveUnreachableReason()
+      : undefined;
   const now = deps.now().getTime();
   const me: ActorRef = { type: "person", id: "" };
   const names = await namesOf(deps.db, snap.workspaceId);
@@ -509,9 +515,11 @@ export async function loadDeskCatalogSnapshot(
               const raw = r.props[def.id];
               values[def.name] = typeof raw === "boolean" ? raw : null;
             } else {
-              const text = cellText(def, r, names).slice(0, CELL_MAX);
+              const fullText = cellText(def, r, names);
+              const text = fullText.slice(0, CELL_MAX);
               values[def.name] = text || null;
-              if (matchIds.has(def.id) && text) searchableText[def.name] = text;
+              if (matchIds.has(def.id) && fullText)
+                searchableText[def.name] = fullText.slice(0, SEARCH_TEXT_MAX);
             }
           }
           entries.push({
@@ -530,27 +538,11 @@ export async function loadDeskCatalogSnapshot(
     }
     if (truncatedSource) break;
   }
-  return { entries, truncatedSource };
-}
-
-export async function searchDeskCatalogProjection(
-  deps: AppDeps,
-  bridge: Pick<BridgeRow, "id" | "deskConfig">,
-  snap: { workspaceId: string; bridgeId: string; sectorId: string },
-  query: CatalogQuery,
-  signal: AbortSignal,
-): Promise<DeskRow[]> {
-  const snapshot = await loadDeskCatalogSnapshot(deps, bridge, snap, signal);
-  if (!snapshot.entries.length) return [];
-  const needle = query.query.toLowerCase();
-  const out: DeskRow[] = [];
-  for (const entry of snapshot.entries) {
-    if (Object.values(entry.searchableText).some((t) => t.toLowerCase().includes(needle))) {
-      out.push(entry.values);
-      if (out.length >= query.limit) break;
-    }
-  }
-  return out;
+  return {
+    entries,
+    truncatedSource,
+    ...(partialUnavailableReason ? { partialUnavailableReason } : {}),
+  };
 }
 
 async function loadGrantContext(

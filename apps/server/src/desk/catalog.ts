@@ -7,6 +7,8 @@ import {
   extractIdentifiers,
   extractQueryHints,
   isIdentifierOnlyQuery,
+  isSpaceOrNumericQuery,
+  type NumericFilterRole,
   normalizeCatalogText,
   numericSuffixOf,
   parseCatalogNumber,
@@ -59,7 +61,18 @@ const ROLE_PATTERNS: readonly [ColumnRole, readonly string[]][] = [
   ["title", ["titulo", "title", "nome", "name", "imovel", "produto", "product", "servico", "service"]],
 ];
 
-const PRICE_EXCLUDED_TOKENS = new Set(["condominio", "iptu", "taxa", "fee", "m2", "sqm", "metro"]);
+const PRICE_TOKENS = new Set(["preco", "price", "valor", "value", "aluguel", "rent", "venda", "sale"]);
+const PRICE_EXCLUDED_TOKENS = new Set([
+  "condominio",
+  "iptu",
+  "taxa",
+  "fee",
+  "m2",
+  "sqm",
+  "metro",
+  "area",
+  "metragem",
+]);
 const BM25_K1 = 1.2;
 const BM25_B = 0.75;
 const SCORE_EPSILON = 1e-9;
@@ -69,8 +82,10 @@ function columnRoleOf(col: DeskCatalogProjectedColumn): ColumnRole {
   const tokens = tokenizeAll(normalizeCatalogText(col.name));
   if (!tokens.length) return "text";
   const tokenSet = new Set(tokens);
+  const hasPriceToken = tokens.some((t) => PRICE_TOKENS.has(t));
+  const hasPriceExclusion = tokens.some((t) => PRICE_EXCLUDED_TOKENS.has(t));
+  if (hasPriceToken && hasPriceExclusion) return "text";
   for (const [role, aliases] of ROLE_PATTERNS) {
-    if (role === "price" && tokens.some((t) => PRICE_EXCLUDED_TOKENS.has(t))) continue;
     if (aliases.some((alias) => tokenSet.has(alias))) return role;
   }
   return "text";
@@ -118,7 +133,7 @@ function indexEntry(entry: DeskCatalogProjectedEntry, originalIndex: number): In
     const norm = normalizeCatalogText(text);
     const compact = compactCatalogCode(text);
     bodyParts.push(norm);
-    const ids = extractIdentifiers(text);
+    const ids = extractIdentifiers(text, "document");
     for (const u of ids.urls) urls.add(u);
     for (const c of ids.strongCodes) strongCodes.add(c);
     for (const c of ids.textCodes) textCodes.add(c);
@@ -195,13 +210,13 @@ function matchesTextFilter(doc: IndexedEntry, role: ColumnRole, target: string, 
 
 function matchesNumericFilter(
   doc: IndexedEntry,
-  role: ColumnRole,
+  role: NumericFilterRole,
   bounds: { min?: number; max?: number; exact?: number },
   strict: boolean,
 ): boolean {
   const vals = valuesForRole(doc, role);
   if (!vals.length) return !strict;
-  const nums = vals.map(parseCatalogNumber).filter((n): n is number => n !== null);
+  const nums = vals.map((v) => parseCatalogNumber(v, role)).filter((n): n is number => n !== null);
   if (!nums.length) return !strict;
   return nums.some((n) => {
     if (bounds.exact !== undefined && n !== bounds.exact) return false;
@@ -209,6 +224,23 @@ function matchesNumericFilter(
     if (bounds.max !== undefined && n > bounds.max) return false;
     return true;
   });
+}
+
+function explicitFiltersSupported(
+  docs: readonly IndexedEntry[],
+  explicit: CatalogFilters | undefined,
+): boolean {
+  if (!explicit) return true;
+  const hasText = (role: ColumnRole) =>
+    docs.some((doc) => valuesForRole(doc, role).some((v) => normalizeCatalogText(String(v)).length > 0));
+  const hasNum = (role: NumericFilterRole) =>
+    docs.some((doc) => valuesForRole(doc, role).some((v) => parseCatalogNumber(v, role) !== null));
+  if (explicit.type !== undefined && !hasText("type")) return false;
+  if (explicit.location !== undefined && !hasText("location")) return false;
+  if ((explicit.minPrice !== undefined || explicit.maxPrice !== undefined) && !hasNum("price")) return false;
+  if ((explicit.minRooms !== undefined || explicit.maxRooms !== undefined) && !hasNum("rooms")) return false;
+  if ((explicit.minArea !== undefined || explicit.maxArea !== undefined) && !hasNum("area")) return false;
+  return true;
 }
 
 function passesStructuredFilters(
@@ -250,8 +282,19 @@ function passesStructuredFilters(
     return false;
   }
   if (
-    (imp.minRooms !== undefined || implicit.exactRooms !== undefined) &&
-    !matchesNumericFilter(doc, "rooms", { min: imp.minRooms, exact: implicit.exactRooms }, false)
+    (imp.minRooms !== undefined || imp.maxRooms !== undefined || implicit.exactRooms !== undefined) &&
+    !matchesNumericFilter(
+      doc,
+      "rooms",
+      { min: imp.minRooms, max: imp.maxRooms, exact: implicit.exactRooms },
+      false,
+    )
+  ) {
+    return false;
+  }
+  if (
+    (imp.minArea !== undefined || imp.maxArea !== undefined) &&
+    !matchesNumericFilter(doc, "area", { min: imp.minArea, max: imp.maxArea }, false)
   ) {
     return false;
   }
@@ -266,38 +309,55 @@ function hasAnyStructuredFilter(explicit: CatalogFilters | undefined, implicit: 
   );
 }
 
-function emptyResult(truncatedSource: boolean, normalizedQuery: string): CatalogLookupResult {
-  return truncatedSource
-    ? { status: "truncated", items: [], totalMatches: 0, normalizedQuery, reason: "catalog_scan_limit" }
-    : { status: "not_found", items: [], totalMatches: 0, normalizedQuery };
-}
-
-function finalizeExact(
-  matches: IndexedEntry[],
-  limit: number,
-  truncatedSource: boolean,
-  normalizedQuery: string,
-): CatalogLookupResult {
-  const sorted = [...matches].sort(
-    (a, b) => a.entry.viewOrder - b.entry.viewOrder || a.originalIndex - b.originalIndex,
-  );
-  if (truncatedSource || sorted.length > limit) {
+function emptyResult(snapshot: DeskCatalogSnapshot, normalizedQuery: string): CatalogLookupResult {
+  if (snapshot.truncatedSource) {
     return {
       status: "truncated",
-      items: sorted.slice(0, limit).map((d) => d.entry.values),
-      totalMatches: sorted.length,
+      items: [],
+      totalMatches: 0,
       normalizedQuery,
-      ...(truncatedSource ? { reason: "catalog_scan_limit" } : {}),
+      reason: "catalog_scan_limit",
     };
   }
-  if (sorted.length === 1) {
-    const only = sorted[0];
-    return { status: "exact", items: only ? [only.entry.values] : [], totalMatches: 1, normalizedQuery };
+  if (snapshot.partialUnavailableReason) {
+    return { status: "unavailable", items: [], reason: snapshot.partialUnavailableReason };
+  }
+  return { status: "not_found", items: [], totalMatches: 0, normalizedQuery };
+}
+
+function finalizeResult(
+  items: IndexedEntry[],
+  limit: number,
+  snapshot: DeskCatalogSnapshot,
+  normalizedQuery: string,
+  exactMode: boolean,
+): CatalogLookupResult {
+  const truncatedReason = snapshot.truncatedSource ? "catalog_scan_limit" : snapshot.partialUnavailableReason;
+  if (snapshot.truncatedSource || snapshot.partialUnavailableReason || items.length > limit) {
+    return {
+      status: "truncated",
+      items: items.slice(0, limit).map((d) => d.entry.values),
+      totalMatches: items.length,
+      normalizedQuery,
+      ...(truncatedReason ? { reason: truncatedReason } : {}),
+    };
+  }
+  if (exactMode) {
+    if (items.length === 1) {
+      const only = items[0];
+      return { status: "exact", items: only ? [only.entry.values] : [], totalMatches: 1, normalizedQuery };
+    }
+    return {
+      status: "ambiguous",
+      items: items.map((d) => d.entry.values),
+      totalMatches: items.length,
+      normalizedQuery,
+    };
   }
   return {
-    status: "ambiguous",
-    items: sorted.map((d) => d.entry.values),
-    totalMatches: sorted.length,
+    status: "matches",
+    items: items.map((d) => d.entry.values),
+    totalMatches: items.length,
     normalizedQuery,
   };
 }
@@ -313,16 +373,20 @@ function findExactMatches(
     const urlHits = docs.filter((d) => ids.urls.some((u) => d.urls.has(u)));
     if (urlHits.length > 0) return urlHits;
   }
-  const queryCodes = [...new Set([...ids.strongCodes, ...ids.textCodes])];
-  if (queryCodes.length > 0) {
-    const strongHits = docs.filter((d) => queryCodes.some((c) => d.strongCodes.has(c)));
+  const strongQueryCodes = [...new Set([...ids.strongCodes, ...ids.textCodes])];
+  if (strongQueryCodes.length > 0) {
+    const strongHits = docs.filter((d) => strongQueryCodes.some((c) => d.strongCodes.has(c)));
     if (strongHits.length > 0) return strongHits;
-    const textCodeHits = docs.filter((d) => queryCodes.some((c) => d.textCodes.has(c)));
+    const textCodeHits = docs.filter((d) => strongQueryCodes.some((c) => d.textCodes.has(c)));
     if (textCodeHits.length > 0) return textCodeHits;
   }
+  if (ids.spaceCodes.length > 0) {
+    const spaceStrongHits = docs.filter((d) => ids.spaceCodes.some((c) => d.strongCodes.has(c)));
+    if (spaceStrongHits.length > 0) return spaceStrongHits;
+  }
   const trimmed = rawQuery.trim();
-  const weakKeys = new Set<string>(ids.weakNumericCodes);
-  if (STANDALONE_NUMERIC_RE.test(trimmed)) weakKeys.add(trimmed);
+  const weakKeys = new Set<string>(ids.hasPrefixedQueryCode ? [] : ids.weakNumericCodes);
+  if (!ids.hasPrefixedQueryCode && STANDALONE_NUMERIC_RE.test(trimmed)) weakKeys.add(trimmed);
   if (allowWeakNumeric && weakKeys.size > 0) {
     const weakHits = docs.filter((d) => {
       for (const key of weakKeys) if (d.weakNumericCodes.has(key)) return true;
@@ -344,6 +408,7 @@ function rankLexically(
   docs: readonly IndexedEntry[],
   phrase: string,
   tokens: readonly string[],
+  requireAllTokens: boolean,
 ): { doc: IndexedEntry; score: number; matched: number }[] {
   const uniqueTokens = [...new Set(tokens)];
   if (!uniqueTokens.length || !docs.length) return [];
@@ -403,6 +468,7 @@ function rankLexically(
       }
     }
     if (matched === 0) continue;
+    if (requireAllTokens && matched < uniqueTokens.length) continue;
     if (uniqueTokens.length >= 2 && phrase) {
       if (doc.titleText.includes(phrase)) score += 2.5;
       else if (doc.bodyText.includes(phrase)) score += 1.2;
@@ -426,22 +492,29 @@ export function searchCatalogSnapshot(
     return { status: "unavailable", items: [], reason: snapshot.unavailableReason };
   }
   const rawQuery = query.query.trim();
-  const ids = extractIdentifiers(rawQuery);
-  const identifierOnly = isIdentifierOnlyQuery(rawQuery, ids);
+  const ids = extractIdentifiers(rawQuery, "query");
+  const identifierOnly = isIdentifierOnlyQuery(ids);
   const normQuery =
     ids.urls.length === 1 && identifierOnly ? (ids.urls[0] as string) : normalizeCatalogText(rawQuery);
-  if (!snapshot.entries.length) return emptyResult(snapshot.truncatedSource, normQuery);
+  if (!snapshot.entries.length) return emptyResult(snapshot, normQuery);
 
   const allDocs = snapshot.entries.map((entry, idx) => indexEntry(entry, idx));
+  if (!explicitFiltersSupported(allDocs, query.filters)) {
+    return { status: "unavailable", items: [], reason: "filter_not_supported" };
+  }
   const implicit = extractQueryHints(ids.strippedFromUrls);
   const filteredDocs = allDocs.filter((doc) => passesStructuredFilters(doc, query.filters, implicit));
-  if (!filteredDocs.length) return emptyResult(snapshot.truncatedSource, normQuery);
+  if (!filteredDocs.length) return emptyResult(snapshot, normQuery);
 
-  const exactHits = findExactMatches(filteredDocs, rawQuery, normQuery, ids, identifierOnly);
+  const allowWeakNumeric = identifierOnly || STANDALONE_NUMERIC_RE.test(rawQuery);
+  const exactHits = findExactMatches(filteredDocs, rawQuery, normQuery, ids, allowWeakNumeric);
   if (exactHits.length > 0) {
-    return finalizeExact(exactHits, query.limit, snapshot.truncatedSource, normQuery);
+    const sorted = [...exactHits].sort(
+      (a, b) => a.entry.viewOrder - b.entry.viewOrder || a.originalIndex - b.originalIndex,
+    );
+    return finalizeResult(sorted, query.limit, snapshot, normQuery, true);
   }
-  if (identifierOnly) return emptyResult(snapshot.truncatedSource, normQuery);
+  if (identifierOnly) return emptyResult(snapshot, normQuery);
 
   const residualTokens = tokenizeCatalogText(implicit.residualText);
   const fullTokens = tokenizeCatalogText(ids.strippedFromUrls);
@@ -453,24 +526,19 @@ export function searchCatalogSnapshot(
     const ordered = [...filteredDocs].sort(
       (a, b) => a.entry.viewOrder - b.entry.viewOrder || a.originalIndex - b.originalIndex,
     );
-    return {
-      status: snapshot.truncatedSource || ordered.length > query.limit ? "truncated" : "matches",
-      items: ordered.slice(0, query.limit).map((d) => d.entry.values),
-      totalMatches: ordered.length,
-      normalizedQuery: normQuery,
-      ...(snapshot.truncatedSource ? { reason: "catalog_scan_limit" } : {}),
-    };
+    return finalizeResult(ordered, query.limit, snapshot, normQuery, false);
   }
 
-  const ranked = rankLexically(filteredDocs, searchPhrase, searchTokens);
-  if (!ranked.length) return emptyResult(snapshot.truncatedSource, normQuery);
-  return {
-    status: snapshot.truncatedSource || ranked.length > query.limit ? "truncated" : "matches",
-    items: ranked.slice(0, query.limit).map((r) => r.doc.entry.values),
-    totalMatches: ranked.length,
-    normalizedQuery: normQuery,
-    ...(snapshot.truncatedSource ? { reason: "catalog_scan_limit" } : {}),
-  };
+  const requireAll = isSpaceOrNumericQuery(rawQuery, ids);
+  const ranked = rankLexically(filteredDocs, searchPhrase, searchTokens, requireAll);
+  if (!ranked.length) return emptyResult(snapshot, normQuery);
+  return finalizeResult(
+    ranked.map((r) => r.doc),
+    query.limit,
+    snapshot,
+    normQuery,
+    false,
+  );
 }
 
 export async function searchDeskCatalog(

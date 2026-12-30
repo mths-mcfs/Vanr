@@ -285,7 +285,7 @@ export class DeskToolset {
       enabled.push(
         tool(
           "catalog_search",
-          "Searches the business's catalog (products, services, prices). Read-only.",
+          "Searches the business's catalog (products, services, prices). Read-only. Optional filters (type, location, minPrice, maxPrice, minRooms, maxRooms, minArea, maxArea) work only when matching columns are granted.",
           CatalogQuery,
           (query) => ({ tool: "catalog_search", query }),
         ),
