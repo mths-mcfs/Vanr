@@ -9,9 +9,10 @@ import type {
 import { validateProcessSpec } from "@vanr/core/process-spec";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, inArray, isNull, notInArray, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, type SQL, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { pgCode } from "../db-errors";
+import { DeskIntentClaimedError } from "../desk/intent-queries";
 import {
   canUseDurable,
   durableVersion,
@@ -45,7 +46,7 @@ import { finishRun, latestSteps, pinnedSpec, RUN_EVENT, runById, runEvent, secto
 import { Mailbox, SectorSlots } from "./motor-slots";
 import { stillManages, type Tx, versionOf } from "./service";
 
-const { processes, processRuns, processRunSteps, sectors } = schema;
+const { deskIntents, processes, processRuns, processRunSteps, sectors } = schema;
 interface Bound {
   getDeps: () => AppDeps;
   cfg: MotorConfig;
@@ -189,7 +190,12 @@ export class ProcessMotor implements ProcessLaunchPort {
     }
   }
 
-  async launch(input: ProcessLaunchInput & { authorize?: { userId: string } }): Promise<ProcessLaunchResult> {
+  async launch(
+    input: ProcessLaunchInput & {
+      authorize?: { userId: string };
+      deskIntentClaim?: { intentId: string; claimToken: string };
+    },
+  ): Promise<ProcessLaunchResult> {
     if (input.untrusted && input.trigger !== "desk" && !input.sourceEventId && !input.routineExecutionId)
       throw new Error("An untrusted launch needs the event or routine fire it came from");
     const deps = this.getDeps();
@@ -222,6 +228,29 @@ export class ProcessMotor implements ProcessLaunchPort {
         return { ok: false, reason: "not_found" };
       if (input.authorize)
         await stillManages(tx, input.workspaceId, process.sectorId, input.authorize.userId);
+      if (input.deskIntentClaim) {
+        const [claimedIntent] = await tx
+          .select({
+            status: deskIntents.status,
+            claimToken: deskIntents.claimToken,
+            leaseLive: sql<boolean>`(${deskIntents.leaseUntil} is not null and ${deskIntents.leaseUntil} > clock_timestamp())`,
+          })
+          .from(deskIntents)
+          .where(
+            and(
+              eq(deskIntents.workspaceId, input.workspaceId),
+              eq(deskIntents.id, input.deskIntentClaim.intentId),
+            ),
+          )
+          .for("update");
+        if (
+          claimedIntent?.status !== "requested" ||
+          claimedIntent.claimToken !== input.deskIntentClaim.claimToken ||
+          !claimedIntent.leaseLive
+        ) {
+          throw new DeskIntentClaimedError(input.deskIntentClaim.intentId);
+        }
+      }
       if (sectorStopped(sector)) return { ok: false, reason: "sector_paused" };
       if (process.status === "paused") return { ok: false, reason: "process_paused" };
       if (process.version === null) return { ok: false, reason: "not_published" };
@@ -264,6 +293,25 @@ export class ProcessMotor implements ProcessLaunchPort {
         const dup = dedupeKey ? await runByKey(tx, input.workspaceId, process.id, dedupeKey) : null;
         if (dup) return { ok: true, duplicate: true, run: refOf(dup) };
         throw new Error("process run insert returned nothing");
+      }
+      if (input.deskIntentClaim) {
+        await tx
+          .update(deskIntents)
+          .set({
+            status: "started",
+            processRunId: row.id,
+            claimToken: null,
+            leaseUntil: null,
+            updatedAt: at,
+          })
+          .where(
+            and(
+              eq(deskIntents.workspaceId, input.workspaceId),
+              eq(deskIntents.id, input.deskIntentClaim.intentId),
+              eq(deskIntents.status, "requested"),
+              eq(deskIntents.claimToken, input.deskIntentClaim.claimToken),
+            ),
+          );
       }
       if (row.mode !== "dry_run") await insertDomainEvent(tx, runEvent(row, RUN_EVENT.started));
       return { ok: true, duplicate: false, run: refOf(row), row };

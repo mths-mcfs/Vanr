@@ -1805,4 +1805,84 @@ describe("desk intents durable engine", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "stale launcher cannot commit a process run after lease expiry and takeover rejection with the real process motor",
+    async () => {
+      const world = await deskWorld(server, model, { intake: true });
+      await publishIntake(world);
+      const seeded = await seedIntentWithEvent(world, { summary: "Stale launch after lease expiry" });
+
+      let enteredLaunch!: () => void;
+      const launchReached = new Promise<void>((resolve) => {
+        enteredLaunch = resolve;
+      });
+      let resumeLaunch!: () => void;
+      const launchGate = new Promise<void>((resolve) => {
+        resumeLaunch = resolve;
+      });
+
+      const realMotor = server.deps.processes;
+      if (!realMotor) throw new Error("missing process motor");
+      const stalledLauncher: ProcessLaunchPort = {
+        async launch(input) {
+          enteredLaunch();
+          await launchGate;
+          return realMotor.launch(input);
+        },
+      };
+
+      try {
+        configureDeskIntentLimitsForTest({ claimLeaseMs: 80 });
+        const workerA = handleDeskProcessRequested(
+          server.deps,
+          stalledLauncher,
+          seeded.event,
+          convInput(seeded.cid, world.bridgeId, seeded.bridge.destinationEpoch, seeded.bridge.version),
+        );
+        await launchReached;
+
+        expect((await world.patch({ enabled: false })).status).toBe(200);
+        await Bun.sleep(150);
+
+        await handleDeskProcessRequested(
+          server.deps,
+          realMotor,
+          seeded.event,
+          convInput(seeded.cid, world.bridgeId, seeded.bridge.destinationEpoch, seeded.bridge.version),
+        );
+
+        const [afterB] = await intentsOf(world, seeded.cid);
+        expect(afterB).toMatchObject({
+          status: "rejected",
+          rejectionReason: "binding_revision_mismatch",
+          processRunId: null,
+          claimToken: null,
+          leaseUntil: null,
+        });
+        expect(await notificationsOf(world, world.admin.user.id)).toHaveLength(1);
+
+        resumeLaunch();
+        await expect(workerA).rejects.toBeInstanceOf(DeskIntentClaimedError);
+      } finally {
+        configureDeskIntentLimitsForTest();
+      }
+
+      const runs = await server.deps.db
+        .select()
+        .from(processRuns)
+        .where(
+          and(eq(processRuns.workspaceId, world.workspaceId), eq(processRuns.processId, world.intakeId)),
+        );
+      expect(runs).toHaveLength(0);
+      const [finalIntent] = await intentsOf(world, seeded.cid);
+      expect(finalIntent).toMatchObject({
+        status: "rejected",
+        rejectionReason: "binding_revision_mismatch",
+        processRunId: null,
+      });
+      expect(await notificationsOf(world, world.admin.user.id)).toHaveLength(1);
+    },
+    SERVER_TEST_MS,
+  );
 });

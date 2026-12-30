@@ -1,4 +1,4 @@
-import type { ProcessLaunchPort, ProcessLaunchResult } from "@vanr/contract";
+import type { ProcessLaunchInput, ProcessLaunchPort, ProcessLaunchResult } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, desc, eq, isNull, lt, ne, or, sql } from "drizzle-orm";
@@ -12,6 +12,7 @@ import {
   activeDeskIntentProcessIds,
   clampSummary,
   createDeskIntentInTx,
+  DeskIntentClaimedError,
   type DeskIntentRow,
   type DeskIntentStatus,
   type DeskIntentSummary,
@@ -26,12 +27,17 @@ export {
   ACTIVE_DESK_INTENT_STATUSES,
   activeDeskIntentProcessIds,
   createDeskIntentInTx,
+  DeskIntentClaimedError,
   type DeskIntentRow,
   type DeskIntentStatus,
   type DeskIntentSummary,
   formatDeskIntentsSummary,
   loadActiveDeskIntentProcessIds,
   loadConversationDeskIntents,
+};
+
+type DeskLaunchInput = ProcessLaunchInput & {
+  deskIntentClaim?: { intentId: string; claimToken: string };
 };
 
 const {
@@ -52,13 +58,6 @@ export function configureDeskIntentLimitsForTest(override?: { claimLeaseMs?: num
     override?.claimLeaseMs !== undefined
       ? Math.max(10, Math.trunc(override.claimLeaseMs))
       : DEFAULT_DESK_INTENT_CLAIM_LEASE_MS;
-}
-
-export class DeskIntentClaimedError extends Error {
-  constructor(readonly intentId: string) {
-    super(`Desk intent ${intentId} is currently claimed by another worker`);
-    this.name = "DeskIntentClaimedError";
-  }
 }
 
 const isTerminalRunStatus = (status: string): status is "succeeded" | "failed" | "canceled" =>
@@ -551,7 +550,7 @@ export async function handleDeskProcessRequested(
 
     let out: ProcessLaunchResult;
     try {
-      out = await launcher.launch({
+      const launchInput: DeskLaunchInput = {
         workspaceId: event.workspaceId,
         processId: targetProcessId,
         trigger: "desk",
@@ -559,6 +558,7 @@ export async function handleDeskProcessRequested(
         sourceEventId: event.id,
         dedupeKey: `desk:${event.id}`,
         startedBy: null,
+        deskIntentClaim: { intentId: intent.id, claimToken },
         input: {
           conversationId: conv.id,
           bridgeId: conv.bridgeId,
@@ -567,7 +567,8 @@ export async function handleDeskProcessRequested(
           fields: obj(event.payload.fields),
           leadFields: obj(event.payload.leadFields),
         },
-      });
+      };
+      out = await launcher.launch(launchInput);
     } catch (err) {
       if (err instanceof HttpError && err.status >= 400 && err.status < 500) {
         await rejectIntent(err.code || "validation_error");

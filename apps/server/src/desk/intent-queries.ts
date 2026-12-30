@@ -8,6 +8,13 @@ const { deskIntents, processes } = schema;
 export type DeskIntentRow = typeof deskIntents.$inferSelect;
 export type DeskIntentStatus = DeskIntentRow["status"];
 
+export class DeskIntentClaimedError extends Error {
+  constructor(readonly intentId: string) {
+    super(`Desk intent ${intentId} is currently claimed by another worker`);
+    this.name = "DeskIntentClaimedError";
+  }
+}
+
 export const ACTIVE_DESK_INTENT_STATUSES = ["requested", "started"] as const;
 
 export interface DeskIntentSummary {
@@ -154,13 +161,19 @@ export async function loadActiveDeskIntentProcessIds(
   const rows = await db
     .selectDistinct({ processId: deskIntents.processId })
     .from(deskIntents)
+    .leftJoin(
+      processes,
+      and(eq(processes.workspaceId, deskIntents.workspaceId), eq(processes.id, deskIntents.processId)),
+    )
     .where(
       and(
         eq(deskIntents.workspaceId, workspaceId),
         eq(deskIntents.conversationId, conversationId),
         inArray(deskIntents.status, [...ACTIVE_DESK_INTENT_STATUSES]),
         isNotNull(deskIntents.processId),
-        ...(sectorId !== undefined ? [eq(deskIntents.sectorId, sectorId)] : []),
+        ...(sectorId !== undefined
+          ? [eq(deskIntents.sectorId, sectorId), eq(processes.sectorId, sectorId)]
+          : []),
       ),
     );
   const active = new Set<string>();
