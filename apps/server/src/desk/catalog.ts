@@ -16,6 +16,7 @@ import {
   type QueryHints,
   STANDALONE_NUMERIC_RE,
   stripDiacritics,
+  stripFillerTokens,
   tokenizeAll,
   tokenizeCatalogText,
 } from "./catalog-normalize";
@@ -368,6 +369,7 @@ function findExactMatches(
   normQuery: string,
   ids: ExtractedIdentifiers,
   allowWeakNumeric: boolean,
+  allowTextCodes: boolean,
 ): IndexedEntry[] {
   if (ids.urls.length > 0) {
     const urlHits = docs.filter((d) => ids.urls.some((u) => d.urls.has(u)));
@@ -377,8 +379,10 @@ function findExactMatches(
   if (strongQueryCodes.length > 0) {
     const strongHits = docs.filter((d) => strongQueryCodes.some((c) => d.strongCodes.has(c)));
     if (strongHits.length > 0) return strongHits;
-    const textCodeHits = docs.filter((d) => strongQueryCodes.some((c) => d.textCodes.has(c)));
-    if (textCodeHits.length > 0) return textCodeHits;
+    if (allowTextCodes) {
+      const textCodeHits = docs.filter((d) => strongQueryCodes.some((c) => d.textCodes.has(c)));
+      if (textCodeHits.length > 0) return textCodeHits;
+    }
   }
   if (ids.spaceCodes.length > 0) {
     const spaceStrongHits = docs.filter((d) => ids.spaceCodes.some((c) => d.strongCodes.has(c)));
@@ -507,7 +511,14 @@ export function searchCatalogSnapshot(
   if (!filteredDocs.length) return emptyResult(snapshot, normQuery);
 
   const allowWeakNumeric = identifierOnly || STANDALONE_NUMERIC_RE.test(rawQuery);
-  const exactHits = findExactMatches(filteredDocs, rawQuery, normQuery, ids, allowWeakNumeric);
+  const exactHits = findExactMatches(
+    filteredDocs,
+    rawQuery,
+    normQuery,
+    ids,
+    allowWeakNumeric,
+    identifierOnly,
+  );
   if (exactHits.length > 0) {
     const sorted = [...exactHits].sort(
       (a, b) => a.entry.viewOrder - b.entry.viewOrder || a.originalIndex - b.originalIndex,
@@ -518,7 +529,7 @@ export function searchCatalogSnapshot(
 
   const residualTokens = tokenizeCatalogText(implicit.residualText);
   const fullTokens = tokenizeCatalogText(ids.strippedFromUrls);
-  const searchTokens = residualTokens.length > 0 ? residualTokens : fullTokens;
+  const rawSearchTokens = residualTokens.length > 0 ? residualTokens : fullTokens;
   const searchPhrase = normalizeCatalogText(
     residualTokens.length > 0 ? implicit.residualText : ids.strippedFromUrls,
   );
@@ -530,6 +541,7 @@ export function searchCatalogSnapshot(
   }
 
   const requireAll = isSpaceOrNumericQuery(rawQuery, ids);
+  const searchTokens = requireAll ? stripFillerTokens(rawSearchTokens) : rawSearchTokens;
   const ranked = rankLexically(filteredDocs, searchPhrase, searchTokens, requireAll);
   if (!ranked.length) return emptyResult(snapshot, normQuery);
   return finalizeResult(

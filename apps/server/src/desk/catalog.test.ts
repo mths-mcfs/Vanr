@@ -537,6 +537,207 @@ describe("searchCatalogSnapshot", () => {
     );
     expect(unavailable).toEqual({ status: "unavailable", items: [], reason: "grant_revoked" });
   });
+
+  test("handles R2 regression cases: filler words, URL params/hash routes, separator numbers, ordinals and units", () => {
+    const products: DeskCatalogSnapshot = {
+      truncatedSource: false,
+      entries: [
+        {
+          databaseId: "db_r2",
+          rowId: "v1",
+          columns: [
+            { id: "p_name", name: "Name", type: "text", searchable: true },
+            { id: "p_price", name: "Price", type: "number", searchable: false },
+          ],
+          values: { Name: "VW Gol 2020", Price: 50_000 },
+          searchableText: { Name: "VW Gol 2020" },
+          viewOrder: 0,
+        },
+        {
+          databaseId: "db_r2",
+          rowId: "v2",
+          columns: [
+            { id: "p_name", name: "Name", type: "text", searchable: true },
+            { id: "p_price", name: "Price", type: "number", searchable: false },
+          ],
+          values: { Name: "TV Samsung 55", Price: 3_000 },
+          searchableText: { Name: "TV Samsung 55" },
+          viewOrder: 1,
+        },
+        {
+          databaseId: "db_r2",
+          rowId: "v3",
+          columns: [{ id: "p_name", name: "Name", type: "text", searchable: true }],
+          values: { Name: "Apartamento AP-104" },
+          searchableText: { Name: "Apartamento AP-104" },
+          viewOrder: 2,
+        },
+        {
+          databaseId: "db_r2",
+          rowId: "v4",
+          columns: [{ id: "p_name", name: "Name", type: "text", searchable: true }],
+          values: { Name: "Mesa 6 lugares" },
+          searchableText: { Name: "Mesa 6 lugares" },
+          viewOrder: 3,
+        },
+      ],
+    };
+    expect(
+      searchCatalogSnapshot(products, { query: "quero ver gol 2020", limit: 5 }).items.map((i) => i.Name),
+    ).toEqual(["VW Gol 2020"]);
+    expect(
+      searchCatalogSnapshot(products, { query: "preco gol 2020", limit: 5 }).items.map((i) => i.Name),
+    ).toEqual(["VW Gol 2020"]);
+    expect(
+      searchCatalogSnapshot(products, { query: "quero o ap 104", limit: 5 }).items.map((i) => i.Name),
+    ).toEqual(["Apartamento AP-104"]);
+    expect(
+      searchCatalogSnapshot(products, { query: "tem tv 55", limit: 5 }).items.map((i) => i.Name),
+    ).toEqual(["TV Samsung 55"]);
+    expect(searchCatalogSnapshot(products, { query: "quero AP 999", limit: 5 })).toMatchObject({
+      status: "not_found",
+      items: [],
+    });
+    expect(
+      searchCatalogSnapshot(products, { query: "gol ate 80.000 km", limit: 5 }).items.map((i) => i.Name),
+    ).toEqual(["VW Gol 2020"]);
+    expect(
+      searchCatalogSnapshot(products, { query: "mesa ate 6 lugares", limit: 5 }).items.map((i) => i.Name),
+    ).toEqual(["Mesa 6 lugares"]);
+
+    const urlSnap: DeskCatalogSnapshot = {
+      truncatedSource: false,
+      entries: [
+        entry(
+          "u1",
+          {
+            code: "AP-104",
+            title: "Casa Jardins",
+            url: "https://x.com/imovel/casa-jardins",
+            type: "Casa",
+            neighborhood: "Jardins",
+            price: 900_000,
+            rooms: 3,
+            area: 120,
+          },
+          0,
+        ),
+        entry(
+          "u2",
+          {
+            code: "P1",
+            title: "Produto P",
+            url: "https://x.com/?p=104",
+            type: "Outro",
+            neighborhood: "Centro",
+            price: 100,
+            rooms: 1,
+            area: 10,
+          },
+          1,
+        ),
+        entry(
+          "u3",
+          {
+            code: "P2",
+            title: "Produto ID",
+            url: "https://x.com/produto?id_produto=104",
+            type: "Outro",
+            neighborhood: "Centro",
+            price: 100,
+            rooms: 1,
+            area: 10,
+          },
+          2,
+        ),
+        entry(
+          "u4",
+          {
+            code: "P3",
+            title: "Produto Hash",
+            url: "https://x.com/#/imovel/104",
+            type: "Outro",
+            neighborhood: "Centro",
+            price: 100,
+            rooms: 1,
+            area: 10,
+          },
+          3,
+        ),
+      ],
+    };
+    expect(
+      searchCatalogSnapshot(urlSnap, { query: "https://x.com/imovel/casa-jardins?ref=whatsapp", limit: 5 }),
+    ).toMatchObject({ status: "exact", items: [{ Código: "AP-104" }] });
+    expect(
+      searchCatalogSnapshot(urlSnap, { query: "https://x.com/imovel?id=104&ref=whatsapp", limit: 5 }),
+    ).toMatchObject({ status: "ambiguous" });
+    for (const missUrl of [
+      "https://x.com/?p=999",
+      "https://x.com/produto?id_produto=999",
+      "https://x.com/#/imovel/999",
+    ]) {
+      expect(searchCatalogSnapshot(urlSnap, { query: missUrl, limit: 5 })).toMatchObject({
+        status: "not_found",
+        items: [],
+      });
+    }
+
+    const unitsSnap: DeskCatalogSnapshot = {
+      truncatedSource: false,
+      entries: [
+        {
+          databaseId: "db_u",
+          rowId: "s1",
+          columns: [{ id: "p_name", name: "Name", type: "text", searchable: true }],
+          values: { Name: "Samsung Galaxy 128GB" },
+          searchableText: { Name: "Samsung Galaxy 128GB" },
+          viewOrder: 0,
+        },
+        {
+          databaseId: "db_u",
+          rowId: "s2",
+          columns: [{ id: "p_name", name: "Name", type: "text", searchable: true }],
+          values: { Name: "iPhone 15 256GB" },
+          searchableText: { Name: "iPhone 15 256GB" },
+          viewOrder: 1,
+        },
+        {
+          databaseId: "db_u",
+          rowId: "s3",
+          columns: [{ id: "p_name", name: "Name", type: "text", searchable: true }],
+          values: { Name: "Shampoo 100ml" },
+          searchableText: { Name: "Shampoo 100ml" },
+          viewOrder: 2,
+        },
+        {
+          databaseId: "db_u",
+          rowId: "s4",
+          columns: [{ id: "p_name", name: "Name", type: "text", searchable: true }],
+          values: { Name: "Casa Jardins" },
+          searchableText: { Name: "Casa Jardins" },
+          viewOrder: 3,
+        },
+        {
+          databaseId: "db_u",
+          rowId: "s5",
+          columns: [{ id: "p_name", name: "Name", type: "text", searchable: true }],
+          values: { Name: "Sala comercial 1º andar" },
+          searchableText: { Name: "Sala comercial 1º andar" },
+          viewOrder: 4,
+        },
+      ],
+    };
+    const ordinalRes = searchCatalogSnapshot(unitsSnap, { query: "casa jardins 1º andar", limit: 5 });
+    expect(ordinalRes.status).toBe("matches");
+    expect(ordinalRes.items[0]?.Name).toBe("Casa Jardins");
+    const iphoneRes = searchCatalogSnapshot(unitsSnap, { query: "iphone 128gb", limit: 5 });
+    expect(iphoneRes.status).toBe("matches");
+    expect(iphoneRes.items.map((i) => i.Name).sort()).toEqual(["Samsung Galaxy 128GB", "iPhone 15 256GB"]);
+    const perfumeRes = searchCatalogSnapshot(unitsSnap, { query: "perfume 100ml", limit: 5 });
+    expect(perfumeRes.status).toBe("matches");
+    expect(perfumeRes.items.map((i) => i.Name)).toEqual(["Shampoo 100ml"]);
+  });
 });
 
 describe("desk catalog & calendar integration", () => {

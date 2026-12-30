@@ -138,16 +138,24 @@ const FILLER_QUERY_WORDS = new Set([
   "num",
 ]);
 
-const URL_QUERY_CODE_KEYS = new Set([
-  "id",
-  "ref",
-  "cod",
-  "codigo",
-  "code",
-  "sku",
-  "imovel",
-  "item",
-  "produto",
+const TRACKER_QUERY_KEYS = new Set([
+  "fbclid",
+  "gclid",
+  "msclkid",
+  "dclid",
+  "yclid",
+  "ttclid",
+  "igshid",
+  "mc_cid",
+  "mc_eid",
+  "ref_src",
+  "ref_url",
+  "source",
+  "src",
+  "campaign",
+  "medium",
+  "channel",
+  "share",
 ]);
 
 const FULL_URL_RE = /https?:\/\/[^\s<>"{}|\\^`]+/gi;
@@ -158,19 +166,15 @@ const HASH_CODE_RE = /(?:^|[\s,(])#([a-z0-9][a-z0-9_-]{0,31})/gi;
 const DELIMITED_CODE_RE = /\b([a-z]{1,6})[-_]+(\d{1,10}[a-z0-9]{0,4})\b/gi;
 const COMPACT_ALPHA_NUM_RE = /\b([a-z]{1,8}\d{1,10}[a-z0-9]*|\d{1,10}[a-z]{1,4}\d*)\b/gi;
 const SPACE_CODE_RE = /\b([a-z]{1,4})\s+(\d{1,10}[a-z0-9]{0,4})\b/gi;
-const UNIT_SUFFIX_RE = /^\d+(?:q|qt|qts|d|m|m2|v|k|h|hs|x)$/;
+const UNIT_SUFFIX_RE = /^\d+(?:q|qt|qts|d|m|m2|v|k|h|hs|x|gb|tb|mb|ml|l|kg|g|mg|cm|mm|km|w|hz|pol|o|a)$/;
 export const STANDALONE_NUMERIC_RE = /^\d{1,12}$/;
 
-const NON_PRICE_UNIT_LOOKAHEAD =
-  "(?!\\s*(?:quartos?|dorms?|dormitorios?|suites?|banheiros?|vagas?|m2|sqm|metros?(?:\\s+quadrados?)?|unidades?|pessoas?|anos?|meses?|dias?|km|kg|cm|mm|horas?|bedrooms?|rooms?|andares?|polegadas?|litros?|l\\b))";
-const MAX_PRICE_RE = new RegExp(
-  `(?:^|[\\s,])(?:ate|no\\s+max(?:imo)?|max(?:imo)?|abaixo\\s+de|under|below)\\s*(?:r\\$\\s*)?(\\d+(?:[.,]\\d+)*)\\s*(milhoes|milhao|mi|mil|k)?${NON_PRICE_UNIT_LOOKAHEAD}(?=$|[\\s,.;!?])`,
-  "i",
-);
-const MIN_PRICE_RE = new RegExp(
-  `(?:^|[\\s,])(?:a\\s+partir\\s+de|acima\\s+de|no\\s+min(?:imo)?|min(?:imo)?|pelo\\s+menos|over|above)\\s*(?:r\\$\\s*)?(\\d+(?:[.,]\\d+)*)\\s*(milhoes|milhao|mi|mil|k)?${NON_PRICE_UNIT_LOOKAHEAD}(?=$|[\\s,.;!?])`,
-  "i",
-);
+const BARE_PRICE_TAIL_RE =
+  /^(?=$|[\s,.;!?]*(?:$|e\b|ou\b|com\b|sem\b|em\b|no\b|na\b|nos\b|nas\b|de\b|do\b|da\b|para\b|por\b|ate\b|min(?:imo)?\b|max(?:imo)?\b|bairro\b|regiao\b|cidade\b|tipo\b))/i;
+const MAX_PRICE_RE =
+  /(?:^|[\s,])(?:ate|no\s+max(?:imo)?|max(?:imo)?|abaixo\s+de|under|below)\s*(?:(r\$|brl|\$|usd|eur)\s*)?(\d+(?:[.,]\d+)*)(?![.,]?\d)\s*(milhoes|milhao|mi|mil|k)?(?=$|[\s,.;!?])/i;
+const MIN_PRICE_RE =
+  /(?:^|[\s,])(?:a\s+partir\s+de|acima\s+de|no\s+min(?:imo)?|min(?:imo)?|pelo\s+menos|over|above)\s*(?:(r\$|brl|\$|usd|eur)\s*)?(\d+(?:[.,]\d+)*)(?![.,]?\d)\s*(milhoes|milhao|mi|mil|k)?(?=$|[\s,.;!?])/i;
 const RANGE_ROOMS_RE =
   /(?:^|[\s,])(\d{1,2})\s*(?:a|ate|-)\s*(\d{1,2})\s*(?:quartos?|dormitorios?|dorms?|bedrooms?|rooms?)(?=$|[\s,.;!?])/i;
 const MAX_ROOMS_RE =
@@ -197,7 +201,10 @@ const ROOMS_SUFFIX_RE = /\s*(?:quartos?|dormitorios?|dorms?|suites?|bedrooms?|ro
 export type NumericFilterRole = "price" | "rooms" | "area";
 
 export function stripDiacritics(input: string): string {
-  return input.normalize("NFKD").replace(/\p{Diacritic}+/gu, "");
+  return input
+    .replace(/[ºª]/g, "")
+    .normalize("NFKD")
+    .replace(/\p{Diacritic}+/gu, "");
 }
 
 export function normalizeCatalogText(input: string): string {
@@ -237,34 +244,81 @@ export interface ParsedUrlInfo {
   weakNumericCodes: string[];
 }
 
+function normalizeHashRoute(rawHash: string): string {
+  const hash = rawHash.trim();
+  if (!hash.startsWith("#/") && !hash.startsWith("#!/")) return "";
+  const prefix = hash.startsWith("#!/") ? "#!/" : "#/";
+  const rest = hash.slice(prefix.length);
+  const qIdx = rest.indexOf("?");
+  const rawRoute = qIdx >= 0 ? rest.slice(0, qIdx) : rest;
+  const rawQuery = qIdx >= 0 ? rest.slice(qIdx + 1) : "";
+  const decoded = (() => {
+    try {
+      return decodeURIComponent(rawRoute);
+    } catch {
+      return rawRoute;
+    }
+  })();
+  const normRoute = stripDiacritics(decoded)
+    .toLowerCase()
+    .replace(/\/{2,}/g, "/")
+    .replace(/^\/+|\/+$/g, "");
+  const queryParts: [string, string][] = [];
+  if (rawQuery) {
+    const params = new URLSearchParams(rawQuery);
+    for (const [k, v] of params.entries()) {
+      const key = stripDiacritics(k).toLowerCase();
+      if (key.startsWith("utm_") || TRACKER_QUERY_KEYS.has(key)) continue;
+      const val = stripDiacritics(v).toLowerCase().trim();
+      if (key === "ref" && !/\d/.test(val)) continue;
+      if (val) queryParts.push([key, val]);
+    }
+    queryParts.sort((a, b) =>
+      a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : a[0] < b[0] ? -1 : 1,
+    );
+  }
+  const canonicalHashQuery = queryParts.length ? `?${queryParts.map(([k, v]) => `${k}=${v}`).join("&")}` : "";
+  return normRoute || canonicalHashQuery ? `#/${normRoute}${canonicalHashQuery}` : "";
+}
+
+function collectCanonicalParams(
+  entries: Iterable<[string, string]>,
+  keptParams: [string, string][],
+  queryCodes: string[],
+): void {
+  for (const [k, v] of entries) {
+    const key = stripDiacritics(k).toLowerCase();
+    if (!key || key.startsWith("utm_") || TRACKER_QUERY_KEYS.has(key)) continue;
+    const compact = compactCatalogCode(v);
+    if (!compact) continue;
+    if (key === "ref" && !/\d/.test(compact)) continue;
+    keptParams.push([key, stripDiacritics(v).toLowerCase().trim()]);
+    if (/\d/.test(compact)) queryCodes.push(compact);
+  }
+}
+
 export function parseUrlToken(rawUrl: string): ParsedUrlInfo | null {
   const trimmed = rawUrl.replace(/[),.;!?]+$/, "");
   const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   let host = "";
   let path = "";
-  const idParams: [string, string][] = [];
+  let hash = "";
+  const keptParams: [string, string][] = [];
   const queryCodes: string[] = [];
   try {
     const parsed = new URL(withScheme);
     host = parsed.hostname.toLowerCase().replace(/^www\./, "");
     path = parsed.pathname.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
-    for (const [k, v] of parsed.searchParams.entries()) {
-      const key = stripDiacritics(k).toLowerCase();
-      if (!URL_QUERY_CODE_KEYS.has(key)) continue;
-      const compact = compactCatalogCode(v);
-      if (!compact) continue;
-      idParams.push([key, compact]);
-      queryCodes.push(compact);
-    }
+    hash = parsed.hash;
+    collectCanonicalParams(parsed.searchParams.entries(), keptParams, queryCodes);
   } catch {
-    const stripped =
-      withScheme
-        .replace(/^https?:\/\//i, "")
-        .replace(/^www\./i, "")
-        .split("#")[0] ?? "";
-    const qIdx = stripped.indexOf("?");
-    const beforeQuery = qIdx >= 0 ? stripped.slice(0, qIdx) : stripped;
-    const rawQuery = qIdx >= 0 ? stripped.slice(qIdx + 1) : "";
+    const withoutScheme = withScheme.replace(/^https?:\/\//i, "").replace(/^www\./i, "");
+    const hIdx = withoutScheme.indexOf("#");
+    const beforeHash = hIdx >= 0 ? withoutScheme.slice(0, hIdx) : withoutScheme;
+    hash = hIdx >= 0 ? withoutScheme.slice(hIdx) : "";
+    const qIdx = beforeHash.indexOf("?");
+    const beforeQuery = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+    const rawQuery = qIdx >= 0 ? beforeHash.slice(qIdx + 1) : "";
     const slashIdx = beforeQuery.indexOf("/");
     if (slashIdx < 0) return null;
     host = stripDiacritics(beforeQuery.slice(0, slashIdx)).toLowerCase();
@@ -273,15 +327,7 @@ export function parseUrlToken(rawUrl: string): ParsedUrlInfo | null {
       .replace(/\/{2,}/g, "/")
       .replace(/\/+$/, "");
     if (rawQuery) {
-      const params = new URLSearchParams(rawQuery);
-      for (const [k, v] of params.entries()) {
-        const key = stripDiacritics(k).toLowerCase();
-        if (!URL_QUERY_CODE_KEYS.has(key)) continue;
-        const compact = compactCatalogCode(v);
-        if (!compact) continue;
-        idParams.push([key, compact]);
-        queryCodes.push(compact);
-      }
+      collectCanonicalParams(new URLSearchParams(rawQuery).entries(), keptParams, queryCodes);
     }
   }
   if (!host) return null;
@@ -296,12 +342,16 @@ export function parseUrlToken(rawUrl: string): ParsedUrlInfo | null {
     .toLowerCase()
     .replace(/\/{2,}/g, "/")
     .replace(/\/+$/, "");
-  idParams.sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : a[0] < b[0] ? -1 : 1));
-  const canonicalQuery = idParams.length ? `?${idParams.map(([k, v]) => `${k}=${v}`).join("&")}` : "";
-  const canonical = `${host}${normPath}${canonicalQuery}`;
+  const normHash = normalizeHashRoute(hash);
+  keptParams.sort((a, b) =>
+    a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : a[0] < b[0] ? -1 : 1,
+  );
+  const canonicalQuery = keptParams.length ? `?${keptParams.map(([k, v]) => `${k}=${v}`).join("&")}` : "";
+  const canonical = `${host}${normPath}${canonicalQuery}${normHash}`;
   const codes = new Set<string>(queryCodes);
   const weakNumericCodes = new Set<string>();
-  const segments = normPath.split("/").filter(Boolean);
+  const pathForCodes = normHash ? (normHash.slice(1).split("?")[0] ?? "") : normPath;
+  const segments = pathForCodes.split("/").filter(Boolean);
   for (let i = segments.length - 1; i >= 0; i--) {
     const seg = segments[i];
     if (!seg || !/\d/.test(seg)) continue;
@@ -475,18 +525,26 @@ export function extractQueryHints(raw: string): QueryHints {
 
   const maxMatch = MAX_PRICE_RE.exec(working);
   if (maxMatch) {
-    const val = parseCatalogNumber(`${maxMatch[1] ?? ""} ${maxMatch[2] ?? ""}`.trim(), "price");
-    if (val !== null) {
-      filters.maxPrice = val;
-      working = working.replace(maxMatch[0], " ");
+    const hasCurrencyOrUnit = Boolean(maxMatch[1] || maxMatch[3]);
+    const tail = working.slice(maxMatch.index + maxMatch[0].length);
+    if (hasCurrencyOrUnit || BARE_PRICE_TAIL_RE.test(tail)) {
+      const val = parseCatalogNumber(`${maxMatch[2] ?? ""} ${maxMatch[3] ?? ""}`.trim(), "price");
+      if (val !== null) {
+        filters.maxPrice = val;
+        working = working.replace(maxMatch[0], " ");
+      }
     }
   }
   const minMatch = MIN_PRICE_RE.exec(working);
   if (minMatch) {
-    const val = parseCatalogNumber(`${minMatch[1] ?? ""} ${minMatch[2] ?? ""}`.trim(), "price");
-    if (val !== null) {
-      filters.minPrice = val;
-      working = working.replace(minMatch[0], " ");
+    const hasCurrencyOrUnit = Boolean(minMatch[1] || minMatch[3]);
+    const tail = working.slice(minMatch.index + minMatch[0].length);
+    if (hasCurrencyOrUnit || BARE_PRICE_TAIL_RE.test(tail)) {
+      const val = parseCatalogNumber(`${minMatch[2] ?? ""} ${minMatch[3] ?? ""}`.trim(), "price");
+      if (val !== null) {
+        filters.minPrice = val;
+        working = working.replace(minMatch[0], " ");
+      }
     }
   }
 
@@ -544,7 +602,7 @@ export function extractIdentifiers(raw: string, mode: "query" | "document"): Ext
   for (const u of urls) {
     for (const c of u.codes) {
       strongCodes.add(c);
-      if (/[a-z]/.test(c)) hasPrefixedQueryCode = true;
+      if (/[a-z]/.test(c) && /\d/.test(c)) hasPrefixedQueryCode = true;
       if (mode === "document") {
         const num = numericSuffixOf(c);
         if (num) weakNumericCodes.add(num);
@@ -634,6 +692,11 @@ export function isIdentifierOnlyQuery(ids: ExtractedIdentifiers): boolean {
     return !ids.textCodes.some((code) => code.includes(token));
   });
   return residual.length === 0;
+}
+
+export function stripFillerTokens(tokens: readonly string[]): string[] {
+  const kept = tokens.filter((t) => !FILLER_QUERY_WORDS.has(t));
+  return kept.length > 0 ? kept : [...tokens];
 }
 
 export function isSpaceOrNumericQuery(rawQuery: string, ids: ExtractedIdentifiers): boolean {

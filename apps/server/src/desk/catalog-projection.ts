@@ -30,6 +30,7 @@ type ViewRow = typeof dbViews.$inferSelect;
 
 const CELL_MAX = 500;
 const SEARCH_TEXT_MAX = 20_000;
+const MAX_CATALOG_SCAN_CHARS = 500_000;
 const CATALOG_SCAN_PAGE_LIMIT = 500;
 const MAX_CATALOG_SCAN_ROWS = 2_000;
 
@@ -474,6 +475,7 @@ export async function loadDeskCatalogSnapshot(
   const names = await namesOf(deps.db, snap.workspaceId);
   const entries: DeskCatalogProjectedEntry[] = [];
   const seen = new Set<string>();
+  let totalSearchChars = 0;
   let truncatedSource = false;
   let viewOrder = 0;
   for (const plan of plans) {
@@ -507,6 +509,7 @@ export async function loadDeskCatalogSnapshot(
           seen.add(key);
           const values: Record<string, string | number | boolean | null> = {};
           const searchableText: Record<string, string> = {};
+          let entrySearchChars = 0;
           for (const def of plan.cols) {
             if (def.type === "number") {
               const raw = r.props[def.id];
@@ -518,10 +521,18 @@ export async function loadDeskCatalogSnapshot(
               const fullText = cellText(def, r, names);
               const text = fullText.slice(0, CELL_MAX);
               values[def.name] = text || null;
-              if (matchIds.has(def.id) && fullText)
-                searchableText[def.name] = fullText.slice(0, SEARCH_TEXT_MAX);
+              if (matchIds.has(def.id) && fullText) {
+                const clipped = fullText.slice(0, SEARCH_TEXT_MAX);
+                searchableText[def.name] = clipped;
+                entrySearchChars += clipped.length;
+              }
             }
           }
+          if (entries.length > 0 && totalSearchChars + entrySearchChars > MAX_CATALOG_SCAN_CHARS) {
+            truncatedSource = true;
+            break;
+          }
+          totalSearchChars += entrySearchChars;
           entries.push({
             databaseId: plan.databaseId,
             rowId: r.id,
