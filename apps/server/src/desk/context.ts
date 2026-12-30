@@ -26,6 +26,7 @@ import {
   MIN_HUMAN_REPLY_PAUSE_TTL_MINUTES,
   MIN_PAUSE_SLA_MINUTES,
 } from "./escalation";
+import { formatDeskFactsContext } from "./facts";
 import {
   checkExternalFaqBudgetForPage,
   type ExternalFaqBudgetBridge,
@@ -51,6 +52,7 @@ export {
   enforceExternalFaqBudget,
   evaluateExternalFaqBudget,
   FAQ_BUDGET_WARN_RATIO,
+  formatDeskFactsContext,
   lockWorkspaceWikiPromotions,
   warnExternalFaqBudget,
 };

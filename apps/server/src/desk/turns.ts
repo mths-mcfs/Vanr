@@ -2,6 +2,7 @@ import { batchIdempotencyKey } from "@vanr/desk-runtime";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, gt, gte, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
+import { sanitizeAttemptMeta } from "./facts";
 import { hasHealthyCredentialShareLockInTx, hasHumanReplySinceInTx } from "./turn-lifecycle";
 
 const {
@@ -19,6 +20,7 @@ export type DeskTurnAttemptRow = typeof deskTurnAttempts.$inferSelect;
 export type DeskTurnStatus = DeskTurnRow["status"];
 export type DeskTurnAttemptStatus = DeskTurnAttemptRow["status"];
 export type DeskTurnAttemptToolCall = DeskTurnAttemptRow["toolCallsJson"][number];
+export type DeskTurnAttemptMeta = DeskTurnAttemptRow["metaJson"];
 
 export {
   cancelConversationTurnsInTx,
@@ -275,19 +277,13 @@ function claimableCondition(opts?: { turnId?: string; conversationId?: string })
     noEarlierPending,
     noPendingFromMe,
   );
-  const expiredConfig = and(
-    eq(deskTurns.status, "waiting_config"),
+  const expiredWait = and(
+    inArray(deskTurns.status, ["waiting_config", "waiting_provider"]),
     lte(deskTurns.autoReplyDeadlineAt, sql`clock_timestamp()`),
     noEarlierPending,
     noPendingFromMe,
   );
-  const expiredProviderWait = and(
-    eq(deskTurns.status, "waiting_provider"),
-    lte(deskTurns.autoReplyDeadlineAt, sql`clock_timestamp()`),
-    noEarlierPending,
-    noPendingFromMe,
-  );
-  const parts: (SQL | undefined)[] = [or(dueReady, expiredRunning, expiredConfig, expiredProviderWait)];
+  const parts: (SQL | undefined)[] = [or(dueReady, expiredRunning, expiredWait)];
   if (opts?.turnId) parts.push(eq(deskTurns.id, opts.turnId));
   if (opts?.conversationId) parts.push(eq(deskTurns.conversationId, opts.conversationId));
   return and(...parts) as SQL;
@@ -368,6 +364,7 @@ export interface RecordDeskTurnAttemptInput {
   latencyMs?: number;
   toolCalls?: readonly DeskTurnAttemptToolCall[];
   messageIds?: readonly string[];
+  meta?: DeskTurnAttemptMeta | null;
 }
 
 function sanitizeToolCalls(calls?: readonly DeskTurnAttemptToolCall[]): DeskTurnAttemptToolCall[] {
@@ -400,6 +397,7 @@ export async function recordDeskTurnAttempt(db: Db, input: RecordDeskTurnAttempt
       latencyMs: Math.max(0, Math.trunc(input.latencyMs ?? 0)),
       toolCallsJson: sanitizeToolCalls(input.toolCalls),
       messageIdsJson: (input.messageIds ?? []).slice(0, 200),
+      metaJson: sanitizeAttemptMeta(input.meta),
       createdAt: sql`clock_timestamp()`,
     })
     .onConflictDoNothing({ target: [deskTurnAttempts.turnId, deskTurnAttempts.attemptNo] });

@@ -15,7 +15,6 @@ import type { AppDeps } from "../context";
 import {
   compileDeskPrefix,
   type DeskModel,
-  deskKnownLeadFields,
   deskModelOf,
   deskReserveStep,
   deskRuntimePortsOf,
@@ -31,6 +30,7 @@ import {
   resolveDeskPrefixLimit,
   withDeskIntentsInKnown,
 } from "./context";
+import { detectRepeatedQuestion, formatDeskFactsContext, loadConversationDeskFacts } from "./facts";
 import {
   acquireCredentialExecution,
   type CredentialHealthClassification,
@@ -50,7 +50,7 @@ import { loadActiveDeskIntentProcessIds, loadConversationDeskIntents } from "./i
 import { usageCostUsd } from "./turn-errors";
 import { raceWithTimeout } from "./turn-lifecycle";
 import { nudgeDeskBridgeTurns } from "./turn-worker";
-import { computeTransientBackoffMs } from "./turns";
+import { computeTransientBackoffMs, getDeskTurnLimits } from "./turns";
 
 const { credentials, deskCredentialHealth, workspaces } = schema;
 
@@ -167,7 +167,7 @@ type BatchReplies = Parameters<typeof buildDeskTurnBatch>[3];
 
 export type DeskRunResult = Pick<
   DeskTurnResult,
-  "outcome" | "leadFields" | "stopReason" | "toolCalls" | "consult"
+  "outcome" | "leadFields" | "stopReason" | "toolCalls" | "consult" | "repeatedQuestion" | "rewriteError"
 > & {
   usage?: DeskTurnResult["usage"];
 };
@@ -183,6 +183,7 @@ export interface DeskTurnExecutionInput {
   localSignal: AbortSignal;
   timeoutSignal: AbortSignal;
   turnSignal: AbortSignal;
+  turnDeadlineAtMs?: number;
   onCandidate?: (model: DeskModel | null, credentialId: string | null) => void;
 }
 
@@ -227,17 +228,40 @@ async function loadRunInputs(deps: AppDeps, input: DeskTurnExecutionInput) {
     .select({ timezone: workspaces.timezone })
     .from(workspaces)
     .where(eq(workspaces.id, snap.workspaceId));
-  const [recentIntents, activeProcessIds] = await Promise.all([
+  const [recentIntents, activeProcessIds, facts] = await Promise.all([
     loadConversationDeskIntents(deps.db, snap.workspaceId, snap.conversationId, 5, snap.sectorId),
     loadActiveDeskIntentProcessIds(deps.db, snap.workspaceId, snap.conversationId, snap.sectorId),
+    loadConversationDeskFacts(deps.db, snap.workspaceId, snap.conversationId),
   ]);
+  const lastOutboundText =
+    [...input.history].reverse().find((entry) => entry.from === "support")?.text ?? null;
+  const factsContext = formatDeskFactsContext(facts);
   const tools = await deskToolsetFor(deps, bridge, snap, { activeProcessIds });
-  const run: Pick<RunInput, "tools" | "history" | "batch" | "stage" | "known" | "turnContext" | "signal"> = {
+  const run: Pick<
+    RunInput,
+    | "tools"
+    | "history"
+    | "batch"
+    | "stage"
+    | "known"
+    | "factsContext"
+    | "checkReply"
+    | "turnContext"
+    | "signal"
+  > = {
     tools: tools.toolset,
     history: input.history,
     batch: await buildDeskTurnBatch(deps, snap.workspaceId, input.batch, input.replyToByMessage),
     stage: input.stage,
-    known: withDeskIntentsInKnown(await deskKnownLeadFields(deps.db, snap), recentIntents),
+    known: withDeskIntentsInKnown(facts.leadFields, recentIntents),
+    ...(factsContext ? { factsContext } : {}),
+    checkReply: (replyText, ctx) =>
+      detectRepeatedQuestion({
+        replyText,
+        facts,
+        newlySavedLeadFields: ctx.newlySavedLeadFields,
+        lastOutboundText,
+      }),
     turnContext: buildDeskTurnContext(deps.now(), bridge.deskConfig, ws?.timezone),
     signal: input.turnSignal,
   };
@@ -270,6 +294,8 @@ async function runCandidate(
     });
     return { result: { outcome, leadFields: {} } as DeskRunResult, providerAnswered: false };
   }
+  const turnTimeoutMs = Math.max(10, Math.trunc(getDeskTurnLimits().turnTimeoutMs));
+  const rewriteReserveMs = Math.min(2_000, Math.max(150, Math.floor(turnTimeoutMs * 0.25)));
   const result = await runDeskTurn({
     ...run,
     provider: model.provider,
@@ -277,6 +303,9 @@ async function runCandidate(
     prefix,
     reserve: deskReserveStep(deps, snap, model),
     supportsVision: modelSupportsVision(model.model, model.provider.kind),
+    rewriteTimeoutMs: Math.min(15_000, Math.max(1, Math.floor(turnTimeoutMs / 4))),
+    rewriteDeadlineAtMs: input.turnDeadlineAtMs,
+    rewriteReserveMs,
     maxSteps,
   });
   return { result, providerAnswered: result.steps > 0 };
@@ -482,8 +511,7 @@ export async function executeDeskTurnWithHealthAndFallback(
       continue;
     }
 
-    if (!ran.providerAnswered) await releaseProbe();
-    else {
+    const recordSuccess = async () => {
       const success = await recordCredentialSuccess(deps.db, {
         ...activeIdentity,
         probeToken,
@@ -497,7 +525,15 @@ export async function executeDeskTurnWithHealthAndFallback(
           await emitCredentialRecoveredAlert(deps, { ...activeIdentity, incidentId: success.incidentId });
         nudgeDeskBridgeTurns(deps);
       }
-    }
+    };
+    if (ran.result.rewriteError !== undefined) {
+      const classified = classifyCredentialHealthError(ran.result.rewriteError, false);
+      if (classified.affectsHealth) {
+        const { affectsHealth: _, ...failure } = classified;
+        await recordFailure(failure).catch(warn);
+      } else await recordSuccess();
+    } else if (!ran.providerAnswered) await releaseProbe();
+    else await recordSuccess();
     recordTelemetry(model, ran.result.usage, ran.result.toolCalls);
     return {
       kind: "ok",

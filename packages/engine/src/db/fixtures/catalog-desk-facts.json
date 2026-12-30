@@ -1,0 +1,305 @@
+{
+  "tables": ["desk_facts"],
+  "columns": [
+    {
+      "table": "desk_facts",
+      "name": "asked_count",
+      "type": "integer",
+      "notNull": true,
+      "default": "0",
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "bridge_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "conversation_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "destination_epoch",
+      "type": "integer",
+      "notNull": true,
+      "default": "1",
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "fact_key",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "source_message_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "source_turn_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'active'::text",
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "value_text",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_facts",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_turn_attempts",
+      "name": "meta_json",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'{}'::jsonb",
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_asked_count_chk",
+      "type": "c",
+      "definition": "CHECK ((asked_count >= 0))"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_asked_count_not_null",
+      "type": "n",
+      "definition": "NOT NULL asked_count"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_bridge_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL bridge_id"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_bridge_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, bridge_id) REFERENCES external_bridges(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_conversation_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL conversation_id"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_conversation_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, conversation_id, bridge_id, destination_epoch) REFERENCES external_conversations(workspace_id, id, bridge_id, destination_epoch) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_destination_epoch_not_null",
+      "type": "n",
+      "definition": "NOT NULL destination_epoch"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_epoch_chk",
+      "type": "c",
+      "definition": "CHECK ((destination_epoch >= 1))"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_fact_key_not_null",
+      "type": "n",
+      "definition": "NOT NULL fact_key"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_key_nonempty_chk",
+      "type": "c",
+      "definition": "CHECK ((length(btrim(fact_key)) > 0))"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((kind = ANY (ARRAY['lead_field'::text, 'asked_question'::text, 'preference'::text, 'constraint'::text])))"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL kind"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_source_msg_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, conversation_id, source_message_id) REFERENCES external_messages(workspace_id, conversation_id, id) ON DELETE SET NULL (source_message_id)"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_source_turn_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, conversation_id, source_turn_id) REFERENCES desk_turns(workspace_id, conversation_id, id) ON DELETE SET NULL (source_turn_id)"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['active'::text, 'answered'::text, 'superseded'::text])))"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_value_text_not_null",
+      "type": "n",
+      "definition": "NOT NULL value_text"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_turn_attempts",
+      "name": "desk_turn_attempts_meta_chk",
+      "type": "c",
+      "definition": "CHECK ((jsonb_typeof(meta_json) = 'object'::text))"
+    },
+    {
+      "table": "desk_turn_attempts",
+      "name": "desk_turn_attempts_meta_json_not_null",
+      "type": "n",
+      "definition": "NOT NULL meta_json"
+    },
+    {
+      "table": "desk_turns",
+      "name": "desk_turns_workspace_conv_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, conversation_id, id)"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_active_conv_kind_key_uq",
+      "definition": "CREATE UNIQUE INDEX desk_facts_active_conv_kind_key_uq ON public.desk_facts USING btree (workspace_id, conversation_id, kind, fact_key) WHERE (status = 'active'::text)"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_conv_status_idx",
+      "definition": "CREATE INDEX desk_facts_conv_status_idx ON public.desk_facts USING btree (workspace_id, conversation_id, status, updated_at)"
+    },
+    {
+      "table": "desk_facts",
+      "name": "desk_facts_pkey",
+      "definition": "CREATE UNIQUE INDEX desk_facts_pkey ON public.desk_facts USING btree (id)"
+    },
+    {
+      "table": "desk_turns",
+      "name": "desk_turns_workspace_conv_id_uq",
+      "definition": "CREATE UNIQUE INDEX desk_turns_workspace_conv_id_uq ON public.desk_turns USING btree (workspace_id, conversation_id, id)"
+    }
+  ]
+}

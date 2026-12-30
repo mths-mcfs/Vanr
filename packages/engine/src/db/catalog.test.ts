@@ -19,6 +19,7 @@ import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
 import deskChannelTruth from "./fixtures/catalog-desk-channel-truth.json";
 import deskCredentialHealth from "./fixtures/catalog-desk-credential-health.json";
+import deskFacts from "./fixtures/catalog-desk-facts.json";
 import deskIntents from "./fixtures/catalog-desk-intents.json";
 import hotPollingPartialIndexes from "./fixtures/catalog-hot-polling-partial-indexes.json";
 import humanProjectManagement from "./fixtures/catalog-human-project-management.json";
@@ -1952,6 +1953,7 @@ const additions: MigrationDelta[] = [
   deskChannelTruth,
   deskCredentialHealth,
   deskIntents,
+  deskFacts,
 ];
 
 const sections = [
@@ -4436,6 +4438,205 @@ describe("the migrations", () => {
       ]);
       await pg.exec("delete from workspaces where id = 'w1'");
       expect((await pg.query("select id from desk_intents")).rows).toEqual([]);
+    } finally {
+      await pg.close();
+    }
+  }, 30_000);
+
+  test("0038 upgrades 0037 cleanly, adds desk_facts and attempt metadata, and enforces checks, active uniqueness, tenancy and history on delete", async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const journal = (await Bun.file(join(MIGRATIONS_DIR, "meta", "_journal.json")).json()) as {
+        entries: { tag: string }[];
+      };
+      const tags = journal.entries.map((e) => e.tag);
+      const run = async (tag: string) => {
+        await pg.exec("begin");
+        try {
+          for (const st of (await Bun.file(join(MIGRATIONS_DIR, `${tag}.sql`)).text()).split(
+            "--> statement-breakpoint",
+          ))
+            if (st.trim()) await pg.exec(st);
+          await pg.exec("commit");
+        } catch (err) {
+          await pg.exec("rollback");
+          throw err;
+        }
+      };
+      const refusal = async (statement: string) => {
+        const err = await pg.exec(statement).then(
+          () => null,
+          (e: { code?: string; constraint?: string }) => e,
+        );
+        return { statement, code: err?.code, constraint: err?.constraint };
+      };
+      const target = tags.find((t) => t.startsWith("0038_")) ?? "";
+      expect(target).toBe("0038_desk_facts");
+      for (const tag of tags.slice(0, tags.indexOf(target))) await run(tag);
+      for (const n of [1, 2])
+        await pg.exec(`
+          insert into workspaces (id, name) values ('w${n}', 'W${n}');
+          insert into sectors (id, workspace_id, name, slug) values ('sec_${n}', 'w${n}', 'Sales', 'sales');
+          insert into external_bridges (id, workspace_id, platform, provider, label, sealed_secrets, webhook_secret_hash, sector_id)
+            values ('eb_${n}', 'w${n}', 'whatsapp', 'uazapi', 'Main', 's', 'h${n}', 'sec_${n}');
+          insert into external_conversations (id, workspace_id, bridge_id, platform, destination_epoch, external_key, contact_handle) values
+            ('ec_${n}', 'w${n}', 'eb_${n}', 'whatsapp', 1, 'k1', 'h1'),
+            ('ec_${n}_other', 'w${n}', 'eb_${n}', 'whatsapp', 1, 'k2', 'h2');
+          insert into external_messages (id, workspace_id, conversation_id, bridge_id, destination_epoch, direction, sender_type, body, delivery_status) values
+            ('em_${n}', 'w${n}', 'ec_${n}', 'eb_${n}', 1, 'inbound', 'contact', 'Hi', 'received'),
+            ('em_${n}_other', 'w${n}', 'ec_${n}_other', 'eb_${n}', 1, 'inbound', 'contact', 'Hi', 'received');
+          insert into desk_turns (id, workspace_id, sector_id, bridge_id, conversation_id, destination_epoch, first_inbound_seq, last_inbound_seq, wanted_seq, status, available_at, max_wait_at, auto_reply_deadline_at)
+            values ('dtn_${n}', 'w${n}', 'sec_${n}', 'eb_${n}', 'ec_${n}', 1, 1, 1, 1, 'pending', now(), now(), now());
+          insert into desk_turn_attempts (id, workspace_id, turn_id, attempt_no, status)
+            values ('dta_${n}', 'w${n}', 'dtn_${n}', 1, 'ok');
+        `);
+      await run(target);
+
+      await pg.exec(`
+        insert into desk_turn_attempts (id, workspace_id, turn_id, attempt_no, status)
+          values ('dta_new', 'w1', 'dtn_1', 2, 'ok');
+      `);
+      expect(
+        (await pg.query("select id, meta_json from desk_turn_attempts where workspace_id = 'w1' order by id"))
+          .rows,
+      ).toEqual([
+        { id: "dta_1", meta_json: {} },
+        { id: "dta_new", meta_json: {} },
+      ]);
+      for (const bad of ["'[]'", "'123'", "'\"text\"'", "'null'"]) {
+        const statement = `update desk_turn_attempts set meta_json = ${bad} where id = 'dta_1'`;
+        expect(await refusal(statement)).toEqual({
+          statement,
+          code: "23514",
+          constraint: "desk_turn_attempts_meta_chk",
+        });
+      }
+      await expect(
+        pg.exec("update desk_turn_attempts set meta_json = null where id = 'dta_1'"),
+      ).rejects.toMatchObject({ code: "23502" });
+      await pg.exec(
+        `update desk_turn_attempts set meta_json = '{"signals":["repeated_question_detected"]}' where id = 'dta_1'`,
+      );
+
+      await pg.exec(`
+        insert into desk_facts (id, workspace_id, bridge_id, conversation_id, kind, fact_key, value_text) values
+          ('df_1', 'w1', 'eb_1', 'ec_1', 'lead_field', 'name', 'Maria'),
+          ('df_question', 'w1', 'eb_1', 'ec_1', 'asked_question', 'name', 'Qual é o seu nome?'),
+          ('df_preference', 'w1', 'eb_1', 'ec_1', 'preference', 'floor', 'High floor'),
+          ('df_constraint', 'w1', 'eb_1', 'ec_1', 'constraint', 'pets', 'Has a dog'),
+          ('df_other', 'w1', 'eb_1', 'ec_1_other', 'lead_field', 'name', 'João'),
+          ('df_w2', 'w2', 'eb_2', 'ec_2', 'lead_field', 'name', 'Ana');
+      `);
+      expect(
+        (
+          await pg.query(
+            "select destination_epoch, status, asked_count, source_message_id, source_turn_id, created_at is not null as created, updated_at is not null as updated from desk_facts where id = 'df_1'",
+          )
+        ).rows,
+      ).toEqual([
+        {
+          destination_epoch: 1,
+          status: "active",
+          asked_count: 0,
+          source_message_id: null,
+          source_turn_id: null,
+          created: true,
+          updated: true,
+        },
+      ]);
+
+      await pg.exec(`
+        insert into external_conversations (id, workspace_id, bridge_id, platform, destination_epoch, external_key, contact_handle)
+          values ('ec_1b', 'w1', 'eb_1', 'whatsapp', 1, 'k1b', 'h1b');
+        insert into desk_turns (id, workspace_id, sector_id, bridge_id, conversation_id, destination_epoch, first_inbound_seq, last_inbound_seq, wanted_seq, status, available_at, max_wait_at, auto_reply_deadline_at)
+          values ('dtn_1b', 'w1', 'sec_1', 'eb_1', 'ec_1b', 1, 1, 1, 1, 'pending', now(), now(), now());
+      `);
+      for (const [code, constraint, change] of [
+        ["23514", "desk_facts_kind_chk", "kind = 'bogus'"],
+        ["23514", "desk_facts_status_chk", "status = 'bogus'"],
+        ["23514", "desk_facts_epoch_chk", "destination_epoch = 0"],
+        ["23514", "desk_facts_key_nonempty_chk", "fact_key = ''"],
+        ["23514", "desk_facts_key_nonempty_chk", "fact_key = '   '"],
+        ["23514", "desk_facts_asked_count_chk", "asked_count = -1"],
+        ["23503", "desk_facts_workspace_id_workspaces_id_fk", "workspace_id = 'w_missing'"],
+        ["23503", "desk_facts_conversation_tenant_fk", "conversation_id = 'ec_2'"],
+        ["23503", "desk_facts_conversation_tenant_fk", "conversation_id = 'ec_missing'"],
+        ["23503", "desk_facts_conversation_tenant_fk", "bridge_id = 'eb_2'"],
+        ["23503", "desk_facts_conversation_tenant_fk", "destination_epoch = 2"],
+        ["23503", "desk_facts_source_msg_tenant_fk", "source_message_id = 'em_2'"],
+        ["23503", "desk_facts_source_msg_tenant_fk", "source_message_id = 'em_1_other'"],
+        ["23503", "desk_facts_source_msg_tenant_fk", "source_message_id = 'em_missing'"],
+        ["23503", "desk_facts_source_turn_tenant_fk", "source_turn_id = 'dtn_2'"],
+        ["23503", "desk_facts_source_turn_tenant_fk", "source_turn_id = 'dtn_1b'"],
+        ["23503", "desk_facts_source_turn_tenant_fk", "source_turn_id = 'dtn_missing'"],
+      ] as const) {
+        const statement = `update desk_facts set ${change} where id = 'df_1'`;
+        expect(await refusal(statement)).toEqual({ statement, code, constraint });
+      }
+      await pg.exec("begin");
+      await pg.exec("alter table desk_facts drop constraint desk_facts_conversation_tenant_fk");
+      const crossBridge = "update desk_facts set bridge_id = 'eb_2' where id = 'df_1'";
+      expect(await refusal(crossBridge)).toEqual({
+        statement: crossBridge,
+        code: "23503",
+        constraint: "desk_facts_bridge_tenant_fk",
+      });
+      await pg.exec("rollback");
+
+      const insertName = (id: string, status: string) =>
+        `insert into desk_facts (id, workspace_id, bridge_id, conversation_id, kind, fact_key, value_text, status)
+         values ('${id}', 'w1', 'eb_1', 'ec_1', 'lead_field', 'name', 'Old', '${status}')`;
+      const duplicate = insertName("df_dup", "active");
+      const activeTwice = { code: "23505", constraint: "desk_facts_active_conv_kind_key_uq" };
+      expect(await refusal(duplicate)).toEqual({ statement: duplicate, ...activeTwice });
+      for (const [id, status] of [
+        ["df_answered_1", "answered"],
+        ["df_answered_2", "answered"],
+        ["df_superseded_1", "superseded"],
+        ["df_superseded_2", "superseded"],
+      ] as const)
+        await pg.exec(insertName(id, status));
+      const reactivated = "update desk_facts set status = 'active' where id = 'df_answered_1'";
+      expect(await refusal(reactivated)).toEqual({ statement: reactivated, ...activeTwice });
+      expect(
+        (
+          await pg.query(
+            "select status, count(*)::int as n from desk_facts where conversation_id = 'ec_1' and kind = 'lead_field' and fact_key = 'name' group by status order by status",
+          )
+        ).rows,
+      ).toEqual([
+        { status: "active", n: 1 },
+        { status: "answered", n: 2 },
+        { status: "superseded", n: 2 },
+      ]);
+
+      await pg.exec(
+        "update desk_facts set source_message_id = 'em_1', source_turn_id = 'dtn_1' where id = 'df_1'",
+      );
+      const links =
+        "select id, workspace_id, conversation_id, value_text, source_message_id, source_turn_id from desk_facts where id = 'df_1'";
+      const row = {
+        id: "df_1",
+        workspace_id: "w1",
+        conversation_id: "ec_1",
+        value_text: "Maria",
+        source_message_id: "em_1",
+        source_turn_id: "dtn_1",
+      };
+      expect((await pg.query(links)).rows).toEqual([row]);
+      await pg.exec("delete from external_messages where id = 'em_1'");
+      expect((await pg.query(links)).rows).toEqual([{ ...row, source_message_id: null }]);
+      await pg.exec("delete from desk_turns where id = 'dtn_1'");
+      expect((await pg.query(links)).rows).toEqual([
+        { ...row, source_message_id: null, source_turn_id: null },
+      ]);
+      await pg.exec("delete from external_conversations where id = 'ec_1'");
+      expect((await pg.query("select id from desk_facts order by id")).rows).toEqual([
+        { id: "df_other" },
+        { id: "df_w2" },
+      ]);
+      await pg.exec("delete from workspaces where id = 'w1'");
+      expect((await pg.query("select id from desk_facts")).rows).toEqual([{ id: "df_w2" }]);
     } finally {
       await pg.close();
     }

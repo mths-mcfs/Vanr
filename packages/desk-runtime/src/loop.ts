@@ -18,10 +18,12 @@ import {
   type DeskHistoryEntry,
   type DeskInbound,
   type DeskInboundAttachment,
+  type DeskReplyRepetitionCheck,
   type DeskReplyToContext,
   type DeskToolCallSummary,
   type DeskTurnContext,
   type DeskTurnOutcome,
+  type DeskTurnRepeatedQuestionInfo,
   type DeskTurnResult,
   type FunnelStage,
   MAX_DESK_ATTACHMENT_TEXT_CHARS,
@@ -49,9 +51,17 @@ export interface DeskTurnInput {
   batch: readonly DeskInbound[];
   stage: FunnelStage;
   known?: Readonly<Record<string, string>>;
+  factsContext?: string;
+  checkReply?: (
+    replyText: string,
+    ctx: { newlySavedLeadFields: Readonly<Record<string, string>> },
+  ) => DeskReplyRepetitionCheck | null | undefined;
   turnContext?: DeskTurnContext;
   reserve: ReserveStep;
   signal: AbortSignal;
+  rewriteTimeoutMs?: number;
+  rewriteDeadlineAtMs?: number;
+  rewriteReserveMs?: number;
   maxSteps?: number;
   maxTokens?: number;
   supportsVision?: boolean;
@@ -135,6 +145,7 @@ function transcript(input: DeskTurnInput, imageNote: string): string {
     return `${h.from === "customer" ? "Customer" : "Support"}: ${prefix}${neutralize(h.text)}`;
   });
   const known = Object.entries(input.known ?? {}).map(([k, v]) => `${k}: ${neutralize(v)}`);
+  const facts = input.factsContext?.trim() ?? "";
   return [
     renderTurnContext(input.turnContext),
     `<conversation>\n${history.join("\n") || "(no earlier messages)"}\n</conversation>`,
@@ -142,6 +153,7 @@ function transcript(input: DeskTurnInput, imageNote: string): string {
     collectUntrustedNotices(input.history, input.batch),
     imageNote,
     known.length ? `<known_lead_fields>\n${known.join("\n")}\n</known_lead_fields>` : "",
+    facts ? `<conversation_facts>\n${neutralize(facts)}\n</conversation_facts>` : "",
     `Funnel stage: ${input.stage}. ${stageGuidance(input.stage)}`,
     "Reply to the new customer messages.",
   ]
@@ -258,16 +270,23 @@ const CONSULT_LIMIT_CONTENT = JSON.stringify({
 const MAX_TOKENS_RETRY_PROMPT =
   "Your previous draft was cut off at the token limit. Answer the customer concisely in one short message without cutting off.";
 
-function withConciseRetryPrompt(messages: ModelMessage[]): void {
+function repetitionRetryPrompt(check: DeskReplyRepetitionCheck): string {
+  const guidance = check.guidance?.trim();
+  if (guidance) return neutralize(guidance);
+  const keys = check.matchedKeys.map(neutralize).join(", ");
+  return `Your previous draft repeated already-known facts or prior questions${keys ? ` (${keys})` : ""}. Rewrite your reply directly without asking again for confirmed facts or repeating the prior question.`;
+}
+
+function appendRetryPrompt(messages: ModelMessage[], prompt: string): void {
   const last = messages.at(-1);
   if (last?.role === "user") {
     messages[messages.length - 1] = {
       ...last,
-      content: [...last.content, { type: "text", text: MAX_TOKENS_RETRY_PROMPT }],
+      content: [...last.content, { type: "text", text: prompt }],
     };
     return;
   }
-  messages.push({ role: "user", content: [{ type: "text", text: MAX_TOKENS_RETRY_PROMPT }] });
+  messages.push({ role: "user", content: [{ type: "text", text: prompt }] });
 }
 
 export interface DeskErrorTelemetry {
@@ -287,6 +306,54 @@ export function deskTurnErrorTelemetry(err: unknown): DeskErrorTelemetry | null 
   return err !== null && typeof err === "object" ? (errorTelemetry.get(err) ?? null) : null;
 }
 
+async function reserveWithDeadline(
+  reserve: ReserveStep,
+  req: ModelRequest,
+  step: number,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<{ kind: "ok"; hold: StepHold | null } | { kind: "timed_out" }> {
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const reserveRes = reserve(req, step).then((hold) => {
+    if (timedOut) {
+      if (hold) void hold.release().catch(() => {});
+      return { kind: "timed_out" as const };
+    }
+    return { kind: "ok" as const, hold };
+  });
+  reserveRes.catch(() => {});
+  const race = new Promise<{ kind: "timed_out" }>((resolve) => {
+    if (signal.aborted) {
+      timedOut = true;
+      resolve({ kind: "timed_out" });
+      return;
+    }
+    onAbort = () => {
+      timedOut = true;
+      resolve({ kind: "timed_out" });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(
+      () => {
+        timedOut = true;
+        resolve({ kind: "timed_out" });
+      },
+      Math.max(1, Math.trunc(timeoutMs)),
+    );
+    timer.unref?.();
+  });
+  try {
+    const res = await Promise.race([reserveRes, race]);
+    if (res.kind === "timed_out" && signal.aborted) signal.throwIfAborted();
+    return res;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult> {
   let maxSteps = Math.min(Math.max(1, input.maxSteps ?? DEFAULT_STEPS), MAX_STEPS);
   const messages: ModelMessage[] = [openingMessage(input, input.supportsVision !== false)];
@@ -295,6 +362,11 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
   let usage = emptyUsage();
   let steps = 0;
   let maxTokensRetried = false;
+  let pendingRewrite = false;
+  let repetitionRetried = false;
+  let rewriteError: unknown;
+  let repeatedQuestionInfo: DeskTurnRepeatedQuestionInfo | undefined;
+  let fallbackReplyText: string | null = null;
   let lastStopReason: string | null = null;
   let consultRequest: DeskConsultRequest | null = null;
   let pendingReplyText: string | null = null;
@@ -309,7 +381,11 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     stopReason: lastStopReason,
     toolCalls,
     ...(consultRequest ? { consult: consultRequest } : {}),
+    ...(repeatedQuestionInfo ? { repeatedQuestion: repeatedQuestionInfo } : {}),
+    ...(rewriteError !== undefined ? { rewriteError } : {}),
   });
+  const fallbackOr = (outcome: DeskTurnOutcome): DeskTurnResult =>
+    finish(fallbackReplyText !== null ? { kind: "replied", text: fallbackReplyText } : outcome);
   const recordConsult = (call: Extract<DeskCall, { tool: "consult_team" }>) => {
     if (consultRequest === null) {
       consultRequest = { question: call.question, summary: call.summary };
@@ -319,9 +395,12 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     toolCalls.push({ tool: call.tool, ok: false, errorCode: "consult_limit_reached" });
     return { content: CONSULT_LIMIT_CONTENT, isError: true };
   };
-  const handleMaxTokens = (): DeskTurnResult | null => {
+  const handleMaxTokens = (isRewrite: boolean): DeskTurnResult | null => {
+    if (isRewrite && fallbackReplyText !== null) {
+      return finish({ kind: "replied", text: fallbackReplyText });
+    }
     if (maxTokensRetried || steps >= MAX_STEPS)
-      return finish(
+      return fallbackOr(
         runtimeHandoff(
           "max_tokens",
           "The model response was truncated by max_tokens and could not be sent.",
@@ -330,41 +409,122 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
       );
     maxTokensRetried = true;
     if (steps === maxSteps) maxSteps = Math.min(maxSteps + 1, MAX_STEPS);
-    withConciseRetryPrompt(messages);
+    appendRetryPrompt(messages, MAX_TOKENS_RETRY_PROMPT);
     return null;
   };
 
   try {
     while (steps < maxSteps) {
       input.signal.throwIfAborted();
+      const isRewrite = pendingRewrite;
+      pendingRewrite = false;
+      const rawReserveMs = input.rewriteReserveMs ?? 250;
+      const rewriteReserveMs = Number.isFinite(rawReserveMs) ? Math.max(0, Math.trunc(rawReserveMs)) : 250;
+      const maxRewriteTimeoutMs =
+        typeof input.rewriteTimeoutMs === "number" &&
+        Number.isFinite(input.rewriteTimeoutMs) &&
+        input.rewriteTimeoutMs > 0
+          ? Math.max(1, Math.trunc(input.rewriteTimeoutMs))
+          : undefined;
+      let effectiveRewriteTimeoutMs = maxRewriteTimeoutMs;
+      if (
+        isRewrite &&
+        typeof input.rewriteDeadlineAtMs === "number" &&
+        Number.isFinite(input.rewriteDeadlineAtMs)
+      ) {
+        const remainingForRewrite = Math.trunc(input.rewriteDeadlineAtMs - Date.now() - rewriteReserveMs);
+        if (remainingForRewrite < 50 && fallbackReplyText !== null) {
+          return finish({ kind: "replied", text: fallbackReplyText });
+        }
+        effectiveRewriteTimeoutMs = Math.min(remainingForRewrite, maxRewriteTimeoutMs ?? 15_000);
+      }
       const req: ModelRequest = {
         model: input.model,
         system: input.prefix.system,
         messages: [...messages],
-        tools: input.tools.specs,
+        tools: isRewrite ? [] : input.tools.specs,
         maxTokens: input.maxTokens ?? DEFAULT_MAX_TOKENS,
         signal: input.signal,
         cacheTtl: input.prefix.cacheTtl,
       };
-      const hold = await input.reserve(req, steps);
+      let hold: StepHold | null;
+      if (isRewrite && fallbackReplyText !== null && effectiveRewriteTimeoutMs !== undefined) {
+        try {
+          const reserved = await reserveWithDeadline(
+            input.reserve,
+            req,
+            steps,
+            effectiveRewriteTimeoutMs,
+            input.signal,
+          );
+          if (reserved.kind === "timed_out") {
+            return finish({ kind: "replied", text: fallbackReplyText });
+          }
+          hold = reserved.hold;
+        } catch (err) {
+          if (input.signal.aborted) throw err;
+          return finish({ kind: "replied", text: fallbackReplyText });
+        }
+      } else {
+        hold = await input.reserve(req, steps);
+      }
       if (!hold)
-        return finish(runtimeHandoff("budget", "The channel's budget refused the next model call.", null));
+        return fallbackOr(
+          runtimeHandoff("budget", "The channel's budget refused the next model call.", null),
+        );
       if (input.signal.aborted) {
         await hold.release();
         input.signal.throwIfAborted();
       }
+      if (
+        isRewrite &&
+        typeof input.rewriteDeadlineAtMs === "number" &&
+        Number.isFinite(input.rewriteDeadlineAtMs)
+      ) {
+        const remainingAfterReserve = Math.trunc(input.rewriteDeadlineAtMs - Date.now() - rewriteReserveMs);
+        if (remainingAfterReserve < 50 && fallbackReplyText !== null) {
+          await hold.release();
+          return finish({ kind: "replied", text: fallbackReplyText });
+        }
+        effectiveRewriteTimeoutMs = Math.min(
+          effectiveRewriteTimeoutMs ?? remainingAfterReserve,
+          Math.max(1, remainingAfterReserve),
+        );
+      }
+      if (isRewrite) {
+        repetitionRetried = true;
+        if (repeatedQuestionInfo) repeatedQuestionInfo = { ...repeatedQuestionInfo, retried: true };
+      }
+      const reqForCall =
+        isRewrite && effectiveRewriteTimeoutMs !== undefined && effectiveRewriteTimeoutMs > 0
+          ? {
+              ...req,
+              signal: AbortSignal.any([
+                input.signal,
+                AbortSignal.timeout(Math.max(1, Math.trunc(effectiveRewriteTimeoutMs))),
+              ]),
+            }
+          : req;
       steps++;
       let turn: Awaited<ReturnType<typeof complete>>;
       try {
-        turn = await complete(input.provider, req);
+        turn = await complete(input.provider, reqForCall);
       } catch (err) {
         const billed = billedUsage(err);
         if (billed) {
           usage = addUsage(usage, billed);
           await hold.settle(billed);
         } else await hold.release();
+        if (isRewrite && fallbackReplyText !== null) {
+          if (input.signal.aborted) throw err;
+          if (err instanceof ModelError && err.truncated) {
+            return finish({ kind: "replied", text: fallbackReplyText });
+          }
+          rewriteError = err;
+          return finish({ kind: "replied", text: fallbackReplyText });
+        }
         if (err instanceof ModelError && err.truncated) {
-          const done = handleMaxTokens();
+          const done = handleMaxTokens(isRewrite);
           if (done) return done;
           continue;
         }
@@ -380,9 +540,9 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
 
       const text = textOf(turn.content) || null;
       if (turn.stop === "refusal")
-        return finish(runtimeHandoff("refusal", "The model declined to answer.", text));
+        return fallbackOr(runtimeHandoff("refusal", "The model declined to answer.", text));
       if (turn.stop === "max_tokens") {
-        const done = handleMaxTokens();
+        const done = handleMaxTokens(isRewrite);
         if (done) return done;
         continue;
       }
@@ -390,13 +550,59 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
       const calls = turn.content.flatMap((c) =>
         c.type === "tool_use" ? [{ id: c.id, call: input.tools.parse(c.name, c.input) }] : [],
       );
+      if (isRewrite && calls.length > 0 && fallbackReplyText !== null) {
+        return finish({ kind: "replied", text: fallbackReplyText });
+      }
       if (!calls.length) {
-        const finalText = text ?? pendingReplyText;
-        return finish(
-          finalText
-            ? { kind: "replied", text: finalText }
-            : runtimeHandoff("empty_reply", "The model ended without a reply.", null),
-        );
+        const finalText = isRewrite ? text : (text ?? pendingReplyText);
+        if (finalText && input.checkReply) {
+          const check = input.checkReply(finalText, { newlySavedLeadFields: leadFields });
+          if (!repetitionRetried && check?.repeated) {
+            if (steps < MAX_STEPS) {
+              pendingRewrite = true;
+              fallbackReplyText = finalText;
+              repeatedQuestionInfo = {
+                detected: true,
+                retried: false,
+                resolved: false,
+                matchedKeys: [...check.matchedKeys],
+                reasons: [...check.reasons],
+              };
+              if (steps === maxSteps) maxSteps = Math.min(maxSteps + 1, MAX_STEPS);
+              appendRetryPrompt(messages, repetitionRetryPrompt(check));
+              continue;
+            }
+            repeatedQuestionInfo = {
+              detected: true,
+              retried: false,
+              resolved: false,
+              matchedKeys: [...check.matchedKeys],
+              reasons: [...check.reasons],
+            };
+            return finish({ kind: "replied", text: finalText });
+          }
+          if (repetitionRetried) {
+            repeatedQuestionInfo = check?.repeated
+              ? {
+                  detected: true,
+                  retried: true,
+                  resolved: false,
+                  matchedKeys: [...check.matchedKeys],
+                  reasons: [...check.reasons],
+                }
+              : {
+                  detected: true,
+                  retried: true,
+                  resolved: true,
+                  matchedKeys: repeatedQuestionInfo?.matchedKeys ?? [],
+                  reasons: repeatedQuestionInfo?.reasons ?? [],
+                };
+            return finish({ kind: "replied", text: finalText });
+          }
+        }
+        return finalText
+          ? finish({ kind: "replied", text: finalText })
+          : fallbackOr(runtimeHandoff("empty_reply", "The model ended without a reply.", null));
       }
 
       for (const { call } of calls)
@@ -480,7 +686,7 @@ export async function runDeskTurn(input: DeskTurnInput): Promise<DeskTurnResult>
     attachErrorTelemetry(err, usage, toolCalls);
     throw err;
   }
-  return finish(
+  return fallbackOr(
     runtimeHandoff("max_steps", `The turn used all ${maxSteps} model calls without a reply.`, null),
   );
 }

@@ -6,6 +6,7 @@ export * from "./chat";
 export * from "./content";
 export * from "./control";
 export * from "./desk";
+export * from "./desk-facts";
 export * from "./desk-intents";
 export * from "./events";
 export * from "./integrations";

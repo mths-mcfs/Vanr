@@ -109,6 +109,21 @@ export interface DeskToolCallSummary {
   errorCode?: string;
 }
 
+export interface DeskTurnRepeatedQuestionInfo {
+  detected: boolean;
+  retried: boolean;
+  resolved: boolean;
+  matchedKeys: string[];
+  reasons: string[];
+}
+
+export interface DeskReplyRepetitionCheck {
+  repeated: boolean;
+  matchedKeys: string[];
+  reasons: string[];
+  guidance?: string | null;
+}
+
 export interface DeskTurnResult {
   outcome: DeskTurnOutcome;
   leadFields: Record<string, string>;
@@ -118,4 +133,6 @@ export interface DeskTurnResult {
   stopReason?: string | null;
   toolCalls?: readonly DeskToolCallSummary[];
   consult?: DeskConsultRequest | null;
+  repeatedQuestion?: DeskTurnRepeatedQuestionInfo;
+  rewriteError?: unknown;
 }

@@ -12,6 +12,7 @@ import {
   requireDeskConversationAccess,
 } from "../desk/access";
 import { applyConversationPauseInTx, resolveHumanReplyPauseTtlMs } from "../desk/escalation";
+import { recordOutboundAskedQuestionsInTx } from "../desk/facts";
 import { cancelConversationTurnsInTx } from "../desk/turns";
 import { badRequest, HttpError, notFound } from "../http";
 import { requireActiveDeskPlugin } from "../plugins/desk-adapter";
@@ -218,6 +219,17 @@ export async function saveHumanOutboundDeskMessage(
       })
       .returning();
     if (!msg) throw new Error("Failed to insert Desk message");
+    if (msg.body.trim()) {
+      await recordOutboundAskedQuestionsInTx(db, {
+        workspaceId: conv.workspaceId,
+        bridgeId: bridge.id,
+        conversationId: conv.id,
+        destinationEpoch: bridge.destinationEpoch,
+        body: msg.body,
+        sourceMessageId: msg.id,
+        sourceTurnId: null,
+      });
+    }
     return {
       msg,
       bridge,

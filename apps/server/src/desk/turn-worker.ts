@@ -24,6 +24,7 @@ import {
   loadDeskReplyToMap,
   resolveDeskAutoReplyDeadlineMs,
 } from "./context";
+import { buildRepeatedQuestionAttemptMeta } from "./facts";
 import { type DeskRunResult, deskFallbackTelemetry, executeDeskTurnWithHealthAndFallback } from "./health";
 import {
   closeDuplicateDeskTurn,
@@ -371,7 +372,9 @@ export async function executeClaimedDeskTurn(
   const elapsedMs = () => Math.max(0, Date.now() - startedAt);
   const heartbeatEvery = Math.max(500, Math.floor(leaseMs / 3));
   const localSignal = opts?.signal ?? new AbortController().signal;
-  const timeoutSignal = AbortSignal.timeout(Math.max(10, Math.trunc(limits.turnTimeoutMs)));
+  const turnTimeoutMs = Math.max(10, Math.trunc(limits.turnTimeoutMs));
+  const turnDeadlineAtMs = startedAt + turnTimeoutMs;
+  const timeoutSignal = AbortSignal.timeout(turnTimeoutMs);
   const turnSignal = AbortSignal.any([localSignal, timeoutSignal]);
   const stopHeartbeat = () => clearInterval(heartbeat);
   const heartbeat = setInterval(() => {
@@ -552,6 +555,7 @@ export async function executeClaimedDeskTurn(
         localSignal,
         timeoutSignal,
         turnSignal,
+        turnDeadlineAtMs,
         onCandidate: (model, candidateCredentialId) => {
           resolvedModel = model;
           credentialId = candidateCredentialId;
@@ -655,6 +659,7 @@ export async function executeClaimedDeskTurn(
       latencyMs: elapsedMs(),
       toolCalls,
       messageIds: inboundIds,
+      meta: buildRepeatedQuestionAttemptMeta(result.repeatedQuestion),
     };
 
     if (localSignal.aborted && !opts?.isShuttingDown?.()) {

@@ -36,6 +36,11 @@ import {
   resolveDeskAutoReplyDeadlineMs,
 } from "../desk/context";
 import { applyDeskOutcomePauseInTx } from "../desk/escalation";
+import {
+  loadDeskKnownLeadFields,
+  recordLeadFieldsAsFactsInTx,
+  recordOutboundAskedQuestionsInTx,
+} from "../desk/facts";
 import { formatPolicyEntry } from "../desk/faq-budget";
 import { hasPendingFromMeReconciliationInTx } from "../desk/from-me";
 import { createDeskIntentInTx } from "../desk/intents";
@@ -83,7 +88,6 @@ const {
   externalBridges: bridges,
   externalConversations: convs,
   externalMessages: msgs,
-  domainEvents,
   outsideCalendars,
   pluginInstallations,
   processes,
@@ -839,6 +843,28 @@ export async function saveDeskOutcome(
         hasMessage: Boolean(messageId),
         now,
       });
+      if (Object.keys(result.leadFields).length > 0) {
+        await recordLeadFieldsAsFactsInTx(txDb, {
+          workspaceId: c.workspaceId,
+          bridgeId: c.bridgeId,
+          conversationId: c.id,
+          destinationEpoch: c.destinationEpoch,
+          fields: result.leadFields,
+          sourceMessageId: last.id,
+          sourceTurnId: lockedTurnRow?.id ?? null,
+        });
+      }
+      if (reply && messageId) {
+        await recordOutboundAskedQuestionsInTx(txDb, {
+          workspaceId: c.workspaceId,
+          bridgeId: c.bridgeId,
+          conversationId: c.id,
+          destinationEpoch: c.destinationEpoch,
+          body: reply,
+          sourceMessageId: messageId,
+          sourceTurnId: lockedTurnRow?.id ?? null,
+        });
+      }
 
       let followUpTurnId: string | undefined;
       if (input.turn && lockedTurnRow) {
@@ -1013,27 +1039,10 @@ async function insertOutcomeEvents(
 }
 
 export async function deskKnownLeadFields(db: Db, snap: Snapshot): Promise<Record<string, string>> {
-  const rows = await db
-    .select({ payload: domainEvents.payload })
-    .from(domainEvents)
-    .where(
-      and(
-        eq(domainEvents.workspaceId, snap.workspaceId),
-        eq(domainEvents.type, "desk.lead_captured"),
-        eq(domainEvents.subjectKind, "desk_conversation"),
-        eq(domainEvents.subjectId, snap.conversationId),
-      ),
-    )
-    .orderBy(asc(domainEvents.occurredAt), asc(domainEvents.id))
-    .limit(50);
-  const known: Record<string, string> = {};
-  const fields = new Set<string>(DESK_LEAD_FIELDS);
-  for (const r of rows) {
-    const f = r.payload.fields;
-    if (f && typeof f === "object")
-      for (const [k, v] of Object.entries(f)) if (fields.has(k) && typeof v === "string") known[k] = v;
-  }
-  return known;
+  return loadDeskKnownLeadFields(db, {
+    workspaceId: snap.workspaceId,
+    conversationId: snap.conversationId,
+  });
 }
 
 export interface DeskTurnHooks {
