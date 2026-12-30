@@ -60,6 +60,7 @@ export interface EmailSendResult {
   deleted?: boolean;
   aborted?: boolean;
   error?: string;
+  providerMessageId?: string | null;
 }
 export interface EmailPollHooks {
   pollMs: number;
@@ -1265,13 +1266,13 @@ export async function sendDeskEmailMessage(
             : undefined,
         );
       },
-      { externalMessageId: rfcId },
+      { externalMessageId: rfcId, providerMessageId: rfcId },
     );
     if (out.kind === "ownership_lost")
       return failEmail("delivery_ownership_lost", { ownershipLost: true, launched: false });
     return out.kind === "revoked"
       ? failEmail(out.reason, { revoked: true, deleted: out.deleted, launched: false })
-      : { ok: true, status: 250, launched: true };
+      : { ok: true, status: 250, launched: true, providerMessageId: rfcId };
   } catch (err) {
     if (sentOutOf(err)) {
       log.warn("desk.email_sent_post_error", {
@@ -1279,7 +1280,7 @@ export async function sendDeskEmailMessage(
         messageId: msg.id,
         err: outsideText(err, []),
       });
-      return { ok: true, status: 250, launched: true };
+      return { ok: true, status: 250, launched: true, providerMessageId: rfcId };
     }
     if (typeof err === "string" || signal?.aborted) {
       const reason =

@@ -55,6 +55,8 @@ export default {
   "stream.delivery.pending": "Enviando",
   "stream.delivery.sending": "Enviando",
   "stream.delivery.sent": "Enviado",
+  "stream.delivery.delivered": "Entregue",
+  "stream.delivery.read": "Lido",
   "stream.delivery.failed": "Falhou",
   "stream.delivery.ambiguous": "Estado incerto",
   "stream.delivery.ambiguousHint": "Envio não confirmado; reenvio bloqueado.",

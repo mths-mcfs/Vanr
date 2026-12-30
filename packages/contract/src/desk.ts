@@ -36,10 +36,14 @@ export type DeskDeliveryStatus =
   | "pending"
   | "sending"
   | "sent"
+  | "delivered"
+  | "read"
   | "failed"
   | "ambiguous"
   | "revoked"
   | "internal";
+export type DeskPauseReason = "human_reply" | "handoff" | "takeover" | "operator";
+export const DESK_PAUSE_REASONS = ["human_reply", "handoff", "takeover", "operator"] as const;
 
 export interface DeskAttachment {
   kind: string;
@@ -163,6 +167,9 @@ export interface DeskConfigInput {
   handoffFallbackText?: string | null;
   gapFallbackText?: string | null;
   prefixTokenLimit?: number;
+  humanReplyPauseTtlMinutes?: number | null;
+  pauseSlaMinutes?: number | null;
+  autoGreetingPatterns?: string[];
 }
 
 export interface DeskConfig {
@@ -178,6 +185,9 @@ export interface DeskConfig {
   handoffFallbackText?: string | null;
   gapFallbackText?: string | null;
   prefixTokenLimit?: number;
+  humanReplyPauseTtlMinutes?: number | null;
+  pauseSlaMinutes?: number | null;
+  autoGreetingPatterns?: string[];
 }
 
 export interface DeskBridge {
@@ -276,6 +286,11 @@ export interface DeskConversation {
   status: DeskConversationStatus;
   assignedUserId: string | null;
   autoReplyOverride: DeskAutoReplyOverride;
+  pauseReason?: DeskPauseReason | null;
+  pausedAt?: string | null;
+  pauseExpiresAt?: string | null;
+  pausedByUserId?: string | null;
+  pauseSlaAt?: string | null;
   unreadCount: number;
   lastMessageAt: string | null;
   lastMessagePreview: string | null;
@@ -327,6 +342,7 @@ export interface UpdateDeskConversationInput {
   status?: DeskConversationStatus;
   assignedUserId?: string | null;
   autoReplyOverride?: DeskAutoReplyOverride;
+  pauseReason?: DeskPauseReason;
   markRead?: boolean;
 }
 
@@ -342,6 +358,9 @@ export interface DeskMessage {
   body: string;
   attachments: DeskAttachment[];
   externalMessageId: string | null;
+  providerMessageId?: string | null;
+  replyToExternalMessageId?: string | null;
+  replyToMessageId?: string | null;
   untrustedMeta: DeskUntrustedMeta | null;
   deliveryStatus: DeskDeliveryStatus;
   deliveryAttempts: number;

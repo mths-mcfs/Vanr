@@ -45,11 +45,22 @@ const DELIV = [
   "pending",
   "sending",
   "sent",
+  "delivered",
+  "read",
   "failed",
   "ambiguous",
   "revoked",
   "internal",
 ] as const;
+export const DESK_PAUSE_REASONS = ["human_reply", "handoff", "takeover", "operator"] as const;
+export type DeskPauseReason = (typeof DESK_PAUSE_REASONS)[number];
+export const DESK_FROM_ME_RECONCILIATION_STATUSES = [
+  "pending",
+  "matched_echo",
+  "promoted_human",
+  "expired",
+] as const;
+export type DeskFromMeReconciliationStatus = (typeof DESK_FROM_ME_RECONCILIATION_STATUSES)[number];
 export const DESK_ADMISSION_STATUSES = [
   "pending",
   "eligible",
@@ -89,9 +100,11 @@ export interface DeskTurnAttemptToolCall {
 export interface DeskDeliveryAttemptRecord {
   attempt: number;
   claimToken: string;
-  outcome: "sent" | "failed" | "ambiguous" | "revoked" | "retryable";
+  outcome: "sent" | "delivered" | "read" | "failed" | "ambiguous" | "revoked" | "retryable";
   status: number | null;
   error: string | null;
+  providerMessageId?: string | null;
+  providerMessageIds?: string[];
   lateConfirmation?: boolean;
   recordedAt: string;
 }
@@ -218,6 +231,12 @@ export const externalConversations = pgTable(
       .$type<T.DeskAutoReplyOverride>()
       .notNull()
       .default("inherit"),
+    pauseReason: text("pause_reason", { enum: DESK_PAUSE_REASONS }).$type<T.DeskPauseReason>(),
+    pausedAt: ts("paused_at"),
+    pauseExpiresAt: ts("pause_expires_at"),
+    pausedByUserId: text("paused_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    pauseSlaAt: ts("pause_sla_at"),
+    pauseSlaNotifiedAt: ts("pause_sla_notified_at"),
     unreadCount: integer("unread_count").notNull().default(0),
     inboundSeq: integer("inbound_seq").notNull().default(0),
     bindingRevision: integer("binding_revision").notNull().default(1),
@@ -244,6 +263,14 @@ export const externalConversations = pgTable(
       "external_conversations_auto_reply_override_chk",
       sql`${t.autoReplyOverride} in ('inherit', 'on', 'off')`,
     ),
+    check(
+      "external_conversations_pause_reason_chk",
+      sql`${t.pauseReason} is null or ${t.pauseReason} in ('human_reply', 'handoff', 'takeover', 'operator')`,
+    ),
+    check(
+      "external_conversations_pause_expiry_chk",
+      sql`${t.pauseExpiresAt} is null or ${t.pauseReason} = 'human_reply'`,
+    ),
     check("external_conversations_inbound_seq_chk", sql`${t.inboundSeq} >= 0`),
     check("external_conversations_binding_revision_chk", sql`${t.bindingRevision} >= 1`),
     check("external_conversations_automation_generation_chk", sql`${t.automationGeneration} >= 1`),
@@ -259,6 +286,12 @@ export const externalConversations = pgTable(
     ),
     index("external_conversations_workspace_status_idx").on(t.workspaceId, t.status, t.lastMessageAt),
     index("external_conversations_bridge_epoch_created_idx").on(t.bridgeId, t.destinationEpoch, t.createdAt),
+    index("external_conversations_pause_sla_idx")
+      .on(t.pauseSlaAt)
+      .where(sql`${t.pauseSlaAt} is not null and ${t.pauseSlaNotifiedAt} is null`),
+    index("external_conversations_pause_expiry_idx")
+      .on(t.pauseExpiresAt)
+      .where(sql`${t.pauseExpiresAt} is not null`),
   ],
 );
 
@@ -277,6 +310,9 @@ export const externalMessages = pgTable(
     body: text("body").notNull(),
     attachmentsJson: jsonb("attachments_json").$type<DeskStoredAttachment[]>().notNull().default([]),
     externalMessageId: text("external_message_id"),
+    providerMessageId: text("provider_message_id"),
+    replyToExternalMessageId: text("reply_to_external_message_id"),
+    replyToMessageId: text("reply_to_message_id"),
     inboundSeq: integer("inbound_seq"),
     admissionStatus: text("admission_status", { enum: DESK_ADMISSION_STATUSES }),
     untrustedMetaJson: jsonb("untrusted_meta_json").$type<T.DeskUntrustedMeta | null>(),
@@ -297,6 +333,7 @@ export const externalMessages = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => [
+    unique("external_messages_workspace_conv_id_uq").on(t.workspaceId, t.conversationId, t.id),
     check("external_messages_direction_chk", sql`${t.direction} in ('inbound', 'outbound', 'internal_note')`),
     check(
       "external_messages_sender_type_chk",
@@ -304,13 +341,17 @@ export const externalMessages = pgTable(
     ),
     check(
       "external_messages_delivery_status_chk",
-      sql`${t.deliveryStatus} in ('received', 'pending', 'sending', 'sent', 'failed', 'ambiguous', 'revoked', 'internal')`,
+      sql`${t.deliveryStatus} in ('received', 'pending', 'sending', 'sent', 'delivered', 'read', 'failed', 'ambiguous', 'revoked', 'internal')`,
     ),
     check(
       "external_messages_internal_note_status_chk",
       sql`${t.direction} <> 'internal_note' or ${t.deliveryStatus} = 'internal'`,
     ),
     check("external_messages_delivery_attempt_chk", sql`${t.deliveryAttempt} >= 0`),
+    check(
+      "external_messages_reply_to_self_chk",
+      sql`${t.replyToMessageId} is null or ${t.replyToMessageId} <> ${t.id}`,
+    ),
     check("external_messages_inbound_seq_chk", sql`${t.inboundSeq} is null or ${t.inboundSeq} >= 1`),
     check(
       "external_messages_admission_status_chk",
@@ -335,14 +376,79 @@ export const externalMessages = pgTable(
       columns: [t.workspaceId, t.bridgeId],
       foreignColumns: [externalBridges.workspaceId, externalBridges.id],
     }).onDelete("cascade"),
+    foreignKey({
+      name: "external_messages_reply_to_conv_fk",
+      columns: [t.workspaceId, t.conversationId, t.replyToMessageId],
+      foreignColumns: [t.workspaceId, t.conversationId, t.id],
+    }).onDelete("set null"),
     uniqueIndex("external_messages_bridge_epoch_ext_id_uq")
       .on(t.bridgeId, t.destinationEpoch, t.externalMessageId)
       .where(sql`${t.externalMessageId} is not null`),
     uniqueIndex("external_messages_conv_inbound_seq_uq")
       .on(t.conversationId, t.inboundSeq)
       .where(sql`${t.inboundSeq} is not null`),
+    index("external_messages_provider_msg_idx")
+      .on(t.workspaceId, t.bridgeId, t.destinationEpoch, t.providerMessageId)
+      .where(sql`${t.providerMessageId} is not null`),
     index("external_messages_conv_created_idx").on(t.conversationId, t.createdAt),
     index("external_messages_delivery_pending_idx").on(t.deliveryStatus, t.deliveryClaimedAt),
+  ],
+);
+
+export const deskFromMeReconciliations = pgTable(
+  "desk_from_me_reconciliations",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: wsCol(),
+    bridgeId: text("bridge_id").notNull(),
+    conversationId: text("conversation_id").notNull(),
+    destinationEpoch: integer("destination_epoch").notNull().default(1),
+    externalMessageId: text("external_message_id").notNull(),
+    senderId: text("sender_id"),
+    senderName: text("sender_name"),
+    body: text("body").notNull(),
+    attachmentsJson: jsonb("attachments_json").$type<DeskStoredAttachment[]>().notNull().default([]),
+    replyToExternalMessageId: text("reply_to_external_message_id"),
+    wasSentByApi: boolean("was_sent_by_api").notNull().default(false),
+    status: text("status", { enum: DESK_FROM_ME_RECONCILIATION_STATUSES }).notNull().default("pending"),
+    matchedMessageId: text("matched_message_id"),
+    reconcileAfter: ts("reconcile_after").notNull(),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    foreignKey({
+      name: "desk_from_me_reconciliations_conv_tenant_fk",
+      columns: [t.workspaceId, t.conversationId, t.bridgeId, t.destinationEpoch],
+      foreignColumns: [
+        externalConversations.workspaceId,
+        externalConversations.id,
+        externalConversations.bridgeId,
+        externalConversations.destinationEpoch,
+      ],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "desk_from_me_reconciliations_bridge_tenant_fk",
+      columns: [t.workspaceId, t.bridgeId],
+      foreignColumns: [externalBridges.workspaceId, externalBridges.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "desk_from_me_reconciliations_matched_msg_fk",
+      columns: [t.workspaceId, t.conversationId, t.matchedMessageId],
+      foreignColumns: [externalMessages.workspaceId, externalMessages.conversationId, externalMessages.id],
+    }).onDelete("set null"),
+    check(
+      "desk_from_me_reconciliations_status_chk",
+      sql`${t.status} in ('pending', 'matched_echo', 'promoted_human', 'expired')`,
+    ),
+    uniqueIndex("desk_from_me_reconciliations_bridge_epoch_ext_uq").on(
+      t.bridgeId,
+      t.destinationEpoch,
+      t.externalMessageId,
+    ),
+    index("desk_from_me_reconciliations_pending_conv_idx")
+      .on(t.conversationId, t.reconcileAfter)
+      .where(sql`${t.status} = 'pending'`),
   ],
 );
 

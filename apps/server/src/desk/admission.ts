@@ -21,6 +21,7 @@ import {
   lookupDuplicateInbound,
   persistInboundConversationMessage,
 } from "./delivery";
+import { maybeLazyResumeExpiredHumanReplyInTx } from "./escalation";
 import {
   type DeskTurnRow,
   getDefaultDeskTurnHooks,
@@ -264,9 +265,10 @@ export async function finalizePendingAdmissionInTx(
   const [pending] = await tx.select({ id: msgs.id }).from(msgs).where(pendingCond).for("update");
   if (!pending) return null;
 
+  const { conv: effectiveConv } = await maybeLazyResumeExpiredHumanReplyInTx(tx, input.conv);
   const decision = await evaluateInboundAdmissionInTx(tx, deps, {
     bridge: input.bridge,
-    conv: input.conv,
+    conv: effectiveConv,
     target: input.target,
     isGroup: input.isGroup,
     hasMedia: input.msg.attachmentsJson.length > 0,
@@ -299,10 +301,10 @@ export async function finalizePendingAdmissionInTx(
       workspaceId: input.bridge.workspaceId,
       sectorId: input.bridge.sectorId,
       bridgeId: input.bridge.id,
-      conversationId: input.conv.id,
+      conversationId: effectiveConv.id,
       destinationEpoch: input.bridge.destinationEpoch,
       bindingRevision: input.bridge.version,
-      automationGeneration: input.conv.automationGeneration,
+      automationGeneration: effectiveConv.automationGeneration,
       inboundSeq: updatedMsg.inboundSeq,
       quietMs: resolveQuietMs(input.bridge),
       deadlineMs,
@@ -311,13 +313,13 @@ export async function finalizePendingAdmissionInTx(
     turnAction = queued.action;
     shouldAbortInFlight = queued.shouldAbortInFlight;
   } else {
-    nudgeExistingTurn = await hasPendingTurnForConvInTx(tx, input.conv.id);
+    nudgeExistingTurn = await hasPendingTurnForConvInTx(tx, effectiveConv.id);
   }
 
   return {
     kind: "created",
     bridge: input.bridge,
-    conv: input.conv,
+    conv: effectiveConv,
     msg: updatedMsg,
     admissionStatus: decision.admissionStatus,
     mediaAllowed: decision.mediaAllowed,
@@ -344,6 +346,7 @@ export async function persistAndAdmitInboundMessage(
     preview: string;
     attachments: T.DeskAttachment[];
     meta: T.DeskUntrustedMeta;
+    replyToExternalMessageId?: string | null;
     target: string;
     isGroup: boolean;
     requireSenderAuth?: boolean;
@@ -370,18 +373,20 @@ export async function persistAndAdmitInboundMessage(
     attachments: input.attachments,
     meta: input.meta,
     admissionStatus: "pending",
+    replyToExternalMessageId: input.replyToExternalMessageId,
     now: input.now,
   });
   if (persisted.kind === "duplicate") return persisted;
 
+  const { conv: effectiveConv } = await maybeLazyResumeExpiredHumanReplyInTx(tx, persisted.conv);
   const hasMedia = persisted.msg.attachmentsJson.length > 0;
-  const wantsAutoReply = bridgeAutoReplies(input.bridge) && autoReplyEnabledOn(input.bridge, persisted.conv);
+  const wantsAutoReply = bridgeAutoReplies(input.bridge) && autoReplyEnabledOn(input.bridge, effectiveConv);
   const authOk = !input.requireSenderAuth || Boolean(input.senderAuthenticated);
   const gateOk = evaluateAudienceGate(input.bridge, input.target, input.isGroup).ok;
   const genOk =
     input.expectedAutomationGeneration === undefined ||
     input.expectedAutomationGeneration === null ||
-    persisted.conv.automationGeneration === input.expectedAutomationGeneration;
+    effectiveConv.automationGeneration === input.expectedAutomationGeneration;
   if (
     input.deferOpenRateLimit &&
     authOk &&
@@ -401,7 +406,7 @@ export async function persistAndAdmitInboundMessage(
           target: input.target,
           isGroup: input.isGroup,
           pendingAdmission: {
-            expectedAutomationGeneration: persisted.conv.automationGeneration,
+            expectedAutomationGeneration: effectiveConv.automationGeneration,
             webhookSecretHash: input.expectedWebhookSecretHash ?? null,
             expectedManifestHash: input.expectedManifestHash ?? null,
             mailConnectionId: input.expectedMailConnectionId ?? null,
@@ -414,24 +419,24 @@ export async function persistAndAdmitInboundMessage(
     return {
       kind: "needs_rate_limit",
       bridge: input.bridge,
-      conv: persisted.conv,
+      conv: effectiveConv,
       msg: persisted.msg,
       target: input.target,
       isGroup: input.isGroup,
-      expectedAutomationGeneration: persisted.conv.automationGeneration,
+      expectedAutomationGeneration: effectiveConv.automationGeneration,
       claimToken,
     };
   }
 
   const finalized = await finalizePendingAdmissionInTx(tx, deps, {
     bridge: input.bridge,
-    conv: persisted.conv,
+    conv: effectiveConv,
     msg: persisted.msg,
     target: input.target,
     isGroup: input.isGroup,
     requireSenderAuth: input.requireSenderAuth,
     senderAuthenticated: input.senderAuthenticated,
-    expectedAutomationGeneration: input.expectedAutomationGeneration ?? persisted.conv.automationGeneration,
+    expectedAutomationGeneration: input.expectedAutomationGeneration ?? effectiveConv.automationGeneration,
     rateVerdict: input.precheckedRateLimit,
     now: input.now,
   });
@@ -642,6 +647,7 @@ export async function admitWebhookInboundEvent(
     preview: string;
     attachments: T.DeskAttachment[];
     meta: T.DeskUntrustedMeta;
+    replyToExternalMessageId?: string | null;
     targetOf: (c: { platform: BridgeRow["platform"]; externalKey: string; contactHandle: string }) => {
       target: string;
       isGroup: boolean;
@@ -696,6 +702,7 @@ export async function admitWebhookInboundEvent(
           preview: input.preview,
           attachments: input.attachments,
           meta: input.meta,
+          replyToExternalMessageId: input.replyToExternalMessageId,
           target: target.target,
           isGroup: input.isGroup ?? target.isGroup,
           deferOpenRateLimit: true,

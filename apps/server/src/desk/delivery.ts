@@ -6,6 +6,7 @@ import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { assertDeskConversationAccess, lockBridgeSectorShare, lockWorkspaceKeyShare } from "./access";
+import { deliveryStatusRank, resolveReplyToMessageIdInTx } from "./channel-events";
 
 const {
   domainEvents,
@@ -259,6 +260,8 @@ export async function settleOutboundDelivery(
     launched: boolean;
     leaseMs: number;
     recordedAt: string;
+    providerMessageId?: string | null;
+    providerMessageIds?: string[];
   },
 ): Promise<DeliverySettlementOutcome> {
   return db.transaction(async (tx) => {
@@ -270,6 +273,7 @@ export async function settleOutboundDelivery(
         deliveryAttempt: msgs.deliveryAttempt,
         deliveryClaimToken: msgs.deliveryClaimToken,
         deliveryAttemptsJson: msgs.deliveryAttemptsJson,
+        providerMessageId: msgs.providerMessageId,
       })
       .from(msgs)
       .where(eq(msgs.id, ownership.messageId))
@@ -289,6 +293,8 @@ export async function settleOutboundDelivery(
       cur.deliveryAttempt === ownership.attempt &&
       (cur.deliveryStatus === "pending" || cur.deliveryStatus === "sending");
     const stillOwned = tokenAndAttemptMatch && leaseLive;
+    const resolvedProviderId = input.providerMessageId?.trim() || null;
+    const nextProviderId = cur.providerMessageId ?? resolvedProviderId;
 
     const record: DeliveryAttemptRecord = {
       attempt: ownership.attempt,
@@ -296,6 +302,8 @@ export async function settleOutboundDelivery(
       outcome: input.status,
       status: input.httpStatus,
       error: input.error,
+      ...(resolvedProviderId ? { providerMessageId: resolvedProviderId } : {}),
+      ...(input.providerMessageIds?.length ? { providerMessageIds: input.providerMessageIds } : {}),
       ...(input.status === "sent" && input.launched && !stillOwned ? { lateConfirmation: true } : {}),
       recordedAt: input.recordedAt,
     };
@@ -310,6 +318,7 @@ export async function settleOutboundDelivery(
           deliveryError: input.error,
           deliveryClaimToken: null,
           deliveryClaimedAt: null,
+          providerMessageId: nextProviderId,
           deliveryAttemptsJson: nextAttempts,
           updatedAt: sql`clock_timestamp()`,
         })
@@ -318,6 +327,22 @@ export async function settleOutboundDelivery(
     }
 
     if (input.status === "sent" && input.launched) {
+      const alreadyConfirmedHigher =
+        cur.deliveryStatus === "sent" || cur.deliveryStatus === "delivered" || cur.deliveryStatus === "read";
+      if (alreadyConfirmedHigher && deliveryStatusRank(cur.deliveryStatus) >= deliveryStatusRank("sent")) {
+        await tx
+          .update(msgs)
+          .set({
+            deliveryAttempts: Math.max(cur.deliveryAttempts, input.attempts),
+            deliveryClaimToken: null,
+            deliveryClaimedAt: null,
+            providerMessageId: nextProviderId,
+            deliveryAttemptsJson: nextAttempts,
+            updatedAt: sql`clock_timestamp()`,
+          })
+          .where(eq(msgs.id, ownership.messageId));
+        return { applied: false, promotedFromAmbiguous: false, status: cur.deliveryStatus };
+      }
       const canPromote =
         cur.deliveryStatus === "ambiguous" || (tokenAndAttemptMatch && cur.deliveryStatus === "sending");
       if (canPromote) {
@@ -329,6 +354,7 @@ export async function settleOutboundDelivery(
             deliveryError: null,
             deliveryClaimToken: null,
             deliveryClaimedAt: null,
+            providerMessageId: nextProviderId,
             deliveryAttemptsJson: nextAttempts,
             updatedAt: sql`clock_timestamp()`,
           })
@@ -341,7 +367,11 @@ export async function settleOutboundDelivery(
       }
       await tx
         .update(msgs)
-        .set({ deliveryAttemptsJson: nextAttempts, updatedAt: sql`clock_timestamp()` })
+        .set({
+          providerMessageId: nextProviderId,
+          deliveryAttemptsJson: nextAttempts,
+          updatedAt: sql`clock_timestamp()`,
+        })
         .where(eq(msgs.id, ownership.messageId));
       return { applied: false, promotedFromAmbiguous: false, status: cur.deliveryStatus };
     }
@@ -349,7 +379,11 @@ export async function settleOutboundDelivery(
     if (input.launched) {
       await tx
         .update(msgs)
-        .set({ deliveryAttemptsJson: nextAttempts, updatedAt: sql`clock_timestamp()` })
+        .set({
+          providerMessageId: nextProviderId,
+          deliveryAttemptsJson: nextAttempts,
+          updatedAt: sql`clock_timestamp()`,
+        })
         .where(eq(msgs.id, ownership.messageId));
     }
     return { applied: false, promotedFromAmbiguous: false, status: cur.deliveryStatus };
@@ -555,6 +589,7 @@ export async function persistInboundConversationMessage(
     attachments: T.DeskAttachment[];
     meta: T.DeskUntrustedMeta;
     admissionStatus?: MsgRow["admissionStatus"];
+    replyToExternalMessageId?: string | null;
     now: Date;
   },
 ): Promise<
@@ -619,6 +654,14 @@ export async function persistInboundConversationMessage(
   if (!conv) throw new Error("Failed to upsert conversation");
 
   const nextInboundSeq = conv.inboundSeq + 1;
+  const replyToExternalMessageId = input.replyToExternalMessageId?.trim() || null;
+  const replyToMessageId = replyToExternalMessageId
+    ? await resolveReplyToMessageIdInTx(tx, {
+        workspaceId: bridge.workspaceId,
+        conversationId: conv.id,
+        replyToExternalMessageId,
+      })
+    : null;
   const [msg] = await tx
     .insert(msgs)
     .values({
@@ -634,6 +677,8 @@ export async function persistInboundConversationMessage(
       body: input.body,
       attachmentsJson: input.attachments,
       externalMessageId: input.externalMessageId,
+      replyToExternalMessageId,
+      replyToMessageId,
       inboundSeq: nextInboundSeq,
       admissionStatus: input.admissionStatus ?? null,
       untrustedMetaJson: input.meta,

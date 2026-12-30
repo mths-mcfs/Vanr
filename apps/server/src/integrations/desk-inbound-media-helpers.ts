@@ -1,5 +1,10 @@
 import type * as T from "@vanr/contract";
-import { type DeskInbound, type DeskInboundAttachment, MAX_DESK_TURN_IMAGES } from "@vanr/desk-runtime";
+import {
+  type DeskInbound,
+  type DeskInboundAttachment,
+  type DeskReplyToContext,
+  MAX_DESK_TURN_IMAGES,
+} from "@vanr/desk-runtime";
 import { schema } from "@vanr/engine/db";
 import { IMAGE_MEDIA_TYPES, type ImageMediaType } from "@vanr/engine/models/types";
 import { and, eq } from "drizzle-orm";
@@ -162,6 +167,7 @@ export async function buildDeskTurnBatch(
     attachmentsJson: T.DeskAttachment[];
     untrustedMetaJson?: T.DeskUntrustedMeta | null;
   }[],
+  replyToByMessage?: ReadonlyMap<string, DeskReplyToContext>,
 ): Promise<DeskInbound[]> {
   const { byMessage, omittedCount, lastOmittedIndex } = await loadDeskMessageImagesWithCap(
     deps,
@@ -179,12 +185,14 @@ export async function buildDeskTurnBatch(
       omittedCount > 0 && idx === lastOmittedIndex
         ? [baseText, omissionNote].filter(Boolean).join("\n")
         : baseText;
+    const replyTo = replyToByMessage?.get(m.id);
     return {
       id: m.id,
       text,
       at: m.createdAt,
       images: byMessage.get(m.id),
       attachments: toDeskRuntimeAttachments(m.attachmentsJson),
+      ...(replyTo ? { replyTo } : {}),
       ...extractUntrustedPromptMeta(m.untrustedMetaJson),
     };
   });

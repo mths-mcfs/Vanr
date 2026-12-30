@@ -20,12 +20,14 @@ type Mode = "outbound" | "internal_note";
 const DELIVERY_KEY: Partial<
   Record<
     T.DeskDeliveryStatus,
-    `stream.delivery.${"pending" | "sending" | "sent" | "failed" | "ambiguous" | "revoked"}`
+    `stream.delivery.${"pending" | "sending" | "sent" | "delivered" | "read" | "failed" | "ambiguous" | "revoked"}`
   >
 > = {
   pending: "stream.delivery.pending",
   sending: "stream.delivery.sending",
   sent: "stream.delivery.sent",
+  delivered: "stream.delivery.delivered",
+  read: "stream.delivery.read",
   failed: "stream.delivery.failed",
   ambiguous: "stream.delivery.ambiguous",
   revoked: "stream.delivery.revoked",

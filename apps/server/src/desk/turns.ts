@@ -4,6 +4,7 @@ import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, gt, gte, inArray, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 
 const {
+  deskFromMeReconciliations,
   deskTurnAttempts,
   deskTurns,
   externalBridges: bridges,
@@ -257,12 +258,23 @@ function claimableCondition(opts?: { turnId?: string; conversationId?: string })
       and m.inbound_seq is not null
       and m.inbound_seq < ${deskTurns.wantedSeq}
   )`;
+  const noPendingFromMe = sql`not exists (
+    select 1 from ${deskFromMeReconciliations} r
+    where r.conversation_id = ${deskTurns.conversationId}
+      and r.status = 'pending'
+  )`;
   const dueReady = and(
     inArray(deskTurns.status, [...CLAIMABLE_DESK_TURN_STATUSES]),
     lte(deskTurns.availableAt, sql`clock_timestamp()`),
     noEarlierPending,
+    noPendingFromMe,
   );
-  const expiredRunning = and(eq(deskTurns.status, "running"), deskTurnLeaseExpiredSql(), noEarlierPending);
+  const expiredRunning = and(
+    eq(deskTurns.status, "running"),
+    deskTurnLeaseExpiredSql(),
+    noEarlierPending,
+    noPendingFromMe,
+  );
   const expiredConfig = and(
     eq(deskTurns.status, "waiting_config"),
     lte(deskTurns.autoReplyDeadlineAt, sql`clock_timestamp()`),

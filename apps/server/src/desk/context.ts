@@ -4,17 +4,28 @@ import { isTimezone, localParts, WEEKDAYS, zonedTime } from "@vanr/core/recurren
 import {
   type CalendarSlot,
   DESK_TOOL_NAMES,
+  type DeskHistoryEntry,
+  type DeskReplyToContext,
   type DeskTurnContext,
   type DeskTurnOutcome,
   MAX_PREFIX_TOKENS,
   type PrefixTooLargeError,
   prefixTokenLimitForModel,
 } from "@vanr/desk-runtime";
+import { type Db, schema } from "@vanr/engine/db";
 import { contextWindowOf, findModel } from "@vanr/engine/models/catalog";
 import type { ModelProvider } from "@vanr/engine/models/types";
+import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { deskOpenPolicyBody } from "../integrations/desk-audience";
+import { attachmentSummary } from "../integrations/desk-media";
 import { log } from "../logger";
+import {
+  MAX_HUMAN_REPLY_PAUSE_TTL_MINUTES,
+  MAX_PAUSE_SLA_MINUTES,
+  MIN_HUMAN_REPLY_PAUSE_TTL_MINUTES,
+  MIN_PAUSE_SLA_MINUTES,
+} from "./escalation";
 import {
   checkExternalFaqBudgetForPage,
   type ExternalFaqBudgetBridge,
@@ -195,6 +206,21 @@ export const deskConfigBody = z
     handoffFallbackText: deskOptionalReplyTemplateSchema,
     gapFallbackText: deskOptionalReplyTemplateSchema,
     prefixTokenLimit: deskPrefixTokenLimitSchema,
+    humanReplyPauseTtlMinutes: z
+      .number()
+      .int()
+      .min(MIN_HUMAN_REPLY_PAUSE_TTL_MINUTES)
+      .max(MAX_HUMAN_REPLY_PAUSE_TTL_MINUTES)
+      .nullable()
+      .optional(),
+    pauseSlaMinutes: z
+      .number()
+      .int()
+      .min(MIN_PAUSE_SLA_MINUTES)
+      .max(MAX_PAUSE_SLA_MINUTES)
+      .nullable()
+      .optional(),
+    autoGreetingPatterns: z.array(textField(200)).max(20).optional(),
   })
   .strict();
 
@@ -517,6 +543,91 @@ export function classifyDeskSource(source: DeskSourceInput | null | undefined): 
     return { kind: source.kind, classification: "published", raisesFlagB: false, ...resource };
   }
   return { kind: source.kind, classification: "private", raisesFlagB: true, ...resource };
+}
+
+const MAX_REPLY_TO_EXCERPT = 240;
+
+export function summarizeReplyToMessage(msg: {
+  direction: T.DeskMessageDirection;
+  body: string;
+  attachmentsJson: readonly T.DeskAttachment[];
+}): DeskReplyToContext | null {
+  const raw = (msg.body.trim() || attachmentSummary(msg.attachmentsJson)).replace(/\s+/g, " ").trim();
+  if (!raw) return null;
+  const excerpt =
+    raw.length > MAX_REPLY_TO_EXCERPT ? `${raw.slice(0, MAX_REPLY_TO_EXCERPT - 1).trimEnd()}…` : raw;
+  return {
+    from: msg.direction === "inbound" ? "customer" : "support",
+    excerpt,
+  };
+}
+
+export async function loadDeskReplyToMap(
+  db: Db,
+  workspaceId: string,
+  conversationId: string,
+  messages: readonly { id: string; replyToMessageId?: string | null }[],
+): Promise<Map<string, DeskReplyToContext>> {
+  const out = new Map<string, DeskReplyToContext>();
+  const targetIds = [
+    ...new Set(
+      messages
+        .map((m) => m.replyToMessageId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    ),
+  ];
+  if (targetIds.length === 0) return out;
+
+  const quotedRows = await db
+    .select({
+      id: schema.externalMessages.id,
+      direction: schema.externalMessages.direction,
+      body: schema.externalMessages.body,
+      attachmentsJson: schema.externalMessages.attachmentsJson,
+    })
+    .from(schema.externalMessages)
+    .where(
+      and(
+        eq(schema.externalMessages.workspaceId, workspaceId),
+        eq(schema.externalMessages.conversationId, conversationId),
+        inArray(schema.externalMessages.id, targetIds),
+      ),
+    );
+
+  const byQuotedId = new Map<string, DeskReplyToContext>();
+  for (const row of quotedRows) {
+    const summary = summarizeReplyToMessage(row);
+    if (summary) byQuotedId.set(row.id, summary);
+  }
+  for (const msg of messages) {
+    if (!msg.replyToMessageId) continue;
+    const summary = byQuotedId.get(msg.replyToMessageId);
+    if (summary) out.set(msg.id, summary);
+  }
+  return out;
+}
+
+export function buildDeskHistoryEntries(
+  earlier: readonly {
+    id: string;
+    direction: T.DeskMessageDirection;
+    body: string;
+    attachmentsJson: T.DeskAttachment[];
+    untrustedMetaJson: T.DeskUntrustedMeta | null;
+  }[],
+  replyToByMessage: ReadonlyMap<string, DeskReplyToContext>,
+  formatHistoryText: (body: string, attachments: readonly T.DeskAttachment[]) => string,
+): DeskHistoryEntry[] {
+  return earlier.map((m) => {
+    const inbound = m.direction === "inbound";
+    const replyTo = replyToByMessage.get(m.id);
+    return {
+      from: inbound ? "customer" : "support",
+      text: formatHistoryText(m.body, m.attachmentsJson),
+      ...(replyTo ? { replyTo } : {}),
+      ...(inbound ? extractUntrustedPromptMeta(m.untrustedMetaJson) : {}),
+    };
+  });
 }
 
 export function deskSourceRiskReasons(provenance: T.DeskSourceProvenance): T.RiskReason[] {

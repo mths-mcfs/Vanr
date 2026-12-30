@@ -37,6 +37,8 @@ import {
   MAX_DESK_CALENDAR_SLOTS,
   MAX_DESK_DEBOUNCE_MS,
 } from "../desk/context";
+import { applyConversationPauseInTx, resolvePauseSlaMs } from "../desk/escalation";
+import { hasPendingFromMeReconciliationInTx } from "../desk/from-me";
 import {
   getDeskWorkerLifecycle,
   type RecordDeskTurnAttemptInput,
@@ -719,6 +721,7 @@ export async function saveDeskOutcome(
         }
         if (input.signal?.aborted) return fenced("turn_canceled");
         if (!autoReplyOn(b, c)) return fenced("auto_reply_disabled");
+        if (await hasPendingFromMeReconciliationInTx(txDb, c.id)) return fenced("superseded");
         if (turnClock.deadlineExpired && result.outcome.kind !== "configuration_error") {
           return fenced("deadline_exceeded");
         }
@@ -841,13 +844,21 @@ export async function saveDeskOutcome(
             })
             .where(eq(convs.id, c.id));
       }
-      if (o.kind === "handoff" || o.kind === "gap" || o.kind === "configuration_error") {
+      if (pausesAutoReply) {
+        await applyConversationPauseInTx(txDb, {
+          workspaceId: snap.workspaceId,
+          conversation: c,
+          reason: "handoff",
+          pausedByUserId: null,
+          slaMs: resolvePauseSlaMs(b.deskConfig),
+          extraPatch: { status: "pending", bindingRevision: b.version },
+        });
+      } else if (o.kind === "handoff" || o.kind === "configuration_error") {
         await tx
           .update(convs)
           .set({
             status: "pending",
             bindingRevision: b.version,
-            ...(pausesAutoReply ? { autoReplyOverride: "off" as const } : {}),
             updatedAt: now,
           })
           .where(eq(convs.id, c.id));

@@ -1,10 +1,4 @@
-import {
-  type DeskHistoryEntry,
-  type DeskTurnResult,
-  type FunnelStage,
-  PrefixTooLargeError,
-  runDeskTurn,
-} from "@vanr/desk-runtime";
+import { type DeskTurnResult, type FunnelStage, PrefixTooLargeError, runDeskTurn } from "@vanr/desk-runtime";
 import { schema } from "@vanr/engine/db";
 import type { Usage } from "@vanr/engine/models/types";
 import { and, asc, desc, eq, gte, isNotNull, isNull, lt, lte, notInArray, or, sql } from "drizzle-orm";
@@ -36,8 +30,9 @@ import { sectorStopped } from "../sectors";
 import { emitDeskConversationEvent } from "./access";
 import { recoverPendingAdmissions } from "./admission";
 import {
+  buildDeskHistoryEntries,
   buildDeskTurnContext,
-  extractUntrustedPromptMeta,
+  loadDeskReplyToMap,
   prefixTooLargeOutcome,
   resolveDeskPrefixLimit,
 } from "./context";
@@ -544,11 +539,11 @@ export async function executeClaimedDeskTurn(
               .orderBy(desc(msgs.createdAt), desc(msgs.id))
               .limit(HISTORY_LIMIT)
           ).reverse();
-          const history: DeskHistoryEntry[] = earlier.map((m) => ({
-            from: isInbound(m) ? "customer" : "support",
-            text: formatDeskHistoryText(m.body, m.attachmentsJson),
-            ...(isInbound(m) ? extractUntrustedPromptMeta(m.untrustedMetaJson) : {}),
-          }));
+          const replyToByMessage = await loadDeskReplyToMap(deps.db, conv.workspaceId, conv.id, [
+            ...earlier,
+            ...batch,
+          ]);
+          const history = buildDeskHistoryEntries(earlier, replyToByMessage, formatDeskHistoryText);
           const stage: FunnelStage = earlier.some((m) => !isInbound(m)) ? "discovery" : "greeting";
           const model = await deskRuntimePortsOf(deps).model.resolve({
             workspaceId: snap.workspaceId,
@@ -582,7 +577,7 @@ export async function executeClaimedDeskTurn(
                 prefix: prefixResult.prefix,
                 tools: tools.toolset,
                 history,
-                batch: await buildDeskTurnBatch(deps, conv.workspaceId, batch),
+                batch: await buildDeskTurnBatch(deps, conv.workspaceId, batch, replyToByMessage),
                 stage,
                 known: await deskKnownLeadFields(deps.db, snap),
                 turnContext: buildDeskTurnContext(deps.now(), bridge.deskConfig, ws?.timezone),

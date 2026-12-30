@@ -17,6 +17,7 @@ import {
   type DeskHistoryEntry,
   type DeskInbound,
   type DeskInboundAttachment,
+  type DeskReplyToContext,
   type DeskToolCallSummary,
   type DeskTurnContext,
   type DeskTurnOutcome,
@@ -73,8 +74,13 @@ function renderAttachment({ kind, name, status, extractedText, error }: DeskInbo
   return [`<${tag}${attribute}>\n${body}\n</${tag}>`];
 }
 
+const renderReplyTo = (replyTo: DeskReplyToContext | undefined): string =>
+  replyTo ? `[replying to ${replyTo.from}: "${neutralize(replyTo.excerpt)}"]` : "";
+
 const renderInbound = (m: DeskInbound) =>
-  [neutralize(m.text), ...(m.attachments ?? []).flatMap(renderAttachment)].join("\n");
+  [renderReplyTo(m.replyTo), neutralize(m.text), ...(m.attachments ?? []).flatMap(renderAttachment)]
+    .filter(Boolean)
+    .join("\n");
 
 function renderTurnContext(ctx: DeskTurnContext | undefined): string {
   if (!ctx) return "";
@@ -122,9 +128,11 @@ function collectUntrustedNotices(
 }
 
 function transcript(input: DeskTurnInput, imageNote: string): string {
-  const history = input.history.map(
-    (h) => `${h.from === "customer" ? "Customer" : "Support"}: ${neutralize(h.text)}`,
-  );
+  const history = input.history.map((h) => {
+    const quoted = renderReplyTo(h.replyTo);
+    const prefix = quoted ? `${quoted} ` : "";
+    return `${h.from === "customer" ? "Customer" : "Support"}: ${prefix}${neutralize(h.text)}`;
+  });
   const known = Object.entries(input.known ?? {}).map(([k, v]) => `${k}: ${neutralize(v)}`);
   return [
     renderTurnContext(input.turnContext),

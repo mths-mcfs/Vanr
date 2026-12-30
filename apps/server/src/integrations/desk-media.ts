@@ -1,4 +1,11 @@
 import type * as T from "@vanr/contract";
+import {
+  type ChannelStatusEvent,
+  detectAutomatedChannelReason,
+  extractWhatsAppReplyToId,
+  isTruthyChannelFlag,
+  parseWhatsAppStatusEvents,
+} from "../desk/channel-parse";
 import { badRequest, HttpError } from "../http";
 import { checkServerUrl, type NetPolicy, raceSignal } from "./net";
 
@@ -60,9 +67,14 @@ export interface InboundEvent {
   isGroup: boolean;
   text: string;
   attachments?: DeskMediaAttachment[];
+  fromMe?: boolean;
+  wasSentByApi?: boolean;
+  replyToExternalMessageId?: string;
+  automatedReason?: string | null;
 }
 export type InboundParse =
-  | { kind: "messages"; events: InboundEvent[] }
+  | { kind: "messages"; events: InboundEvent[]; statuses?: ChannelStatusEvent[] }
+  | { kind: "statuses"; statuses: ChannelStatusEvent[] }
   | { kind: "ignore"; reason: string }
   | { kind: "invalid"; message: string };
 
@@ -112,7 +124,6 @@ export function attachmentSummary(attachments: readonly T.DeskAttachment[] | nul
   return (attachments ?? []).map((a) => (a.name ? `[${a.kind}: ${a.name}]` : `[${a.kind}]`)).join(" ");
 }
 
-/** Fail closed on an outbound attachment URL: control characters, non-https or an internal host are rejected. */
 export async function validateAttachmentUrl(
   raw: string | undefined,
   policy: NetPolicy,
@@ -469,7 +480,8 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
       };
     if (!Array.isArray(p.entry)) return { kind: "invalid", message: "Missing Meta entry array" };
     const events: InboundEvent[] = [];
-    let sawStatus = false;
+    const statuses = parseWhatsAppStatusEvents("whatsapp_cloud", p);
+    let sawStatus = statuses.length > 0;
     for (const e of p.entry) {
       const chs = rec(e)?.changes;
       for (const ch of Array.isArray(chs) ? chs : []) {
@@ -505,6 +517,7 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
           if (!id || !from)
             return { kind: "invalid", message: "Missing WhatsApp Cloud message id or sender" };
           if (!text && attachments.length === 0) continue;
+          const replyToExternalMessageId = cleanId(str(rec(msg.context)?.id));
           events.push({
             externalMessageId: id,
             senderId: from,
@@ -514,33 +527,68 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
             isGroup: false,
             text,
             ...(attachments.length ? { attachments } : {}),
+            ...(replyToExternalMessageId ? { replyToExternalMessageId } : {}),
           });
         }
       }
     }
-    return events.length
-      ? { kind: "messages", events }
-      : { kind: "ignore", reason: sawStatus ? "status_callback" : "no_messages" };
+    if (events.length) {
+      return { kind: "messages", events, ...(statuses.length ? { statuses } : {}) };
+    }
+    if (statuses.length) {
+      return { kind: "statuses", statuses };
+    }
+    return { kind: "ignore", reason: sawStatus ? "status_callback" : "no_messages" };
   }
 
   if (provider === "uazapi") {
+    const statusEvents = parseWhatsAppStatusEvents("uazapi", p);
+    if (statusEvents.length > 0) return { kind: "statuses", statuses: statusEvents };
     const m = rec(p.message) ?? rec(p.data) ?? p;
-    if (m.fromMe || m.from_me || m.wasSentByApi || p.fromMe || p.wasSentByApi)
-      return { kind: "ignore", reason: "self_echo" };
     const ev = str(p.EventType ?? p.event ?? p.type).toLowerCase();
-    if (ev && !["messages", "message", "messages.upsert", "message_received", "received"].includes(ev))
+    if (
+      ev &&
+      ![
+        "messages",
+        "message",
+        "messages.upsert",
+        "message_received",
+        "received",
+        "message_sent",
+        "sent",
+      ].includes(ev)
+    ) {
       return { kind: "ignore", reason: "unsupported_event" };
-    const id = str(m.messageid ?? m.messageId ?? m.id ?? p.id);
+    }
+    const fromMe = isTruthyChannelFlag(m.fromMe, m.from_me, p.fromMe, p.from_me, rec(m.key)?.fromMe);
+    const wasSentByApi = isTruthyChannelFlag(
+      m.wasSentByApi,
+      m.was_sent_by_api,
+      m.fromApi,
+      m.from_api,
+      p.wasSentByApi,
+      p.was_sent_by_api,
+      p.fromApi,
+      p.from_api,
+    );
+    const chatId = str(m.chatid ?? m.chatId ?? p.chatid ?? p.chatId ?? rec(m.key)?.remoteJid) || null;
+    const automatedReason = detectAutomatedChannelReason([m, p], chatId);
+    if (automatedReason && !wasSentByApi) return { kind: "ignore", reason: automatedReason };
+    const id = str(m.messageid ?? m.messageId ?? rec(m.key)?.id ?? m.id ?? p.id);
     if (!id) return { kind: "invalid", message: "Missing UAZAPI message id" };
     const media = collectMedia([m, p]);
     const text = (firstStr(m.text, m.content, m.body, p.text, p.body) || media.caption).slice(0, MAX_TEXT);
     if (!text && media.attachments.length === 0) return { kind: "ignore", reason: "empty_text" };
-    const chatId = str(m.chatid ?? m.chatId ?? p.chatid ?? p.chatId) || null;
-    const senderId = str(m.sender ?? m.participant ?? m.phone ?? p.phone ?? p.from ?? chatId);
+    const senderId = str(
+      fromMe
+        ? (chatId ?? m.recipient ?? m.phone ?? p.phone ?? m.sender ?? p.from)
+        : (m.sender ?? m.participant ?? m.phone ?? p.phone ?? p.from ?? chatId),
+    );
     if (!senderId) return { kind: "invalid", message: "Missing UAZAPI sender" };
     const isGroup = Boolean(
       m.isGroup || m.is_group || p.isGroup || /@g\.us$/i.test(chatId ?? "") || /@g\.us$/i.test(senderId),
     );
+    const replyToExternalMessageId = extractWhatsAppReplyToId("uazapi", m, p);
     return {
       kind: "messages",
       events: [
@@ -549,25 +597,35 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
           senderId,
           senderName: str(m.senderName ?? m.pushName ?? p.senderName) || null,
           chatId,
-          accountRef: null,
+          accountRef: str(p.instanceId ?? p.instance_id) || null,
           isGroup,
           text,
           ...(media.attachments.length ? { attachments: media.attachments } : {}),
+          ...(fromMe || wasSentByApi ? { fromMe: true } : {}),
+          ...(wasSentByApi ? { wasSentByApi: true } : {}),
+          ...(replyToExternalMessageId ? { replyToExternalMessageId } : {}),
+          ...(automatedReason ? { automatedReason } : {}),
         },
       ],
     };
   }
 
   if (provider !== "zapi") return { kind: "invalid", message: "Unsupported WhatsApp webhook provider" };
-  if (p.fromMe || p.fromApi || p.isStatusReply) return { kind: "ignore", reason: "self_echo" };
+  const zStatuses = parseWhatsAppStatusEvents("zapi", p);
+  if (zStatuses.length > 0) return { kind: "statuses", statuses: zStatuses };
   const zType = str(p.type);
-  if (zType && zType !== "ReceivedCallback") return { kind: "ignore", reason: "unsupported_event" };
+  if (zType && zType !== "ReceivedCallback" && zType !== "SentCallback")
+    return { kind: "ignore", reason: "unsupported_event" };
+  const fromMe = isTruthyChannelFlag(p.fromMe, p.from_me) || zType === "SentCallback";
+  const wasSentByApi = isTruthyChannelFlag(p.fromApi, p.from_api, p.wasSentByApi, p.was_sent_by_api);
+  const chatId = str(p.chatId ?? p.phone ?? p.from) || null;
+  const automatedReason = detectAutomatedChannelReason([p], chatId);
+  if (automatedReason && !wasSentByApi) return { kind: "ignore", reason: automatedReason };
   const id = str(p.messageId ?? p.zaapId ?? p.id);
   if (!id) return { kind: "invalid", message: "Missing Z-API message id" };
   const media = collectMedia([p]);
   const text = (str(rec(p.text)?.message ?? p.text ?? p.body) || media.caption).slice(0, MAX_TEXT);
   if (!text && media.attachments.length === 0) return { kind: "ignore", reason: "empty_text" };
-  const chatId = str(p.chatId ?? p.phone ?? p.from) || null;
   const isGroup = Boolean(
     p.isGroup || /(?:@g\.us|-group)$/i.test(chatId ?? "") || /(?:@g\.us|-group)$/i.test(str(p.phone)),
   );
@@ -575,6 +633,7 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
     isGroup ? (p.participantPhone ?? p.senderPhone ?? p.phone) : (p.phone ?? p.participantPhone ?? p.from),
   );
   if (!senderId) return { kind: "invalid", message: "Missing Z-API sender" };
+  const replyToExternalMessageId = extractWhatsAppReplyToId("zapi", p, p);
   return {
     kind: "messages",
     events: [
@@ -587,6 +646,10 @@ export function parseWhatsAppPayload(provider: T.DeskProvider, p: Record<string,
         isGroup,
         text,
         ...(media.attachments.length ? { attachments: media.attachments } : {}),
+        ...(fromMe || wasSentByApi ? { fromMe: true } : {}),
+        ...(wasSentByApi ? { wasSentByApi: true } : {}),
+        ...(replyToExternalMessageId ? { replyToExternalMessageId } : {}),
+        ...(automatedReason ? { automatedReason } : {}),
       },
     ],
   };
