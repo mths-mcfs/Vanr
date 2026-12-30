@@ -321,6 +321,9 @@ export function createProviderLookup(
       agent.model === undefined || findModel(agent.model)?.provider === kind;
     const startGen = evictGen;
     const { effectiveId, cred, primaryRevoked } = await credentialResolutionOf(deps.db, agent);
+    if (agent.expectNoWorkspacePrimary && effectiveId !== null) {
+      return { error: "credential_changed" };
+    }
     if (cred?.revokedAt) {
       if (startGen === evictGen) evictEntry(cred.id);
       return { error: "no_credential" };

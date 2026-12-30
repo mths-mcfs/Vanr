@@ -58,12 +58,20 @@ async function existingCredentialIdInTx(
   const [row] = await tx
     .select({ id: credentials.id })
     .from(credentials)
-    .where(and(eq(credentials.workspaceId, workspaceId), eq(credentials.id, credentialId)));
+    .where(and(eq(credentials.workspaceId, workspaceId), eq(credentials.id, credentialId)))
+    .for("key share");
   return row?.id ?? null;
 }
 
-async function ensureLockedHealthRow(tx: Db, input: HealthIdentity): Promise<HealthRow> {
-  const safeCredentialId = await existingCredentialIdInTx(tx, input.workspaceId, input.credentialId);
+async function ensureLockedHealthRow(
+  tx: Db,
+  input: HealthIdentity,
+  checkedCredentialId?: string | null,
+): Promise<HealthRow> {
+  const safeCredentialId =
+    checkedCredentialId !== undefined
+      ? checkedCredentialId
+      : await existingCredentialIdInTx(tx, input.workspaceId, input.credentialId);
   await tx
     .insert(deskCredentialHealth)
     .values({
@@ -336,7 +344,8 @@ export async function recordCredentialFailure(
   const limits = resolveDeskCredentialHealthLimits(input.config);
   return db.transaction(async (rawTx): Promise<CredentialFailureResult> => {
     const tx = rawTx as unknown as Db;
-    const locked = await ensureLockedHealthRow(tx, input);
+    const safeCredentialId = await existingCredentialIdInTx(tx, input.workspaceId, input.credentialId);
+    const locked = await ensureLockedHealthRow(tx, input, safeCredentialId);
     const notOpened: CredentialFailureResult = {
       opened: false,
       shouldNotifyIncident: false,
@@ -380,7 +389,6 @@ export async function recordCredentialFailure(
         await tx.update(deskCredentialHealth).set(failure).where(where);
         return notOpened;
       }
-      const safeCredentialId = await existingCredentialIdInTx(tx, input.workspaceId, input.credentialId);
       const incidentId = newId("dci");
       const queueAtomically = Boolean(input.label);
       await tx

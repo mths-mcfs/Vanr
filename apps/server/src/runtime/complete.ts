@@ -476,6 +476,12 @@ async function sectorProvider(
         ...(model === null ? {} : { model }),
       });
     }
+    return host.opts.providerFor({
+      workspaceId: sector.workspaceId,
+      credentialId: null,
+      expectNoWorkspacePrimary: true,
+      ...(model === null ? {} : { model }),
+    });
   }
   return host.opts.providerFor({
     workspaceId: sector.workspaceId,

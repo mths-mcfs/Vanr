@@ -388,12 +388,15 @@ export async function executeDeskTurnWithHealthAndFallback(
     try {
       const inheritsWorkspacePrimary =
         cand.explicitCredentialId === undefined && (sector.executionProfile.credentialId ?? null) === null;
+      const expectedWorkspacePrimaryId = cand.credentialKey.startsWith("cred:")
+        ? cand.credentialKey.slice(5)
+        : null;
       const resolved = await deskRuntimePortsOf(deps).model.resolve({
         workspaceId: snap.workspaceId,
         sectorId: snap.sectorId,
         model: cand.model,
         ...(cand.explicitCredentialId !== undefined ? { credentialId: cand.explicitCredentialId } : {}),
-        ...(inheritsWorkspacePrimary ? { expectedWorkspacePrimaryId: activeIdentity.credentialId } : {}),
+        ...(inheritsWorkspacePrimary ? { expectedWorkspacePrimaryId } : {}),
       });
       if ("error" in resolved) {
         lastResolveError = resolved.error;
