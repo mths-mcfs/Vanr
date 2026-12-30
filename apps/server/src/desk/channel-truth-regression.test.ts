@@ -1533,4 +1533,71 @@ describe("R3 blocker regressions", () => {
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "R4-B1: expired-lease partial multipart settlement reconciling a buffered failure clears claim and emits exactly one alert across settlement, sweep, and replay",
+    async () => {
+      const t = await setupWorld();
+      const b = await t.mkBridge({ label: "R4 B1 Expired Lease Alert" });
+      const hook = b.tokenizedWebhookUrl as string;
+
+      configureDeskLimitsForTest({ outboundClaimLeaseMs: 40 });
+      const phone = "5511933330003";
+      const rIn = await postJson(hook, {
+        message: {
+          messageid: "r4-in-1",
+          chatid: `${phone}@s.whatsapp.net`,
+          sender: phone,
+          text: "Oi R4",
+        },
+      });
+      const { conversationId: cid } = (await rIn.json()) as { conversationId: string };
+      await settle(server);
+
+      let releasePart2!: (res: Response) => void;
+      const part2Started = new Promise<void>((resolve) => {
+        let partNo = 0;
+        externalHandler = () => {
+          partNo++;
+          if (partNo === 1) return Response.json({ messageid: "r4-exp-p1" });
+          resolve();
+          return new Promise<Response>((res) => {
+            releasePart2 = res;
+          });
+        };
+      });
+
+      const sendRes = await call(t.admin, "POST", `${t.w}/desk/conversations/${cid}/messages`, {
+        direction: "outbound",
+        body: "Multipart lease expirado com falha",
+        attachments: [{ kind: "audio", url: "https://files.example/r4.ogg", name: "r4.ogg" }],
+      });
+      expect(sendRes.status).toBe(201);
+      await part2Started;
+
+      await postJson(hook, {
+        EventType: "messages_update",
+        message: { messageid: "r4-exp-p1", status: "failed", error: "buffered_p1_fail" },
+      });
+      await Bun.sleep(70);
+
+      releasePart2(new Response("part 2 error", { status: 500 }));
+      await settle(server);
+
+      const msg = (await t.msgsOf(cid)).find((m) => m.body === "Multipart lease expirado com falha");
+      expect(msg?.deliveryStatus).toBe("failed");
+      expect(msg?.deliveryError).toContain("buffered_p1_fail");
+      expect(msg?.deliveryClaimToken).toBeNull();
+      expect(msg?.deliveryClaimedAt).toBeNull();
+      expect((await t.notificationsOf(cid, "desk_delivery_failed")).length).toBe(1);
+
+      await reconcilePendingStatusEvents(server.deps);
+      await postJson(hook, {
+        EventType: "messages_update",
+        message: { messageid: "r4-exp-p1", status: "failed", error: "buffered_p1_fail" },
+      });
+      expect((await t.notificationsOf(cid, "desk_delivery_failed")).length).toBe(1);
+    },
+    SERVER_TEST_MS,
+  );
 });

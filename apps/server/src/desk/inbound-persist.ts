@@ -1,11 +1,16 @@
 import type * as T from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { lockBridgeSectorShare } from "./access";
 import { resolveReplyToMessageIdInTx } from "./channel-events";
 
-const { externalBridges: bridges, externalConversations: convs, externalMessages: msgs } = schema;
+const {
+  domainEvents,
+  externalBridges: bridges,
+  externalConversations: convs,
+  externalMessages: msgs,
+} = schema;
 
 type BridgeRow = typeof bridges.$inferSelect;
 type ConvRow = typeof convs.$inferSelect;
@@ -222,4 +227,41 @@ export async function persistInboundConversationMessage(
     .returning();
   if (!updatedConv) throw new Error("Failed to update conversation after inbound insert");
   return { kind: "created", conv: updatedConv, msg };
+}
+
+export async function isAuthorizedClosingReply(
+  db: Db,
+  msg: Pick<MsgRow, "workspaceId" | "bridgeId" | "destinationEpoch" | "runId" | "deliveryPayloadJson">,
+  b: Pick<BridgeRow, "id" | "workspaceId">,
+  c: Pick<ConvRow, "id" | "workspaceId" | "bridgeId" | "destinationEpoch" | "autoReplyOverride">,
+): Promise<boolean> {
+  const payload = msg.deliveryPayloadJson;
+  if (!payload?.isClosingReply) return false;
+  const batchKey = payload.closingBatchKey?.trim();
+  if (!batchKey?.startsWith("desk-batch:") || msg.runId !== batchKey) return false;
+  if (c.autoReplyOverride !== "off") return false;
+  if (
+    b.workspaceId !== msg.workspaceId ||
+    c.workspaceId !== msg.workspaceId ||
+    c.bridgeId !== msg.bridgeId ||
+    b.id !== msg.bridgeId ||
+    c.destinationEpoch !== msg.destinationEpoch
+  ) {
+    return false;
+  }
+  const [ev] = await db
+    .select({ id: domainEvents.id })
+    .from(domainEvents)
+    .where(
+      and(
+        eq(domainEvents.workspaceId, msg.workspaceId),
+        eq(domainEvents.subjectKind, "desk_conversation"),
+        eq(domainEvents.subjectId, c.id),
+        eq(domainEvents.source, `desk:${msg.bridgeId}`),
+        inArray(domainEvents.type, ["desk.handoff_requested", "desk.knowledge_gap"]),
+        inArray(domainEvents.dedupeKey, [`${batchKey}:handoff`, `${batchKey}:gap`]),
+      ),
+    )
+    .limit(1);
+  return Boolean(ev);
 }

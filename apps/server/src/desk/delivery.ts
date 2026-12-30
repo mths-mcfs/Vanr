@@ -1,7 +1,7 @@
 import type * as T from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
@@ -13,15 +13,20 @@ import {
 } from "./channel-events";
 import {
   InboundDuplicateRollbackError,
+  isAuthorizedClosingReply,
   lookupDuplicateInbound,
   persistInboundConversationMessage,
 } from "./inbound-persist";
 
-export { InboundDuplicateRollbackError, lookupDuplicateInbound, persistInboundConversationMessage };
+export {
+  InboundDuplicateRollbackError,
+  isAuthorizedClosingReply,
+  lookupDuplicateInbound,
+  persistInboundConversationMessage,
+};
 
 const {
   deskFromMeReconciliations,
-  domainEvents,
   externalBridges: bridges,
   externalConversations: convs,
   externalMessages: msgs,
@@ -507,17 +512,30 @@ export async function settleOutboundDelivery(
               recordedAt: input.recordedAt,
             })
           : null;
+      const newlyFailed = reconciled?.status === "failed" && cur.deliveryStatus !== "failed";
       await tx
         .update(msgs)
         .set({
           ...(isCurrentAttempt ? { providerMessageId: cur.providerMessageId ?? resolvedProviderId } : {}),
-          ...(reconciled?.status === "failed" && cur.deliveryStatus !== "failed"
-            ? { deliveryStatus: "failed" as const, deliveryError: reconciled.error }
+          ...(newlyFailed
+            ? {
+                deliveryStatus: "failed" as const,
+                deliveryError: reconciled.error,
+                deliveryClaimToken: null,
+                deliveryClaimedAt: null,
+              }
             : {}),
           deliveryAttemptsJson: reconciled ? reconciled.attemptsJson : nextAttempts,
           updatedAt: sql`clock_timestamp()`,
         })
         .where(eq(msgs.id, ownership.messageId));
+      if (newlyFailed)
+        return {
+          applied: true,
+          promotedFromAmbiguous: false,
+          status: "failed",
+          ...(reconciled.error ? { error: reconciled.error } : {}),
+        };
     }
     return { applied: false, promotedFromAmbiguous: false, status: cur.deliveryStatus };
   });
@@ -754,41 +772,4 @@ export async function authorizeManualRetry(
     });
     return { reset, bridge, conv };
   });
-}
-
-export async function isAuthorizedClosingReply(
-  db: Db,
-  msg: Pick<MsgRow, "workspaceId" | "bridgeId" | "destinationEpoch" | "runId" | "deliveryPayloadJson">,
-  b: Pick<BridgeRow, "id" | "workspaceId">,
-  c: Pick<ConvRow, "id" | "workspaceId" | "bridgeId" | "destinationEpoch" | "autoReplyOverride">,
-): Promise<boolean> {
-  const payload = msg.deliveryPayloadJson;
-  if (!payload?.isClosingReply) return false;
-  const batchKey = payload.closingBatchKey?.trim();
-  if (!batchKey?.startsWith("desk-batch:") || msg.runId !== batchKey) return false;
-  if (c.autoReplyOverride !== "off") return false;
-  if (
-    b.workspaceId !== msg.workspaceId ||
-    c.workspaceId !== msg.workspaceId ||
-    c.bridgeId !== msg.bridgeId ||
-    b.id !== msg.bridgeId ||
-    c.destinationEpoch !== msg.destinationEpoch
-  ) {
-    return false;
-  }
-  const [ev] = await db
-    .select({ id: domainEvents.id })
-    .from(domainEvents)
-    .where(
-      and(
-        eq(domainEvents.workspaceId, msg.workspaceId),
-        eq(domainEvents.subjectKind, "desk_conversation"),
-        eq(domainEvents.subjectId, c.id),
-        eq(domainEvents.source, `desk:${msg.bridgeId}`),
-        inArray(domainEvents.type, ["desk.handoff_requested", "desk.knowledge_gap"]),
-        inArray(domainEvents.dedupeKey, [`${batchKey}:handoff`, `${batchKey}:gap`]),
-      ),
-    )
-    .limit(1);
-  return Boolean(ev);
 }
