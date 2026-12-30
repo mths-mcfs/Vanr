@@ -2,7 +2,7 @@ import type * as T from "@vanr/contract";
 import { approvalMatches, type Destination, payloadHash, type RiskFlag } from "@vanr/core/effects";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { badRequest, notFound } from "../http";
 import { dispatchDeskOutboundMessage, resolveDeskConversationTarget } from "../integrations/desk-bridges";
@@ -43,12 +43,13 @@ import {
   type TxResult,
 } from "./effects-policy";
 import {
-  persistPendingEffectApproval,
+  finalizeBlockedApprovedEffect,
+  queueOrRecoverPendingApproval,
   resolvePendingOutcome,
   transitionEffectApprovalDecision,
 } from "./effects-store";
 import type { DeskIntentRow } from "./intents";
-import { notifyDeskEffectApproval, notifyDeskEffectBlocked } from "./notify";
+import { notifyDeskEffectBlocked } from "./notify";
 
 export {
   classifyDeskEffectSource,
@@ -73,7 +74,6 @@ const {
   effectKeys,
   externalBridges: bridges,
   externalConversations: convs,
-  processRuns,
   processRunSteps,
 } = schema;
 
@@ -81,12 +81,14 @@ async function loadAuthorizedSendContext(
   tx: Db,
   input: SendDeskMessageEffectInput,
   runRisk: ReturnType<typeof buildEffectiveRunRisk>,
+  storageKey: string,
   effectKey: string,
   body: string,
   attachments: T.DeskAttachment[],
   convLock: "share" | "no key update",
 ) {
   await lockWorkspaceKeyShare(tx, input.workspaceId);
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${storageKey}, 0))`);
   const deny = (reason: string, meta: DenyMeta) => ({
     ok: false as const,
     result: denyUnauthorized(input, runRisk, effectKey, body, attachments, reason, meta),
@@ -209,6 +211,7 @@ export async function sendDeskMessageWithEffect(
       tx,
       input,
       runRisk,
+      storageKey,
       effectKey,
       body,
       attachments,
@@ -249,15 +252,57 @@ export async function sendDeskMessageWithEffect(
         : {
             kind: "existing_pending",
             pending: e,
+            destination,
+            payload,
             bridgeId: bridge.id,
             sectorId: bridge.sectorId,
             conversationId: conv.id,
             contactLabel,
           };
+    const blockedTx = (e: Extract<StoredDeskEffect, { kind: "blocked" }>): TxResult => ({
+      kind: "denied",
+      reason: e.reason,
+      gateReason: "rule_of_two",
+      flags: e.flags,
+      alreadyBlocked: true,
+      ...meta,
+    });
 
+    if (existing?.kind === "blocked") return blockedTx(existing);
     if (existing?.kind === "done") return sentDup(existing);
     if (existing?.kind === "pending" && !input.approval) return pendingRes(existing);
     if (decision.kind === "ask" && !input.approval) {
+      const now = deps.now();
+      const [reserved] = await tx
+        .insert(effectKeys)
+        .values({
+          key: storageKey,
+          workspaceId: input.workspaceId,
+          tool: DESK_SEND_MESSAGE_TOOL,
+          runId: input.processRunId ?? input.turnId ?? null,
+          status: "pending",
+          output: {
+            content: JSON.stringify({
+              state: "pending_approval",
+              decisionId: null,
+              payloadHash: decision.payloadHash,
+              flags: decision.flags,
+              reason: decision.reason,
+              preview: decision.preview,
+            }),
+            isError: false,
+          },
+          createdAt: now,
+        })
+        .onConflictDoNothing({ target: effectKeys.key })
+        .returning({ key: effectKeys.key });
+      if (!reserved) {
+        const winner = await readEffectState(tx, input.workspaceId, storageKey);
+        if (winner?.kind === "blocked") return blockedTx(winner);
+        if (winner?.kind === "done") return sentDup(winner);
+        if (winner?.kind === "pending") return pendingRes(winner);
+        return deniedTx("effect_key_payload_conflict", "rule_of_two", decision.flags, meta);
+      }
       return {
         kind: "needs_approval",
         decision,
@@ -330,6 +375,7 @@ export async function sendDeskMessageWithEffect(
             .returning({ key: effectKeys.key });
     if (!claimed) {
       const winner = await readEffectState(tx, input.workspaceId, storageKey);
+      if (winner?.kind === "blocked") return blockedTx(winner);
       if (winner?.kind === "done") return sentDup(winner);
       if (winner?.kind === "pending") return pendingRes(winner);
       return deniedTx("effect_key_payload_conflict", "rule_of_two", decision.flags, meta);
@@ -381,13 +427,13 @@ export async function sendDeskMessageWithEffect(
 
   if (txResult.kind === "denied") {
     let notifiedHuman = false;
-    if (input.origin === "process" && txResult.conversationExists) {
+    if (!txResult.alreadyBlocked && input.origin === "process" && txResult.conversationExists) {
       try {
         const recipients = await notifyDeskEffectBlocked(deps, {
           workspaceId: input.workspaceId,
           conversationId: input.conversationId,
           bridgeId: txResult.bridgeId ?? "",
-          ...(txResult.sectorId !== null ? { sectorId: txResult.sectorId } : {}),
+          sectorId: txResult.sectorId,
           effectKey,
           reason: txResult.reason,
           summary: `${txResult.reason}: ${body}`,
@@ -412,11 +458,36 @@ export async function sendDeskMessageWithEffect(
       notifiedHuman,
     };
   }
-  if (txResult.kind === "existing_pending") {
-    return resolvePendingOutcome(deps, input.workspaceId, effectKey, txResult.pending);
-  }
-  if (txResult.kind === "needs_approval") {
-    return queuePendingApproval(deps, input, txResult, storageKey, effectKey, body, attachments);
+  if (txResult.kind === "existing_pending" || txResult.kind === "needs_approval") {
+    const recovery = {
+      storageKey,
+      effectKey,
+      origin: input.origin,
+      body,
+      attachments,
+      conversationId: txResult.conversationId,
+      bridgeId: txResult.bridgeId,
+      sectorId: txResult.sectorId,
+      contactLabel: txResult.contactLabel,
+      destination: txResult.destination,
+      payload: txResult.payload,
+      processRunId: input.processRunId ?? null,
+      turnId: input.turnId ?? null,
+      intentId: input.intentId ?? null,
+    };
+    return txResult.kind === "existing_pending"
+      ? resolvePendingOutcome(deps, input.workspaceId, effectKey, txResult.pending, recovery)
+      : queueOrRecoverPendingApproval(deps, {
+          workspaceId: input.workspaceId,
+          effectKey,
+          recovery,
+          gate: {
+            payloadHash: txResult.decision.payloadHash,
+            flags: txResult.decision.flags,
+            reason: txResult.decision.reason,
+            preview: txResult.decision.preview,
+          },
+        });
   }
   if (!txResult.deduplicated) {
     const base = { conversationId: txResult.conversationId, bridgeId: txResult.bridgeId };
@@ -436,95 +507,6 @@ export async function sendDeskMessageWithEffect(
     payloadHash: txResult.payloadHash,
     flags: txResult.flags,
     effect: "K2",
-  };
-}
-
-async function queuePendingApproval(
-  deps: AppDeps,
-  input: SendDeskMessageEffectInput,
-  txResult: Extract<TxResult, { kind: "needs_approval" }>,
-  storageKey: string,
-  effectKey: string,
-  body: string,
-  attachments: T.DeskAttachment[],
-): Promise<SendDeskMessageEffectResult> {
-  let validProcessRunId: string | null = null;
-  if (txResult.sectorId !== null && input.processRunId) {
-    const [run] = await deps.db
-      .select({ id: processRuns.id })
-      .from(processRuns)
-      .where(
-        and(
-          eq(processRuns.workspaceId, input.workspaceId),
-          eq(processRuns.id, input.processRunId),
-          eq(processRuns.sectorId, txResult.sectorId),
-        ),
-      )
-      .limit(1);
-    if (run) validProcessRunId = run.id;
-  }
-  const summary = txResult.decision.preview.body ?? body.slice(0, 500);
-  const outcome = await persistPendingEffectApproval(deps, {
-    workspaceId: input.workspaceId,
-    storageKey,
-    effectKey,
-    origin: input.origin,
-    body,
-    attachments,
-    summary,
-    validProcessRunId,
-    processRunId: input.processRunId ?? null,
-    turnId: input.turnId ?? null,
-    intentId: input.intentId ?? null,
-    txResult,
-  });
-  if (outcome.kind === "conflict") return denyResult("effect_key_payload_conflict", outcome.flags);
-  if (outcome.kind === "done") {
-    return {
-      kind: "sent",
-      deduplicated: true,
-      messageId: outcome.effect.messageId,
-      effectKey,
-      payloadHash: outcome.effect.payloadHash,
-      flags: outcome.effect.flags ?? txResult.decision.flags,
-      effect: "K2",
-    };
-  }
-  if (outcome.kind === "existing_pending") {
-    return resolvePendingOutcome(deps, input.workspaceId, effectKey, outcome.pending);
-  }
-  const { row, queued } = outcome;
-  await decisionChanged(deps, input.workspaceId, { decisionId: row.id, sectorId: row.sectorId }).catch(
-    (err) => log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: row.id, err }),
-  );
-  await notifyDeskEffectApproval(deps, {
-    workspaceId: input.workspaceId,
-    conversationId: txResult.conversationId,
-    bridgeId: txResult.bridgeId,
-    sectorId: txResult.sectorId,
-    decisionId: row.id,
-    effectKey,
-    reason: txResult.decision.reason,
-    summary,
-    contactLabel: txResult.contactLabel,
-  }).catch((err) =>
-    log.warn("desk.notify_failed", {
-      kind: "desk_effect_approval",
-      conversationId: txResult.conversationId,
-      decisionId: row.id,
-      err,
-    }),
-  );
-  return {
-    kind: "approval_required",
-    decisionId: row.id,
-    queued,
-    effectKey,
-    payloadHash: txResult.decision.payloadHash,
-    reason: txResult.decision.reason,
-    flags: txResult.decision.flags,
-    effect: txResult.decision.effect,
-    preview: txResult.decision.preview,
   };
 }
 
@@ -596,13 +578,12 @@ export async function approveDeskSendEffect(
   if (!storedPayloadHash || storedPayloadHash !== input.approvedHash) {
     return denyResult("approval_payload_mismatch", storedFlags);
   }
-  const replayAllowed =
-    row.status === "resolved" &&
-    row.resolution?.choice === "approve" &&
-    row.resolvedBy === input.approverUserId;
+  const alreadyApproved = row.status === "resolved" && row.resolution?.choice === "approve";
+  const replayAllowed = alreadyApproved && row.resolvedBy === input.approverUserId;
   if (row.status !== "pending" && !replayAllowed) {
     return denyResult("approval_not_approved", storedFlags);
   }
+  const storageKey = deskEffectStorageKey(input.workspaceId, conversationId, effectKey);
   const runRisk = buildEffectiveRunRisk(effectInput);
   const preflight = await deps.db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
@@ -610,6 +591,7 @@ export async function approveDeskSendEffect(
       tx,
       effectInput,
       runRisk,
+      storageKey,
       effectKey.trim(),
       body,
       attachments,
@@ -621,6 +603,7 @@ export async function approveDeskSendEffect(
         reason: ctx.result.reason,
         gateReason: ctx.result.gateReason,
         flags: ctx.result.flags,
+        conversationExists: ctx.result.conversationExists,
       };
     }
     if (ctx.decision.kind === "deny") {
@@ -629,6 +612,7 @@ export async function approveDeskSendEffect(
         reason: ctx.decision.reason,
         gateReason: ctx.decision.reason,
         flags: ctx.decision.flags,
+        conversationExists: ctx.meta.conversationExists,
       };
     }
     const gateReason: T.GateReason = ctx.decision.kind === "ask" ? ctx.decision.reason : "rule_of_two";
@@ -638,6 +622,7 @@ export async function approveDeskSendEffect(
         reason: "approval_payload_mismatch",
         gateReason,
         flags: ctx.decision.flags,
+        conversationExists: ctx.meta.conversationExists,
       };
     }
     if (
@@ -655,12 +640,24 @@ export async function approveDeskSendEffect(
         reason: "approver_not_authorized",
         gateReason,
         flags: ctx.decision.flags,
+        conversationExists: ctx.meta.conversationExists,
       };
     }
     return { ok: true as const };
   });
+  const blockArgs = {
+    workspaceId: input.workspaceId,
+    storageKey,
+    conversationId,
+    bridgeId: str(p.bridgeId) ?? null,
+    sectorId: row.sectorId,
+    effectKey: effectKey.trim(),
+    decisionId: input.decisionId,
+    payloadHash: storedPayloadHash,
+    body,
+  };
   if (!preflight.ok) {
-    return {
+    const denied: Extract<SendDeskMessageEffectResult, { kind: "denied" }> = {
       kind: "denied",
       reason: preflight.reason,
       gateReason: preflight.gateReason,
@@ -668,6 +665,13 @@ export async function approveDeskSendEffect(
       effect: "K2",
       notifiedHuman: false,
     };
+    return alreadyApproved
+      ? finalizeBlockedApprovedEffect(deps, {
+          ...blockArgs,
+          denied,
+          conversationExists: preflight.conversationExists,
+        })
+      : denied;
   }
   const transition = await transitionEffectApprovalDecision(deps, {
     workspaceId: input.workspaceId,
@@ -687,7 +691,10 @@ export async function approveDeskSendEffect(
       log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: input.decisionId, err }),
     );
   }
-  return sendDeskMessageWithEffect(deps, effectInput, opts);
+  const result = await sendDeskMessageWithEffect(deps, effectInput, opts);
+  return result.kind === "denied"
+    ? finalizeBlockedApprovedEffect(deps, { ...blockArgs, denied: result })
+    : result;
 }
 
 export async function deliverDeskIntentProcessReturn(

@@ -276,6 +276,43 @@ describe("an item's page, by kind", () => {
       }),
     );
   });
+
+  test("a desk effect approval renders the full untruncated body over 600 chars and attachments", async () => {
+    const longBody = `${"B".repeat(690)}-TAIL-UNIQUE`;
+    await openItem("dec_handoff", {
+      setup: ({ state }) => {
+        const handoff = state.items.find((each) => each.id === "dec_handoff");
+        if (handoff) {
+          handoff.effect = "K2";
+          handoff.payload = {
+            tool: "desk.send_message",
+            payloadHash: "hash_desk_long",
+            bridgeId: "br_1",
+            destination: "desk:br_1:e1:chat",
+            reason: "rule_of_two",
+            body: longBody,
+            attachments: [
+              {
+                kind: "file",
+                name: "contract.pdf",
+                mimeType: "application/pdf",
+                size: 4096,
+              },
+            ],
+            preview: {
+              title: "Send desk message",
+              body: longBody,
+              recipients: ["5511900000001"],
+            },
+          };
+        }
+      },
+    });
+    const evidence = within(screen.getByRole("group", { name: "What would happen" }));
+    expect(evidence.getByText(longBody)).toBeDefined();
+    expect(evidence.getByText("contract.pdf")).toBeDefined();
+    expect(evidence.getByText("file · application/pdf · 4096 B")).toBeDefined();
+  });
 });
 
 describe("deciding", () => {

@@ -197,17 +197,22 @@ export function KindFacts({
           view.effectApproval.recipients.length > 0
             ? view.effectApproval.recipients.join(", ")
             : view.effectApproval.destination;
+        const why = onPage
+          ? ((view.effectApproval.reason ? control(`gate.${view.effectApproval.reason}`) : undefined) ??
+            view.effectApproval.reason ??
+            (item.summary === "" ? t("handoff.body") : item.summary))
+          : (view.effectApproval.previewBody ?? (item.summary === "" ? t("handoff.body") : item.summary));
         return (
           <>
             {item.effect !== null && <Fact title={t("fact.effect")} value={t(`effect.${item.effect}`)} />}
             {recipients !== null && <Fact title={t("approval.recipients")} value={recipients} />}
-            <Fact
-              title={t("fact.why")}
-              value={
-                view.effectApproval.previewBody ?? (item.summary === "" ? t("handoff.body") : item.summary)
-              }
-              link={page}
-            />
+            {view.effectApproval.attachments.length > 0 && (
+              <Fact
+                title={t("approval.attachments")}
+                value={String(view.effectApproval.attachments.length)}
+              />
+            )}
+            <Fact title={t("fact.why")} value={why} link={page} />
             {process}
             {desk}
           </>
@@ -250,6 +255,30 @@ export function KindEvidence({ view, sectors }: { view: KindView; sectors: Secto
           ))}
         </Group>
       );
+    case "desk_handoff": {
+      const approval = view.effectApproval;
+      if (approval === undefined || (approval.body === "" && approval.attachments.length === 0)) return null;
+      const seen = new Map<string, number>();
+      return (
+        <Group label={t("approval.effect")} list={false}>
+          {approval.body !== "" && <pre className="decision-preview">{approval.body}</pre>}
+          {approval.attachments.map((att) => {
+            const base = `${att.kind}:${att.name ?? ""}:${att.mimeType ?? ""}:${att.size ?? ""}:${att.url ?? ""}`;
+            const count = (seen.get(base) ?? 0) + 1;
+            seen.set(base, count);
+            return (
+              <Fact
+                key={count === 1 ? base : `${base}#${count}`}
+                title={att.name ?? att.kind}
+                value={[att.kind, att.mimeType, att.size !== null ? `${att.size} B` : null, att.url]
+                  .filter(Boolean)
+                  .join(" · ")}
+              />
+            );
+          })}
+        </Group>
+      );
+    }
     default:
       return null;
   }

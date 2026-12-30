@@ -10,7 +10,7 @@ import { SERVER_TEST_MS, settle, startTestServer } from "../../test/harness";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { DESK_DECISION_RESOLVED, type DecisionPorts, resolveDecision } from "../decisions/service";
 import { type BusEvent, toBusEvent } from "../events/bus";
-import { recoverPendingDeskDeliveries } from "../integrations/desk-bridges";
+import { recoverPendingDeskDeliveries, resolveDeskConversationTarget } from "../integrations/desk-bridges";
 import { bindDeskRuntime, resetDeskRuntimeForTest } from "../integrations/desk-compiler";
 import type { RunningServer } from "../server";
 import { wikiTxWriter } from "../wiki/official";
@@ -42,6 +42,7 @@ const {
   decisionItems,
   deskIntents,
   domainEvents,
+  effectKeys,
   externalBridges,
   externalConversations,
   externalMessages,
@@ -1568,6 +1569,368 @@ describe("desk intent process return", () => {
       expect(await world.outbound(run.cid)).toHaveLength(0);
       expect((await noticesOf(world, run.cid)).map((n) => n.userId)).toEqual([world.admin.user.id]);
       expect(providerSends(text)).toBe(0);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("R2 hardening regressions", () => {
+  test(
+    "routes approval notifications to eligible approvers and redacts private body for non-sector assignees",
+    async () => {
+      const secret = `SECRET-SALARY-${newId("s")}`;
+      const worldWithLead = await deskWorld(server, model);
+      await server.deps.db.insert(sectorMembers).values({
+        workspaceId: worldWithLead.workspaceId,
+        sectorId: worldWithLead.sectorId,
+        userId: worldWithLead.member.user.id,
+        role: "lead",
+      });
+      const convWithLead = await seedConversation(worldWithLead);
+
+      const otherWorld = await deskWorld(server, model);
+      await server.deps.db.insert(schema.members).values({
+        workspaceId: worldWithLead.workspaceId,
+        userId: otherWorld.member.user.id,
+        role: "member",
+        handle: `out-${newId("h").toLowerCase().slice(-8)}`,
+      });
+      await patchConversation(convWithLead.cid, { assignedUserId: otherWorld.member.user.id });
+      const askedWithLead = expectApproval(
+        await sendDeskMessageWithEffect(
+          server.deps,
+          sendInput(worldWithLead, convWithLead.cid, {
+            body: secret,
+            sources: [{ kind: "internal_note" }],
+          }),
+          recorder().opts,
+        ),
+      );
+      expect(askedWithLead.decisionId).toBeTruthy();
+      const leadNotices = await noticesOf(worldWithLead, convWithLead.cid);
+      expect(leadNotices.map((n) => n.userId)).toEqual([worldWithLead.member.user.id]);
+      expect(leadNotices[0]?.latest.text).toContain(secret);
+      expect(leadNotices.some((n) => n.userId === otherWorld.member.user.id)).toBe(false);
+
+      const worldNoLead = await deskWorld(server, model);
+      const outsider = await deskWorld(server, model);
+      await server.deps.db.insert(schema.members).values({
+        workspaceId: worldNoLead.workspaceId,
+        userId: outsider.member.user.id,
+        role: "member",
+        handle: `out-${newId("h").toLowerCase().slice(-8)}`,
+      });
+      const convNoLead = await seedConversation(worldNoLead);
+      await patchConversation(convNoLead.cid, { assignedUserId: outsider.member.user.id });
+      expectApproval(
+        await sendDeskMessageWithEffect(
+          server.deps,
+          sendInput(worldNoLead, convNoLead.cid, {
+            body: secret,
+            sources: [{ kind: "internal_note" }],
+          }),
+          recorder().opts,
+        ),
+      );
+      const adminNotices = await noticesOf(worldNoLead, convNoLead.cid);
+      expect(adminNotices.map((n) => n.userId)).toEqual([worldNoLead.admin.user.id]);
+      expect(adminNotices[0]?.latest.text).toContain(secret);
+      expect(adminNotices.some((n) => n.userId === outsider.member.user.id)).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "redacts private body for non-sector assignees on blocked process return and delivery-time revocation",
+    async () => {
+      const secretBlocked = `PRIVATE-BLOCKED-${newId("s")}`;
+      const secretRevoked = `PRIVATE-REVOKED-${newId("s")}`;
+
+      const worldBlocked = await intakeWorld();
+      const outsiderA = await deskWorld(server, model);
+      await server.deps.db.insert(schema.members).values({
+        workspaceId: worldBlocked.workspaceId,
+        userId: outsiderA.member.user.id,
+        role: "member",
+        handle: `out-${newId("h").toLowerCase().slice(-8)}`,
+      });
+      const blockedRun = await completedRun(worldBlocked, { returnMessage: secretBlocked });
+      await patchConversation(blockedRun.cid, { assignedUserId: outsiderA.member.user.id });
+      await patchBridge(worldBlocked, { enabled: false });
+      await handleDeskProcessRunTerminal(server.deps, blockedRun.event);
+      await settle(server);
+      const blockedNotices = await noticesOf(worldBlocked, blockedRun.cid);
+      expect(blockedNotices.map((n) => n.userId)).toEqual([outsiderA.member.user.id]);
+      expect(blockedNotices[0]?.latest.text).not.toContain(secretBlocked);
+      expect(blockedNotices[0]?.latest.text).toBe(
+        "An automated outbound message could not be delivered for this conversation. Review the conversation to follow up.",
+      );
+
+      const worldAuthorized = await intakeWorld();
+      const authRun = await completedRun(worldAuthorized, { returnMessage: secretBlocked });
+      await patchBridge(worldAuthorized, { enabled: false });
+      await handleDeskProcessRunTerminal(server.deps, authRun.event);
+      await settle(server);
+      const authBlockedNotices = await noticesOf(worldAuthorized, authRun.cid);
+      expect(authBlockedNotices.map((n) => n.userId)).toEqual([worldAuthorized.admin.user.id]);
+      expect(authBlockedNotices[0]?.latest.text).toContain(secretBlocked);
+
+      const worldRevoked = await intakeWorld();
+      const outsiderB = await deskWorld(server, model);
+      await server.deps.db.insert(schema.members).values({
+        workspaceId: worldRevoked.workspaceId,
+        userId: outsiderB.member.user.id,
+        role: "member",
+        handle: `out-${newId("h").toLowerCase().slice(-8)}`,
+      });
+      const revokedRun = await completedRun(worldRevoked, { returnMessage: secretRevoked });
+      await patchConversation(revokedRun.cid, { assignedUserId: outsiderB.member.user.id });
+      await deliverDeskIntentProcessReturn(
+        server.deps,
+        { intent: revokedRun.intent, processRunId: revokedRun.runId, output: revokedRun.output },
+        { dispatch: async () => true },
+      );
+      await patchBridge(worldRevoked, { enabled: false });
+      await recoverPendingDeskDeliveries(server.deps, { forceExpired: true });
+      await settle(server);
+      const revokedNotices = await noticesOf(worldRevoked, revokedRun.cid);
+      expect(revokedNotices.map((n) => n.userId)).toEqual([outsiderB.member.user.id]);
+      expect(revokedNotices[0]?.latest.text).not.toContain(secretRevoked);
+      expect(revokedNotices[0]?.latest.text).toBe(
+        "An automated outbound message could not be delivered for this conversation. Review the conversation to follow up.",
+      );
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "serializes concurrent mixed-risk calls on the same effectKey and recovers null decisionId reservations",
+    async () => {
+      const world = await deskWorld(server, model);
+      for (let i = 0; i < 6; i += 1) {
+        const { cid } = await seedConversation(world);
+        const key = `mixed-same:${newId("k")}`;
+        const sends = recorder();
+        const sameBody = `Offer ${i}`;
+        const [askRes, allowRes] = await Promise.all([
+          sendDeskMessageWithEffect(
+            server.deps,
+            sendInput(world, cid, { effectKey: key, body: sameBody, sources: [{ kind: "internal_note" }] }),
+            sends.opts,
+          ),
+          sendDeskMessageWithEffect(
+            server.deps,
+            sendInput(world, cid, { effectKey: key, body: sameBody, sources: PUBLISHED }),
+            sends.opts,
+          ),
+        ]);
+        const kinds = [askRes.kind, allowRes.kind].sort();
+        expect(kinds).not.toEqual(["approval_required", "sent"]);
+        if (kinds.includes("approval_required")) {
+          expect(kinds).toEqual(["approval_required", "approval_required"]);
+          expect(await world.outbound(cid)).toHaveLength(0);
+          expect(sends.ids).toHaveLength(0);
+          expect(await decisionsOf(world, cid)).toHaveLength(1);
+        } else {
+          expect(kinds).toEqual(["sent", "sent"]);
+          expect(await world.outbound(cid)).toHaveLength(1);
+          expect(sends.ids).toHaveLength(1);
+          expect(await decisionsOf(world, cid)).toHaveLength(0);
+        }
+      }
+
+      const diff = await seedConversation(world);
+      const diffKey = `mixed-diff:${newId("k")}`;
+      const diffSends = recorder();
+      const [diffAsk, diffAllow] = await Promise.all([
+        sendDeskMessageWithEffect(
+          server.deps,
+          sendInput(world, diff.cid, {
+            effectKey: diffKey,
+            body: "Private payload",
+            sources: [{ kind: "internal_note" }],
+          }),
+          diffSends.opts,
+        ),
+        sendDeskMessageWithEffect(
+          server.deps,
+          sendInput(world, diff.cid, {
+            effectKey: diffKey,
+            body: "Clean payload",
+            sources: PUBLISHED,
+          }),
+          diffSends.opts,
+        ),
+      ]);
+      expect([diffAsk.kind, diffAllow.kind].sort()).not.toEqual(["approval_required", "sent"]);
+      expect(await world.outbound(diff.cid)).toHaveLength(diffAllow.kind === "sent" ? 1 : 0);
+
+      const crash = await seedConversation(world);
+      const crashKey = `crash-reserve:${newId("k")}`;
+      const crashStorageKey = deskEffectStorageKey(world.workspaceId, crash.cid, crashKey);
+      const crashInput = sendInput(world, crash.cid, {
+        effectKey: crashKey,
+        body: "Reserved before crash",
+        sources: [{ kind: "internal_note" }],
+      });
+      const [crashConv] = await server.deps.db
+        .select()
+        .from(externalConversations)
+        .where(eq(externalConversations.id, crash.cid));
+      if (!crashConv) throw new Error("missing crash conversation");
+      const crashTarget = await resolveDeskConversationTarget(server.deps.db, crashConv);
+      const crashRisk = new DeskRiskSession({ origin: "customer", conversationId: crash.cid });
+      crashRisk.raisePrivate("internal_note");
+      const gate = evaluateDeskSendGate({
+        risk: crashRisk,
+        destination: {
+          kind: "external",
+          allowed: true,
+          target: `desk:${crash.bridge.id}:e${crashConv.destinationEpoch}:${crashConv.externalKey}`,
+        },
+        payload: {
+          workspaceId: world.workspaceId,
+          conversationId: crash.cid,
+          bridgeId: crash.bridge.id,
+          destinationEpoch: crashConv.destinationEpoch,
+          bindingRevision: crash.bridge.version,
+          externalKey: crashConv.externalKey,
+          target: crashTarget.target,
+          origin: "customer",
+          effectKey: crashKey,
+          body: crashInput.body,
+          attachments: [],
+        },
+      });
+      if (gate.decision.kind !== "ask") throw new Error("expected ask");
+      await server.deps.db.insert(effectKeys).values({
+        key: crashStorageKey,
+        workspaceId: world.workspaceId,
+        tool: DESK_SEND_MESSAGE_TOOL,
+        runId: null,
+        status: "pending",
+        output: {
+          content: JSON.stringify({
+            state: "pending_approval",
+            decisionId: null,
+            payloadHash: gate.decision.payloadHash,
+            flags: gate.decision.flags,
+            reason: gate.decision.reason,
+            preview: gate.decision.preview,
+          }),
+          isError: false,
+        },
+        createdAt: clock,
+      });
+      const recovered = expectApproval(
+        await sendDeskMessageWithEffect(server.deps, { ...crashInput, sources: PUBLISHED }, recorder().opts),
+      );
+      expect(recovered.queued).toBe(true);
+      expect(await world.outbound(crash.cid)).toHaveLength(0);
+      const [backfilled] = await server.deps.db
+        .select()
+        .from(effectKeys)
+        .where(eq(effectKeys.key, crashStorageKey));
+      expect(backfilled?.status).toBe("pending");
+      expect(JSON.parse(backfilled?.output?.content ?? "{}").decisionId).toBe(recovered.decisionId);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "persists blocked_after_approval and notifies humans when a resolved approval fails at relay",
+    async () => {
+      for (const drift of ["enabled", "destinationEpoch"] as const) {
+        const world = await deskWorld(server, model);
+        const secret = `POST-APPROVE-DRIFT-${drift}-${newId("s")}`;
+        const pending = await pendingApproval(world, { body: secret });
+        await resolveDecision(server.deps, ports(), adminOf(world), pending.asked.decisionId, {
+          outcome: "resolved",
+          choice: "approve",
+          note: null,
+          payloadHash: pending.asked.payloadHash,
+        });
+        await patchBridge(
+          world,
+          drift === "enabled"
+            ? { enabled: false }
+            : { destinationEpoch: pending.bridge.destinationEpoch + 1 },
+        );
+        const [evt] = await server.deps.db
+          .update(domainEvents)
+          .set({ status: "delivered", deliveredAt: clock })
+          .where(
+            and(
+              eq(domainEvents.workspaceId, world.workspaceId),
+              eq(domainEvents.type, DESK_DECISION_RESOLVED),
+              eq(domainEvents.subjectId, pending.asked.decisionId),
+            ),
+          )
+          .returning();
+        if (!evt) throw new Error("missing decision resolved event");
+        const relay = deskDecisionRelay(server.deps, pending.sends.opts);
+        await relay.handle(toBusEvent(evt));
+
+        expect(await world.outbound(pending.cid)).toHaveLength(0);
+        expect(pending.sends.ids).toHaveLength(0);
+        const key = deskEffectStorageKey(world.workspaceId, pending.cid, pending.input.effectKey);
+        const [ek] = await server.deps.db.select().from(effectKeys).where(eq(effectKeys.key, key));
+        expect(ek?.status).toBe("failed");
+        expect(ek?.output?.isError).toBe(true);
+        const parsed = JSON.parse(ek?.output?.content ?? "{}") as { state?: string; reason?: string };
+        expect(parsed.state).toBe("blocked_after_approval");
+        expect(parsed.reason).toBe(drift === "enabled" ? "bridge_paused" : "destination_epoch_mismatch");
+
+        const notices = await noticesOf(world, pending.cid);
+        const blockedNotice = notices.find(
+          (n) => n.userId === world.admin.user.id && n.latest.title === "Outbound message blocked",
+        );
+        expect(blockedNotice).toBeDefined();
+        expect(blockedNotice?.latest.text).toContain(secret);
+
+        const replay = await sendDeskMessageWithEffect(server.deps, pending.input, pending.sends.opts);
+        expect(replay).toMatchObject({ kind: "denied", reason: parsed.reason });
+        expect(await decisionsOf(world, pending.cid)).toHaveLength(1);
+        expect(await world.outbound(pending.cid)).toHaveLength(0);
+      }
+
+      const worldRedacted = await deskWorld(server, model);
+      const outsider = await deskWorld(server, model);
+      await server.deps.db.insert(schema.members).values({
+        workspaceId: worldRedacted.workspaceId,
+        userId: outsider.member.user.id,
+        role: "member",
+        handle: `out-${newId("h").toLowerCase().slice(-8)}`,
+      });
+      const secret = `RELAY-REDACTED-${newId("s")}`;
+      const pending = await pendingApproval(worldRedacted, { body: secret });
+      await patchConversation(pending.cid, { assignedUserId: outsider.member.user.id });
+      await resolveDecision(server.deps, ports(), adminOf(worldRedacted), pending.asked.decisionId, {
+        outcome: "resolved",
+        choice: "approve",
+        note: null,
+        payloadHash: pending.asked.payloadHash,
+      });
+      await patchBridge(worldRedacted, { enabled: false });
+      const [evt] = await server.deps.db
+        .update(domainEvents)
+        .set({ status: "delivered", deliveredAt: clock })
+        .where(
+          and(
+            eq(domainEvents.workspaceId, worldRedacted.workspaceId),
+            eq(domainEvents.type, DESK_DECISION_RESOLVED),
+            eq(domainEvents.subjectId, pending.asked.decisionId),
+          ),
+        )
+        .returning();
+      if (!evt) throw new Error("missing event");
+      await deskDecisionRelay(server.deps, pending.sends.opts).handle(toBusEvent(evt));
+      const notices = await noticesOf(worldRedacted, pending.cid);
+      const outsiderBlocked = notices.find(
+        (n) => n.userId === outsider.member.user.id && n.latest.title === "Outbound message blocked",
+      );
+      expect(outsiderBlocked).toBeDefined();
+      expect(outsiderBlocked?.latest.text).not.toContain(secret);
     },
     SERVER_TEST_MS,
   );

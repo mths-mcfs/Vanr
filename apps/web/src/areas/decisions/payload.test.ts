@@ -80,6 +80,8 @@ describe("an answer", () => {
         destination: "desk:br_1:e1:chat",
         reason: "rule_of_two",
         previewBody: "Hello customer",
+        body: "Hello customer",
+        attachments: [],
         recipients: ["5511900000001"],
       },
     });
@@ -87,6 +89,54 @@ describe("an answer", () => {
     expect(answerFits(view, "reject")).toBe(true);
     expect(answerFits(view, "taken")).toBe(false);
     expect(answerFits(view, "free answer")).toBe(false);
+  });
+
+  test("a desk effect approval keeps full body over 600 chars and parses attachments", () => {
+    const longBody = `${"A".repeat(690)}END-MARKER`;
+    const view = readPayload({
+      kind: "desk_handoff",
+      payload: {
+        tool: "desk.send_message",
+        payloadHash: "hash_long",
+        bridgeId: "br_1",
+        destination: "desk:br_1:e1:chat",
+        reason: "rule_of_two",
+        body: longBody,
+        attachments: [
+          {
+            kind: "file",
+            name: "contract.pdf",
+            mimeType: "application/pdf",
+            size: 4096,
+            url: "https://files.example/contract.pdf",
+          },
+          null,
+          { name: "missing-kind" },
+        ],
+        preview: { title: "Send desk message", body: longBody, recipients: ["5511900000001"] },
+      },
+    });
+    expect(view).toEqual({
+      kind: "desk_handoff",
+      bridgeId: "br_1",
+      effectApproval: {
+        payloadHash: "hash_long",
+        destination: "desk:br_1:e1:chat",
+        reason: "rule_of_two",
+        previewBody: longBody,
+        body: longBody,
+        attachments: [
+          {
+            kind: "file",
+            name: "contract.pdf",
+            mimeType: "application/pdf",
+            url: "https://files.example/contract.pdf",
+            size: 4096,
+          },
+        ],
+        recipients: ["5511900000001"],
+      },
+    });
   });
 
   test("is never empty nor longer than the server takes", () => {

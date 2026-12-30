@@ -88,6 +88,7 @@ export default {
   "approval.effect": "O que aconteceria",
   "approval.tool": "Ferramenta",
   "approval.recipients": "Destinatários",
+  "approval.attachments": "Anexos",
   "approval.failed": "Não deu pra carregar o pedido por trás deste item.",
   "approval.notYours": "Só o dono do agente decide este pedido.",
 

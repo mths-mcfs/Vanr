@@ -38,11 +38,21 @@ export const isDeskEffectApprovalItem = (
   typeof item.payload.payloadHash === "string" &&
   item.payload.payloadHash !== "";
 
+export type DeskEffectAttachmentPreview = {
+  kind: string;
+  name: string | null;
+  mimeType: string | null;
+  url: string | null;
+  size: number | null;
+};
+
 export type DeskEffectApprovalView = {
   payloadHash: string;
   destination: string | null;
   reason: string | null;
   previewBody: string | null;
+  body: string;
+  attachments: DeskEffectAttachmentPreview[];
   recipients: string[];
 };
 
@@ -116,6 +126,25 @@ export function readPayload(item: Pick<DecisionItem, "kind" | "payload">): KindV
         typeof p.preview === "object" && p.preview !== null && !Array.isArray(p.preview)
           ? (p.preview as Record<string, unknown>)
           : null;
+      const previewBody = preview ? text(preview.body) : null;
+      const attachments: DeskEffectAttachmentPreview[] = (
+        Array.isArray(p.attachments) ? p.attachments : []
+      ).flatMap((each) => {
+        if (typeof each !== "object" || each === null || Array.isArray(each)) return [];
+        const row = each as Record<string, unknown>;
+        const kind = text(row.kind);
+        return kind === null
+          ? []
+          : [
+              {
+                kind,
+                name: text(row.name),
+                mimeType: text(row.mimeType),
+                url: text(row.url),
+                size: count(row.size),
+              },
+            ];
+      });
       return {
         kind: item.kind,
         bridgeId: text(p.bridgeId),
@@ -123,7 +152,9 @@ export function readPayload(item: Pick<DecisionItem, "kind" | "payload">): KindV
           payloadHash,
           destination: text(p.destination),
           reason: text(p.reason),
-          previewBody: preview ? text(preview.body) : null,
+          previewBody,
+          body: text(p.body) ?? previewBody ?? "",
+          attachments,
           recipients: preview ? texts(preview.recipients) : [],
         },
       };

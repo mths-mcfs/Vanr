@@ -163,12 +163,20 @@ export type TxResult =
   | {
       kind: "existing_pending";
       pending: Extract<StoredDeskEffect, { kind: "pending" }>;
+      destination: Extract<Destination, { kind: "external" }>;
+      payload: DeskSendCanonicalPayload;
       bridgeId: string;
       sectorId: string | null;
       conversationId: string;
       contactLabel: string;
     }
-  | ({ kind: "denied"; reason: string; gateReason: T.GateReason; flags: RiskFlag[] } & DenyMeta);
+  | ({
+      kind: "denied";
+      reason: string;
+      gateReason: T.GateReason;
+      flags: RiskFlag[];
+      alreadyBlocked?: boolean;
+    } & DenyMeta);
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -298,7 +306,7 @@ export function evaluateDeskSendGate(input: {
     input: input.payload,
     preview: {
       title: input.previewTitle ?? "Send desk message",
-      body: input.payload.body.slice(0, 500),
+      body: input.payload.body,
       recipients: [input.payload.target],
     },
   };
@@ -326,11 +334,18 @@ export type StoredDeskEffect =
   | { kind: "done"; messageId: string; payloadHash: string; flags: RiskFlag[] | null }
   | {
       kind: "pending";
-      decisionId: string;
+      decisionId: string | null;
       payloadHash: string;
       flags: RiskFlag[];
       reason: T.GateReason;
       preview: Preview;
+    }
+  | {
+      kind: "blocked";
+      decisionId: string | null;
+      payloadHash: string;
+      reason: string;
+      flags: RiskFlag[];
     };
 
 export const denyResult = (reason: string, flags: RiskFlag[]): SendDeskMessageEffectResult => ({
@@ -361,7 +376,7 @@ export async function readEffectState(
   if (row.workspaceId !== workspaceId || row.tool !== DESK_SEND_MESSAGE_TOOL) {
     throw conflict("effect.key_conflict", "Effect key belongs to another record");
   }
-  if (!row.output || row.output.isError) {
+  if (!row.output) {
     throw conflict("effect.key_conflict", "Effect key already exists");
   }
   let p: Record<string, unknown>;
@@ -375,6 +390,30 @@ export async function readEffectState(
   const flags = Array.isArray(p.flags)
     ? p.flags.filter((f): f is RiskFlag => f === "A" || f === "B" || f === "C")
     : [];
+  if (row.status === "failed") {
+    const validDecisionId =
+      p.decisionId === null || (typeof p.decisionId === "string" && p.decisionId.trim() !== "");
+    if (
+      !row.output.isError ||
+      p.state !== "blocked_after_approval" ||
+      !validDecisionId ||
+      typeof p.payloadHash !== "string" ||
+      typeof p.reason !== "string" ||
+      !p.reason.trim()
+    ) {
+      throw conflict("effect.key_conflict", "Effect key already exists");
+    }
+    return {
+      kind: "blocked",
+      decisionId: typeof p.decisionId === "string" ? p.decisionId : null,
+      payloadHash: p.payloadHash,
+      reason: p.reason,
+      flags: flags.length ? flags : ["A", "B", "C"],
+    };
+  }
+  if (row.output.isError) {
+    throw conflict("effect.key_conflict", "Effect key already exists");
+  }
   if (row.status === "done") {
     if (typeof p.messageId !== "string" || !p.messageId.trim()) {
       throw conflict("effect.key_conflict", "Effect key already exists");
@@ -388,10 +427,11 @@ export async function readEffectState(
   }
   if (row.status === "pending") {
     const previewObj = p.preview;
+    const validDecisionId =
+      p.decisionId === null || (typeof p.decisionId === "string" && p.decisionId.trim() !== "");
     if (
       p.state !== "pending_approval" ||
-      typeof p.decisionId !== "string" ||
-      !p.decisionId.trim() ||
+      !validDecisionId ||
       typeof p.payloadHash !== "string" ||
       !p.payloadHash.trim() ||
       !isObj(previewObj) ||
@@ -402,7 +442,7 @@ export async function readEffectState(
     const reason = (typeof p.reason === "string" ? p.reason : "rule_of_two") as T.GateReason;
     return {
       kind: "pending",
-      decisionId: p.decisionId,
+      decisionId: typeof p.decisionId === "string" ? p.decisionId : null,
       payloadHash: p.payloadHash,
       flags: flags.length ? flags : ["A", "B", "C"],
       reason,

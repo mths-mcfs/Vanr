@@ -92,6 +92,7 @@ export default {
   "approval.effect": "What would happen",
   "approval.tool": "Tool",
   "approval.recipients": "Recipients",
+  "approval.attachments": "Attachments",
   "approval.failed": "The request behind this item could not be loaded.",
   "approval.notYours": "Only the agent's owner decides this request.",
 
