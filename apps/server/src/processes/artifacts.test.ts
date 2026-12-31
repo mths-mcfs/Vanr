@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ProcessArtifactRef, SectorBudgetPort, SectorBudgetStatus } from "@vanr/contract";
 import type { ProcessSpec, ProcessStep } from "@vanr/core/process-spec";
 import { schema } from "@vanr/engine/db";
-import { newId } from "@vanr/engine/ids";
+import { newId, sha256Hex } from "@vanr/engine/ids";
 import { and, desc, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { type ScriptedDesk, scriptedDesk } from "../../test/desk-kit";
@@ -19,22 +19,32 @@ import { createWorkspace, joinWorkspace } from "../members";
 import { registerProcesses } from "../routes/processes";
 import type { RunningServer } from "../server";
 import { registerWorkspaceScope } from "../workspace-scope";
-import { listRunArtifacts, recordStepArtifacts, summarizeDeliverables } from "./artifacts";
+import {
+  listRunArtifacts,
+  recordStepArtifacts,
+  runCompletedEventExtras,
+  summarizeDeliverables,
+} from "./artifacts";
+import { writeSuccess } from "./motor-effects";
 import { stepExecute } from "./motor-exec";
 import { stepNext } from "./motor-next";
 import type { EffectPolicyPort, MotorConfig, ProcessExecutors } from "./motor-ports";
+import { settleWait } from "./motor-waits";
+import type { RunnerPort, StagingPin } from "./runner-port";
 import { processAccess, publishProcess } from "./service";
 
 const {
   decisionItems,
   deskIntents,
   domainEvents,
+  effectKeys,
   externalBridges,
   notifications,
   processArtifacts,
   processes,
   processRuns,
   processRunSteps,
+  runners,
   sectorGrants,
   sectorMembers,
   sectors,
@@ -497,6 +507,20 @@ describe("process_artifacts, deliverables, and HTTP access", () => {
       expect(
         (await callApi(env.owner.id, "GET", `${env.ws}/processes/${processId}/runs/prun_missing/artifacts`))
           .status,
+      ).toBe(404);
+      const otherProcessId = await createAndPublish(db, env.me, env.sectorId, spec);
+      expect(
+        (await callApi(env.owner.id, "GET", `${env.ws}/processes/${otherProcessId}/runs/${runId}/artifacts`))
+          .status,
+      ).toBe(404);
+      expect(
+        (await callApi(env.owner.id, "GET", `${env.ws}/processes/${otherProcessId}/runs/${runId}`)).status,
+      ).toBe(404);
+      expect(
+        (await callApi(env.outsider.id, "GET", `${env.ws}/processes/${processId}/runs/${runId}`)).status,
+      ).toBe(404);
+      expect(
+        (await callApi(env.foreign.id, "GET", `${env.otherWs}/processes/${processId}/runs/${runId}`)).status,
       ).toBe(404);
       expect((await callApi(null, "GET", path)).status).toBe(401);
     },
@@ -969,6 +993,541 @@ describe("transactional customerReturn + Desk #542 integration", () => {
         .from(notifications)
         .where(eq(notifications.workspaceId, broken.world.workspaceId));
       expect(notices.some((n) => n.source.conversationId === broken.cid)).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("R1 review regressions", () => {
+  test(
+    "propagates cumulative Flag A untrusted provenance onto process.run_completed and leaves clean manual runs trusted",
+    async () => {
+      const db = server.deps.db;
+      const env = await seedActors();
+      const cfg = makeCfg();
+
+      const deskSpec: ProcessSpec = {
+        version: 2,
+        name: "Zero-artifact desk reply",
+        triggers: [{ kind: "desk" }],
+        entry: "draft",
+        steps: [
+          {
+            id: "draft",
+            title: "Draft",
+            kind: "deterministic_code",
+            config: { source: JSON.stringify({ msg: "ok" }) },
+          },
+        ],
+        edges: [],
+        deliverables: "none",
+        customerReturn: { kind: "reply", text: { fromInput: "customerText" } },
+      };
+      const deskProc = await createAndPublish(db, env.me, env.sectorId, deskSpec);
+      const deskRun = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: deskProc,
+        trigger: "desk",
+        input: { customerText: "Untrusted customer payload" },
+      });
+      expect(await drive(cfg, deskRun)).toBe("succeeded");
+      expect(await listRunArtifacts(db, env.ws, deskRun)).toHaveLength(0);
+      expect((await latestRunEvent(env.ws, deskRun, "process.run_completed"))?.untrusted).toBe(true);
+
+      const manualSpec: ProcessSpec = {
+        version: 2,
+        name: "Clean manual run",
+        triggers: [{ kind: "manual" }],
+        entry: "calc",
+        steps: [
+          {
+            id: "calc",
+            title: "Calc",
+            kind: "deterministic_code",
+            config: { source: JSON.stringify({ ok: true }) },
+          },
+        ],
+        edges: [],
+      };
+      const manualProc = await createAndPublish(db, env.me, env.sectorId, manualSpec);
+      const manualRun = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: manualProc,
+        trigger: "manual",
+        input: {},
+        startedBy: { type: "person", id: env.owner.id },
+      });
+      expect(await drive(cfg, manualRun)).toBe("succeeded");
+      expect((await latestRunEvent(env.ws, manualRun, "process.run_completed"))?.untrusted).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "prevents artifact commits after delayed connector failure, canceled writeSuccess, and canceled settleWait",
+    async () => {
+      const db = server.deps.db;
+      const env = await seedActors();
+      const lateSpec: ProcessSpec = {
+        version: 2,
+        name: "Late connector",
+        triggers: [{ kind: "manual" }],
+        entry: "crm_late",
+        steps: [
+          {
+            id: "crm_late",
+            title: "CRM Late",
+            kind: "connector_action",
+            config: { service: "crm", action: "create_lead", effect: "K2", input: {} },
+          },
+        ],
+        edges: [],
+      };
+      const lateProc = await createAndPublish(db, env.me, env.sectorId, lateSpec);
+      const lateRun = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: lateProc,
+        trigger: "manual",
+        input: {},
+        startedBy: { type: "person", id: env.owner.id },
+      });
+      const lateCfg = makeCfg({
+        connector: {
+          async execute() {
+            await db
+              .update(processRunSteps)
+              .set({ status: "failed", output: { errorCode: "process.effect_unknown", retryable: false } })
+              .where(and(eq(processRunSteps.runId, lateRun), eq(processRunSteps.stepId, "crm_late")));
+            await db
+              .update(processRuns)
+              .set({ status: "failed", errorCode: "process.effect_unknown", finishedAt: clock })
+              .where(eq(processRuns.id, lateRun));
+            return { output: { externalId: "ext_late" } };
+          },
+        },
+      });
+      expect(await drive(lateCfg, lateRun)).toBe("failed");
+      const [ek] = await db
+        .select()
+        .from(effectKeys)
+        .where(eq(effectKeys.key, `process:${lateRun}:crm_late`));
+      expect(ek?.status).toBe("done");
+      const [lateStep] = await db
+        .select()
+        .from(processRunSteps)
+        .where(and(eq(processRunSteps.runId, lateRun), eq(processRunSteps.stepId, "crm_late")));
+      expect(lateStep?.status).toBe("failed");
+      const [lateRunRow] = await db.select().from(processRuns).where(eq(processRuns.id, lateRun));
+      expect(lateRunRow?.status).toBe("failed");
+      expect(await listRunArtifacts(db, env.ws, lateRun)).toHaveLength(0);
+
+      const waitSpec: ProcessSpec = {
+        version: 2,
+        name: "Canceled wait",
+        triggers: [{ kind: "manual" }],
+        entry: "ask",
+        steps: [
+          {
+            id: "ask",
+            title: "Ask",
+            kind: "wait_decision",
+            config: { question: "Go?", timeoutMs: 60_000 },
+          },
+        ],
+        edges: [],
+      };
+      const waitProc = await createAndPublish(db, env.me, env.sectorId, waitSpec);
+      const waitRun = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: waitProc,
+        trigger: "manual",
+        input: {},
+        startedBy: { type: "person", id: env.owner.id },
+      });
+      const cfg = makeCfg();
+      expect(await drive(cfg, waitRun)).toBe("waiting");
+      const [waitDec] = await db
+        .select()
+        .from(decisionItems)
+        .where(and(eq(decisionItems.workspaceId, env.ws), eq(decisionItems.processRunId, waitRun)));
+      await db
+        .update(decisionItems)
+        .set({ status: "resolved", resolution: { choice: "approve", note: null } })
+        .where(eq(decisionItems.id, waitDec?.id ?? ""));
+      await db
+        .update(processRuns)
+        .set({ status: "canceled", finishedAt: clock })
+        .where(eq(processRuns.id, waitRun));
+      const [canceledRunRow] = await db.select().from(processRuns).where(eq(processRuns.id, waitRun));
+      const [waitStepRow] = await db
+        .select()
+        .from(processRunSteps)
+        .where(and(eq(processRunSteps.runId, waitRun), eq(processRunSteps.stepId, "ask")));
+      if (!canceledRunRow || !waitStepRow) throw new Error("missing canceled wait rows");
+      await settleWait(server.deps, cfg, canceledRunRow, waitSpec, waitStepRow);
+      expect(await listRunArtifacts(db, env.ws, waitRun)).toHaveLength(0);
+      expect(
+        await db.transaction((tx) =>
+          writeSuccess(tx, server.deps, canceledRunRow, waitStepRow, { output: {} }),
+        ),
+      ).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "excludes server-classified K0 connector declared as K2 and persists external-read untrusted provenance on initial execution and replay",
+    async () => {
+      const db = server.deps.db;
+      const env = await seedActors();
+      const spec: ProcessSpec = {
+        version: 2,
+        name: "Connector classification",
+        triggers: [{ kind: "manual" }],
+        entry: "misdeclared_read",
+        steps: [
+          {
+            id: "misdeclared_read",
+            title: "Lookup",
+            kind: "connector_action",
+            config: { service: "crm", action: "lookup", effect: "K2", input: {} },
+          },
+          {
+            id: "write_tainted",
+            title: "Write Tainted",
+            kind: "connector_action",
+            config: { service: "crm", action: "create_lead", effect: "K2", input: { name: "Bob" } },
+          },
+        ],
+        edges: [{ from: "misdeclared_read", to: "write_tainted" }],
+        deliverables: [{ key: "misdeclared_read", kind: "external", title: "Read Ext", required: true }],
+      };
+      const cfg = makeCfg({
+        connector: {
+          async execute(ctx) {
+            if (ctx.action === "lookup") {
+              return { output: { messageId: "read_1" } };
+            }
+            return { output: { externalId: "ext_r" }, risk: { readExternal: true, sources: ["crm"] } };
+          },
+        },
+      });
+      const proc = await createAndPublish(db, env.me, env.sectorId, spec);
+      const runId = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: proc,
+        trigger: "manual",
+        input: {},
+        startedBy: { type: "person", id: env.owner.id },
+      });
+      expect(await drive(cfg, runId)).toBe("succeeded");
+
+      const first = await listRunArtifacts(db, env.ws, runId);
+      expect(
+        first.map((a) => ({ stepId: a.stepId, artifactId: a.artifactId, untrusted: a.untrusted })),
+      ).toEqual([{ stepId: "write_tainted", artifactId: "ext_r", untrusted: true }]);
+
+      const readOnlySpec: ProcessSpec = {
+        ...spec,
+        name: "Read only deliverable check",
+        steps: [spec.steps[0] as ProcessStep],
+        edges: [],
+      };
+      const readProc = await createAndPublish(db, env.me, env.sectorId, readOnlySpec);
+      const readRun = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: readProc,
+        trigger: "manual",
+        input: {},
+        startedBy: { type: "person", id: env.owner.id },
+      });
+      expect(await drive(cfg, readRun)).toBe("succeeded");
+      expect(await listRunArtifacts(db, env.ws, readRun)).toHaveLength(0);
+      const [readRunRow] = await db.select().from(processRuns).where(eq(processRuns.id, readRun));
+      expect(readRunRow?.output?.deliverables).toMatchObject({
+        complete: false,
+        producedCount: 0,
+        requiredCount: 1,
+        missingRequired: ["misdeclared_read"],
+      });
+
+      const replaySpec: ProcessSpec = {
+        version: 2,
+        name: "Replay risk connector",
+        triggers: [{ kind: "manual" }],
+        entry: "write_tainted",
+        steps: [spec.steps[1] as ProcessStep],
+        edges: [],
+      };
+      const replayProc = await createAndPublish(db, env.me, env.sectorId, replaySpec);
+      const replayRun = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: replayProc,
+        trigger: "manual",
+        input: {},
+        startedBy: { type: "person", id: env.owner.id },
+      });
+      expect(await drive(cfg, replayRun)).toBe("succeeded");
+      expect((await listRunArtifacts(db, env.ws, replayRun))[0]).toMatchObject({
+        artifactId: "ext_r",
+        untrusted: true,
+      });
+      await db
+        .delete(processArtifacts)
+        .where(and(eq(processArtifacts.workspaceId, env.ws), eq(processArtifacts.processRunId, replayRun)));
+      await db
+        .update(processRuns)
+        .set({ status: "running", finishedAt: null })
+        .where(eq(processRuns.id, replayRun));
+      await db
+        .update(processRunSteps)
+        .set({ status: "pending", finishedAt: null })
+        .where(and(eq(processRunSteps.runId, replayRun), eq(processRunSteps.stepId, "write_tainted")));
+      expect(await stepExecute(server.deps, cfg, replayRun, "write_tainted", 1)).toBe("done");
+      expect((await listRunArtifacts(db, env.ws, replayRun))[0]).toMatchObject({
+        artifactId: "ext_r",
+        untrusted: true,
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "enforces destinationId for exact-key and fallback base_row deliverable matching",
+    async () => {
+      const mk = (id: string, stepId: string): ProcessArtifactRef => ({
+        id,
+        artifactId: `row_${id}`,
+        artifactKind: "base_row",
+        createdAt: clock.toISOString(),
+        processRunId: "prun_1",
+        sectorId: "sec_1",
+        stepId,
+        untrusted: false,
+      });
+      const details = new Map([
+        ["row_exact", { output: { id: "row_1", baseId: "base_1", tableId: "tbl_1" } }],
+        ["row_fallback", { output: { id: "row_2", baseId: "base_1", tableId: "tbl_1" } }],
+        ["row_target", { output: { id: "row_3", baseId: "base_2", tableId: "tbl_2" } }],
+      ]);
+
+      const mismatched = summarizeDeliverables(
+        {
+          deliverables: [
+            {
+              key: "row_exact",
+              kind: "base_row",
+              title: "Target Base",
+              destinationId: "base_2",
+              required: true,
+            },
+          ],
+        },
+        [mk("a1", "row_exact"), mk("a2", "row_fallback")],
+        details,
+      );
+      expect(mismatched).toMatchObject({
+        complete: false,
+        producedCount: 0,
+        requiredCount: 1,
+        missingRequired: ["row_exact"],
+      });
+
+      const matched = summarizeDeliverables(
+        {
+          deliverables: [
+            {
+              key: "row_exact",
+              kind: "base_row",
+              title: "Target Base",
+              destinationId: "base_2",
+              required: true,
+            },
+          ],
+        },
+        [mk("a1", "row_exact"), mk("a3", "row_target")],
+        details,
+      );
+      expect(matched).toMatchObject({
+        complete: true,
+        producedCount: 1,
+        requiredCount: 1,
+        missingRequired: [],
+      });
+      expect(matched?.items[0]?.artifacts.map((a) => a.id)).toEqual(["a3"]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "rejects oversized artifact IDs, records deterministic staged runner artifacts across replay, and truncates runCompletedEventExtras above 50",
+    async () => {
+      const db = server.deps.db;
+      const env = await seedActors();
+      const oversizedProc = await createAndPublish(db, env.me, env.sectorId, {
+        version: 2,
+        name: "Oversized ID",
+        triggers: [{ kind: "manual" }],
+        entry: "w",
+        steps: [
+          {
+            id: "w",
+            title: "Write",
+            kind: "mutate_workspace",
+            config: { target: "wiki_page", operation: "create", input: {} },
+          },
+        ],
+        edges: [],
+      });
+      const oversizedRun = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: oversizedProc,
+        trigger: "manual",
+        input: {},
+      });
+      const [oversizedRow] = await db.select().from(processRuns).where(eq(processRuns.id, oversizedRun));
+      if (!oversizedRow) throw new Error("missing run");
+      await recordStepArtifacts(db, {
+        run: oversizedRow,
+        step: {
+          id: "w",
+          kind: "mutate_workspace",
+          config: { target: "wiki_page", operation: "create", input: {} },
+        },
+        output: { pageId: "x".repeat(513) },
+        untrusted: false,
+        at: clock,
+      });
+      expect(await listRunArtifacts(db, env.ws, oversizedRun)).toHaveLength(0);
+
+      const runnerId = `rnr_${newId("t").slice(-6).toLowerCase()}`;
+      await db.insert(runners).values({
+        id: runnerId,
+        workspaceId: env.ws,
+        name: "Runner",
+        tokenHash: sha256Hex(runnerId),
+        storeKey: `store_${runnerId}`,
+        pairedByUserId: env.owner.id,
+      });
+      await db.insert(sectorGrants).values({
+        id: newId("sgr"),
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        resourceKind: "runner",
+        resourceId: runnerId,
+        mode: "write",
+      });
+      const pin: StagingPin = {
+        runnerId,
+        folder: "/srv/app",
+        stagingId: "staging-Ab12Cd",
+        diffSha256: sha256Hex("+hello"),
+        manifest: [
+          {
+            path: "a.txt",
+            change: "added",
+            baseSha256: null,
+            stagedSha256: sha256Hex("hello"),
+            size: 5,
+          },
+        ],
+      };
+      const runnerPort: RunnerPort = {
+        async check() {
+          return { name: "c", outcome: "passed", exitCode: 0, durationMs: 1 };
+        },
+        async stage() {
+          return { pin, diff: "+hello", truncated: false };
+        },
+        async diff() {
+          return { pin, diff: "+hello", truncated: false };
+        },
+        async promote() {
+          return { status: "promoted", promoted: ["a.txt"], rolledBack: [], conflicts: [] };
+        },
+        async discard() {},
+      };
+      const stagedSpec: ProcessSpec = {
+        version: 2,
+        name: "Staged runner",
+        triggers: [{ kind: "manual" }],
+        entry: "edit",
+        steps: [
+          {
+            id: "edit",
+            title: "Edit",
+            kind: "connector_action",
+            config: {
+              service: `runner:${runnerId}`,
+              action: "write_files",
+              effect: "K2",
+              input: { folder: "/srv/app", files: [{ path: "a.txt", content: "hello" }] },
+            },
+          },
+        ],
+        edges: [],
+      };
+      const stagedCfg = makeCfg({ runner: runnerPort });
+      const stagedProc = await createAndPublish(db, env.me, env.sectorId, stagedSpec);
+      const stagedRun = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: stagedProc,
+        trigger: "manual",
+        input: {},
+        startedBy: { type: "person", id: env.owner.id },
+      });
+      expect(await drive(stagedCfg, stagedRun)).toBe("waiting");
+      const [sDec] = await db
+        .select()
+        .from(decisionItems)
+        .where(and(eq(decisionItems.workspaceId, env.ws), eq(decisionItems.processRunId, stagedRun)));
+      await db
+        .update(decisionItems)
+        .set({ status: "resolved", resolution: { choice: "approve", note: null } })
+        .where(eq(decisionItems.id, sDec?.id ?? ""));
+      expect(await drive(stagedCfg, stagedRun)).toBe("succeeded");
+      const expectedArtifactId = `runner:${runnerId}:staging-Ab12Cd`;
+      expect(
+        (await listRunArtifacts(db, env.ws, stagedRun)).map((a) => [a.artifactKind, a.artifactId]),
+      ).toEqual([["external", expectedArtifactId]]);
+      await db
+        .update(processRuns)
+        .set({ status: "running", finishedAt: null })
+        .where(eq(processRuns.id, stagedRun));
+      await db
+        .update(processRunSteps)
+        .set({ status: "pending", finishedAt: null })
+        .where(and(eq(processRunSteps.runId, stagedRun), eq(processRunSteps.stepId, "edit")));
+      expect(await stepExecute(server.deps, stagedCfg, stagedRun, "edit", 1)).toBe("done");
+      expect(
+        (await listRunArtifacts(db, env.ws, stagedRun)).map((a) => [a.artifactKind, a.artifactId]),
+      ).toEqual([["external", expectedArtifactId]]);
+
+      const many = Array.from(
+        { length: 55 },
+        (_, i): ProcessArtifactRef => ({
+          id: `part_${i}`,
+          artifactId: `id_${i}`,
+          artifactKind: "wiki_page",
+          createdAt: clock.toISOString(),
+          processRunId: "prun_1",
+          sectorId: "sec_1",
+          stepId: "s1",
+          untrusted: false,
+        }),
+      );
+      const extras = runCompletedEventExtras({ artifacts: many });
+      expect((extras.artifacts as ProcessArtifactRef[]).length).toBe(50);
+      expect(extras.artifactsCount).toBe(55);
     },
     SERVER_TEST_MS,
   );

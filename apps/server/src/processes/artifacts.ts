@@ -61,8 +61,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 function cleanArtifactId(value: unknown): string | null {
   if (typeof value !== "string" || value.includes("\0")) return null;
   const trimmed = value.trim();
-  if (trimmed.length === 0) return null;
-  return trimmed.slice(0, MAX_ARTIFACT_ID_CHARS);
+  if (trimmed.length === 0 || trimmed.length > MAX_ARTIFACT_ID_CHARS) return null;
+  return trimmed;
 }
 
 function firstId(record: Record<string, unknown>, keys: readonly string[]): string | null {
@@ -192,16 +192,76 @@ export async function listRunArtifacts(
   return rows.map(toArtifactRef);
 }
 
+export interface DeliverableStepMeta {
+  output?: Record<string, unknown> | null;
+  resolvedInput?: Record<string, unknown> | null;
+  service?: string | null;
+}
+
+function matchesDeliverableDestination(
+  decl: { kind: ProcessArtifactKind; destinationId?: string | null },
+  artifact: ProcessArtifactRef,
+  meta: DeliverableStepMeta | undefined,
+): boolean {
+  if (decl.destinationId == null || decl.destinationId.trim() === "") return true;
+  const target = decl.destinationId.trim();
+  const out = isRecord(meta?.output) ? meta.output : null;
+  const inp = isRecord(meta?.resolvedInput) ? meta.resolvedInput : null;
+  if (decl.kind === "base_row") {
+    const outBaseId = cleanArtifactId(out?.baseId);
+    const outTableId = cleanArtifactId(out?.tableId);
+    if (outBaseId || outTableId) return outBaseId === target || outTableId === target;
+    return cleanArtifactId(inp?.baseId) === target || cleanArtifactId(inp?.tableId) === target;
+  }
+  if (decl.kind === "wiki_page") {
+    return (
+      artifact.artifactId === target ||
+      cleanArtifactId(out?.pageId) === target ||
+      cleanArtifactId(out?.parentId) === target ||
+      cleanArtifactId(inp?.pageId) === target
+    );
+  }
+  if (decl.kind === "issue") {
+    return (
+      artifact.artifactId === target ||
+      cleanArtifactId(out?.projectId) === target ||
+      cleanArtifactId(inp?.projectId) === target
+    );
+  }
+  if (decl.kind === "external") {
+    return (
+      cleanArtifactId(meta?.service) === target ||
+      artifact.artifactId === target ||
+      cleanArtifactId(out?.installationId) === target ||
+      (isRecord(out?.staging) &&
+        (cleanArtifactId(out.staging.runnerId) === target || cleanArtifactId(out.staging.folder) === target))
+    );
+  }
+  if (decl.kind === "file" || decl.kind === "decision") {
+    return (
+      artifact.artifactId === target ||
+      cleanArtifactId(out?.destinationId) === target ||
+      cleanArtifactId(out?.folderId) === target
+    );
+  }
+  return false;
+}
+
 export function summarizeDeliverables(
   spec: Pick<ProcessSpec, "deliverables">,
   artifacts: readonly ProcessArtifactRef[],
+  stepDetails?: ReadonlyMap<string, DeliverableStepMeta>,
 ): ProcessDeliverablesSummary | undefined {
   if (!Array.isArray(spec.deliverables)) return undefined;
   const matched = new Map<string, ProcessArtifactRef[]>();
   const claimedIds = new Set<string>();
   for (const decl of spec.deliverables) {
     const exact = artifacts.filter(
-      (a) => !claimedIds.has(a.id) && a.artifactKind === decl.kind && a.stepId === decl.key,
+      (a) =>
+        !claimedIds.has(a.id) &&
+        a.artifactKind === decl.kind &&
+        a.stepId === decl.key &&
+        matchesDeliverableDestination(decl, a, stepDetails?.get(a.stepId)),
     );
     if (exact.length > 0) {
       matched.set(decl.key, exact);
@@ -215,7 +275,12 @@ export function summarizeDeliverables(
   }
   for (const decl of spec.deliverables) {
     if (matched.has(decl.key)) continue;
-    const pool = artifacts.filter((a) => !claimedIds.has(a.id) && a.artifactKind === decl.kind);
+    const pool = artifacts.filter(
+      (a) =>
+        !claimedIds.has(a.id) &&
+        a.artifactKind === decl.kind &&
+        matchesDeliverableDestination(decl, a, stepDetails?.get(a.stepId)),
+    );
     const remaining = remainingByKind.get(decl.kind) ?? 1;
     const taken = remaining <= 1 ? pool : pool.slice(0, 1);
     matched.set(decl.key, taken);

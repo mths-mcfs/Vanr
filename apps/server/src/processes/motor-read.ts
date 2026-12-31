@@ -7,18 +7,22 @@ import type { DecisionInput } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
 import { sectorStopped } from "../sectors";
 import {
+  type DeliverableStepMeta,
   listRunArtifacts,
   resolveTerminalCustomerReturn,
   runCompletedEventExtras,
   summarizeDeliverables,
 } from "./artifacts";
+import { provenanceOf } from "./motor-policies";
 import {
   estimateUsd,
   isTerminal,
   type MotorAction,
   type MotorConfig,
+  outputsOf,
   PAUSED_RECHECK_MS,
   type RunRow,
+  readStepRisk,
   type StepContext,
   StepError,
   type StepRow,
@@ -86,10 +90,14 @@ export const RUN_EVENT = {
   canceled: "process.run_canceled",
 } as const;
 
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 export function runEvent(
   run: RunRow,
   type: string,
   extraPayload?: Record<string, unknown>,
+  untrusted?: boolean,
 ): DomainEventInput {
   return {
     workspaceId: run.workspaceId,
@@ -98,6 +106,7 @@ export function runEvent(
     subjectKind: "process_run",
     subjectId: run.id,
     actor: run.startedBy ?? null,
+    ...(untrusted ? { untrusted: true } : {}),
     payload: {
       ...(extraPayload ?? {}),
       processRunId: run.id,
@@ -124,6 +133,7 @@ export async function finishRun(
     errorCode?: string | null;
     wouldDo?: RunRow["wouldDo"];
     spec?: ProcessSpec;
+    untrusted?: boolean;
   } = {},
 ): Promise<boolean> {
   const at = deps.now();
@@ -139,20 +149,40 @@ export async function finishRun(
     let finalError = extra.error ?? null;
     let finalErrorCode = extra.errorCode ?? null;
     let eventPayloadExtra: Record<string, unknown> | undefined;
+    let eventUntrusted = false;
     if (status === "succeeded" && current.mode === "live") {
+      const latest = await latestSteps(tx, current);
       const artifacts = await listRunArtifacts(tx, current.workspaceId, current.id);
-      const deliverables = extra.spec ? summarizeDeliverables(extra.spec, artifacts) : undefined;
-      const stepOutputs =
+      const stepDetails = new Map<string, DeliverableStepMeta>();
+      const specSteps = new Map((extra.spec?.steps ?? []).map((s) => [s.id, s]));
+      for (const [stepId, stepRow] of latest) {
+        if (stepRow.status !== "succeeded") continue;
+        const specStep = specSteps.get(stepId);
+        const resolvedInput = isPlainRecord(stepRow.input?.resolvedInput)
+          ? stepRow.input.resolvedInput
+          : specStep?.kind === "mutate_workspace" || specStep?.kind === "connector_action"
+            ? (specStep.config.input ?? null)
+            : null;
+        stepDetails.set(stepId, {
+          output: stepRow.output,
+          resolvedInput,
+          service: specStep?.kind === "connector_action" ? specStep.config.service : null,
+        });
+      }
+      const deliverables = extra.spec ? summarizeDeliverables(extra.spec, artifacts, stepDetails) : undefined;
+      const fallbackSteps =
         finalOutput &&
         typeof finalOutput.steps === "object" &&
         finalOutput.steps !== null &&
         !Array.isArray(finalOutput.steps)
           ? (finalOutput.steps as Record<string, Record<string, unknown>>)
           : {};
+      const stepOutputs = latest.size > 0 ? Object.fromEntries(outputsOf(latest)) : fallbackSteps;
       const resolved = extra.spec
         ? resolveTerminalCustomerReturn(extra.spec, current, stepOutputs)
         : ({ ok: true, value: undefined } as const);
       const baseOutput: Record<string, unknown> = finalOutput ? { ...finalOutput } : { steps: stepOutputs };
+      if (latest.size > 0) baseOutput.steps = stepOutputs;
       if (artifacts.length > 0) baseOutput.artifacts = artifacts;
       if (deliverables) baseOutput.deliverables = deliverables;
       if (!resolved.ok) {
@@ -163,6 +193,13 @@ export async function finishRun(
       } else {
         if (resolved.value) baseOutput.customerReturn = resolved.value;
         finalOutput = baseOutput;
+        eventUntrusted =
+          extra.untrusted ??
+          ((await provenanceOf(tx, current)).untrusted ||
+            artifacts.some((a) => a.untrusted) ||
+            [...latest.values()].some(
+              (r) => r.status === "succeeded" && readStepRisk(r.output)?.readExternal === true,
+            ));
         eventPayloadExtra = runCompletedEventExtras({
           artifacts,
           deliverables,
@@ -197,7 +234,7 @@ export async function finishRun(
         ),
       );
     if (row.mode !== "dry_run") {
-      await insertDomainEvent(tx, runEvent(row, RUN_EVENT[finalStatus], eventPayloadExtra));
+      await insertDomainEvent(tx, runEvent(row, RUN_EVENT[finalStatus], eventPayloadExtra, eventUntrusted));
     }
     return true;
   });

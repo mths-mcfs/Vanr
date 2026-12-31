@@ -135,15 +135,17 @@ export async function stagedEffect(
     if (prior?.status === "done") {
       const output = fromKey(prior.output);
       await db.transaction(async (tx) => {
-        await recordStepArtifacts(tx, {
-          run,
-          step,
-          output,
-          untrusted: ctx.untrusted,
-          effect: "K2",
-          at: deps.now(),
-        });
-        await writeSuccess(tx, deps, run, row, { output });
+        const wrote = await writeSuccess(tx, deps, run, row, { output });
+        if (wrote) {
+          await recordStepArtifacts(tx, {
+            run,
+            step,
+            output,
+            untrusted: ctx.untrusted,
+            effect: "K2",
+            at: deps.now(),
+          });
+        }
       });
       return "recorded";
     }
@@ -258,15 +260,17 @@ async function promoteStaged(
       .update(effectKeys)
       .set({ status: "done", output: keyOutput(output) })
       .where(eq(effectKeys.key, key));
-    await recordStepArtifacts(tx, {
-      run,
-      step,
-      output,
-      untrusted: ctx.untrusted,
-      effect: "K2",
-      at: deps.now(),
-    });
-    await writeSuccess(tx, deps, run, row, { output });
+    const wrote = await writeSuccess(tx, deps, run, row, { output });
+    if (wrote) {
+      await recordStepArtifacts(tx, {
+        run,
+        step,
+        output,
+        untrusted: ctx.untrusted,
+        effect: "K2",
+        at: deps.now(),
+      });
+    }
   });
   await discardStaging(deps, cfg, run, null, pin);
   return "recorded";

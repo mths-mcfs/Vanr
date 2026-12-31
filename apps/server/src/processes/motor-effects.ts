@@ -17,6 +17,7 @@ import { recordStepArtifacts } from "./artifacts";
 import { effectContextFor, toolPoliciesFor } from "./motor-policies";
 import {
   type EffectStep,
+  isTerminal,
   type KindResult,
   type MotorConfig,
   missing,
@@ -240,15 +241,18 @@ export async function workspaceEffect(
           if (prior?.status !== "done") throw effectUnknown();
           result = { output: fromKey(prior.output) };
         }
-        await tx.update(processRunSteps).set({ effectKey: key }).where(eq(processRunSteps.id, row.id));
-        await recordStepArtifacts(tx, {
-          run,
-          step,
-          output: result.output,
-          untrusted: ctx.untrusted,
-          at: deps.now(),
-        });
-        await writeSuccess(tx, deps, run, row, result);
+        const wrote = await writeSuccess(tx, deps, run, row, result, { effectKey: key });
+        if (wrote) {
+          await recordStepArtifacts(tx, {
+            run,
+            step,
+            output: result.output,
+            untrusted: ctx.untrusted,
+            at: deps.now(),
+          });
+        } else if (claimed) {
+          throw new StepError("process.run_ended", "The step is no longer running", false);
+        }
         return commit;
       });
       break;
@@ -271,7 +275,14 @@ export async function writeSuccess(
   run: RunRow,
   row: StepRow,
   result: StepResult & { agentRunId?: string | null },
-) {
+  extra?: { effectKey?: string },
+): Promise<boolean> {
+  const [liveRun] = await tx
+    .select({ status: processRuns.status })
+    .from(processRuns)
+    .where(eq(processRuns.id, run.id))
+    .for("no key update");
+  if (!liveRun || isTerminal(liveRun.status)) return false;
   const cost = Number.isFinite(result.costUsd) ? Math.max(0, result.costUsd ?? 0) : 0;
   const [cur] = await tx
     .select({ costUsd: processRunSteps.costUsd })
@@ -289,12 +300,15 @@ export async function writeSuccess(
       costUsd: nextCost,
       finishedAt: deps.now(),
       ...(result.agentRunId ? { agentRunId: result.agentRunId } : {}),
+      ...(extra?.effectKey !== undefined ? { effectKey: extra.effectKey } : {}),
     })
     .where(and(eq(processRunSteps.id, row.id), inArray(processRunSteps.status, ["pending", "running"])))
     .returning({ id: processRunSteps.id });
-  if (done && delta > 0)
+  if (!done) return false;
+  if (delta > 0)
     await tx
       .update(processRuns)
       .set({ costUsd: sql`${processRuns.costUsd} + ${delta}` })
       .where(eq(processRuns.id, run.id));
+  return true;
 }

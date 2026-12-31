@@ -288,16 +288,24 @@ async function succeedWaitIn(
   untrusted: boolean,
 ) {
   const at = deps.now();
+  const [liveRun] = await tx
+    .select({ status: processRuns.status })
+    .from(processRuns)
+    .where(eq(processRuns.id, run.id))
+    .for("no key update");
+  if (liveRun?.status !== "waiting") return;
   const [done] = await tx
     .update(processRunSteps)
     .set({ status: "succeeded", output, finishedAt: at })
     .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "waiting")))
     .returning({ id: processRunSteps.id });
   if (!done) return;
-  await tx
+  const [updatedRun] = await tx
     .update(processRuns)
     .set({ status: "running", wait: null, waitUntil: null, updatedAt: at })
-    .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
+    .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")))
+    .returning({ id: processRuns.id });
+  if (!updatedRun) return;
   if (row.decisionItemId) {
     await recordStepArtifacts(tx, {
       run,
@@ -351,6 +359,11 @@ async function failStepIn(
   const retryable = err instanceof StepError ? err.retryable : true;
   const reportedCost =
     err instanceof StepError && Number.isFinite(err.costUsd) ? Math.max(0, err.costUsd) : 0;
+  await tx
+    .select({ id: processRuns.id })
+    .from(processRuns)
+    .where(eq(processRuns.id, run.id))
+    .for("no key update");
   const [cur] = await tx
     .select({ costUsd: processRunSteps.costUsd })
     .from(processRunSteps)

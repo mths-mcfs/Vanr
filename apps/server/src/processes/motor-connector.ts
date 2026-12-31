@@ -67,6 +67,12 @@ export async function connectorEffect(
       !isApprovedPluginStep(step, row),
     );
   const readSources = (call.raises ?? []).filter((r) => r.flag === "A").map((r) => r.source);
+  const pluginExternal = step.config.service.startsWith("plugin:") && readSources.length > 0;
+  const isReadConnector =
+    ec.pluginAccess === "read" ||
+    ec.serverEffect === "K0" ||
+    (ec.serverEffect == null && (call.effect === "K0" || step.config.effect === "K0"));
+  const artifactEffect = isReadConnector ? "K0" : call.effect;
   const claimed = await db.transaction(async (tx) => {
     const [mine] = await tx
       .insert(effectKeys)
@@ -80,27 +86,31 @@ export async function connectorEffect(
     const [prior] = await db.select().from(effectKeys).where(eq(effectKeys.key, key));
     if (prior?.status === "done") {
       const output = fromKey(prior.output);
-      const cachedRisk = step.config.service.startsWith("plugin:") ? readStepRisk(output) : null;
+      const cachedRisk = readStepRisk(output);
       const replayRisk =
-        step.config.service.startsWith("plugin:") && (cachedRisk || readSources.length > 0)
+        cachedRisk || pluginExternal
           ? {
               ...cachedRisk,
-              ...(cachedRisk?.readExternal || readSources.length > 0 ? { readExternal: true } : {}),
-              sources: [...(cachedRisk?.sources ?? []), ...readSources],
+              ...(cachedRisk?.readExternal || pluginExternal ? { readExternal: true } : {}),
+              sources: [...(cachedRisk?.sources ?? []), ...(pluginExternal ? readSources : [])],
             }
           : undefined;
       const finalOutput = withServerRisk(output, replayRisk);
+      const stepUntrusted =
+        ctx.untrusted || readSources.length > 0 || readStepRisk(finalOutput)?.readExternal === true;
       tooLarge(finalOutput);
       await db.transaction(async (tx) => {
-        await recordStepArtifacts(tx, {
-          run,
-          step,
-          output: finalOutput,
-          untrusted: ctx.untrusted,
-          effect: call.effect,
-          at: deps.now(),
-        });
-        await writeSuccess(tx, deps, run, row, { output: finalOutput });
+        const wrote = await writeSuccess(tx, deps, run, row, { output: finalOutput });
+        if (wrote) {
+          await recordStepArtifacts(tx, {
+            run,
+            step,
+            output: finalOutput,
+            untrusted: stepUntrusted,
+            effect: artifactEffect,
+            at: deps.now(),
+          });
+        }
       });
       return "recorded";
     }
@@ -134,15 +144,21 @@ export async function connectorEffect(
       `The action failed after it may have gone out: ${errorText(err)}`.slice(0, 2_000),
     );
   }
-  const persistedOutput =
-    readSources.length > 0 && step.config.service.startsWith("plugin:")
-      ? withServerRisk(result.output, {
+  const effectiveRisk =
+    result.risk || pluginExternal
+      ? {
           ...result.risk,
-          readExternal: true,
-          sources: [...(result.risk?.sources ?? []), ...readSources],
-        })
-      : result.output;
+          ...(result.risk?.readExternal || pluginExternal ? { readExternal: true } : {}),
+          sources: [...(result.risk?.sources ?? []), ...(pluginExternal ? readSources : [])],
+        }
+      : undefined;
+  const persistedOutput = withServerRisk(result.output, effectiveRisk);
   const persistedResult: StepResult = { ...result, output: persistedOutput };
+  const stepUntrusted =
+    ctx.untrusted ||
+    readSources.length > 0 ||
+    effectiveRisk?.readExternal === true ||
+    readStepRisk(persistedOutput)?.readExternal === true;
   const big = outputTooLarge(persistedOutput);
   await db.transaction(async (tx) => {
     await tx
@@ -150,15 +166,17 @@ export async function connectorEffect(
       .set({ status: "done", output: keyOutput(big ? { truncated: true } : persistedOutput) })
       .where(eq(effectKeys.key, key));
     if (!big) {
-      await recordStepArtifacts(tx, {
-        run,
-        step,
-        output: persistedOutput,
-        untrusted: ctx.untrusted,
-        effect: call.effect,
-        at: deps.now(),
-      });
-      await writeSuccess(tx, deps, run, row, persistedResult);
+      const wrote = await writeSuccess(tx, deps, run, row, persistedResult);
+      if (wrote) {
+        await recordStepArtifacts(tx, {
+          run,
+          step,
+          output: persistedOutput,
+          untrusted: stepUntrusted,
+          effect: artifactEffect,
+          at: deps.now(),
+        });
+      }
     }
   });
   if (big) tooLarge(persistedOutput);
