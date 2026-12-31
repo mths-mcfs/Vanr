@@ -294,6 +294,15 @@ export const DecisionPage = s.object({
 });
 export type DecisionPage = Infer<typeof DecisionPage>;
 
+export const BatchDecisionFailure = s.object({ id: s.string, code: s.string, message: s.string });
+export type BatchDecisionFailure = Infer<typeof BatchDecisionFailure>;
+
+export const BatchDecisionResult = s.object({
+  resolved: s.array(C.DecisionItem),
+  failed: s.array(BatchDecisionFailure),
+});
+export type BatchDecisionResult = Infer<typeof BatchDecisionResult>;
+
 export const ActionableDecisionSummary = s.object({
   actionable: s.number,
   urgent: s.number,

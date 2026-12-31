@@ -70,8 +70,9 @@ export const isDeskDecision = (row: Pick<DecisionRow, "kind" | "subjectKind" | "
   row.subjectKind === "desk_conversation" &&
   row.subjectId !== null;
 
-const isDeskEffectApproval = (r: Pick<DecisionRow, "kind" | "subjectKind" | "subjectId" | "payload">) =>
-  isDeskDecision(r) && r.payload.tool === "desk.send_message" && typeof r.payload.payloadHash === "string";
+export const isDeskEffectApproval = (
+  r: Pick<DecisionRow, "kind" | "subjectKind" | "subjectId" | "payload">,
+) => isDeskDecision(r) && r.payload.tool === "desk.send_message" && typeof r.payload.payloadHash === "string";
 
 const alreadyResolved = () => conflict("decision.already_resolved", "Already decided");
 
@@ -304,6 +305,27 @@ export interface ResolveInput {
     scope: "process" | "sector";
   };
   desk?: DeskDecisionActions;
+  expectedUpdatedAt?: string;
+  assertLocked?: (locked: DecisionRow, approval: ApprovalRow | null) => void;
+}
+
+async function lockPendingItem(
+  tx: Tx,
+  row: DecisionRow,
+  approval: ApprovalRow | null,
+  input: ResolveInput,
+): Promise<DecisionRow> {
+  const [locked] = await tx
+    .select()
+    .from(decisionItems)
+    .where(and(eq(decisionItems.id, row.id), eq(decisionItems.workspaceId, row.workspaceId)))
+    .for("update");
+  if (!locked) throw notFound("Decision not found");
+  if (locked.status !== "pending") throw alreadyResolved();
+  if (input.expectedUpdatedAt !== undefined && locked.updatedAt.toISOString() !== input.expectedUpdatedAt)
+    throw conflict("decision.stale", "The item changed since you loaded it");
+  input.assertLocked?.(locked, approval);
+  return locked;
 }
 
 export async function resolveDecision(
@@ -377,13 +399,7 @@ export async function resolveDecision(
         .where(eq(workspaces.id, me.workspaceId))
         .for("no key update");
     if (input.wiki) await lockWorkspaceWikiPromotions(tx, me.workspaceId);
-    const [locked] = await tx
-      .select()
-      .from(decisionItems)
-      .where(and(eq(decisionItems.id, row.id), eq(decisionItems.workspaceId, me.workspaceId)))
-      .for("update");
-    if (!locked) throw notFound("Decision not found");
-    if (locked.status !== "pending") throw alreadyResolved();
+    const locked = await lockPendingItem(tx, row, null, input);
     const after: (() => Promise<void>)[] = [];
     const resolution: DecisionResolution = {
       choice,
@@ -596,6 +612,13 @@ async function resolveApprovalItem(
       isPrimary: agent.isPrimary,
     };
     if (!role || !canDecideFor({ ...me, role }, owner, approval)) throw forbidden(notDecider(owner));
+    const [lockedApproval] = await tx
+      .select()
+      .from(approvals)
+      .where(and(eq(approvals.id, approval.id), eq(approvals.workspaceId, me.workspaceId)))
+      .for("update");
+    if (!lockedApproval) throw notFound("Approval not found");
+    await lockPendingItem(tx, row, lockedApproval, input);
     const next = await recordDecision(tx, approval, {
       status: decision,
       deciderUserId: me.userId,

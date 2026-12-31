@@ -86,6 +86,33 @@ export default {
   "act.promote": "Promote",
   "act.revise": "Revise first",
   "act.taken": "I'm handling it",
+  "act.retry_all": "Retry affected runs",
+  "act.inspect_manually": "Inspect manually",
+
+  "incident.occurrences.label": "Occurrences",
+  "incident.occurrences.one": "1 occurrence",
+  "incident.occurrences.many": "{count} occurrences",
+  "incident.effectUnknown": "External effect is unknown. Inspect individually instead of retrying in bulk.",
+
+  "batch.region": "Batch resolution",
+  "batch.selected.one": "1 item selected",
+  "batch.selected.many": "{count} items selected",
+  "batch.selectLabel": "Select for batch",
+  "batch.selectItem": "Select {title} for batch",
+  "batch.choice": "Batch action",
+  "batch.apply": "Apply to selected",
+  "batch.dismiss": "Dismiss selected",
+  "batch.clear": "Clear selection",
+  "batch.ineligible.k3": "Irreversible K3 decisions must be decided individually.",
+  "batch.ineligible.browser_intervention": "Personal browser interventions must be handled individually.",
+  "batch.ineligible.effect_unknown": "External effect is unknown. Bulk resolution is blocked.",
+  "batch.ineligible.approval_hash_required": "Approvals must be reviewed individually.",
+  "batch.ineligible.heterogeneous": "Different type from the current batch selection.",
+  "batch.result.resolved": "{count} decided.",
+  "batch.result.dismissed": "{count} dismissed.",
+  "batch.result.partial": "{resolved} updated, {failed} could not be updated.",
+  "batch.result.stale": "{count} changed since you loaded the queue. Reload and review them.",
+  "batch.result.failed": "{count} could not be updated.",
 
   "evidence.run": "What the run found",
   "evidence.receipt": "What it changed",
@@ -258,4 +285,13 @@ export default {
     "What would run is not what you saw. Reload and look at it again before you decide.",
   "error.approval.gone": "The work that asked stopped, so there is nothing to decide.",
   "error.agent.archived": "This agent was archived, so its action can't run.",
+  "error.batch.heterogeneous": "Select items of the same type to resolve together.",
+  "error.batch.k3_forbidden": "Irreversible K3 decisions cannot be resolved in a batch.",
+  "error.batch.browser_intervention_forbidden":
+    "Personal browser interventions cannot be resolved in a batch.",
+  "error.batch.effect_unknown_forbidden":
+    "Items with an unknown external effect cannot be retried or approved in a batch.",
+  "error.batch.approval_hash_required":
+    "Approvals require individual payload review and cannot be approved in a batch.",
+  "error.batch.duplicate_items": "Each item can only appear once in a batch.",
 } as const satisfies Catalog;

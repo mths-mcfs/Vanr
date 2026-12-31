@@ -5,7 +5,7 @@ import type { ReactElement, ReactNode } from "react";
 import { AppLink } from "../../app/navigation.tsx";
 import { useLookup, useMessages } from "../../i18n/react.tsx";
 import { gateReasons } from "./Approval.tsx";
-import { isDeskDecisionItem, isDeskEffectApprovalItem, type KindView } from "./payload.ts";
+import { isDeskDecisionItem, isDeskEffectApprovalItem, type KindView, readIncidentGroup } from "./payload.ts";
 import { type Processes, type Sectors, sectorTone } from "./shared.tsx";
 
 export const PRESETS = {
@@ -134,7 +134,35 @@ export function KindFacts({
           {process}
         </>
       );
-    case "process_ask":
+    case "process_ask": {
+      const incident = readIncidentGroup(item);
+      if (incident !== null) {
+        return (
+          <>
+            <Fact
+              title={t("incident.occurrences.label")}
+              value={
+                <span className="decision-fact__count">
+                  {incident.occurrenceCount === 1
+                    ? t("incident.occurrences.one")
+                    : t("incident.occurrences.many", { count: incident.occurrenceCount })}
+                </span>
+              }
+            />
+            {process}
+            <Fact
+              title={t("fact.why")}
+              value={item.summary !== "" ? item.summary : `${incident.errorCode} (${incident.resource})`}
+              link={page}
+            />
+            {(!incident.bulkRetryAllowed || incident.errorCode === "process.effect_unknown") && (
+              <p className="decision-note" data-tone="decision" role="status">
+                {t("incident.effectUnknown")}
+              </p>
+            )}
+          </>
+        );
+      }
       return (
         <>
           {process}
@@ -149,6 +177,7 @@ export function KindFacts({
           />
         </>
       );
+    }
     case "cross_sector_debate":
       return (
         <>

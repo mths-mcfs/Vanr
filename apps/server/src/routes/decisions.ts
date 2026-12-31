@@ -6,6 +6,7 @@ import {
   type ActionableDecisionSummary,
   getActionableDecisionSummary,
 } from "../decisions/actionable-summary";
+import { type BatchResolveResult, batchResolveDecisions } from "../decisions/batch";
 import { coverageFor } from "../decisions/coverage";
 import {
   type DecisionPorts,
@@ -100,6 +101,15 @@ const resolveBody = z
 
 const dismissBody = z.object({ note: z.string().trim().max(2000).optional() }).strict();
 
+const batchResolveBody = z
+  .object({
+    items: z.array(z.object({ id, updatedAt: z.iso.datetime() }).strict()),
+    outcome: z.enum(["resolved", "dismissed"]),
+    choice: z.string().trim().min(1).max(200),
+    note: z.string().trim().max(2000).nullable().optional(),
+  })
+  .strict();
+
 async function notifyDecision(
   c: Ctx,
   workspaceId: string,
@@ -147,6 +157,12 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
       at: now(),
     });
     return c.json(out satisfies KnowledgeCoverage);
+  });
+
+  app.post(`${WORKSPACE}/decisions/batch-resolve`, async (c) => {
+    const me = requireMember(c);
+    const body = await readJson(c, batchResolveBody);
+    return c.json((await batchResolveDecisions(c.get("deps"), ports, me, body)) satisfies BatchResolveResult);
   });
 
   app.get(`${WORKSPACE}/decisions/:decisionId`, async (c) => {

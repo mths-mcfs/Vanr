@@ -34,6 +34,7 @@ export function decisionsServer() {
       } satisfies KnowledgeCoverage),
     resolved: [] as { decisionId: string; body: Record<string, unknown> }[],
     dismissed: [] as { decisionId: string; body: Record<string, unknown> }[],
+    batched: [] as Record<string, unknown>[],
   };
 
   const route = (verb: string, path: string, query: URLSearchParams, body: Record<string, unknown>) => {
@@ -72,6 +73,60 @@ export function decisionsServer() {
       const limit = Number(query.get("limit") ?? "50");
       const page = rest.slice(0, limit);
       return ok({ decisions: page, nextCursor: rest.length > limit ? (page.at(-1)?.id ?? null) : null });
+    }
+    if (verb === "POST" && path === `${W}/decisions/batch-resolve`) {
+      state.batched.push(body);
+      const rawItems = Array.isArray(body.items) ? (body.items as { id: string; updatedAt: string }[]) : [];
+      const outcome = body.outcome === "dismissed" ? "dismissed" : "resolved";
+      const choice = typeof body.choice === "string" ? body.choice : "";
+      const note = typeof body.note === "string" ? body.note : null;
+      const loaded = rawItems
+        .map((entry) => ({ entry, row: state.items.find((each) => each.id === entry.id) }))
+        .filter((pair) => pair.row !== undefined);
+      const kinds = new Set(loaded.map((pair) => pair.row?.kind));
+      if (kinds.size > 1) return fail(400, "batch.heterogeneous", "Batch items must share the same kind");
+      for (const { row } of loaded) {
+        if (row === undefined) continue;
+        if (row.effect === "K3") return fail(400, "batch.k3_forbidden", "K3 cannot be resolved in batch");
+        const inc =
+          typeof row.payload.incidentGroup === "object" && row.payload.incidentGroup !== null
+            ? (row.payload.incidentGroup as Record<string, unknown>)
+            : null;
+        if (
+          outcome === "resolved" &&
+          (row.payload.errorCode === "process.effect_unknown" ||
+            row.payload.bulkRetryAllowed === false ||
+            inc?.errorCode === "process.effect_unknown" ||
+            inc?.bulkRetryAllowed === false)
+        ) {
+          return fail(400, "batch.effect_unknown_forbidden", "Unknown effect cannot be retried in batch");
+        }
+      }
+      const resolved = [];
+      const failed: { id: string; code: string; message: string }[] = [];
+      for (const entry of rawItems) {
+        const row = state.items.find((each) => each.id === entry.id);
+        if (row === undefined) {
+          failed.push({ id: entry.id, code: "not_found", message: "Decision not found" });
+          continue;
+        }
+        if (row.status !== "pending") {
+          failed.push({ id: entry.id, code: "decision.already_resolved", message: "Already decided" });
+          continue;
+        }
+        if (row.updatedAt !== entry.updatedAt) {
+          failed.push({ id: entry.id, code: "stale", message: "Item changed since load" });
+          continue;
+        }
+        Object.assign(row, {
+          status: outcome,
+          resolution: { choice: outcome === "dismissed" ? "dismiss" : choice, note },
+          resolvedAt: AT,
+          resolvedBy: "usr_ana",
+        });
+        resolved.push(row);
+      }
+      return ok({ resolved, failed });
     }
     const one = path.match(new RegExp(`^${W}/decisions/([^/]+)(/resolve|/dismiss)?$`));
     if (!one) return null;

@@ -1,6 +1,7 @@
 import { schema } from "@vanr/engine/db";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import { recordProcessFailureIncident } from "../decisions/incidents";
 import { fromPremiseChallenged } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
 import { deskConsult } from "../desk/consult";
@@ -255,6 +256,28 @@ export function browserSignals(deps: AppDeps): Subscriber {
   };
 }
 
+export function processFailureDecisions(deps: AppDeps): Subscriber {
+  return {
+    name: "decisions.process_failures",
+    types: ["process.run_failed"],
+    async handle(event) {
+      if (event.type !== "process.run_failed") return;
+      const result = await recordProcessFailureIncident(deps, event);
+      if (!result.created && !result.updated) return;
+      await decisionChanged(deps, event.workspaceId, {
+        decisionId: result.row.id,
+        sectorId: result.row.sectorId,
+      }).catch((err) =>
+        log.warn("realtime.signal_failed", {
+          type: "decision.updated",
+          decisionId: result.row.id,
+          err,
+        }),
+      );
+    },
+  };
+}
+
 export function serverSubscribers(deps: AppDeps, motor: ProcessMotor): Subscriber[] {
   return [
     issueRoutines(deps),
@@ -263,6 +286,7 @@ export function serverSubscribers(deps: AppDeps, motor: ProcessMotor): Subscribe
     processEventWaits(motor, () => deps.db),
     baseWatchers(deps),
     premiseChallengedDecisions(deps),
+    processFailureDecisions(deps),
     browserSignals(deps),
     deskOutcomes(deps, motor),
     deskConsult(deps),
