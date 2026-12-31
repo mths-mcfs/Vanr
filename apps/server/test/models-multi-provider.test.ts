@@ -222,6 +222,16 @@ describe("credentials and models", () => {
         expect(credential).toMatchObject({ provider, revokedAt: null });
         expect((await models()).filter((m) => m.provider === provider).map((m) => m.id)).toContain(model);
         const { id: agentId } = await client.getPrincipalAgent({ workspaceId });
+        if (provider === "openai") {
+          expect((await client.getSettings({ workspaceId })).primaryCredentialId).toBe(credential.id);
+          expect((await client.getPrincipalAgent({ workspaceId })).model).toBe(fallback);
+          await client.updateSettings({ workspaceId, body: { primaryCredentialId: null } });
+          await client.updateAgent({
+            workspaceId,
+            agentId,
+            body: { credentialId: null, model: "claude-haiku-5-5" },
+          });
+        }
         const update = (body: { model?: string; credentialId?: string | null }) =>
           client.updateAgent({ workspaceId, agentId, body });
         expect(await refusal(update({ credentialId: credential.id }))).toEqual([400, "model"]);

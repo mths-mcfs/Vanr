@@ -1,0 +1,43 @@
+@layer vanr.app {
+  .readiness-home {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .readiness-home__body {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .readiness-strip {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: var(--vr-space-2);
+    width: min(100% - 2 * var(--vr-space-6), 42.5rem);
+    margin: var(--vr-space-4) auto 0;
+  }
+
+  .readiness-strip__link {
+    display: inline-flex;
+    align-items: center;
+    padding: var(--vr-space-1) var(--vr-space-3);
+    border: 1px solid var(--vr-line);
+    border-radius: var(--vr-radius-1);
+    background-color: var(--vr-bg-raised);
+    color: var(--vr-fg);
+    font-size: var(--vr-text-sm);
+    font-weight: var(--vr-weight-medium);
+    text-decoration: none;
+  }
+
+  .readiness-strip__link:hover {
+    background-color: var(--vr-bg-sunken);
+  }
+
+  .readiness-general-notice {
+    margin-bottom: var(--vr-space-4);
+  }
+}

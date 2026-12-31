@@ -621,6 +621,11 @@ describe("agent registry", () => {
         }),
         201,
       );
+      const settings = `${ws(workspaceId)}/settings`;
+      expect(
+        (await ok<{ primaryCredentialId: string | null }>(call(ana, "GET", settings))).primaryCredentialId,
+      ).toBe(cred.id);
+      await ok(call(ana, "PATCH", settings, { primaryCredentialId: null }));
       expect(cred).toMatchObject({ provider: "anthropic", keyPreview: "sk-ant-…1234", revokedAt: null });
       expect(JSON.stringify((await call(ana, "GET", creds)).body)).not.toContain("secret");
       const [row] = await server.deps.db
@@ -663,7 +668,6 @@ describe("agent registry", () => {
         false,
       );
       expect((await ok<AgentDetail>(call(ana, "GET", agentPath(workspaceId, lia.id)))).testModel).toBe(true);
-      const settings = `${ws(workspaceId)}/settings`;
       expect((await call(ana, "PATCH", settings, { primaryCredentialId: "nope" })).status).toBe(400);
       await ok(call(ana, "PATCH", settings, { primaryCredentialId: cred.id }));
       expect(await answersWithTest({}, { ...liaRow, credentialId: null })).toBe(false);

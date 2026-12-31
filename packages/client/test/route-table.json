@@ -1084,6 +1084,11 @@
     { "name": "getWikiSearch", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/wiki/search" },
     { "name": "getWikiTrash", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/wiki/trash" },
     { "name": "getWorkspace", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId" },
+    {
+      "name": "getWorkspaceReadiness",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/overview"
+    },
     { "name": "importBase", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/bases/import" },
     {
       "name": "importBaseTable",

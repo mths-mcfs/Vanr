@@ -9,8 +9,8 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import {
   budgetOf,
+  lockPrincipal,
   monthStart,
-  requireCredential,
   seesSpend,
   usageSince,
   workspaceBudgetDefaults,
@@ -42,10 +42,12 @@ import {
   toMember,
   toPerson,
 } from "../members";
+import { holdWorkspaceKeys } from "../models";
 import { recheckLiveViews } from "../runners/browser-live";
+import { alignPrincipalModelInTx, type WorkspaceReadiness, workspaceReadiness } from "../workspace-readiness";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
-const { workspaces, members, users, agents } = schema;
+const { workspaces, members, users, agents, credentials } = schema;
 
 const name = z.string().trim().min(1).max(80);
 const context = z.string().max(20_000);
@@ -136,13 +138,35 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
       }),
     );
     const deps = c.get("deps");
-    const { db } = deps;
-    await requireCredential(db, workspaceId, input.primaryCredentialId);
+    const { db, now } = deps;
     if (hasChanges(input)) {
-      const recoveredPrimary = await db.transaction(async (tx) => {
-        await tx.update(workspaces).set(input).where(eq(workspaces.id, workspaceId));
+      const recoveredPrimary = await db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as Db;
+        let nextPrimary: typeof credentials.$inferSelect | null = null;
         if (input.primaryCredentialId !== undefined) {
-          return clearWorkspacePrimaryRevokedInTx(tx as unknown as Db, workspaceId);
+          await holdWorkspaceKeys(tx, workspaceId, "no key update");
+          await lockPrincipal(tx, workspaceId);
+          if (input.primaryCredentialId !== null) {
+            const [cred] = await tx
+              .select()
+              .from(credentials)
+              .where(
+                and(
+                  eq(credentials.id, input.primaryCredentialId),
+                  eq(credentials.workspaceId, workspaceId),
+                  isNull(credentials.revokedAt),
+                ),
+              );
+            if (!cred) throw badRequest("Unknown credential", { field: "credentialId" });
+            nextPrimary = cred;
+          }
+        }
+        await tx.update(workspaces).set(input).where(eq(workspaces.id, workspaceId));
+        if (nextPrimary) {
+          await alignPrincipalModelInTx(tx, workspaceId, nextPrimary, now());
+        }
+        if (input.primaryCredentialId !== undefined) {
+          return clearWorkspacePrimaryRevokedInTx(tx, workspaceId);
         }
         return null;
       });
@@ -163,7 +187,8 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/overview`, async (c) => {
     const me = requireMember(c);
     const { workspaceId } = me;
-    const { db, now, ledger } = c.get("deps");
+    const deps = c.get("deps");
+    const { db, now, ledger } = deps;
     const [people] = await db
       .select({ n: count() })
       .from(members)
@@ -172,15 +197,15 @@ export function registerWorkspaces(app: Hono<AppEnv>) {
       .select()
       .from(agents)
       .where(and(eq(agents.workspaceId, workspaceId), isNull(agents.archivedAt)));
-    // Includes anonymous debate spend without identifying agents.
     const scope = await workspaceBudgetScope(db, workspaceId);
     const budget = scope.limitUsd;
     const spent = await ledger.spent(scope, now());
-    const overview: WorkspaceOverview = {
+    const overview: WorkspaceOverview & { readiness: WorkspaceReadiness } = {
       myApprovalQueue: (await approvalsWaitingFor(db, me)).length,
       budgetSpentPct: seesSpend(me) ? (budget > 0 ? Math.round((spent / budget) * 1000) / 10 : 0) : null,
       agents: active.length,
       people: people?.n ?? 0,
+      readiness: await workspaceReadiness(deps, me),
     };
     return c.json(overview, 200, { "cache-control": "no-store" });
   });

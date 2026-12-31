@@ -169,6 +169,7 @@ export function ProvidersSection() {
   const refetchAll = () => [
     { method: "listCredentials" as const, args: { workspaceId } },
     { method: "getSettings" as const, args: { workspaceId } },
+    { method: "getWorkspaceReadiness" as const, args: { workspaceId } },
     { method: "listModels" as const },
     { method: "getAgentRuntime" as const, args: { workspaceId } },
     { method: "getAgent" as const, args: { workspaceId } },
@@ -539,12 +540,17 @@ function CustomModelsEditor({
 }
 
 type InvalidationList = () => Array<
-  | { method: "listCredentials"; args: { workspaceId: string } }
-  | { method: "getSettings"; args: { workspaceId: string } }
+  | {
+      method:
+        | "listCredentials"
+        | "getSettings"
+        | "getWorkspaceReadiness"
+        | "getAgentRuntime"
+        | "getAgent"
+        | "getPrincipalAgent";
+      args: { workspaceId: string };
+    }
   | { method: "listModels" }
-  | { method: "getAgentRuntime"; args: { workspaceId: string } }
-  | { method: "getAgent"; args: { workspaceId: string } }
-  | { method: "getPrincipalAgent"; args: { workspaceId: string } }
 >;
 
 function AddProviderDialog({
@@ -612,11 +618,7 @@ function AddProviderDialog({
     }
     create.mutate({
       workspaceId,
-      body: {
-        label: trimmedLabel,
-        provider,
-        apiKey: trimmedKey,
-      },
+      body: { label: trimmedLabel, provider, apiKey: trimmedKey },
     });
   };
 
@@ -792,11 +794,7 @@ function RotateCredentialDialog({
       });
       return;
     }
-    rotate.mutate({
-      workspaceId,
-      credentialId: credential.id,
-      body: { apiKey: trimmedKey },
-    });
+    rotate.mutate({ workspaceId, credentialId: credential.id, body: { apiKey: trimmedKey } });
   };
 
   return (

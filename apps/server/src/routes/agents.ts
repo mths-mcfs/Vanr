@@ -89,6 +89,7 @@ import {
   withPlanOwner,
   withPlanOwners,
 } from "../runners/plans";
+import { createCredentialAndPromote, defaultModelForTarget, modelRunsOnTarget } from "../workspace-readiness";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 import { toSkill } from "./skills";
 
@@ -205,19 +206,6 @@ async function allowedTarget(
 ): Promise<AnsweringTarget> {
   const target = await answeringTarget(deps, payer, held);
   return target.kind === "none" ? { kind: "native", provider: "anthropic" } : target;
-}
-
-function defaultModelForTarget(target: AnsweringTarget): string {
-  if (target.kind === "custom") return target.models[0]?.id ?? DEFAULT_MODEL;
-  if (target.kind === "native") return utilityModel(target.provider, DEFAULT_MODEL);
-  return DEFAULT_MODEL;
-}
-
-function modelRunsOnTarget(target: AnsweringTarget, model: string): boolean {
-  if (target.kind === "any") return findModel(model) !== null;
-  if (target.kind === "custom") return target.models.some((m) => m.id === model);
-  if (target.kind === "native") return findModel(model)?.provider === target.provider;
-  return false;
 }
 
 async function requireModelRuns(
@@ -1093,7 +1081,8 @@ export function registerAgents(app: Hono<AppEnv>) {
 
   app.post(`${WORKSPACE}/credentials`, async (c) => {
     const me = requirePermission(c, "manage_credentials");
-    const { config, db, sealer } = c.get("deps");
+    const deps = c.get("deps");
+    const { config, sealer } = deps;
     const input = await readJson(
       c,
       z
@@ -1130,20 +1119,15 @@ export function registerAgents(app: Hono<AppEnv>) {
       }
       sealed = sealNativeKey(input.apiKey, sealer);
     }
-    const [row] = await db
-      .insert(credentials)
-      .values({
-        id: newId("cred"),
-        workspaceId: me.workspaceId,
-        label: input.label,
-        provider: input.provider,
-        secret: sealed.secret,
-        keyPreview: sealed.preview,
-        extra,
-        createdBy: me.userId,
-      })
-      .returning();
-    if (!row) throw new Error("credential insert returned nothing");
+    const row = await createCredentialAndPromote(deps, {
+      workspaceId: me.workspaceId,
+      userId: me.userId,
+      label: input.label,
+      provider: input.provider,
+      secret: sealed.secret,
+      keyPreview: sealed.preview,
+      extra,
+    });
     return c.json(toCredential(row), 201);
   });
 

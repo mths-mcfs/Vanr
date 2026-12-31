@@ -616,15 +616,48 @@ describe("PluginsSection and PluginHostScreen", () => {
     const user = userEvent.setup();
     const server = newServer();
     new FakeSectors(server);
+    const installPlugin = server.plugins.operations().installPlugin;
+    if (!installPlugin) throw new Error("missing installPlugin operation");
+    const installed = installPlugin({ workspaceId: "workspace_birchwood" }, server.sessionFor("usr_ana"), {
+      manifest: {
+        manifestVersion: 1,
+        slug: "lead-template-test",
+        name: "Lead Template Test",
+        version: "1.0.0",
+        description: "Test plugin with a declarative process template.",
+        permissions: ["events:subscribe"],
+        processTemplates: [
+          {
+            name: "Qualificacao de Lead",
+            description: "Scores incoming leads and awaits approval.",
+            spec: {
+              version: 1,
+              name: "Qualificacao de Lead",
+              triggers: [{ kind: "event", event: "issue.created" }],
+              entry: "score_lead",
+              steps: [
+                {
+                  id: "score_lead",
+                  title: "Score lead",
+                  kind: "deterministic_code",
+                  config: { source: "return { score: 80 };" },
+                },
+                {
+                  id: "review_lead",
+                  title: "Review lead",
+                  kind: "wait_decision",
+                  context: { steps: ["score_lead"] },
+                  config: { question: "Approve lead?", timeoutMs: 86_400_000 },
+                },
+              ],
+              edges: [{ from: "score_lead", to: "review_lead" }],
+            },
+          },
+        ],
+      },
+    });
+    expect(installed.status).toBe(201);
     const app = await renderApp({ path: `${HOME}/settings/plugins`, server, signedInAs: "usr_ana" });
-
-    await screen.findByText("CRM Sync Pack · v1.0.0");
-    const installButtons = screen.getAllByRole("button", { name: "Install" });
-    const crmInstall = installButtons[1];
-    if (!crmInstall) throw new Error("missing crm install button");
-    await user.click(crmInstall);
-    const crmInstallDialog = await screen.findByRole("dialog");
-    await user.click(within(crmInstallDialog).getByRole("button", { name: "Install plugin" }));
 
     await user.click(await screen.findByRole("button", { name: "Manage" }));
     expect(await screen.findByText("Process templates")).toBeDefined();
