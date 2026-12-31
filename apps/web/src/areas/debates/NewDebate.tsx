@@ -41,7 +41,9 @@ import {
 
 const FORMATS = ["decision", "plan"] as const satisfies readonly DebateFormat[];
 const STYLES = ["standard", "calibrated"] as const satisfies readonly DebateStyle[];
-const SEAT_ROLES = ["debater", "devil"] as const satisfies readonly DebateRole[];
+const SECTOR_ROLES = ["debater", "devil", "checker"] as const satisfies readonly DebateRole[];
+const PERSON_ROLES = ["debater", "devil"] as const satisfies readonly DebateRole[];
+const rolesForKey = (key: string) => (key.startsWith("sector:") ? SECTOR_ROLES : PERSON_ROLES);
 const DEFAULT_ROUNDS = "default";
 const DEFAULT_ESTIMATE_ROUNDS = 1;
 
@@ -401,6 +403,7 @@ export function NewDebate({
                 <TextRow tone="muted">{t("start.roles.hint")}</TextRow>
                 {seatRows.map(({ key, id }) => {
                   const name = names.current.get(id) ?? t("someone");
+                  const choices = rolesForKey(key);
                   return (
                     <Row
                       key={key}
@@ -413,11 +416,11 @@ export function NewDebate({
                           onValueChange={(value) =>
                             setRoles((all) => ({
                               ...all,
-                              [key]: SEAT_ROLES.find((each) => each === value) ?? "debater",
+                              [key]: choices.find((each) => each === value) ?? "debater",
                             }))
                           }
                         >
-                          {SEAT_ROLES.map((each) => (
+                          {choices.map((each) => (
                             <SelectItem key={each} value={each}>
                               {t(`role.${each}`)}
                             </SelectItem>

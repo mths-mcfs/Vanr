@@ -8,7 +8,7 @@ import { afterSave, dropOutside, lockDebate, publishRevealed, revealHidden, save
 import { drainConcludedOutbox } from "./outbox";
 import { synthesize } from "./synthesis";
 import { agentTurn, sectorTurn } from "./turns";
-import { checkerIds, type DebateRow, type DebateSet, modelSeat, postRole, roundSpeakers } from "./types";
+import { checkerSpeakers, type DebateRow, type DebateSet, modelSeat, postRole, roundSpeakers } from "./types";
 import { callPeople, postsOf, votesOf } from "./visibility";
 
 const { debates } = schema;
@@ -43,7 +43,7 @@ export async function step(
   }
   if (row.pendingSpeakers.length === 0) {
     const more =
-      checkerIds(row).length && row.checkedRound !== row.round
+      checkerSpeakers(row).length && row.checkedRound !== row.round
         ? await checkRound(deps, row)
         : await closeRound(deps, row);
     return { more, triggeredRoutineExecutions: [] };

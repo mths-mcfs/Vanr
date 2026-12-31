@@ -103,8 +103,8 @@ export const roleOf = (row: Pick<DebateRow, "roles">, s: DebateSpeaker): DebateR
 export const roundSpeakers = (row: Pick<DebateRow, "roles" | "speakers">) =>
   row.speakers.filter((s) => roleOf(row, s) !== "checker");
 
-export const checkerIds = (row: Pick<DebateRow, "roles" | "speakers">) =>
-  row.speakers.filter((s) => s.type === "agent" && roleOf(row, s) === "checker").map((s) => s.id);
+export const checkerSpeakers = (row: Pick<DebateRow, "roles" | "speakers">): DebateSpeaker[] =>
+  row.speakers.filter((s) => modelSeat(s) && roleOf(row, s) === "checker");
 
 export const postRole = (post: DebatePostRow, row: Pick<DebateRow, "roles">): DebateRole => {
   const saved = post.meta.role;

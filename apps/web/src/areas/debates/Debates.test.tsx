@@ -469,6 +469,34 @@ describe("starting a debate", () => {
       roles: [{ speaker: { type: "sector", id: "sec_print" }, role: "devil" }],
     });
   });
+
+  test("sectors can take the checker role while people cannot, and a lone sector checker cannot start", async () => {
+    const { server } = withSectors();
+    const app = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+    await app.user.click(await screen.findByRole("button", { name: "Start a debate" }));
+    const form = within(await screen.findByRole("form", { name: "Start a debate" }));
+    await app.user.type(form.getByRole("textbox", { name: /^Question/ }), "Which carrier is faster?");
+    await app.user.click(await form.findByRole("switch", { name: "Print" }));
+    await app.user.click(form.getByRole("switch", { name: "Íris Valença" }));
+    const start = form.getByRole("button", { name: "Start" });
+
+    await app.user.click(form.getByRole("combobox", { name: "Role of Íris Valença" }));
+    expect(screen.queryByRole("option", { name: "Checker" }) === null).toBe(true);
+    await app.user.keyboard("{Escape}");
+
+    await chooseOption(app, form.getByRole("combobox", { name: "Role of Print" }), "Checker");
+    expect(form.getByRole("alert").textContent).toBe("Keep at least one sector as a debater.");
+    expect(start.hasAttribute("disabled")).toBe(true);
+
+    await app.user.click(form.getByRole("switch", { name: "Shipping" }));
+    expect(form.queryByText("Keep at least one sector as a debater.") === null).toBe(true);
+    await app.user.click(start);
+    await waitFor(() => expect(app.address().startsWith(`/workspace/${WORKSPACE}/debates/deb`)).toBe(true));
+    const call = app.server.calls.filter((each) => each.method === "createDebate").at(-1);
+    expect(call?.params).toMatchObject({
+      roles: [{ speaker: { type: "sector", id: "sec_print" }, role: "checker" }],
+    });
+  });
 });
 
 describe("the fake follows the server", () => {

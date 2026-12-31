@@ -155,6 +155,7 @@ export async function buildSystemPrompt(host: RuntimeHost, live: Live): Promise<
         "resume_sector, list_sector_grants, manage_sector_grant.\n" +
         "- Build processes: draft with create_process_draft or update_process_draft, dry-run with simulate_process, " +
         "and only after a dry run offer to publish with publish_process.\n" +
+        "- Launch processes: trigger_sector_process for one run, coordinate_sector_processes for a durable idempotent batch across permitted sectors.\n" +
         "- Manage knowledge and Desk: create_base, add_base_column, create_base_view, promote_wiki_page, " +
         "list_knowledge_watchers, create_knowledge_watcher, list_desk_bridges, configure_desk_bridge.\n" +
         "- Report and run ad-hoc analysis: summarize_sector_activity for what a sector did; list_decisions and " +
