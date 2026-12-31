@@ -646,30 +646,27 @@ export class CdpBrowser implements BrowserDriver {
     leaseOwner: string | null,
     mode: HeadedMode,
   ): Promise<Session> {
-    if (this.closing) throw canceled();
     const pool = this.getPool();
-    await pool.waitClosing(key);
-    if (this.closing) throw canceled();
-    const live = this.sessions.get(key);
-    if (live && !live.cdp.closed) {
-      sameScope(live.agent, agent);
-      assertSessionMode(live.headed, mode);
-      return live;
-    }
-    if (live?.cdp.closed) {
-      await this.closeSession(key, "error");
-      await pool.waitClosing(key);
+    let start: Promise<Session> | undefined;
+    for (;;) {
       if (this.closing) throw canceled();
-      const current = this.sessions.get(key);
-      if (current && !current.cdp.closed) {
-        sameScope(current.agent, agent);
-        if (leaseOwner !== null) pool.assertLease(key, profileId, leaseOwner);
-        assertSessionMode(current.headed, mode);
-        return current;
+      if (pool.isClosing(key)) {
+        await pool.waitClosing(key);
+        continue;
       }
-    }
-    let start = this.starting.get(key);
-    if (!start) {
+      const live = this.sessions.get(key);
+      if (live && !live.cdp.closed) {
+        sameScope(live.agent, agent);
+        if (leaseOwner !== null) pool.assertLease(key, profileId, leaseOwner);
+        assertSessionMode(live.headed, mode);
+        return live;
+      }
+      if (live?.cdp.closed) {
+        await this.closeSession(key, "error");
+        continue;
+      }
+      start = this.starting.get(key);
+      if (start) break;
       if (mode.headed) assertHeadedDisplay(this.opts.displayDeps);
       pool.reserveLaunch(key, profileId, leaseOwner, this.sessions, this.starting);
       start = this.launch(key, agent, send, policy, profileId, mode.headed)
@@ -683,6 +680,7 @@ export class CdpBrowser implements BrowserDriver {
         });
       this.starting.set(key, start);
       this.launching.set(key, agent);
+      break;
     }
     const s = await start;
     if (this.closing) throw canceled();
@@ -1071,8 +1069,10 @@ export class CdpBrowser implements BrowserDriver {
     guard?: (s: Session) => void,
   ) {
     const pool = this.getPool();
-    await pool.waitClosing(key);
-    await this.starting?.get(key)?.catch(() => {});
+    if (pool.isClosing(key)) await pool.waitClosing(key);
+    const inflight = this.starting?.get(key);
+    if (inflight) await inflight.catch(() => {});
+    if (pool.isClosing(key)) await pool.waitClosing(key);
     if (signal?.aborted) throw canceled();
     const s = this.sessions.get(key);
     if (!s) return;

@@ -462,6 +462,9 @@ export class BrowserPool {
     sessions?: ReadonlyMap<string, unknown>,
     starting?: ReadonlyMap<string, unknown>,
   ): void {
+    if (this.closing.has(key)) {
+      throw new RunnerError("no_slot", "Browser session is still closing");
+    }
     if (owner !== null) this.assertLease(key, profileId, owner);
     const alreadyCounted = this.slots.has(key) || sessions?.has(key) === true || starting?.has(key) === true;
     if (!alreadyCounted && this.activeCount(sessions, starting) >= this.maxConcurrentBrowsers) {
@@ -517,6 +520,10 @@ export class BrowserPool {
       ...(agent.profileId !== undefined ? { profileId: agent.profileId } : {}),
       timeoutMs: this.humanWaitTimeoutMs,
     };
+  }
+
+  isClosing(key: string): boolean {
+    return this.closing.has(key);
   }
 
   async waitClosing(key: string): Promise<void> {

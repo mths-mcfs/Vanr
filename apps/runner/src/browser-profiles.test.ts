@@ -1014,4 +1014,48 @@ describe("CdpBrowser profile isolation, concurrency, leases, timeout and display
       await browser.close();
     }
   }, 15_000);
+
+  test("concurrent browser.close and immediate same-profile reopen never overlap processes or drop replacement slot/lease", async () => {
+    clearSpawns();
+    process.env.FAKE_SLOW_SIGTERM_MS = "300";
+    const { browser } = makeBrowser({ maxConcurrentBrowsers: 1 });
+    try {
+      const p1Owner1: Principal = { ...agent, scope: scope("sec_a"), profileId: "crm", leaseOwner: "run_1" };
+      const p1Owner2: Principal = { ...agent2, scope: scope("sec_a"), profileId: "crm", leaseOwner: "run_2" };
+      const p2 = sectorPrincipal(scope("sec_a"), "erp");
+
+      await browser.handle("live_view.start", p1Owner1, { fps: 1, policy: policy() }, () => true);
+      const firstPid = spawnRecords()[0]?.pid as number;
+
+      let firstAliveAtReopenLaunch = true;
+      const origLaunch = Reflect.get(browser, "launch") as (...args: unknown[]) => Promise<unknown>;
+      Object.assign(browser, {
+        launch: (...args: unknown[]) => {
+          firstAliveAtReopenLaunch = pidRunning(firstPid);
+          return origLaunch.apply(browser, args);
+        },
+      });
+
+      const closing = browser.handle("browser.close", p1Owner1, {}, () => true);
+      await Promise.resolve();
+      const reopening = browser.handle("live_view.start", p1Owner1, { fps: 1, policy: policy() }, () => true);
+
+      await Promise.all([closing, reopening]);
+      expect(firstAliveAtReopenLaunch).toBe(false);
+      expect(pidRunning(firstPid)).toBe(false);
+      expect(spawnRecords().filter((r) => pidRunning(r.pid))).toHaveLength(1);
+
+      expect(
+        await codeOf(browser.handle("live_view.start", p2, { fps: 1, policy: policy() }, () => true)),
+      ).toBe("no_slot");
+      expect(
+        await codeOf(
+          browser.handle("browser.inspect", p1Owner2, { action: "click", policy: policy() }, () => true),
+        ),
+      ).toBe("no_slot");
+    } finally {
+      delete process.env.FAKE_SLOW_SIGTERM_MS;
+      await browser.close();
+    }
+  }, 15_000);
 });
