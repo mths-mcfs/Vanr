@@ -53,7 +53,6 @@ export function useDirectory(workspaceId: string): Directory {
   const admin = can(me.role, "configure");
   const peopleQuery = useApiQuery("listMembers", { workspaceId });
   const agentsQuery = useApiQuery("listAgents", { workspaceId });
-  // Archived ones too: an old debate still names the sectors that sat at it.
   const sectorsQuery = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
   const live = useMemo(
     () => (sectorsQuery.data ?? []).filter((sector) => sector.archivedAt === null),
@@ -242,9 +241,36 @@ export function useDebateOutcome(workspaceId: string, debateId: string) {
 }
 
 export function useLatchedMutation<K extends MethodName>(method: K, options?: ApiMutationOptions<K>) {
-  const mutation = useApiMutation(method, options);
+  const pending = useRef<{
+    callbacks?: MutateOptions<ResultOf<K>, ApiError, ArgsOf<K>>;
+    done?: () => void;
+  }>({});
+  const mutation = useApiMutation(method, {
+    ...options,
+    onSuccess: async (data, args, onMutateResult, context) => {
+      await options?.onSuccess?.(data, args, onMutateResult, context);
+      await pending.current.callbacks?.onSuccess?.(data, args, onMutateResult, context);
+    },
+    onError: async (error, args, onMutateResult, context) => {
+      await options?.onError?.(error, args, onMutateResult, context);
+      await pending.current.callbacks?.onError?.(error, args, onMutateResult, context);
+    },
+    onSettled: async (data, error, args, onMutateResult, context) => {
+      try {
+        await options?.onSettled?.(data, error, args, onMutateResult, context);
+        await pending.current.callbacks?.onSettled?.(data, error, args, onMutateResult, context);
+      } finally {
+        const finish = pending.current.done;
+        pending.current = {};
+        finish?.();
+      }
+    },
+  });
   const once = useOnce();
   const fire = (args: ArgsOf<K>, callbacks?: MutateOptions<ResultOf<K>, ApiError, ArgsOf<K>>) =>
-    once((done) => mutation.mutate(args, { ...callbacks, onSettled: done }));
+    once((done) => {
+      pending.current = { ...(callbacks !== undefined && { callbacks }), done };
+      mutation.mutate(args);
+    });
   return { ...mutation, fire };
 }
