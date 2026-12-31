@@ -1269,6 +1269,110 @@ describe("resumeProcessBrowserIntervention", () => {
     expect(intRow?.status).toBe("pending");
   });
 
+  test("re-parses and rejects decision payload mutated during async browser.inspect", async () => {
+    const cases: {
+      label: string;
+      mutatePayload: (payload: Record<string, unknown>) => Record<string, unknown>;
+    }[] = [
+      {
+        label: "instructions mutated",
+        mutatePayload: (payload) => ({ ...payload, instructions: "Different instructions" }),
+      },
+      {
+        label: "url mutated",
+        mutatePayload: (payload) => ({ ...payload, url: "https://other.example.com/step" }),
+      },
+      {
+        label: "pageFingerprint mutated",
+        mutatePayload: (payload) => ({ ...payload, pageFingerprint: "fp_tampered" }),
+      },
+      {
+        label: "schema invalidated",
+        mutatePayload: (payload) => ({ ...payload, generation: "invalid" }),
+      },
+    ];
+
+    for (const c of cases) {
+      const fix = await seedFixture();
+      const lease = await acquireLease(fix, { now: at(0) });
+      const openedRes = await openProcessBrowserIntervention(
+        { db: opened.db, now: () => at(1_000) },
+        {
+          workspaceId: fix.workspaceId,
+          sectorId: fix.sectorId,
+          runnerId: fix.runnerId,
+          profileId: fix.profile.id,
+          leaseId: lease.id,
+          expectedGeneration: lease.generation,
+          kind: "confirm",
+          instructions: "Confirm",
+          url: "https://portal.example.com/step",
+          pageFingerprint: "fp_live",
+          humanWaitMs: 30_000,
+        },
+      );
+      expect(openedRes.ok, c.label).toBe(true);
+      if (!openedRes.ok) return;
+
+      await resolveDecision(
+        makeResolveDeps(at(2_000)),
+        unusedPorts,
+        ownerMember(fix.workspaceId),
+        openedRes.decision.id,
+        { outcome: "resolved", choice: "approve", note: null },
+      );
+
+      const { hub, calls } = makeFakeHub({
+        online: [fix.runnerId],
+        handler: async () => {
+          await opened.db
+            .update(schema.decisionItems)
+            .set({
+              payload: c.mutatePayload(
+                openedRes.decision.payload as Record<string, unknown>,
+              ) as typeof openedRes.decision.payload,
+            })
+            .where(eq(schema.decisionItems.id, openedRes.decision.id));
+          return {
+            url: "https://portal.example.com/step",
+            allowed: true,
+            element: null,
+            fingerprint: "fp_live",
+          };
+        },
+      });
+
+      const resumed = await resumeProcessBrowserIntervention(
+        { db: opened.db, now: () => at(3_000), runners: hub },
+        {
+          workspaceId: fix.workspaceId,
+          sectorId: fix.sectorId,
+          interventionId: openedRes.intervention.id,
+        },
+      );
+      expect(calls.length, c.label).toBe(1);
+      expect(resumed, c.label).toMatchObject({
+        ok: false,
+        reason: "invalid_payload",
+        requireReapproval: true,
+      });
+
+      const [intRow] = await opened.db
+        .select()
+        .from(schema.browserInterventions)
+        .where(eq(schema.browserInterventions.id, openedRes.intervention.id));
+      expect(intRow?.status, c.label).toBe("pending");
+      expect(intRow?.handledAt, c.label).toBeNull();
+
+      const [leaseRow] = await opened.db
+        .select()
+        .from(schema.browserSessions)
+        .where(eq(schema.browserSessions.id, lease.id));
+      expect(leaseRow?.state, c.label).toBe("waiting_human");
+      expect(leaseRow?.generation, c.label).toBe(lease.generation);
+    }
+  });
+
   test("rejects strict binding mismatches before calling runner inspection", async () => {
     const setup = async () => {
       const fix = await seedFixture();
@@ -1568,7 +1672,7 @@ describe("expireProcessBrowserInterventions", () => {
 
     const closeCallForFix = calls.find((c) => c.runnerId === fix.runnerId);
     expect(closeCallForFix?.op).toBe("browser.close");
-    expect(closeCallForFix?.args).toEqual({ profileId: fix.profile.profileKey });
+    expect(closeCallForFix?.args).toEqual({ profileId: fix.profile.profileKey, leaseOwner: lease.id });
     expect("driver" in (closeCallForFix?.args ?? {})).toBe(false);
     expect(closeCallForFix?.opts?.agent).toBeNull();
     expect(closeCallForFix?.opts?.timeoutMs).toBe(2_500);
@@ -1819,5 +1923,160 @@ describe("expireProcessBrowserInterventions", () => {
       .where(eq(schema.decisionItems.id, canOpen.decision.id));
     expect(canDecAfter?.status).toBe("canceled");
     expect(canDecAfter?.updatedAt.toISOString()).toBe(at(6_500).toISOString());
+  });
+
+  test("skips browser.close when a newer live lease owns the same profile", async () => {
+    for (const nextState of ["active", "waiting_human"] as const) {
+      const fix = await seedFixture();
+      const firstLease = await acquireLease(fix, { ttlMs: 10_000, now: at(0) });
+      const firstOpen = await openProcessBrowserIntervention(
+        { db: opened.db, now: () => at(1_000) },
+        {
+          workspaceId: fix.workspaceId,
+          sectorId: fix.sectorId,
+          runnerId: fix.runnerId,
+          profileId: fix.profile.id,
+          leaseId: firstLease.id,
+          expectedGeneration: firstLease.generation,
+          kind: "login",
+          instructions: "First intervention",
+          humanWaitMs: 5_000,
+        },
+      );
+      expect(firstOpen.ok, nextState).toBe(true);
+      if (!firstOpen.ok) return;
+
+      await expireRunnerRequests({
+        db: opened.db,
+        now: () => at(6_000),
+        hub: { toChannel: () => {}, toUser: () => {} },
+      } as unknown as AppDeps);
+
+      const secondLease = await acquireLease(fix, { ttlMs: 60_000, now: at(6_500) });
+      expect(secondLease.id, nextState).not.toBe(firstLease.id);
+      if (nextState === "waiting_human") {
+        const secondOpen = await openProcessBrowserIntervention(
+          { db: opened.db, now: () => at(6_600) },
+          {
+            workspaceId: fix.workspaceId,
+            sectorId: fix.sectorId,
+            runnerId: fix.runnerId,
+            profileId: fix.profile.id,
+            leaseId: secondLease.id,
+            expectedGeneration: secondLease.generation,
+            kind: "confirm",
+            instructions: "Second intervention",
+            humanWaitMs: 60_000,
+          },
+        );
+        expect(secondOpen.ok, nextState).toBe(true);
+        if (!secondOpen.ok) return;
+      }
+
+      const { hub, calls } = makeFakeHub({ online: [fix.runnerId] });
+      const results = await expireProcessBrowserInterventions(
+        { db: opened.db, runners: hub, now: () => at(7_000) },
+        { workspaceId: fix.workspaceId, sectorId: fix.sectorId, runnerId: fix.runnerId },
+      );
+      const firstResult = results.find((r) => r.interventionId === firstOpen.intervention.id);
+      expect(firstResult, nextState).toEqual({
+        interventionId: firstOpen.intervention.id,
+        workspaceId: fix.workspaceId,
+        sectorId: fix.sectorId,
+        runnerId: fix.runnerId,
+        profileId: fix.profile.id,
+        profileKey: fix.profile.profileKey,
+        leaseId: firstLease.id,
+        decisionItemId: firstOpen.decision.id,
+        leaseExpired: false,
+        runnerCloseAttempted: false,
+        runnerClosed: false,
+      });
+      expect(calls, nextState).toEqual([]);
+
+      const [firstDecisionAfter] = await opened.db
+        .select()
+        .from(schema.decisionItems)
+        .where(eq(schema.decisionItems.id, firstOpen.decision.id));
+      expect(firstDecisionAfter?.status, nextState).toBe("expired");
+      expect(firstDecisionAfter?.updatedAt.toISOString(), nextState).toBe(at(7_000).toISOString());
+
+      const [secondLeaseAfter] = await opened.db
+        .select()
+        .from(schema.browserSessions)
+        .where(eq(schema.browserSessions.id, secondLease.id));
+      expect(secondLeaseAfter?.state, nextState).toBe(nextState);
+    }
+  });
+
+  test("expires lease-less process intervention without sending browser.close", async () => {
+    const fix = await seedFixture();
+    const intId = newId("bi");
+    const decId = newId("dec");
+    await opened.db.insert(schema.browserInterventions).values({
+      id: intId,
+      workspaceId: fix.workspaceId,
+      agentId: null,
+      runnerId: fix.runnerId,
+      sectorId: fix.sectorId,
+      profileId: fix.profile.id,
+      leaseId: null,
+      kind: "confirm",
+      status: "pending",
+      instructions: "No lease attached",
+      expiresAt: at(2_000),
+    });
+    await opened.db.insert(schema.decisionItems).values({
+      id: decId,
+      workspaceId: fix.workspaceId,
+      sectorId: fix.sectorId,
+      kind: "process_ask",
+      status: "pending",
+      title: "Lease-less intervention",
+      summary: "No lease attached",
+      effect: "K3",
+      subjectKind: "browser_intervention",
+      subjectId: intId,
+      payload: { options: ["approve", "reject"], allowFreeText: false },
+      dedupeKey: `browser_intervention:leaseless:${intId}`,
+      dueAt: at(2_000),
+      createdBy: null,
+    });
+
+    const { hub, calls } = makeFakeHub({ online: [fix.runnerId] });
+    const results = await expireProcessBrowserInterventions(
+      { db: opened.db, runners: hub, now: () => at(3_000) },
+      { workspaceId: fix.workspaceId, sectorId: fix.sectorId, runnerId: fix.runnerId },
+    );
+    expect(results).toEqual([
+      {
+        interventionId: intId,
+        workspaceId: fix.workspaceId,
+        sectorId: fix.sectorId,
+        runnerId: fix.runnerId,
+        profileId: fix.profile.id,
+        profileKey: fix.profile.profileKey,
+        leaseId: null,
+        decisionItemId: decId,
+        leaseExpired: false,
+        runnerCloseAttempted: false,
+        runnerClosed: false,
+      },
+    ]);
+    expect(calls).toEqual([]);
+
+    const [intAfter] = await opened.db
+      .select()
+      .from(schema.browserInterventions)
+      .where(eq(schema.browserInterventions.id, intId));
+    expect(intAfter?.status).toBe("expired");
+    expect(intAfter?.handledAt?.toISOString()).toBe(at(3_000).toISOString());
+
+    const [decAfter] = await opened.db
+      .select()
+      .from(schema.decisionItems)
+      .where(eq(schema.decisionItems.id, decId));
+    expect(decAfter?.status).toBe("expired");
+    expect(decAfter?.updatedAt.toISOString()).toBe(at(3_000).toISOString());
   });
 });

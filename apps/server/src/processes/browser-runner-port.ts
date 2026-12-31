@@ -7,9 +7,11 @@ import type {
 } from "@vanr/contract";
 import {
   type AimedAction,
+  actionAllowed,
   type BrowserPolicy,
   consequenceOf,
   sensitiveCategory,
+  siteAccess,
 } from "@vanr/core/browser-policy";
 import { type GateCall, type GateDecision, gate, RiskTracker, type RunRisk } from "@vanr/core/effects";
 import { pageSignals } from "@vanr/core/injection";
@@ -20,7 +22,8 @@ import {
   type BrowserInspectResult,
   SECTOR_BROWSER_FEATURE,
 } from "@vanr/core/runner-protocol";
-import type { Db } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
+import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
 import { recordStep } from "../runners/browser-guard";
@@ -55,6 +58,7 @@ import {
   type BrowserTaskOutcome,
   type BrowserTaskRefusalCode,
   classifyBrowserTaskEffect,
+  resolveSectorProcessBrowserPolicy,
   type SectorBrowserPort,
   validateBrowserTaskPreconditions,
   verifyBrowserResumeState,
@@ -65,7 +69,7 @@ type InspectAction = AimedAction | "fill";
 type PageResult = BrowserActResult & { fingerprint?: unknown; pageFingerprint?: unknown };
 type PageState = { url: string; fingerprint: string | null };
 type Refused = Extract<BrowserTaskOutcome, { kind: "refused" }>;
-type ActionCheck = { ok: true; expect?: string } | { ok: false; outcome: BrowserTaskOutcome };
+type ActionCheck = { ok: true; url: string; expect?: string } | { ok: false; outcome: BrowserTaskOutcome };
 
 const MAX_WAIT_ACTION_MS = 30_000;
 const WAIT_CALL_ALLOWANCE_MS = 10_000;
@@ -81,6 +85,28 @@ const AUTH_MESSAGES: Record<SectorScopeRefusal, string> = {
   no_folder_grant: "Runner folder is not granted to this sector",
   too_many_grants: "Sector has too many runner grants",
 };
+
+const refused = (code: BrowserTaskRefusalCode, message: string): Refused => ({
+  kind: "refused",
+  code,
+  message,
+});
+
+const SITE_REFUSALS = {
+  private_network: refused("private_network_blocked", "Private network addresses are blocked"),
+  scheme: refused("scheme_blocked", "Only http and https URLs are allowed"),
+  not_allowed: refused("site_not_allowed", "Site is not allowed by the sector browser policy"),
+  read_only: refused("read_only", "Site is read-only under the sector browser policy"),
+};
+
+class DispatchRefusedError extends Error {
+  constructor(
+    readonly url: string,
+    readonly reason: { sensitive: string } | { refusal: Refused; blocked: boolean },
+  ) {
+    super("Browser dispatch was refused");
+  }
+}
 
 export interface SectorBrowserPortDeps {
   db: Db;
@@ -104,12 +130,10 @@ interface LeasedTask {
   input: BrowserTaskInput;
   profile: BrowserProfile;
   lease: BrowserSessionLease;
-  scope: AuthorizedSectorScope;
   url: string;
 }
 
 interface RunnableTask extends LeasedTask {
-  policy: BrowserPolicy;
   headed: boolean;
 }
 
@@ -120,12 +144,6 @@ interface PauseInput {
   page: PageState;
   summary?: string;
 }
-
-const refused = (code: BrowserTaskRefusalCode, message: string): Refused => ({
-  kind: "refused",
-  code,
-  message,
-});
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -214,12 +232,11 @@ function sensitiveHit(res: PageResult): string | null {
   return hit ? (hit.detail ?? "sensitive") : null;
 }
 
-function fingerprintOf(res: PageResult): string | null {
-  for (const value of [res.fingerprint, res.pageFingerprint]) {
-    if (typeof value === "string" && value.length > 0) return value;
-  }
-  return null;
-}
+const validFingerprint = (value: unknown): string | null =>
+  typeof value === "string" && value.trim().length > 0 ? value : null;
+
+const fingerprintOf = (res: PageResult): string | null =>
+  validFingerprint(res.fingerprint) ?? validFingerprint(res.pageFingerprint);
 
 const signalsOf = (res: PageResult): InjectionSignal[] =>
   pageSignals(
@@ -280,39 +297,102 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     runners: deps.runners,
   };
 
-  const callRunner = <T>(
+  async function authorizeRunner(
+    ctx: BrowserTaskInput["ctx"],
+    runnerId: string,
+  ): Promise<{ ok: true; scope: AuthorizedSectorScope } | { ok: false; refusal: Refused }> {
+    const { workspaceId, sectorId } = ctx;
+    const auth = await authorizeSectorPrincipal(deps.db, { workspaceId, sectorId, runnerId });
+    if (auth.ok) return auth;
+    const code = auth.reason === "runner_gone" ? "runner_offline" : "runner_error";
+    return { ok: false, refusal: refused(code, AUTH_MESSAGES[auth.reason]) };
+  }
+
+  async function holdsLease(task: LeasedTask): Promise<boolean> {
+    const { browserSessions } = schema;
+    const { workspaceId, sectorId } = task.input.ctx;
+    const [row] = await deps.db
+      .select()
+      .from(browserSessions)
+      .where(
+        and(
+          eq(browserSessions.workspaceId, workspaceId),
+          eq(browserSessions.sectorId, sectorId),
+          eq(browserSessions.id, task.lease.id),
+        ),
+      );
+    return (
+      row !== undefined &&
+      row.state === "active" &&
+      row.releasedAt === null &&
+      row.generation === task.lease.generation &&
+      row.expiresAt.getTime() > getNow().getTime()
+    );
+  }
+
+  async function prepareDispatch(
+    task: RunnableTask,
+    targetUrl: string,
+    action: BrowserTaskAction,
+  ): Promise<{ scope: AuthorizedSectorScope; policy: BrowserPolicy }> {
+    const { ctx } = task.input;
+    const { runnerId } = task.profile;
+    const refuse = (refusal: Refused, blocked = false) =>
+      new DispatchRefusedError(targetUrl, { refusal, blocked });
+    const auth = await authorizeRunner(ctx, runnerId);
+    if (!auth.ok) throw refuse(auth.refusal);
+    const sectorPolicy = await sectorPolicyOf(deps.db, ctx.workspaceId, ctx.sectorId);
+    const policy = resolveSectorProcessBrowserPolicy(sectorPolicy, "agent");
+    if (!(await holdsLease(task))) {
+      throw refuse(refused("runner_error", "Browser session lease is no longer active"));
+    }
+    if (!hub.isOnline(runnerId)) throw refuse(refused("runner_offline", "Assigned runner is offline"));
+    const verdict = actionAllowed(siteAccess(policy, targetUrl), action === "navigate" ? "read" : action);
+    if (verdict.ok) return { scope: auth.scope, policy };
+    if (verdict.reason === "sensitive") {
+      throw new DispatchRefusedError(targetUrl, { sensitive: verdict.category ?? "sensitive" });
+    }
+    throw refuse(SITE_REFUSALS[verdict.reason], true);
+  }
+
+  async function callRunner<T>(
     task: RunnableTask,
     op: "browser.open" | "browser.act" | "browser.inspect",
+    targetUrl: string,
     args: Record<string, unknown>,
     timeoutMs = task.input.timeoutMs,
-  ) =>
-    hub.call<T>(
+  ): Promise<T> {
+    const { scope, policy } = await prepareDispatch(task, targetUrl, task.input.action);
+    return hub.call<T>(
       task.profile.runnerId,
       op,
       {
         ...args,
-        policy: task.policy,
+        policy,
         profileId: task.profile.profileKey,
         ...(task.headed ? { headed: true } : {}),
         leaseOwner: task.lease.id,
       },
       {
         agent: null,
-        sector: task.scope,
+        sector: scope,
         signal: task.input.ctx.signal,
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       },
     );
+  }
 
-  const openPage = (task: RunnableTask) => callRunner<PageResult>(task, "browser.open", { url: task.url });
+  const openPage = (task: RunnableTask) =>
+    callRunner<PageResult>(task, "browser.open", task.url, { url: task.url });
 
-  function actOnPage(task: RunnableTask, expect?: string): Promise<PageResult> {
+  function actOnPage(task: RunnableTask, targetUrl: string, expect?: string): Promise<PageResult> {
     const { action, selector, text, key, timeoutMs } = task.input;
     const ms =
       action === "wait" && timeoutMs !== undefined ? Math.min(timeoutMs, MAX_WAIT_ACTION_MS) : undefined;
     return callRunner<PageResult>(
       task,
       "browser.act",
+      targetUrl,
       {
         action,
         ...(selector ? { selector } : {}),
@@ -325,18 +405,19 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     );
   }
 
-  const inspectTarget = (task: RunnableTask) =>
-    callRunner<BrowserInspectResult>(task, "browser.inspect", {
+  const inspectTarget = (task: RunnableTask, targetUrl: string) =>
+    callRunner<BrowserInspectResult>(task, "browser.inspect", targetUrl, {
       action: inspectActionOf(task.input.action),
       ...(task.input.selector ? { selector: task.input.selector } : {}),
     });
 
   async function inspectPage(task: RunnableTask, fallbackUrl: string): Promise<PageState> {
     try {
-      const res = await inspectTarget(task);
+      const res = await inspectTarget(task, fallbackUrl);
       if (!httpUrl(res?.url)) return { url: fallbackUrl, fingerprint: null };
-      return { url: res.url, fingerprint: res.fingerprint || null };
+      return { url: res.url, fingerprint: validFingerprint(res.fingerprint) };
     } catch (err) {
+      if (err instanceof DispatchRefusedError) throw err;
       log.info("process_browser.inspect_unavailable", {
         err,
         runId: task.input.ctx.runId,
@@ -437,6 +518,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     err: unknown,
     lastUrl: string,
   ): Promise<BrowserTaskOutcome> {
+    if (err instanceof DispatchRefusedError) throw err;
     const code = err instanceof RunnerCallError ? err.code : null;
     const message = messageOf(err);
     const needsPerson = code === "person_driving" || code === "not_logged_in";
@@ -452,6 +534,17 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
       instructions: message || "A person must finish this browser step",
       page: await inspectPage(task, lastUrl),
     });
+  }
+
+  async function settleRefusedDispatch(task: RunnableTask, err: unknown): Promise<BrowserTaskOutcome> {
+    if (!(err instanceof DispatchRefusedError)) throw err;
+    const { url, reason } = err;
+    if ("sensitive" in reason) {
+      return pauseForSensitive(task, { ok: false, url, title: "" }, reason.sensitive);
+    }
+    const { refusal, blocked } = reason;
+    await record(task, { url, outcome: blocked ? "blocked" : "error", message: refusal.message });
+    return refusal;
   }
 
   async function complete(
@@ -491,10 +584,10 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     const { input } = task;
     const { action } = input;
     const guardsFill = action === "fill" && hub.has(task.profile.runnerId, BROWSER_FILL_EXPECT_FEATURE);
-    if (!isAimed(action) && !guardsFill) return { ok: true };
+    if (!isAimed(action) && !guardsFill) return { ok: true, url: lastUrl };
     let inspected: BrowserInspectResult;
     try {
-      inspected = await inspectTarget(task);
+      inspected = await inspectTarget(task, lastUrl);
     } catch (err) {
       return { ok: false, outcome: await handleRunnerFailure(task, err, lastUrl) };
     }
@@ -507,13 +600,16 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
       return { ok: false, outcome: refused("site_not_allowed", message) };
     };
     if (!inspected.allowed) return block("Browser action is not allowed on the current page");
-    const allowed: ActionCheck = {
-      ok: true,
-      ...(inspected.fingerprint ? { expect: inspected.fingerprint } : {}),
+    const fingerprint = validFingerprint(inspected.fingerprint);
+    const proceed = async (): Promise<ActionCheck> => {
+      if (fingerprint) return { ok: true, url: targetUrl, expect: fingerprint };
+      const message = "Browser inspection did not return a page fingerprint";
+      await record(task, { url: targetUrl, outcome: "error", message });
+      return { ok: false, outcome: refused("runner_error", message) };
     };
-    if (!isAimed(action)) return allowed;
+    if (!isAimed(action)) return proceed();
     const consequence = consequenceOf(inspected.element, action, consequenceDetailOf(input));
-    if (consequence === null) return allowed;
+    if (consequence === null) return proceed();
     const effectClass = classifyBrowserTaskEffect({
       action,
       url: targetUrl,
@@ -523,14 +619,14 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     const call = gateCallOf(input, targetUrl, effectClass);
     const decision = evaluateEffect(riskOf(input.ctx), call);
     if (decision.kind === "deny") return block(`Browser action was denied (${decision.reason})`);
-    if (decision.kind === "allow") return allowed;
+    if (decision.kind === "allow") return proceed();
     const instructions = `Approve before continuing: ${call.preview.title} (${consequence})`;
     const label = inspected.element?.label;
     const outcome = await pause(task, {
       kind: "confirm",
       effectClass,
       instructions,
-      page: { url: targetUrl, fingerprint: inspected.fingerprint || null },
+      page: { url: targetUrl, fingerprint },
       summary: [
         `${input.instructions?.trim() || instructions}\n`,
         call.preview.body ?? "",
@@ -556,9 +652,9 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     const check = await checkAction(task, res, visited.at(-1) ?? task.url);
     if (!check.ok) return check.outcome;
     try {
-      res = await actOnPage(task, check.expect);
+      res = await actOnPage(task, check.url, check.expect);
     } catch (err) {
-      return handleRunnerFailure(task, err, visited.at(-1) ?? task.url);
+      return handleRunnerFailure(task, err, check.url);
     }
     const actedCategory = sensitiveHit(res);
     if (actedCategory) return pauseForSensitive(task, res, actedCategory);
@@ -648,19 +744,10 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     if (!precond.ok && precond.outcome === "refused") return refused(precond.code, precond.message);
     if (!profile) return refused("profile_missing", "Browser profile was not found");
 
-    const auth = await authorizeSectorPrincipal(deps.db, {
-      workspaceId,
-      sectorId,
-      runnerId: profile.runnerId,
-    });
-    if (!auth.ok) {
-      return refused(
-        auth.reason === "runner_gone" ? "runner_offline" : "runner_error",
-        AUTH_MESSAGES[auth.reason],
-      );
-    }
+    const auth = await authorizeRunner(ctx, profile.runnerId);
+    if (!auth.ok) return auth.refusal;
     const url = precond.normalizedUrl;
-    const base = { input, profile, scope: auth.scope, url };
+    const base = { input, profile, url };
 
     if (!precond.ok) {
       return withLease(input, profile, (lease) =>
@@ -684,9 +771,10 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     });
     const call = gateCallOf(input, url, effectClass);
     const decision = evaluateEffect(riskOf(ctx), call);
-    return withLease(input, profile, (lease) =>
-      runGated({ ...base, lease, policy: precond.policy, headed: precond.headed }, call, decision),
-    );
+    return withLease(input, profile, (lease) => {
+      const task = { ...base, lease, headed: precond.headed };
+      return runGated(task, call, decision).catch((err) => settleRefusedDispatch(task, err));
+    });
   }
 
   return {

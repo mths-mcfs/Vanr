@@ -726,6 +726,196 @@ describe("inspection before acting", () => {
   });
 });
 
+describe("revalidation before every dispatch", () => {
+  const LEASE_TTL_MS = 60_000;
+  type Clock = ReturnType<typeof makeClock>;
+  type Interference = (fix: Fixture, clock: Clock) => unknown;
+  const releaseLease: Interference = (fix) =>
+    opened.db
+      .update(schema.browserSessions)
+      .set({ state: "released", releasedAt: baseTime })
+      .where(eq(schema.browserSessions.sectorId, fix.sectorId));
+  const bumpGeneration: Interference = (fix) =>
+    opened.db
+      .update(schema.browserSessions)
+      .set({ generation: 99 })
+      .where(eq(schema.browserSessions.sectorId, fix.sectorId));
+  const expireLease: Interference = (_fix, clock) => clock.advance(LEASE_TTL_MS + 1);
+  const revokeGrant: Interference = (fix) =>
+    opened.db
+      .update(schema.sectorGrants)
+      .set({ revokedAt: baseTime })
+      .where(eq(schema.sectorGrants.sectorId, fix.sectorId));
+  const updateSector = (fix: Fixture, values: Partial<typeof schema.sectors.$inferInsert>) =>
+    opened.db.update(schema.sectors).set(values).where(eq(schema.sectors.id, fix.sectorId));
+  const setAccess =
+    (access: "read" | "write"): Interference =>
+    (fix) =>
+      updateSector(fix, {
+        policy: { browser: { level: "strict", sites: [{ pattern: "portal.example.com", access }] } },
+      });
+  const revokeRunner: Interference = (fix) =>
+    opened.db.update(schema.runners).set({ revokedAt: baseTime }).where(eq(schema.runners.id, fix.runnerId));
+
+  const runInterfered = async (
+    during: RecordedCall["op"],
+    interfere: Interference,
+    task: TaskOverrides = { action: "click", selector: "#more" },
+  ) => {
+    const fix = await seedSector();
+    const clock = makeClock();
+    const recorded = makeHub(async (call) => {
+      if (call.op === during) await interfere(fix, clock);
+      return portalHandler(call);
+    });
+    const port = portWith(recorded.hub, { now: clock.now, leaseTtlMs: LEASE_TTL_MS });
+    return { fix, ...recorded, outcome: await port.executeTask(taskOf(fix, task)) };
+  };
+
+  test.each<{ name: string; interfere: Interference; code: string; logged: string; lease: string }>([
+    {
+      name: "the lease expires",
+      interfere: expireLease,
+      code: "runner_error",
+      logged: "error",
+      lease: "released",
+    },
+    {
+      name: "the lease is released",
+      interfere: releaseLease,
+      code: "runner_error",
+      logged: "error",
+      lease: "released",
+    },
+    {
+      name: "the lease generation is superseded",
+      interfere: bumpGeneration,
+      code: "runner_error",
+      logged: "error",
+      lease: "active",
+    },
+    {
+      name: "the runner grant is revoked",
+      interfere: revokeGrant,
+      code: "runner_error",
+      logged: "error",
+      lease: "released",
+    },
+    {
+      name: "the sector is paused",
+      interfere: (fix) => updateSector(fix, { status: "paused" }),
+      code: "runner_error",
+      logged: "error",
+      lease: "released",
+    },
+    {
+      name: "the runner is revoked",
+      interfere: revokeRunner,
+      code: "runner_offline",
+      logged: "error",
+      lease: "released",
+    },
+    {
+      name: "the policy becomes read-only",
+      interfere: setAccess("read"),
+      code: "read_only",
+      logged: "blocked",
+      lease: "released",
+    },
+    {
+      name: "the policy blocks the site",
+      interfere: (fix) => updateSector(fix, { policy: {} }),
+      code: "site_not_allowed",
+      logged: "blocked",
+      lease: "released",
+    },
+  ])("never acts when $name during inspection", async ({ interfere, code, logged, lease }) => {
+    const { fix, ops, outcome } = await runInterfered("browser.inspect", interfere);
+    expect(outcome).toMatchObject({ kind: "refused", code });
+    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect((await stepsOf(fix)).map((step) => step.outcome as string)).toEqual([logged]);
+    expect((await leasesOf(fix)).map((row) => row.state as string)).toEqual([lease]);
+    expect(await interventionsOf(fix)).toEqual([]);
+  });
+
+  test.each([
+    { name: "lease expired", interfere: expireLease },
+    { name: "grant revoked", interfere: revokeGrant },
+  ])("never inspects after an open with the $name", async ({ interfere }) => {
+    const { ops, outcome } = await runInterfered("browser.open", interfere);
+    expect(outcome).toMatchObject({ kind: "refused", code: "runner_error" });
+    expect(ops()).toEqual(["browser.open"]);
+  });
+
+  test("never opens when the lease expires right after it is acquired", async () => {
+    const fix = await seedSector();
+    const clock = makeClock();
+    const { hub, calls } = makeHub();
+    const port = portWith(hub, {
+      leaseTtlMs: LEASE_TTL_MS,
+      now: () => {
+        clock.advance(LEASE_TTL_MS + 1);
+        return clock.now();
+      },
+    });
+    expect(await port.executeTask(taskOf(fix))).toMatchObject({ kind: "refused", code: "runner_error" });
+    expect(calls).toEqual([]);
+    expect((await leasesOf(fix)).map((lease) => lease.state)).toEqual(["released"]);
+  });
+
+  test("refuses when the runner goes offline during inspection", async () => {
+    const fix = await seedSector();
+    let online = true;
+    const { hub, ops } = makeHub((call) => {
+      if (call.op === "browser.inspect") online = false;
+      return portalHandler(call);
+    });
+    const port = portWith({ ...hub, isOnline: () => online });
+    expect(await port.executeTask(taskOf(fix, { action: "click", selector: "#more" }))).toMatchObject({
+      kind: "refused",
+      code: "runner_offline",
+    });
+    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect((await leasesOf(fix)).map((lease) => lease.state)).toEqual(["released"]);
+  });
+
+  test("sends the refreshed policy and scope with the action", async () => {
+    const { calls, outcome } = await runInterfered("browser.inspect", (fix) =>
+      updateSector(fix, {
+        policy: {
+          browser: { level: "strict", sites: [{ pattern: "*.example.com", access: "write" }] },
+          secretAllowlist: ["FRESH"],
+        },
+      }),
+    );
+    expect(outcome.kind).toBe("completed");
+    expect(calls[2]?.args.policy).toMatchObject({ sites: [{ pattern: "*.example.com", access: "write" }] });
+    expect(calls[2]?.opts?.sector?.frame.secretAllowlist).toEqual(["FRESH"]);
+  });
+
+  test.each(
+    (["click", "fill"] as const).flatMap((action) =>
+      ["", "   ", undefined].map((fingerprint) => ({ action, fingerprint })),
+    ),
+  )("never sends an unpinned $action for fingerprint '$fingerprint'", async ({ action, fingerprint }) => {
+    const fix = await seedSector();
+    const { hub, ops } = makeHub(
+      (call) =>
+        call.op === "browser.inspect" ? { url: PORTAL, allowed: true, element: null, fingerprint } : pageOf(),
+      [SECTOR_BROWSER_FEATURE, BROWSER_FILL_EXPECT_FEATURE],
+    );
+    const task = taskOf(fix, { action, selector: "#more", text: "Ana" });
+    expect(await portWith(hub).executeTask(task)).toEqual({
+      kind: "refused",
+      code: "runner_error",
+      message: "Browser inspection did not return a page fingerprint",
+    });
+    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect((await stepsOf(fix)).map((step) => step.outcome)).toEqual(["error"]);
+    expect((await leasesOf(fix)).map((lease) => lease.state)).toEqual(["released"]);
+  });
+});
+
 describe("resume and expiry", () => {
   const pauseUpload = async () => {
     const fix = await seedSector();
