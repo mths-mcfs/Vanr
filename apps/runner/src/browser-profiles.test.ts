@@ -1058,4 +1058,53 @@ describe("CdpBrowser profile isolation, concurrency, leases, timeout and display
       await browser.close();
     }
   }, 15_000);
+
+  test("synchronous reopen inside live_view.stream_ended waits for teardown and preserves replacement lease", async () => {
+    clearSpawns();
+    process.env.FAKE_SLOW_SIGTERM_MS = "300";
+    const { browser } = makeBrowser({ maxConcurrentBrowsers: 1 });
+    try {
+      const p1Owner1: Principal = { ...agent, scope: scope("sec_a"), profileId: "crm", leaseOwner: "run_1" };
+      const p1Owner2: Principal = { ...agent2, scope: scope("sec_a"), profileId: "crm", leaseOwner: "run_2" };
+      let reopenPromise: Promise<unknown> | null = null;
+
+      await browser.handle("live_view.start", p1Owner1, { fps: 1, policy: policy() }, (frame) => {
+        if (frame.type === "live_view.stream_ended" && !reopenPromise) {
+          reopenPromise = browser.handle(
+            "live_view.start",
+            p1Owner1,
+            { fps: 1, policy: policy() },
+            () => true,
+          );
+        }
+        return true;
+      });
+      const firstPid = spawnRecords()[0]?.pid as number;
+
+      let firstAliveAtReopenLaunch = true;
+      const origLaunch = Reflect.get(browser, "launch") as (...args: unknown[]) => Promise<unknown>;
+      Object.assign(browser, {
+        launch: (...args: unknown[]) => {
+          firstAliveAtReopenLaunch = pidRunning(firstPid);
+          return origLaunch.apply(browser, args);
+        },
+      });
+
+      await browser.handle("browser.close", p1Owner1, {}, () => true);
+      expect(reopenPromise).not.toBeNull();
+      await reopenPromise;
+
+      expect(firstAliveAtReopenLaunch).toBe(false);
+      expect(pidRunning(firstPid)).toBe(false);
+      expect(spawnRecords().filter((r) => pidRunning(r.pid))).toHaveLength(1);
+      expect(
+        await codeOf(
+          browser.handle("browser.inspect", p1Owner2, { action: "click", policy: policy() }, () => true),
+        ),
+      ).toBe("no_slot");
+    } finally {
+      delete process.env.FAKE_SLOW_SIGTERM_MS;
+      await browser.close();
+    }
+  }, 15_000);
 });

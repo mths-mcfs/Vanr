@@ -1082,8 +1082,9 @@ export class CdpBrowser implements BrowserDriver {
     const st = s.stream;
     s.stream = null;
     st?.gate.stop();
+    const closing = pool.runTeardown(key, () => teardownChrome(s.cdp, s.guard, s.proc, STOP_WAIT_MS));
     if (st) s.send({ type: "live_view.stream_ended", agentId: s.agent.id, reason });
-    await pool.runTeardown(key, () => teardownChrome(s.cdp, s.guard, s.proc, STOP_WAIT_MS));
+    await closing;
   }
 
   private top(s: Session, page = this.page(s)): At {
