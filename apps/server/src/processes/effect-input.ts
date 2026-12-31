@@ -4,7 +4,9 @@ import {
   type BindingScope,
   collectBindings,
   isBindingCandidate,
+  MAX_PAYLOAD_JSON_CHARS,
   type ProcessSpec,
+  plainPayload,
   resolveInputBindings,
   runnerOfService,
   specUsesBindings,
@@ -109,6 +111,13 @@ function resolvePreviewForStep(
       }
       throw err;
     }
+  }
+  if (!plainPayload.safeParse(partial).success) {
+    findings.push(
+      gapFinding(
+        `Step "${step.id}" binding could not be resolved: Payload exceeds ${MAX_PAYLOAD_JSON_CHARS} serialized bytes`,
+      ),
+    );
   }
   return { input: partial, findings };
 }

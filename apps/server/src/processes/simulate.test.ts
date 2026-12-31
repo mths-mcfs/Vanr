@@ -1244,6 +1244,72 @@ describe("value bindings in a dry run", () => {
     }
   });
 
+  test("business_ci enforces aggregate resolved payload size while keeping sibling blocks", () => {
+    const big = "x".repeat(60_000);
+    const makeSpec = (amount: number) =>
+      valid({
+        version: 2,
+        name: "Aggregate size check",
+        triggers: [{ kind: "manual" }],
+        entry: "ci",
+        steps: [
+          {
+            id: "ci",
+            title: "CI",
+            kind: "business_ci",
+            config: { action: "Pay", policyPageIds: ["pg_cap"] },
+          },
+          {
+            id: "note",
+            title: "Note",
+            kind: "mutate_workspace",
+            config: { target: "memory", operation: "create", input: { note: "before pay" } },
+          },
+          {
+            id: "pay",
+            title: "Pay",
+            kind: "connector_action",
+            config: {
+              service: "slack",
+              action: "post",
+              effect: "K2",
+              input: {
+                amount,
+                f1: { fromInput: "big" },
+                f2: { fromInput: "big" },
+                f3: { fromInput: "big" },
+                f4: { fromInput: "big" },
+                f5: { fromInput: "big" },
+              },
+            },
+          },
+        ],
+        edges: [
+          { from: "ci", to: "note" },
+          { from: "note", to: "pay" },
+        ],
+      });
+    const oversized = simulateProcess({
+      spec: makeSpec(10),
+      input: { big },
+      policies: [policy],
+      allowedServices: ["slack"],
+    });
+    expect(oversized.status).toBe("failed");
+    expect(oversized.steps.find((s) => s.stepId === "ci")?.outcome).toBe("gap_evidence");
+    expect(oversized.wouldDo).toEqual([]);
+
+    const blocked = simulateProcess({
+      spec: makeSpec(500),
+      input: { big },
+      policies: [policy],
+      allowedServices: ["slack"],
+    });
+    expect(blocked.status).toBe("failed");
+    expect(blocked.steps.find((s) => s.stepId === "ci")?.outcome).toBe("blocked");
+    expect(blocked.wouldDo).toEqual([]);
+  });
+
   test("version 1 specs preserve literal payloads with fromInput keys in simulation", () => {
     const legacyInput = {
       metadata: { fromInput: "region", label: "old" },
