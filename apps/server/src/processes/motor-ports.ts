@@ -179,17 +179,47 @@ export interface WorkspaceMutationPort {
   ): Promise<StepResult & { afterCommit?: () => Promise<void> }>;
 }
 
+const LEGACY_INPUT_REQUIRED = /\binput_required\b|asked for input a (?:process|worker) can't give/i;
+
+export type EffectNotSentCode = "input_required" | (string & Record<never, never>);
+
+export interface EffectNotSentOptions {
+  retryable?: boolean;
+  code?: EffectNotSentCode;
+}
+
 export class EffectNotSent extends Error {
   readonly dispatched = false;
   readonly retryable: boolean;
-  constructor(message?: string, retryable = true) {
+  readonly code?: EffectNotSentCode;
+  constructor(message?: string, options: boolean | EffectNotSentOptions = true) {
     super(message);
-    this.retryable = retryable;
+    const opts = typeof options === "boolean" ? { retryable: options } : options;
+    const explicitCode = typeof opts.code === "string" && opts.code.length > 0 ? opts.code : undefined;
+    const code =
+      explicitCode ??
+      (typeof message === "string" && LEGACY_INPUT_REQUIRED.test(message) ? "input_required" : undefined);
+    if (code !== undefined) this.code = code;
+    this.retryable = code === "input_required" ? false : (opts.retryable ?? true);
   }
 }
 
-export const notSent = (err: unknown) =>
+export const notSent = (err: unknown): boolean =>
   typeof err === "object" && err !== null && (err as { dispatched?: unknown }).dispatched === false;
+
+export function notSentCode(err: unknown): EffectNotSentCode | null {
+  if (!notSent(err)) return null;
+  const rec = err as { code?: unknown; message?: unknown };
+  if (typeof rec.code === "string" && rec.code.length > 0) return rec.code;
+  if (typeof rec.message === "string" && LEGACY_INPUT_REQUIRED.test(rec.message)) return "input_required";
+  return null;
+}
+
+export function isRetryableNotSent(err: unknown): boolean {
+  if (!notSent(err)) return false;
+  if (notSentCode(err) === "input_required") return false;
+  return (err as { retryable?: unknown }).retryable !== false;
+}
 
 export interface ProcessExecutors {
   code?: CodeExecutor;
@@ -308,8 +338,15 @@ export function redactSecrets(text: string): string {
     );
 }
 
-export const errorText = (err: unknown) =>
-  redactSecrets((err instanceof Error ? err.message : String(err)).slice(0, 4_000)).slice(0, 2_000);
+export function errorText(err: unknown): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === "object" && err !== null && typeof (err as { message?: unknown }).message === "string"
+        ? (err as { message: string }).message
+        : String(err);
+  return redactSecrets(raw.slice(0, 4_000)).slice(0, 2_000);
+}
 
 function stripInternalOutput(output: Record<string, unknown>): Record<string, unknown> {
   if (!("_risk" in output) && !("_progress" in output)) return output;

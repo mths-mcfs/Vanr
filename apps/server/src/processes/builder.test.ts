@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { validateProcessSpec } from "@vanr/core/process-spec";
+import { log } from "../logger";
 import { clausesOf, detectLanguage, draftProcess } from "./builder";
 
 describe("the deterministic reader", () => {
@@ -216,4 +217,119 @@ describe("runner checks and staged writes in a model's draft", () => {
     expect(told).toContain('"runner:<runnerId>"');
     expect(told).toContain("write_files");
   });
+});
+
+describe("builder fallback diagnostics", () => {
+  const warnSpy = () => spyOn(log, "warn").mockImplementation(() => {});
+  let activeSpy: ReturnType<typeof spyOn> | null = null;
+
+  afterEach(() => {
+    activeSpy?.mockRestore();
+    activeSpy = null;
+  });
+
+  test("model success omits fallback and emits no warning", async () => {
+    activeSpy = warnSpy();
+    const out = await draftProcess({
+      description: "Run one step",
+      completer: async () =>
+        JSON.stringify({
+          version: 1,
+          name: "Clean",
+          triggers: [{ kind: "manual" }],
+          entry: "a",
+          steps: [{ id: "a", title: "A", kind: "agent_task", config: { instructions: "Do it" } }],
+          edges: [],
+        }),
+    });
+    expect(out.source).toBe("model");
+    expect(out.fallback).toBeUndefined();
+    expect("fallback" in out).toBe(false);
+    expect(activeSpy).not.toHaveBeenCalled();
+  });
+
+  test("missing completer reports no_completer without warning", async () => {
+    activeSpy = warnSpy();
+    for (const completer of [undefined, null]) {
+      const out = await draftProcess({ description: "send the report", completer });
+      expect(out.source).toBe("rules");
+      expect(out.fallback).toEqual({ reason: "no_completer" });
+    }
+    expect(activeSpy).not.toHaveBeenCalled();
+  });
+
+  const failureCases: {
+    name: string;
+    completer: () => Promise<string>;
+    expectedReason: "model_error" | "invalid_json" | "invalid_spec";
+    expectErrorContains: string;
+    mustNotContain?: string[];
+  }[] = [
+    {
+      name: "completer exception redacts Bearer and sk- secrets",
+      completer: async () => {
+        throw new Error("upstream 401 with Bearer top_secret_token_999 and sk-proj-supersecretkey123456");
+      },
+      expectedReason: "model_error",
+      expectErrorContains: "Bearer [redacted]",
+      mustNotContain: ["top_secret_token_999", "sk-proj-supersecretkey123456"],
+    },
+    {
+      name: "non-JSON text reports invalid_json and redacts secrets",
+      completer: async () => "sk-proj-invalidjsonsecret123456 is not json",
+      expectedReason: "invalid_json",
+      expectErrorContains: "JSON",
+      mustNotContain: ["sk-proj-invalidjsonsecret123456"],
+    },
+    {
+      name: "JSON failing processSpecSchema reports invalid_spec with schema summary",
+      completer: async () =>
+        JSON.stringify({
+          version: 99,
+          name: "Bad",
+          triggers: "not-an-array",
+          steps: [],
+        }),
+      expectedReason: "invalid_spec",
+      expectErrorContains: "version",
+    },
+  ];
+
+  test.each(failureCases)(
+    "$name",
+    async ({ completer, expectedReason, expectErrorContains, mustNotContain }) => {
+      activeSpy = warnSpy();
+      const caller = {
+        workspaceId: "ws_1",
+        sectorId: "sec_1",
+        actor: { type: "person" as const, id: "u_1" },
+      };
+      const out = await draftProcess({
+        description: "send the report",
+        completer,
+        caller,
+      });
+      expect(out.source).toBe("rules");
+      expect(out.fallback?.reason).toBe(expectedReason);
+      expect(out.fallback?.error).toBeDefined();
+      expect(out.fallback?.error).toContain(expectErrorContains);
+      for (const secret of mustNotContain ?? []) {
+        expect(out.fallback?.error).not.toContain(secret);
+      }
+
+      expect(activeSpy).toHaveBeenCalledTimes(1);
+      const [event, payload] = activeSpy.mock.calls[0] as [string, Record<string, unknown>];
+      expect(event).toBe("process.builder_fallback");
+      expect(payload).toMatchObject({
+        reason: expectedReason,
+        workspaceId: "ws_1",
+        sectorId: "sec_1",
+      });
+      expect(typeof payload.error).toBe("string");
+      expect(payload.error).toContain(expectErrorContains);
+      for (const secret of mustNotContain ?? []) {
+        expect(String(payload.error)).not.toContain(secret);
+      }
+    },
+  );
 });
