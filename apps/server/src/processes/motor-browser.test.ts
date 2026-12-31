@@ -2032,18 +2032,20 @@ describe("browser_task simulate, routing parity, and builder", () => {
     const { sectorId: s2, runnerId: r2, profile: p2 } = await seedBrowserSector();
     let cancelBudgetActCalls = 0;
     let budgetCheckCount = 0;
+    let canceledInsideOnBeforeAct = false;
     let cancelRunRefId = "";
     const cancelDuringBudgetCfg: MotorConfig = {
       budget: {
         ...budget,
         async check(input) {
           budgetCheckCount++;
-          if (budgetCheckCount === 3 && cancelRunRefId) {
+          if (budgetCheckCount === 4 && cancelRunRefId) {
+            canceledInsideOnBeforeAct = true;
             const [r] = await db.select().from(processRuns).where(eq(processRuns.id, cancelRunRefId));
             if (r) {
               await finishRun(cancelBudgetDeps, r, "canceled", {
                 errorCode: "process.canceled",
-                error: "Canceled during stopReason",
+                error: "Canceled during onBeforeAct stopReason",
               });
             }
           }
@@ -2083,7 +2085,7 @@ describe("browser_task simulate, routing parity, and builder", () => {
       [
         {
           id: "cb_step",
-          title: "Cancel during stopReason",
+          title: "Cancel during onBeforeAct stopReason",
           kind: "browser_task",
           config: {
             profileId: p2.id,
@@ -2105,7 +2107,72 @@ describe("browser_task simulate, routing parity, and builder", () => {
       choice: "approve",
       note: "Approve cb",
     });
+    expect(canceledInsideOnBeforeAct).toBe(true);
     expect(cancelBudgetActCalls).toBe(0);
+
+    let slotCancelActCalls = 0;
+    let slotBeforeSendCalled = false;
+    let slotRunRefId = "";
+    const slotHub: BrowserRunnerHub = {
+      isOnline: (id) => id === r2,
+      has: (id, f) => id === r2 && f === SECTOR_BROWSER_FEATURE,
+      async call(_id, op, _args, opts) {
+        if (op === "browser.inspect") {
+          return { allowed: true, url: "https://portal.example.com/slot", fingerprint: "fp_slot" } as never;
+        }
+        if (op === "browser.act") {
+          const [r] = await db.select().from(processRuns).where(eq(processRuns.id, slotRunRefId));
+          if (r) {
+            await finishRun(slotDeps, r, "canceled", {
+              errorCode: "process.canceled",
+              error: "Canceled while waiting for runner slot",
+            });
+          }
+          slotBeforeSendCalled = true;
+          await opts?.beforeSend?.();
+          slotCancelActCalls++;
+          return { ok: true, url: "https://portal.example.com/slot", title: "Slot" } as never;
+        }
+        return { closed: true } as never;
+      },
+    };
+    let slotDeps!: AppDeps;
+    const slotPort = createSectorBrowserPort({
+      db,
+      runners: slotHub,
+      now,
+      onInterventionResumed: createProcessBrowserResumeHandler(() => slotDeps, { getConfig: () => cfg }),
+    });
+    slotDeps = makeDeps(now, { sectorBrowser: slotPort, runners: slotHub });
+    const { runId: slotRunId } = await createRun(
+      s2,
+      [
+        {
+          id: "slot_step",
+          title: "Cancel while awaiting runner slot",
+          kind: "browser_task",
+          config: {
+            profileId: p2.id,
+            action: "click",
+            url: "https://portal.example.com/slot",
+            selector: "#go",
+            submits: true,
+          },
+        },
+      ],
+      {},
+    );
+    slotRunRefId = slotRunId;
+    expect(await drive(slotDeps, cfg, slotRunId)).toBe("waiting");
+    const [slotDec] = await db.select().from(decisionItems).where(eq(decisionItems.processRunId, slotRunId));
+    if (!slotDec) throw new Error("expected slot decision");
+    await resolveDecision(slotDeps, decisionPorts, me, slotDec.id, {
+      outcome: "resolved",
+      choice: "approve",
+      note: "Approve slot",
+    });
+    expect(slotBeforeSendCalled).toBe(true);
+    expect(slotCancelActCalls).toBe(0);
 
     const selfExpHub: BrowserRunnerHub = {
       isOnline: (id) => id === r2,

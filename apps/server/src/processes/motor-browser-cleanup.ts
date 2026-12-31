@@ -256,36 +256,46 @@ export async function assertApprovedDispatchEligible(
   },
 ): Promise<void> {
   const { effectKeys } = schema;
-  const [curRun] = await deps.db
-    .select({ status: processRuns.status })
+  const [snap] = await deps.db
+    .select({
+      runStatus: processRuns.status,
+      stepStatus: processRunSteps.status,
+      keyStatus: effectKeys.status,
+      keyOutput: effectKeys.output,
+      leaseState: bs.state,
+      leaseReleasedAt: bs.releasedAt,
+      leaseGeneration: bs.generation,
+      leaseExpiresAt: bs.expiresAt,
+    })
     .from(processRuns)
+    .leftJoin(processRunSteps, eq(processRunSteps.id, input.stepRowId))
+    .leftJoin(effectKeys, eq(effectKeys.key, input.key))
+    .leftJoin(
+      bs,
+      and(eq(bs.workspaceId, input.workspaceId), eq(bs.sectorId, input.sectorId), eq(bs.id, input.leaseId)),
+    )
     .where(eq(processRuns.id, input.runId));
-  if (!curRun || isTerminal(curRun.status)) {
+  const nowMs = deps.now().getTime();
+  if (!snap || isTerminal(snap.runStatus)) {
     throw new StepError("process.run_ended", "The run ended before browser dispatch", false);
   }
-  const [curStep] = await deps.db
-    .select({ status: processRunSteps.status })
-    .from(processRunSteps)
-    .where(eq(processRunSteps.id, input.stepRowId));
-  if (curStep?.status !== "waiting") {
+  if (snap.stepStatus !== "waiting") {
     throw new StepError("process.run_ended", "The step is no longer waiting for browser dispatch", false);
   }
-  const [curKey] = await deps.db.select().from(effectKeys).where(eq(effectKeys.key, input.key));
-  const curMeta = curKey?.output ? fromKey(curKey.output) : null;
-  if (curKey?.status !== "pending" || curMeta?.ownerId !== input.ownerId) {
+  const curMeta = snap.keyOutput ? fromKey(snap.keyOutput) : null;
+  if (snap.keyStatus !== "pending" || curMeta?.ownerId !== input.ownerId) {
     throw new StepError("process.effect_unknown", "Approved execution lost ownership before dispatch", false);
   }
-  const nowMs = deps.now().getTime();
   const expMs = typeof curMeta.expiresAt === "string" ? Date.parse(curMeta.expiresAt) : Number.NaN;
   if (Number.isFinite(expMs) && nowMs >= expMs) {
     throw new StepError("process.step_timeout", "Approved execution claim expired before dispatch", false);
   }
-  const lease = await readLeaseStatus(deps, input.workspaceId, input.sectorId, input.leaseId);
   if (
-    lease?.state !== "active" ||
-    lease.releasedAt !== null ||
-    lease.generation !== input.leaseGeneration ||
-    lease.expiresAt.getTime() <= nowMs
+    snap.leaseState !== "active" ||
+    snap.leaseReleasedAt !== null ||
+    snap.leaseGeneration !== input.leaseGeneration ||
+    !snap.leaseExpiresAt ||
+    snap.leaseExpiresAt.getTime() <= nowMs
   ) {
     throw new StepError("process.run_ended", "Browser lease is no longer active before dispatch", false);
   }
