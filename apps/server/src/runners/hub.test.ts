@@ -3,6 +3,8 @@ import { getEventListeners } from "node:events";
 import {
   INTERACTIVE_TERMINAL_FEATURE,
   MAX_INFLIGHT,
+  opArgs,
+  type RunnerOp,
   SECTOR_PRINCIPAL_FEATURE,
   SECTOR_SCOPE_FEATURE,
   STAGING_OVERLAY_FEATURE,
@@ -21,6 +23,13 @@ import {
   TERMINAL_LEASE_MS,
 } from "./hub";
 import { type AuthorizedSectorScope, authorizeSectorPrincipal, runnerFolderResource } from "./sector-scope";
+import {
+  CONTROL_INFLIGHT,
+  RunnerSlotPools,
+  SLOT_POOL_LIMITS,
+  type SlotPool,
+  slotPoolFor,
+} from "./slot-pools";
 
 let hub = new RunnerHub();
 const sockets = new Map<string, RunnerSocket>();
@@ -438,15 +447,20 @@ describe("runner hub", () => {
     const reduction = hub
       .call("access-reduce", "access.reduce", { disableTool: "commands" })
       .catch((err) => err);
-    const calls = Array.from({ length: MAX_INFLIGHT - 1 }, () =>
+    const controlFillers = Array.from({ length: CONTROL_INFLIGHT - 1 }, (_, i) =>
+      failure(hub.call("access-reduce", "job.cancel", { jobId: `job_${i}` })),
+    );
+    const shortCalls = Array.from({ length: 2 }, () =>
       failure(hub.call("access-reduce", "list", { path: "." })),
     );
-    await r.until(MAX_INFLIGHT);
-    calls.push(failure(hub.call("access-reduce", "access.reduce", { disableTool: "browser" })));
+    const initialSent = CONTROL_INFLIGHT + shortCalls.length;
+    await r.until(initialSent);
+    const queuedReduction = failure(hub.call("access-reduce", "access.reduce", { disableTool: "browser" }));
+    const calls = [...controlFillers, ...shortCalls, queuedReduction];
     hub.cancelPending("access-reduce", undefined, "access.reduce");
-    expect((await Promise.all(calls)).map((err) => err.code)).toEqual(Array(MAX_INFLIGHT).fill("canceled"));
-    await r.until(MAX_INFLIGHT * 2 - 1);
-    expect(r.frames.filter((f) => f.type === "request")).toHaveLength(MAX_INFLIGHT);
+    expect((await Promise.all(calls)).map((err) => err.code)).toEqual(Array(calls.length).fill("canceled"));
+    await r.until(initialSent + controlFillers.length + shortCalls.length);
+    expect(r.frames.filter((f) => f.type === "request")).toHaveLength(initialSent);
     const management = r.frames.find((f) => f.type === "request" && f.op === "access.reduce");
     expect(management).toBeDefined();
     expect(r.frames.some((f) => f.type === "cancel" && f.id === management?.id)).toBe(false);
@@ -454,6 +468,493 @@ describe("runner hub", () => {
     expect(await reduction).toEqual({ reduced: true });
     r.ws.close();
     await r.closed;
+  });
+
+  test("onHarnessTool propagates callId to handler and echoes it in harness.tool_result", async () => {
+    const r = await runner("r-callid");
+    const received: { name: string; input: unknown; callId: string }[] = [];
+    const call = hub.call(
+      "r-callid",
+      "harness.turn",
+      {
+        runId: "run_callid_01",
+        executor: "claude_code",
+        system: "",
+        prompt: "hi",
+        tools: [],
+      },
+      {
+        onHarnessTool: async (name, input, callId) => {
+          received.push({ name, input, callId });
+          return { content: `ok:${callId}`, isError: false };
+        },
+      },
+    );
+    try {
+      const [request] = await r.until(1);
+      const id = request?.id ?? "";
+      hub.onHarnessTool(socketOf("r-callid"), {
+        id,
+        callId: "tc_unique_99",
+        name: "search_docs",
+        input: { q: "slots" },
+      });
+      const frames = await r.until(2);
+      expect(received).toEqual([{ name: "search_docs", input: { q: "slots" }, callId: "tc_unique_99" }]);
+      expect(frames[1]).toEqual({
+        type: "harness.tool_result",
+        id,
+        callId: "tc_unique_99",
+        content: "ok:tc_unique_99",
+        isError: false,
+      });
+      hub.onResult(socketOf("r-callid"), { id, ok: true, data: null });
+      await call;
+    } finally {
+      r.ws.close();
+      await r.closed;
+    }
+  });
+
+  test("8 concurrent harness turns do not block short tools, control ops, or cancellation on the same runner", async () => {
+    const r = await runner("pool-isolation");
+    const turnArgs = (i: number) => ({
+      runId: `run_pool_${String(i).padStart(4, "0")}`,
+      executor: "claude_code" as const,
+      system: "",
+      prompt: `p${i}`,
+      tools: [],
+    });
+    const abortTurn = new AbortController();
+    const turns: Promise<unknown>[] = [];
+    const nestedToolCallIds: string[] = [];
+    try {
+      for (let i = 0; i < MAX_INFLIGHT; i++) {
+        turns.push(
+          hub.call("pool-isolation", "harness.turn", turnArgs(i), {
+            signal: i === 0 ? abortTurn.signal : undefined,
+            onHarnessTool: async (_name, _input, callId) => {
+              nestedToolCallIds.push(callId);
+              const listed = await hub.call<"list", string>("pool-isolation", "list", { path: "from-tool" });
+              return { content: `${callId}:${listed}`, isError: false };
+            },
+          }),
+        );
+      }
+      await r.until(MAX_INFLIGHT);
+      const queuedTurn = hub.call("pool-isolation", "harness.turn", turnArgs(MAX_INFLIGHT));
+      await Bun.sleep(20);
+      expect(r.frames.filter((f) => f.type === "request" && f.op === "harness.turn")).toHaveLength(
+        MAX_INFLIGHT,
+      );
+
+      const firstTurnId = r.frames[0]?.id ?? "";
+      const secondTurnId = r.frames[1]?.id ?? "";
+      hub.onHarnessTool(socketOf("pool-isolation"), {
+        id: secondTurnId,
+        callId: "tc_nested_1",
+        name: "list_files",
+        input: {},
+      });
+      await r.until(MAX_INFLIGHT + 1);
+      const toolReq = r.frames.find(
+        (f) => f.type === "request" && f.op === "list" && (f.args as { path?: string }).path === "from-tool",
+      );
+      expect(toolReq).toBeDefined();
+
+      const shortFillers = Array.from({ length: MAX_INFLIGHT - 1 }, (_, i) =>
+        hub.call("pool-isolation", "read", { path: `f${i}` }),
+      );
+      await r.until(MAX_INFLIGHT * 2);
+      const queuedShort = hub.call("pool-isolation", "read", { path: "queued-short" });
+      await Bun.sleep(20);
+      expect(
+        r.frames.filter((f) => f.type === "request" && (f.op === "list" || f.op === "read")),
+      ).toHaveLength(MAX_INFLIGHT);
+
+      const controlOps = [
+        hub.call("pool-isolation", "access.reduce", { disableTool: "commands" }),
+        hub.call("pool-isolation", "browser.policy", {
+          policy: { driver: "agent", level: "free", sites: [], privateRanges: [] },
+        }),
+        hub.call("pool-isolation", "live_view.stop", { view: 1 }),
+        hub.call("pool-isolation", "job.cancel", { jobId: "job_ctrl_1" }),
+      ];
+      expect(controlOps).toHaveLength(CONTROL_INFLIGHT);
+      await r.until(MAX_INFLIGHT * 2 + CONTROL_INFLIGHT);
+
+      const controlAbort = new AbortController();
+      const queuedControl = failure(
+        hub.call(
+          "pool-isolation",
+          "job.cancel",
+          { jobId: "job_ctrl_queued" },
+          { signal: controlAbort.signal },
+        ),
+      );
+      await Bun.sleep(20);
+      expect(
+        r.frames.filter((f) => f.type === "request" && slotPoolFor(f.op as never) === "control"),
+      ).toHaveLength(CONTROL_INFLIGHT);
+      controlAbort.abort();
+      expect(await queuedControl).toEqual({ code: "canceled", message: "Canceled" });
+
+      const [firstTurn] = turns;
+      if (!firstTurn) throw new Error("expected first turn");
+      abortTurn.abort();
+      expect(await failure(firstTurn)).toEqual({ code: "canceled", message: "Canceled" });
+      while (!r.frames.some((f) => f.type === "cancel" && f.id === firstTurnId)) {
+        await Bun.sleep(2);
+      }
+      expect(r.frames.some((f) => f.type === "cancel" && f.id === firstTurnId)).toBe(true);
+
+      while (
+        r.frames.filter((f) => f.type === "request" && f.op === "harness.turn").length <
+        MAX_INFLIGHT + 1
+      ) {
+        await Bun.sleep(2);
+      }
+
+      hub.onResult(socketOf("pool-isolation"), { id: toolReq?.id ?? "", ok: true, data: "entries" });
+      while (!r.frames.some((f) => f.type === "harness.tool_result" && f.callId === "tc_nested_1")) {
+        await Bun.sleep(2);
+      }
+      expect(nestedToolCallIds).toEqual(["tc_nested_1"]);
+      expect(r.frames.find((f) => f.type === "harness.tool_result")).toEqual({
+        type: "harness.tool_result",
+        id: secondTurnId,
+        callId: "tc_nested_1",
+        content: "tc_nested_1:entries",
+        isError: false,
+      });
+
+      while (
+        !r.frames.some(
+          (f) =>
+            f.type === "request" && f.op === "read" && (f.args as { path?: string }).path === "queued-short",
+        )
+      ) {
+        await Bun.sleep(2);
+      }
+
+      for (const f of r.frames) {
+        if (f.type !== "request" || f.id === firstTurnId || f.id === toolReq?.id) continue;
+        hub.onResult(socketOf("pool-isolation"), { id: f.id, ok: true, data: "ok" });
+      }
+      await Promise.all([...turns.slice(1), queuedTurn, ...shortFillers, queuedShort, ...controlOps]);
+    } finally {
+      r.ws.close();
+      await r.closed;
+    }
+  });
+
+  test("every RunnerOp in opArgs maps to its expected hub slot pool", () => {
+    const ops = Object.keys(opArgs) as RunnerOp[];
+    const byPool: Record<SlotPool, RunnerOp[]> = { inference: [], short: [], control: [] };
+    for (const op of ops) byPool[slotPoolFor(op)].push(op);
+    expect(byPool.inference).toEqual(["harness.turn"]);
+    expect(byPool.control.sort()).toEqual([
+      "access.reduce",
+      "browser.policy",
+      "job.cancel",
+      "live_view.stop",
+    ]);
+    expect(byPool.short.length).toBe(ops.length - 5);
+    expect(SLOT_POOL_LIMITS).toEqual({
+      inference: MAX_INFLIGHT,
+      short: MAX_INFLIGHT,
+      control: CONTROL_INFLIGHT,
+    });
+  });
+
+  test("live_view.stop cancels queued live_view.start for matching agent and view without blocking control", async () => {
+    const r = await runner("live-view-order");
+    const policy = { driver: "agent" as const, level: "free" as const, sites: [], privateRanges: [] };
+    const a1 = { id: "a1", handle: "lia" };
+    const a2 = { id: "a2", handle: "ivy" };
+    try {
+      const fillers = Array.from({ length: MAX_INFLIGHT }, (_, i) =>
+        hub.call("live-view-order", "list", { path: `f${i}` }),
+      );
+      await r.until(MAX_INFLIGHT);
+
+      const staleStart = hub
+        .call("live-view-order", "live_view.start", { fps: 1, policy, view: 10 }, { agent: a1 })
+        .catch((err: unknown) => err);
+      const newerStart = hub.call(
+        "live-view-order",
+        "live_view.start",
+        { fps: 1, policy, view: 11 },
+        { agent: a1 },
+      );
+      const otherAgentStart = hub.call(
+        "live-view-order",
+        "live_view.start",
+        { fps: 1, policy, view: 10 },
+        { agent: a2 },
+      );
+
+      const stopCall = hub.call("live-view-order", "live_view.stop", { view: 10 }, { agent: a1 });
+      await r.until(MAX_INFLIGHT + 1);
+      const stopFrame = r.frames.find((f) => f.type === "request" && f.op === "live_view.stop");
+      expect(stopFrame).toBeDefined();
+
+      const staleErr = await staleStart;
+      expect(staleErr).toBeInstanceOf(RunnerCallError);
+      expect((staleErr as RunnerCallError).code).toBe("canceled");
+      expect((staleErr as RunnerCallError).reached).toBe(false);
+
+      hub.onResult(socketOf("live-view-order"), {
+        id: stopFrame?.id ?? "",
+        ok: true,
+        data: { streaming: false },
+      });
+      await stopCall;
+
+      for (const f of r.frames.filter((x) => x.type === "request" && x.op === "list")) {
+        hub.onResult(socketOf("live-view-order"), { id: f.id, ok: true, data: null });
+      }
+      await Promise.all(fillers);
+
+      while (r.frames.filter((f) => f.type === "request" && f.op === "live_view.start").length < 2) {
+        await Bun.sleep(2);
+      }
+      await Bun.sleep(20);
+      const starts = r.frames.filter((f) => f.type === "request" && f.op === "live_view.start");
+      expect(starts).toHaveLength(2);
+      expect(
+        starts.map((f) => [(f.agent as { id?: string } | undefined)?.id, (f.args as { view?: number }).view]),
+      ).toEqual([
+        ["a1", 11],
+        ["a2", 10],
+      ]);
+      for (const f of starts) hub.onResult(socketOf("live-view-order"), { id: f.id, ok: true, data: {} });
+      await Promise.all([newerStart, otherAgentStart]);
+    } finally {
+      r.ws.close();
+      await r.closed;
+    }
+  });
+
+  test("browser.policy invalidates queued policy-carrying ops for the same agent before short frees", async () => {
+    const r = await runner("policy-order");
+    const policyA = { driver: "agent" as const, level: "free" as const, sites: [], privateRanges: [] };
+    const policyB = { driver: "agent" as const, level: "balanced" as const, sites: [], privateRanges: [] };
+    const policyPerson = {
+      driver: "person" as const,
+      level: "balanced" as const,
+      sites: [],
+      privateRanges: [],
+    };
+    const a1 = { id: "a1", handle: "lia" };
+    const a2 = { id: "a2", handle: "ivy" };
+    try {
+      const fillers = Array.from({ length: MAX_INFLIGHT }, (_, i) =>
+        hub.call("policy-order", "list", { path: `f${i}` }),
+      );
+      await r.until(MAX_INFLIGHT);
+
+      const staleAct = hub
+        .call("policy-order", "browser.act", { action: "read", policy: policyA }, { agent: a1 })
+        .catch((err: unknown) => err);
+      const staleOpen = hub
+        .call("policy-order", "browser.open", { url: "https://example.com", policy: policyA }, { agent: a1 })
+        .catch((err: unknown) => err);
+      const staleStart = hub
+        .call("policy-order", "live_view.start", { fps: 1, policy: policyA, view: 1 }, { agent: a1 })
+        .catch((err: unknown) => err);
+      const otherAgentAct = hub.call(
+        "policy-order",
+        "browser.act",
+        { action: "read", policy: policyA },
+        { agent: a2 },
+      );
+
+      const policyUpdate = hub.call("policy-order", "browser.policy", { policy: policyB }, { agent: a1 });
+      await r.until(MAX_INFLIGHT + 1);
+      const policyFrame = r.frames.find((f) => f.type === "request" && f.op === "browser.policy");
+      expect(policyFrame).toBeDefined();
+
+      for (const stale of [staleAct, staleOpen, staleStart]) {
+        const err = await stale;
+        expect(err).toBeInstanceOf(RunnerCallError);
+        expect((err as RunnerCallError).code).toBe("canceled");
+        expect((err as RunnerCallError).reached).toBe(false);
+      }
+
+      const personBlockedAct = hub
+        .call("policy-order", "browser.act", { action: "read", policy: policyB }, { agent: a1 })
+        .catch((err: unknown) => err);
+      const personPolicy = hub.call(
+        "policy-order",
+        "browser.policy",
+        { policy: policyPerson },
+        { agent: a1 },
+      );
+      const personErr = await personBlockedAct;
+      expect(personErr).toBeInstanceOf(RunnerCallError);
+      expect((personErr as RunnerCallError).code).toBe("person_driving");
+      expect((personErr as RunnerCallError).reached).toBe(false);
+
+      await r.until(MAX_INFLIGHT + 2);
+      for (const f of r.frames.filter((x) => x.type === "request" && x.op === "browser.policy")) {
+        hub.onResult(socketOf("policy-order"), { id: f.id, ok: true, data: { applied: true } });
+      }
+      await Promise.all([policyUpdate, personPolicy]);
+
+      for (const f of r.frames.filter((x) => x.type === "request" && x.op === "list")) {
+        hub.onResult(socketOf("policy-order"), { id: f.id, ok: true, data: null });
+      }
+      await Promise.all(fillers);
+
+      while (!r.frames.some((f) => f.type === "request" && f.op === "browser.act")) {
+        await Bun.sleep(2);
+      }
+      await Bun.sleep(20);
+      const browserReqs = r.frames.filter(
+        (f) =>
+          f.type === "request" &&
+          (f.op === "browser.act" || f.op === "browser.open" || f.op === "live_view.start"),
+      );
+      expect(browserReqs).toHaveLength(1);
+      expect((browserReqs[0]?.agent as { id?: string } | undefined)?.id).toBe("a2");
+      hub.onResult(socketOf("policy-order"), { id: browserReqs[0]?.id ?? "", ok: true, data: {} });
+      await otherAgentAct;
+    } finally {
+      r.ws.close();
+      await r.closed;
+    }
+  });
+
+  test("control ops do not cancel queued browser ops in another sector or without a matching agent", async () => {
+    const r = await runner("sector-isolation", [SECTOR_SCOPE_FEATURE]);
+    const policyA = { driver: "agent" as const, level: "free" as const, sites: [], privateRanges: [] };
+    const policyB = { driver: "agent" as const, level: "strict" as const, sites: [], privateRanges: [] };
+    const a1 = { id: "a1", handle: "lia" };
+    const a2 = { id: "a2", handle: "ivy" };
+    const sectorA = {
+      runnerId: "sector-isolation",
+      agentId: "a1",
+      frame: { workspaceId: "w1", sectorId: "sec_a", secretAllowlist: [], folders: [] },
+    } as unknown as AuthorizedSectorScope;
+    const sectorB = {
+      runnerId: "sector-isolation",
+      agentId: "a1",
+      frame: { workspaceId: "w1", sectorId: "sec_b", secretAllowlist: [], folders: [] },
+    } as unknown as AuthorizedSectorScope;
+    try {
+      const fillers = Array.from({ length: MAX_INFLIGHT }, (_, i) =>
+        hub.call("sector-isolation", "list", { path: `f${i}` }),
+      );
+      await r.until(MAX_INFLIGHT);
+
+      const sectorAct = hub.call(
+        "sector-isolation",
+        "browser.act",
+        { action: "read", policy: policyA },
+        { agent: a1, sector: sectorA },
+      );
+      const plainStart = hub.call(
+        "sector-isolation",
+        "live_view.start",
+        { fps: 1, policy: policyA, view: 1 },
+        { agent: a2 },
+      );
+
+      const outsidePolicy = hub.call(
+        "sector-isolation",
+        "browser.policy",
+        { policy: policyB },
+        { agent: a1 },
+      );
+      const otherSectorPolicy = hub.call(
+        "sector-isolation",
+        "browser.policy",
+        { policy: policyB },
+        { agent: a1, sector: sectorB },
+      );
+      const agentlessStop = hub.call("sector-isolation", "live_view.stop", { view: 1 });
+      await r.until(MAX_INFLIGHT + 3);
+
+      for (const f of r.frames.filter(
+        (x) => x.type === "request" && (x.op === "browser.policy" || x.op === "live_view.stop"),
+      )) {
+        hub.onResult(socketOf("sector-isolation"), { id: f.id, ok: true, data: {} });
+      }
+      await Promise.all([outsidePolicy, otherSectorPolicy, agentlessStop]);
+
+      for (const f of r.frames.filter((x) => x.type === "request" && x.op === "list")) {
+        hub.onResult(socketOf("sector-isolation"), { id: f.id, ok: true, data: null });
+      }
+      await Promise.all(fillers);
+
+      while (
+        !r.frames.some((f) => f.type === "request" && f.op === "browser.act") ||
+        !r.frames.some((f) => f.type === "request" && f.op === "live_view.start")
+      ) {
+        await Bun.sleep(2);
+      }
+      const actFrame = r.frames.find((f) => f.type === "request" && f.op === "browser.act");
+      const startFrame = r.frames.find((f) => f.type === "request" && f.op === "live_view.start");
+      expect(actFrame?.scope).toEqual(sectorA.frame);
+      expect((startFrame?.agent as { id?: string } | undefined)?.id).toBe("a2");
+      hub.onResult(socketOf("sector-isolation"), { id: actFrame?.id ?? "", ok: true, data: { ok: true } });
+      hub.onResult(socketOf("sector-isolation"), {
+        id: startFrame?.id ?? "",
+        ok: true,
+        data: { streaming: true },
+      });
+      expect(await sectorAct).toEqual({ ok: true });
+      expect(await plainStart).toEqual({ streaming: true });
+    } finally {
+      r.ws.close();
+      await r.closed;
+    }
+  });
+
+  test("no_slot refused by runner keeps err.reached false and slot handoff prevents synchronous oversubscription", async () => {
+    const r = await runner("no-slot-handoff");
+    try {
+      const noSlotCall = hub.call("no-slot-handoff", "list", { path: "busy" }).catch((err: unknown) => err);
+      const [firstReq] = await r.until(1);
+      hub.onResult(socketOf("no-slot-handoff"), {
+        id: firstReq?.id ?? "",
+        ok: false,
+        error: { code: "no_slot", message: "busy" },
+      });
+      const err = await noSlotCall;
+      expect(err).toBeInstanceOf(RunnerCallError);
+      expect((err as RunnerCallError).code).toBe("no_slot");
+      expect((err as RunnerCallError).reached).toBe(false);
+
+      const pools = new RunnerSlotPools((code, message) => new RunnerCallError(code, message));
+      const leases = await Promise.all(
+        Array.from({ length: SLOT_POOL_LIMITS.control }, () => pools.acquire("r-sync", "job.cancel", null)),
+      );
+      let queuedAcquired = false;
+      const queuedLease = pools.acquire("r-sync", "job.cancel", null).then((s) => {
+        queuedAcquired = true;
+        return s;
+      });
+      leases[0]?.release();
+      let racingAcquired = false;
+      const racingLease = pools.acquire("r-sync", "job.cancel", null).then((s) => {
+        racingAcquired = true;
+        return s;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(queuedAcquired).toBe(true);
+      expect(racingAcquired).toBe(false);
+
+      for (const s of leases.slice(1)) s.release();
+      (await queuedLease).release();
+      (await racingLease).release();
+      expect(racingAcquired).toBe(true);
+    } finally {
+      r.ws.close();
+      await r.closed;
+    }
   });
 
   test("closeAll closes every runner connection", async () => {

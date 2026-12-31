@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { MAX_INFLIGHT } from "@vanr/core/runner-protocol";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, inArray } from "drizzle-orm";
@@ -14,6 +13,7 @@ import {
 } from "../src/runners/browser-live";
 import { MAX_TRANSITIONS } from "../src/runners/hub";
 import { publishIntervention, publishSecret, waitIntervention } from "../src/runners/requests";
+import { CONTROL_INFLIGHT } from "../src/runners/slot-pools";
 import type { RunningServer } from "../src/server";
 import { Browser, body, isEvent, SERVER_TEST_MS, signedIn, startTestServer, TestSocket } from "./harness";
 import { wrapQuery } from "./lock-double";
@@ -3275,11 +3275,11 @@ describe("stopping the server", () => {
           environmentId: runner.runnerId,
           appearance: { color: "blue", eyes: "dot", adornment: "none" },
         });
-        for (let i = 0; i < MAX_INFLIGHT; i++) {
+        for (let i = 0; i < CONTROL_INFLIGHT; i++) {
           calls.push(
-            local.deps.runners.call(runner.runnerId, "exec", { command: "pwd" }).catch((err) => err.code),
+            local.deps.runners.call(runner.runnerId, "live_view.stop", { view: i }).catch((err) => err.code),
           );
-          await runner.request("exec");
+          await runner.request("live_view.stop");
         }
         const interventionId = newId("bi");
         await local.deps.db.insert(schema.browserInterventions).values({
@@ -3311,7 +3311,7 @@ describe("stopping the server", () => {
         expect((await runner.closed).code).toBe(1001);
         await socket.closed;
         expect(local.deps.runners.isOnline(runner.runnerId)).toBe(false);
-        expect(await Promise.all(calls)).toEqual(Array(MAX_INFLIGHT).fill("offline"));
+        expect(await Promise.all(calls)).toEqual(Array(CONTROL_INFLIGHT).fill("offline"));
         await expect(Promise.resolve(local.deps.db.select().from(schema.agents))).rejects.toThrow();
       } finally {
         if (!stopped) {

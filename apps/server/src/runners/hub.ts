@@ -8,7 +8,6 @@ import {
   IDEMPOTENCY_KEY_RE,
   IDEMPOTENT_OPS,
   INTERACTIVE_TERMINAL_FEATURE,
-  MAX_INFLIGHT,
   type OpArgs,
   type RunnerErrorCode,
   type RunnerOp,
@@ -30,6 +29,7 @@ import { newId } from "@vanr/engine/ids";
 import type { ServerWebSocket } from "bun";
 import { log } from "../logger";
 import type { AuthorizedSectorScope } from "./sector-scope";
+import { RunnerSlotPools } from "./slot-pools";
 
 export interface RunnerSocketData {
   kind: "runner";
@@ -149,7 +149,11 @@ export class RunnerCallError extends Error {
   }
 }
 
-type HarnessToolHandler = (name: string, input: unknown) => Promise<{ content: string; isError: boolean }>;
+export type HarnessToolHandler = (
+  name: string,
+  input: unknown,
+  callId: string,
+) => Promise<{ content: string; isError: boolean }>;
 
 interface Pending {
   runnerId: string;
@@ -241,11 +245,7 @@ export class RunnerHub {
   private readonly codeModes = new Map<string, boolean>();
   private readonly pending = new Map<string, Pending>();
   private readonly terminals = new Map<string, ActiveTerminal>();
-  private readonly busy = new Map<string, number>();
-  private readonly waiting = new Map<
-    string,
-    { agentId: string | null; go: () => void; cancel: (err: RunnerCallError) => void }[]
-  >();
+  private readonly slots = new RunnerSlotPools((code, message) => new RunnerCallError(code, message));
   private readonly grants = new Map<string, object>();
   private readonly cut = new WeakSet<RunnerSocket>();
   private readonly transitions = new Map<string, { tail: Promise<void>; size: number }>();
@@ -366,41 +366,6 @@ export class RunnerHub {
       !!socket && this.isCurrent(socket) && keys.every((key, i) => this.grants.get(key) === grants[i]);
   }
 
-  private async slot(runnerId: string, agentId: string | null, signal?: AbortSignal): Promise<() => void> {
-    if (signal?.aborted) throw new RunnerCallError("canceled", "Canceled");
-    const used = this.busy.get(runnerId) ?? 0;
-    if (used >= MAX_INFLIGHT) {
-      await new Promise<void>((resolve, reject) => {
-        const list = this.waiting.get(runnerId) ?? [];
-        const cancel = (err: RunnerCallError) => {
-          signal?.removeEventListener("abort", onAbort);
-          this.waiting.set(
-            runnerId,
-            (this.waiting.get(runnerId) ?? []).filter((g) => g !== entry),
-          );
-          reject(err);
-        };
-        const onAbort = () => cancel(new RunnerCallError("canceled", "Canceled"));
-        const go = () => {
-          signal?.removeEventListener("abort", onAbort);
-          resolve();
-        };
-        const entry = { agentId, go, cancel };
-        list.push(entry);
-        this.waiting.set(runnerId, list);
-        signal?.addEventListener("abort", onAbort, { once: true });
-      });
-    }
-    this.busy.set(runnerId, (this.busy.get(runnerId) ?? 0) + 1);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.busy.set(runnerId, Math.max(0, (this.busy.get(runnerId) ?? 1) - 1));
-      this.waiting.get(runnerId)?.shift()?.go();
-    };
-  }
-
   async call<O extends RunnerOp, T = unknown>(
     runnerId: string,
     op: O,
@@ -415,13 +380,22 @@ export class RunnerHub {
     const invalid = invalidRequest(runnerId, op, opts);
     if (invalid) throw new RunnerCallError("bad_request", invalid);
     const authorized = opts.authorized ?? this.authorization(runnerId, opts.agent?.id);
-    const release = await this.slot(runnerId, opts.agent?.id ?? null, opts.signal);
+    const scopeKey = opts.sector ? `${opts.sector.frame.workspaceId}:${opts.sector.frame.sectorId}` : "";
+    const slot = await this.slots.acquire(
+      runnerId,
+      op,
+      opts.agent?.id ?? null,
+      opts.signal,
+      args as Record<string, unknown>,
+      scopeKey,
+    );
     const id = newId("rq");
     let onAbort = () => {};
     let delivered = false;
     try {
       if (opts.signal?.aborted) throw canceled();
       if (!authorized()) throw new RunnerCallError("canceled", "Canceled: the access it ran under changed");
+      slot.claim();
       return await new Promise<T>((resolve, reject) => {
         // On abort, tell the runner to stop and drop the pending entry immediately.
         onAbort = () => {
@@ -517,7 +491,7 @@ export class RunnerHub {
     } finally {
       this.deleteTerminal(id);
       opts.signal?.removeEventListener("abort", onAbort);
-      release();
+      slot.release();
     }
   }
 
@@ -965,17 +939,14 @@ export class RunnerHub {
       reply({ content: "This turn is over", isError: true });
       return;
     }
-    handler(frame.name, frame.input).then(reply, (err) =>
+    handler(frame.name, frame.input, frame.callId).then(reply, (err) =>
       reply({ content: err instanceof Error ? err.message : String(err), isError: true }),
     );
   }
 
-  /** Cancels pending calls on revoked/changed access; `exceptOp` keeps in-flight `access.reduce`. */
   cancelPending(runnerId: string, agentId?: string, exceptOp?: "access.reduce") {
     this.grants.set(agentId === undefined ? runnerId : `${runnerId}/${agentId}`, {});
-    for (const w of [...(this.waiting.get(runnerId) ?? [])])
-      if (agentId === undefined || w.agentId === agentId)
-        w.cancel(new RunnerCallError("canceled", "Canceled: the access it ran under changed"));
+    this.slots.cancelWaiting(runnerId, "canceled", "Canceled: the access it ran under changed", agentId);
     for (const [id, p] of this.pending) {
       if (p.runnerId !== runnerId || (agentId !== undefined && p.agentId !== agentId) || p.op === exceptOp)
         continue;
@@ -989,7 +960,7 @@ export class RunnerHub {
 
   private failAll(runnerId: string, code: RunnerErrorCode, message: string) {
     this.grants.set(runnerId, {});
-    for (const w of [...(this.waiting.get(runnerId) ?? [])]) w.cancel(new RunnerCallError(code, message));
+    this.slots.cancelWaiting(runnerId, code, message);
     for (const [id, p] of this.pending) {
       if (p.runnerId !== runnerId) continue;
       this.pending.delete(id);
