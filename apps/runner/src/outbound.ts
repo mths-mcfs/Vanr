@@ -24,8 +24,8 @@ export const EXEMPT_IDS: Record<string, string> = {
     "made by the runner (a counter) for this dialog; the person's answer names it",
 };
 
-/** result:data keys are protocol fields (not data); string values are still masked. */
 export const PROTOCOL_KEYS = new Set(["result:data"]);
+const NO_TRUNCATE = new Set(["inference.done:result.text", "inference.done:result.model"]);
 
 type Def = {
   type: string;
@@ -81,7 +81,6 @@ function setProp(out: Record<string, unknown>, key: string, value: unknown): voi
 const DEPTH_MAX = 64;
 const TOO_DEEP = "[too deep]";
 
-/** Iterative walk capped at DEPTH_MAX (hostile CLIs can emit 100k-deep arrays). */
 export function maskDeep(value: unknown, masks: Masks, keepKeys = false): unknown {
   if (typeof value === "string") return maskText(value, masks);
   if (value === null || typeof value !== "object") return value;
@@ -166,7 +165,7 @@ function compileUnwrapped(schema: z.ZodType, d: Def, path: string, frameType: st
       return {
         kind: "string",
         exempt: `${frameType}:${path}` in EXEMPT_IDS,
-        max: maxOf(schema),
+        max: NO_TRUNCATE.has(`${frameType}:${path}`) ? null : maxOf(schema),
       };
     case "object": {
       const shape = new Map<string, CompiledNode>();
@@ -347,7 +346,6 @@ const idOf = (v: unknown): string | null =>
   typeof v === "string" && v.length > 0 && v.length <= ID_MAX ? v : null;
 const field = (frame: unknown, key: string): unknown => (isRecord(frame) ? frame[key] : undefined);
 
-/** Repair invalid frames in place; fall back to INVALID form or drop (null). */
 export const INVALID: Record<RunnerFrame["type"], string> = {
   hello:
     "each failing field neutral (unknown, none, paused); a failing job leaves the hello and goes after the welcome",
@@ -396,7 +394,6 @@ const OS_NAMES = new Set(
 const ARCH_NAMES = new Set("arm arm64 ia32 loong64 mips mipsel ppc ppc64 riscv64 s390 s390x x64".split(" "));
 const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 
-/** Neutral hello omits external text until masks load; reconnects for real hello. */
 export function neutralHello(
   frame: Extract<RunnerFrame, { type: "hello" }>,
   features: readonly string[],
@@ -422,7 +419,12 @@ export function neutralHello(
   };
 }
 
-function minimal(type: string, frame: unknown, why: string): unknown {
+function minimal(
+  type: string,
+  frame: unknown,
+  why: string,
+  code: "internal" | "too_large" = "internal",
+): unknown {
   const id = idOf(field(frame, "id"));
   const at = new Date().toISOString();
   switch (type) {
@@ -459,18 +461,17 @@ function minimal(type: string, frame: unknown, why: string): unknown {
     case "inference.done": {
       const requestId = idOf(field(frame, "requestId"));
       const attemptId = idOf(field(frame, "attemptId"));
-      return (
-        requestId && {
-          type,
-          requestId,
-          ...(attemptId ? { attemptId } : {}),
-          status: "failed",
-          result: null,
-          error: { code: "internal", message: why, failureClass: "unknown" },
-          startedAt: null,
-          endedAt: at,
-        }
-      );
+      if (!requestId) return null;
+      return {
+        type,
+        requestId,
+        ...(attemptId ? { attemptId } : {}),
+        status: "failed",
+        result: null,
+        error: { code, message: why, failureClass: "unknown" },
+        startedAt: null,
+        endedAt: at,
+      };
     }
     case "harness.event":
       return id && { type, id, event: { kind: "text", text: why } };
@@ -485,14 +486,12 @@ function minimal(type: string, frame: unknown, why: string): unknown {
       return { type, access: { folders: [], tools: NO_TOOLS } };
     case "sandbox.changed":
       return { type, sandbox: { state: "unavailable", engine: null, reason: why } };
-    case "live_view.stream_ended": {
-      const agentId = idOf(field(frame, "agentId"));
-      return agentId && { type, agentId, reason: "error" };
-    }
-    case "live_view.dialog": {
-      const agentId = idOf(field(frame, "agentId"));
-      return agentId && { type, agentId, dialog: null };
-    }
+    case "live_view.stream_ended":
+      return (
+        idOf(field(frame, "agentId")) && { type, agentId: idOf(field(frame, "agentId")), reason: "error" }
+      );
+    case "live_view.dialog":
+      return idOf(field(frame, "agentId")) && { type, agentId: idOf(field(frame, "agentId")), dialog: null };
     default:
       return null;
   }
@@ -510,7 +509,6 @@ type Fix =
 
 const NONE = Symbol("no neutral value");
 
-/** Zeroing live_view dimensions breaks viewer click mapping; drop instead. */
 export const NO_NEUTRAL = new Set(["live_view.frame:width", "live_view.frame:height"]);
 
 function neutralOf(schema: z.ZodType): unknown {
@@ -757,7 +755,6 @@ function toWireRec(value: unknown, key: string, ancestors: Set<object>, depth: n
   }
 }
 
-/** Matches JSON.stringify(v, bigintReplacer)+parse; iterative past depth 512. */
 export function toWireFast(value: unknown): unknown {
   try {
     const out = toWireRec(value, "", new Set<object>(), 0);
@@ -772,12 +769,10 @@ export function assemble(frame: RunnerFrame, masks: Masks): RunnerFrame | null {
   const shaped = wire === null ? null : shapeFrame(wire, masks);
   const parsed = runnerFrame.safeParse(shaped);
   if (parsed.success) return parsed.data;
-  // Error text names failing path/rule, never the value; masked like any other text.
   const issue = parsed.error.issues[0];
   const why = `The runner could not send this ${frame.type} (${issue ? `${issue.path.join(".")}: ${issue.code}` : "invalid"})`;
   if (isRecord(shaped)) {
     const repaired = repair(shaped);
-    // Dropping cli.changed avoids clearing known CLI states on the server.
     if (shaped.type === "cli.changed")
       return repaired?.type === "cli.changed" && Object.keys(repaired.cli).length ? repaired : null;
     if (repaired) return repaired;
@@ -792,7 +787,6 @@ export function assembleSnapshot(job: JobSnapshot, masks: Masks): JobSnapshot {
   return frame.job;
 }
 
-/** Server closes sockets over 4 MiB (char count, so UTF-8 byte count is safer). */
 export const FRAME_BYTES_MAX = 4 * 1024 * 1024;
 export const HELLO_JOBS_BYTES = 1024 * 1024;
 const CUT_MARK = "\n[cut by the runner: the frame was over the size limit]";
@@ -829,6 +823,16 @@ function fit(frame: RunnerFrame, masks: Masks): RunnerFrame | null {
       },
       masks,
     );
+  if (frame.type === "inference.done" && frame.status === "completed")
+    return assemble(
+      minimal(
+        "inference.done",
+        frame,
+        "The inference result was over the frame size limit",
+        "too_large",
+      ) as RunnerFrame,
+      masks,
+    );
   const out = structuredClone(frame);
   if (out.type === "hello") while (out.jobs.length && bytes(out) > FRAME_BYTES_MAX) out.jobs.pop();
   for (let i = 0; i < 64 && bytes(out) > FRAME_BYTES_MAX; i++) {
@@ -862,7 +866,6 @@ export function serialize(frame: RunnerFrame, masks: Masks): string | null {
   return prepare(frame, masks)?.json ?? null;
 }
 
-/** Per-flow StreamMasker holds partial secret tails; end() flushes before final frame. */
 export class Flows {
   private readonly open = new Map<string, StreamMasker>();
 

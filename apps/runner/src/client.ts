@@ -40,7 +40,7 @@ import {
   writePrivate,
 } from "./config";
 import { Harnesses } from "./harness";
-import { InferenceQueue } from "./inference-queue";
+import { InferenceQueue, pairingKeyOf } from "./inference-queue";
 import { Jobs, which } from "./jobs";
 import { McpBridge, type ToolOutcome } from "./mcp";
 import { type LedgerRun, OpLedger } from "./op-ledger";
@@ -81,7 +81,6 @@ export type ExitReason = "stopped" | "updated" | RejectReason;
 
 type Sent = { ws: WebSocket; run: () => void };
 
-/** Hook fires only if sent frame matches (not replaced by too_large). */
 function carried(frame: RunnerFrame, out: RunnerFrame): boolean {
   if (frame.type !== "result") return true;
   return out.type === "result" && out.ok === frame.ok;
@@ -122,7 +121,6 @@ export const featuresOf = (hasBrowser: boolean, codeMode = true) => [
 
 const UPDATE_RETRY_MS = 30 * 60_000;
 
-/** unknown blocks outside text; masks only grow across reconnections. */
 type MaskState =
   | { kind: "unknown" }
   | { kind: "empty" }
@@ -169,7 +167,7 @@ export class RunnerClient {
   readonly access: Access;
   readonly secrets: SecretStore;
   readonly jobs: Jobs;
-  readonly inference: InferenceQueue;
+  inference: InferenceQueue;
   readonly cli: CliWatch;
   private readonly bridge: McpBridge;
   private readonly harnesses: Harnesses;
@@ -284,9 +282,13 @@ export class RunnerClient {
       policy: this.policy,
       acp: () => this.config.acp,
     });
-    this.inference = new InferenceQueue({
-      home: opts.home,
-      pairingKey: () => `${this.config.server}|${this.config.workspaceId}|${this.config.runnerId}`,
+    this.inference = this.makeInferenceQueue();
+  }
+
+  private makeInferenceQueue(): InferenceQueue {
+    return new InferenceQueue({
+      home: this.opts.home,
+      pairingKey: pairingKeyOf(this.config),
       send: (frame, masks) => this.send(frame, masks),
       isConnected: () => this.connected,
       knownMasks: (agentId) => this.masksOf(agentId),
@@ -395,7 +397,6 @@ export class RunnerClient {
     return written;
   }
 
-  /** Keep latest frame per job/CLI while held, preserving first-arrival order. */
   private hold(frame: RunnerFrame, masks: Masks, sent?: Sent) {
     const key = heldKey(frame);
     const at = key === null ? -1 : this.heldFrames.findIndex((h) => heldKey(h.frame) === key);
@@ -440,7 +441,6 @@ export class RunnerClient {
     void this.stop(reason);
   }
 
-  /** Persist rotated credential before using session so write failure keeps old token. */
   private async openSession(): Promise<{ session: string } | { reject: RejectReason; message: string }> {
     const res = await fetch(`${this.config.server}/api/v1/runners/session`, {
       method: "POST",
@@ -509,7 +509,6 @@ export class RunnerClient {
         features: featuresOf(!!this.browser, this.codeModeEnabled),
       });
     };
-    // Only welcome, ping, and rejected are accepted before THIS connection is welcomed.
     let welcomed = false;
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
@@ -658,7 +657,6 @@ export class RunnerClient {
       if (scope.workspaceId !== this.config.workspaceId)
         return this.fail(id, { code: "not_allowed", message: "This environment is not in that workspace" });
     }
-    // Agent IDs stay plain names so they never collide with sector: ledger keys.
     if (frame.agent && !/^[a-zA-Z0-9_-]+$/.test(frame.agent.id))
       return this.fail(id, { code: "bad_request", message: "Invalid agent identity" });
     const principal: Principal | null = scope
@@ -667,7 +665,6 @@ export class RunnerClient {
         : sectorPrincipal(scope)
       : frame.agent;
     const controller = claimSlot(this.inflight, id, runnerOp);
-    // Wait for initial mask read before running so outside text never leaves unmasked.
     if (this.maskState.kind === "unknown") await this.reading;
     if (controller.signal.aborted) {
       this.inflight.delete(id);
@@ -685,7 +682,6 @@ export class RunnerClient {
     }
     const agentRef = frame.agent;
     const masks = agentRef ? await this.secrets.masks(agentRef).catch(() => this.masksOf(agentRef.id)) : [];
-    // Aborted requests must have no effect and send no reply; recheck before effects.
     if (controller.signal.aborted) {
       this.inflight.delete(id);
       return;
@@ -732,7 +728,6 @@ export class RunnerClient {
                 this.terminals?.set(id, handle);
               } else {
                 this.terminals?.delete(id);
-                // Flush StreamMasker tail before closing terminal so SSE gets final bytes before EOF.
                 flushOutputStream("stdout");
                 flushOutputStream("stderr");
               }
@@ -902,7 +897,6 @@ export class RunnerClient {
     }
   }
 
-  /** Running jobs first; overflow ended jobs arrive as job.done after welcome. */
   private helloJobs() {
     const pending = this.jobs.pending();
     const ordered = [
@@ -943,7 +937,6 @@ export class RunnerClient {
     return reading;
   }
 
-  /** Union masks in place (never pre-await snapshot) so out-of-order reads only grow. */
   private learn(read: ReadonlyMap<string, Masks>) {
     const before = this.maskState;
     const next = new Map(before.kind === "known" ? before.byAgent : []);
@@ -1021,6 +1014,12 @@ export class RunnerClient {
     if (!next) return;
     const prev = this.config;
     this.config = next;
+    if (pairingKeyOf(prev) !== pairingKeyOf(next)) {
+      this.inference?.stopAll();
+      this.inference = this.makeInferenceQueue();
+      this.ws?.close(4007, "re-paired");
+      return;
+    }
     if (JSON.stringify(prev.access) !== JSON.stringify(next.access))
       this.send({ type: "access.changed", access: next.access });
     if (JSON.stringify(prev.acp ?? null) !== JSON.stringify(next.acp ?? null)) {
@@ -1043,7 +1042,6 @@ export class RunnerClient {
     );
   }
 
-  /** now=true skips idle wait when the server rejected this runner version. */
   private async tryUpdate(now = false): Promise<boolean> {
     if (this.updating || (!now && !this.idle())) return false;
     if (!now && Date.now() - this.lastUpdateTry < UPDATE_RETRY_MS) return false;

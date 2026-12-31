@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { HARNESS_EXECUTORS, type HarnessExecutor } from "@vanr/contract";
 import {
+  HARNESS_PROMPT_MAX,
   type HarnessEvent,
   type HarnessTurnResult,
   INFERENCE_RECONNECT_WINDOW_DEFAULT_MS,
@@ -26,12 +27,19 @@ import { type Principal, RunnerError, scopeKey } from "./access";
 import { ensureDir, writePrivate } from "./config";
 import type { HarnessTurnArgs } from "./harness";
 import type { ToolOutcome } from "./mcp";
-import { assemble, Flows, type Masks } from "./outbound";
+import { assemble, Flows, FRAME_BYTES_MAX, type Masks } from "./outbound";
+import { maskSecrets } from "./secrets";
+
+export const pairingKeyOf = (cfg: { server: string; workspaceId: string; runnerId: string }) =>
+  `${cfg.server}|${cfg.workspaceId}|${cfg.runnerId}`;
 
 export type InferenceStartArgs = z.output<(typeof opArgs)["inference.start"]>;
 
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_ACKED_KEEP_MAX = 2000;
+const DEFAULT_REDELIVER_BASE_MS = 2_000;
+const REDELIVER_MAX_MS = 60_000;
+const RECONNECT_EXPIRED_MSG = "Connection did not recover within reconnect window";
 const TERMINAL_STATUSES: ReadonlySet<InferenceStatus> = new Set([
   "completed",
   "failed",
@@ -116,7 +124,7 @@ interface ActiveInference {
 
 export interface InferenceQueueOptions {
   home: string;
-  pairingKey?: () => string;
+  pairingKey?: string;
   send: (frame: RunnerFrame, masks?: Masks) => boolean;
   isConnected: () => boolean;
   knownMasks?: (agentId: string) => Masks;
@@ -125,6 +133,7 @@ export interface InferenceQueueOptions {
   maxConcurrent?: () => number;
   maxAcked?: number;
   ttlMs?: number;
+  redeliverBaseMs?: number;
   now?: () => number;
   runTurn: (
     agent: Principal,
@@ -175,28 +184,27 @@ function toInferenceError(
 export class InferenceQueue {
   private readonly entries = new Map<string, InferenceJournalEntry>();
   private readonly active = new Map<string, ActiveInference>();
+  private readonly pairingKey: string;
+  private readonly dir: string;
+  private readonly journalPath: string;
   private readonly ttlMs: number;
   private readonly maxAcked: number;
+  private readonly redeliverBaseMs: number;
   private readonly nowMs: () => number;
+  private redeliverTimer: ReturnType<typeof setTimeout> | null = null;
+  private redeliverAttempt = 0;
+  private stopped = false;
 
   constructor(private readonly opts: InferenceQueueOptions) {
+    this.pairingKey = opts.pairingKey ?? "default";
+    const hash = createHash("sha256").update(this.pairingKey).digest("hex");
+    this.dir = join(opts.home, "inference", hash);
+    this.journalPath = join(this.dir, "journal.json");
     this.ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
     this.maxAcked = Math.max(0, Math.floor(opts.maxAcked ?? DEFAULT_ACKED_KEEP_MAX));
+    this.redeliverBaseMs = Math.max(1, Math.floor(opts.redeliverBaseMs ?? DEFAULT_REDELIVER_BASE_MS));
     this.nowMs = opts.now ?? Date.now;
     this.load();
-  }
-
-  private get currentPairingKey(): string {
-    return this.opts.pairingKey?.() ?? "default";
-  }
-
-  private get dir(): string {
-    const hash = createHash("sha256").update(this.currentPairingKey).digest("hex");
-    return join(this.opts.home, "inference", hash);
-  }
-
-  private get journalPath(): string {
-    return join(this.dir, "journal.json");
   }
 
   private nowIso(): string {
@@ -208,6 +216,25 @@ export class InferenceQueue {
   }
 
   private doneFrame(entry: InferenceJournalEntry, masks: Masks = []): InferenceDoneFrame {
+    const fallback = (code: "internal" | "too_large", message: string): InferenceDoneFrame => ({
+      type: "inference.done",
+      requestId: entry.requestId,
+      ...(entry.attemptId ? { attemptId: entry.attemptId } : {}),
+      status: "failed",
+      result: null,
+      error: { code, message, failureClass: "unknown" },
+      startedAt: entry.startedAt,
+      endedAt: entry.endedAt ?? this.nowIso(),
+    });
+    const mergedMasks = this.masksFor(entry.agentId, masks);
+    if (entry.status === "completed" && entry.result) {
+      const mask = (s: string) => (mergedMasks.length === 0 ? s : maskSecrets(s, mergedMasks));
+      const text = typeof entry.result.text === "string" ? mask(entry.result.text) : null;
+      const model = typeof entry.result.model === "string" ? mask(entry.result.model) : null;
+      if ((text !== null && text.length > HARNESS_PROMPT_MAX) || (model !== null && model.length > 200)) {
+        return fallback("too_large", "Inference result exceeded size limit");
+      }
+    }
     const raw: InferenceDoneFrame = {
       type: "inference.done",
       requestId: entry.requestId,
@@ -218,18 +245,14 @@ export class InferenceQueue {
       startedAt: entry.startedAt,
       endedAt: entry.endedAt,
     };
-    const assembled = assemble(raw, this.masksFor(entry.agentId, masks));
-    if (assembled?.type === "inference.done") return assembled;
-    return {
-      type: "inference.done",
-      requestId: entry.requestId,
-      ...(entry.attemptId ? { attemptId: entry.attemptId } : {}),
-      status: "failed",
-      result: null,
-      error: { code: "internal", message: "Could not serialize inference outcome", failureClass: "unknown" },
-      startedAt: entry.startedAt,
-      endedAt: entry.endedAt ?? this.nowIso(),
-    };
+    const assembled = assemble(raw, mergedMasks);
+    if (assembled?.type === "inference.done") {
+      if (raw.status === "completed" && Buffer.byteLength(JSON.stringify(assembled)) > FRAME_BYTES_MAX) {
+        return fallback("too_large", "Inference result exceeded size limit");
+      }
+      return assembled;
+    }
+    return fallback("internal", "Could not serialize inference outcome");
   }
 
   private load(): void {
@@ -273,10 +296,10 @@ export class InferenceQueue {
     return false;
   }
 
-  private save(): void {
+  private persistMap(source: Map<string, InferenceJournalEntry>): void {
     ensureDir(this.dir);
     const now = this.nowMs();
-    const list = [...this.entries.values()].filter((e) => this.active.has(e.requestId) || e.expiresAt > now);
+    const list = [...source.values()].filter((e) => this.active.has(e.requestId) || e.expiresAt > now);
     const activeOrPending = list.filter((e) => !e.delivered || !isTerminal(e.status));
     const acked = list
       .filter((e) => e.delivered && isTerminal(e.status))
@@ -290,6 +313,10 @@ export class InferenceQueue {
     writePrivate(this.journalPath, JSON.stringify(kept));
     this.entries.clear();
     for (const e of kept) this.entries.set(e.requestId, e);
+  }
+
+  private save(): void {
+    this.persistMap(this.entries);
   }
 
   private trySave(): void {
@@ -314,9 +341,45 @@ export class InferenceQueue {
     return entry;
   }
 
+  private undelivered(now = this.nowMs()): InferenceJournalEntry[] {
+    return [...this.entries.values()].filter(
+      (e) => e.pairingKey === this.pairingKey && e.expiresAt > now && isTerminal(e.status) && !e.delivered,
+    );
+  }
+
+  private expireIfPastDeadline(live: ActiveInference): boolean {
+    if (live.reconnectDeadlineAt === null || this.nowMs() < live.reconnectDeadlineAt) return false;
+    this.abortActive(live.requestId, "interrupted", "offline", RECONNECT_EXPIRED_MSG);
+    return true;
+  }
+
+  private clearRedeliverTimer(resetAttempt = true): void {
+    if (this.redeliverTimer) {
+      clearTimeout(this.redeliverTimer);
+      this.redeliverTimer = null;
+    }
+    if (resetAttempt) this.redeliverAttempt = 0;
+  }
+
+  private scheduleRedeliver(): void {
+    if (this.stopped || this.redeliverTimer || !this.opts.isConnected()) return;
+    if (!this.undelivered().length) {
+      this.clearRedeliverTimer();
+      return;
+    }
+    const delay = Math.min(this.redeliverBaseMs * 2 ** this.redeliverAttempt, REDELIVER_MAX_MS);
+    this.redeliverTimer = setTimeout(() => {
+      this.redeliverTimer = null;
+      if (this.stopped || !this.opts.isConnected()) return;
+      this.redeliverAttempt += 1;
+      this.redeliver();
+    }, delay);
+    this.redeliverTimer.unref?.();
+  }
+
   private deliver(entry: InferenceJournalEntry, masks: Masks = []): boolean {
     if (!isTerminal(entry.status) || entry.delivered) return false;
-    if (entry.pairingKey !== this.currentPairingKey) return false;
+    if (entry.pairingKey !== this.pairingKey) return false;
     return this.opts.send(this.doneFrame(entry, masks), this.masksFor(entry.agentId, masks));
   }
 
@@ -350,6 +413,7 @@ export class InferenceQueue {
     entry.error = safe.error ?? null;
     this.trySave();
     this.deliver(entry, masks);
+    this.scheduleRedeliver();
   }
 
   private abortActive(
@@ -387,22 +451,12 @@ export class InferenceQueue {
     active.reconnectDeadlineAt = deadline;
     const remaining = Math.max(0, deadline - now);
     if (remaining === 0) {
-      this.abortActive(
-        active.requestId,
-        "interrupted",
-        "offline",
-        "Connection did not recover within reconnect window",
-      );
+      this.abortActive(active.requestId, "interrupted", "offline", RECONNECT_EXPIRED_MSG);
       return;
     }
     active.reconnectTimer = setTimeout(() => {
       active.reconnectTimer = null;
-      this.abortActive(
-        active.requestId,
-        "interrupted",
-        "offline",
-        "Connection did not recover within reconnect window",
-      );
+      this.abortActive(active.requestId, "interrupted", "offline", RECONNECT_EXPIRED_MSG);
     }, remaining);
     active.reconnectTimer.unref?.();
   }
@@ -419,7 +473,10 @@ export class InferenceQueue {
       if (existing.scopeKey !== key || existing.agentId !== principal.id) {
         throw new RunnerError("not_allowed", "Inference request belongs to another principal or scope");
       }
-      if (isTerminal(existing.status) && !existing.delivered) this.deliver(existing, masks);
+      if (isTerminal(existing.status) && !existing.delivered) {
+        this.deliver(existing, masks);
+        this.scheduleRedeliver();
+      }
       return {
         requestId: existing.requestId,
         status: existing.status,
@@ -435,7 +492,7 @@ export class InferenceQueue {
     const entry: InferenceJournalEntry = {
       requestId: args.requestId,
       ...(args.attemptId ? { attemptId: args.attemptId } : {}),
-      pairingKey: this.currentPairingKey,
+      pairingKey: this.pairingKey,
       scopeKey: key,
       agentId: principal.id,
       executor: args.executor,
@@ -450,14 +507,9 @@ export class InferenceQueue {
       ackedAt: null,
       expiresAt: now + this.ttlMs,
     };
-    try {
-      this.entries.set(entry.requestId, entry);
-      this.save();
-    } catch (err) {
-      if (existing) this.entries.set(existing.requestId, existing);
-      else this.entries.delete(entry.requestId);
-      throw err;
-    }
+    const nextEntries = new Map(this.entries);
+    nextEntries.set(entry.requestId, entry);
+    this.persistMap(nextEntries);
 
     const controller = new AbortController();
     const live: ActiveInference = {
@@ -549,6 +601,9 @@ export class InferenceQueue {
     if (!live.hasTools) {
       return Promise.resolve({ content: "Tools are disabled for this inference request", isError: true });
     }
+    if (this.expireIfPastDeadline(live)) {
+      return Promise.resolve({ content: RECONNECT_EXPIRED_MSG, isError: true });
+    }
     live.progressed = true;
     const existing = live.toolCalls.get(callId);
     if (existing) {
@@ -605,17 +660,22 @@ export class InferenceQueue {
     const entry = this.entries.get(requestId);
     if (!entry || !isTerminal(entry.status)) return false;
     if (entry.delivered) return true;
-    entry.delivered = true;
-    entry.ackedAt = this.nowMs();
-    entry.result = null;
-    entry.error = null;
-    this.entries.delete(requestId);
-    this.entries.set(requestId, entry);
-    this.save();
+    const nextEntries = new Map(this.entries);
+    nextEntries.delete(requestId);
+    nextEntries.set(requestId, {
+      ...entry,
+      delivered: true,
+      result: null,
+      error: null,
+      ackedAt: this.nowMs(),
+    });
+    this.persistMap(nextEntries);
+    if (!this.undelivered().length) this.clearRedeliverTimer();
     return true;
   }
 
   onDisconnect(): void {
+    this.clearRedeliverTimer(false);
     for (const live of [...this.active.values()]) {
       if (live.hasTools) this.armReconnectTimer(live);
     }
@@ -623,9 +683,10 @@ export class InferenceQueue {
 
   onReconnect(): void {
     if (!this.opts.isConnected()) return;
+    this.clearRedeliverTimer();
     for (const live of [...this.active.values()]) {
       const entry = this.entries.get(live.requestId);
-      if (!entry || isTerminal(entry.status)) continue;
+      if (!entry || isTerminal(entry.status) || this.expireIfPastDeadline(live)) continue;
       let replayOk = true;
       for (const call of live.toolCalls.values()) {
         if (call.settled) continue;
@@ -646,30 +707,34 @@ export class InferenceQueue {
         if (!sent || !this.opts.isConnected()) replayOk = false;
       }
       if (replayOk && this.opts.isConnected()) {
-        if (live.reconnectTimer) {
-          clearTimeout(live.reconnectTimer);
-          live.reconnectTimer = null;
-        }
+        if (live.reconnectTimer) clearTimeout(live.reconnectTimer);
+        live.reconnectTimer = null;
         live.reconnectDeadlineAt = null;
       } else if (live.hasTools && !live.reconnectTimer) {
         this.armReconnectTimer(live);
       }
     }
-    if (this.opts.isConnected()) this.redeliver();
-  }
-
-  redeliver(): void {
-    if (this.hasExpired()) this.trySave();
-    const now = this.nowMs();
-    const key = this.currentPairingKey;
-    for (const entry of this.entries.values()) {
-      if (entry.pairingKey === key && entry.expiresAt > now && isTerminal(entry.status) && !entry.delivered) {
-        this.deliver(entry);
-      }
+    if (this.opts.isConnected()) {
+      this.clearRedeliverTimer();
+      this.redeliver();
     }
   }
 
+  redeliver(): void {
+    if (this.stopped) {
+      this.clearRedeliverTimer();
+      return;
+    }
+    if (this.hasExpired()) this.trySave();
+    const pending = this.undelivered();
+    for (const entry of pending) this.deliver(entry);
+    if (pending.length && this.opts.isConnected()) this.scheduleRedeliver();
+    else if (!pending.length) this.clearRedeliverTimer();
+  }
+
   stopAll(): void {
+    this.stopped = true;
+    this.clearRedeliverTimer();
     for (const requestId of [...this.active.keys()]) {
       this.abortActive(requestId, "interrupted", "harness_failed", "Runner stopped");
     }

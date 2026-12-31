@@ -1231,3 +1231,67 @@ test("assemble downgrades completed inference.done with invalid result.usage to 
   });
   expect(runnerFrame.safeParse(out).success).toBe(true);
 });
+
+test("completed inference.done refuses to truncate oversized text, model, or UTF-8 frame and preserves attemptId", () => {
+  const cases = [
+    {
+      name: "text over 400000 chars",
+      result: {
+        text: "x".repeat(400_001),
+        usage: { inputTokens: 1, outputTokens: 2, cachedTokens: 0 },
+        model: "claude-sonnet-4",
+      },
+    },
+    {
+      name: "model over 200 chars",
+      result: {
+        text: "ok",
+        usage: { inputTokens: 1, outputTokens: 2, cachedTokens: 0 },
+        model: "m".repeat(201),
+      },
+    },
+    {
+      name: "frame over 4 MiB UTF-8",
+      result: {
+        text: "é".repeat(2_200_000),
+        usage: { inputTokens: 1, outputTokens: 2, cachedTokens: 0 },
+        model: "claude-sonnet-4",
+      },
+    },
+  ];
+  for (const item of cases) {
+    const frame: RunnerFrame = {
+      type: "inference.done",
+      requestId: "inf_req_oversize",
+      attemptId: "inf_att_oversize",
+      status: "completed",
+      result: item.result,
+      error: null,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      endedAt: "2026-01-01T00:00:01.000Z",
+    };
+    const assembled = assemble(frame, []);
+    expect([item.name, assembled?.type]).toEqual([item.name, "inference.done"]);
+    expect(assembled).toMatchObject({
+      type: "inference.done",
+      requestId: "inf_req_oversize",
+      attemptId: "inf_att_oversize",
+      status: "failed",
+      result: null,
+      error: { failureClass: "unknown" },
+    });
+    expect(runnerFrame.safeParse(assembled).success).toBe(true);
+    const prepared = prepare(frame, []);
+    expect(prepared).not.toBeNull();
+    expect(prepared?.frame).toMatchObject({
+      type: "inference.done",
+      requestId: "inf_req_oversize",
+      attemptId: "inf_att_oversize",
+      status: "failed",
+      result: null,
+      error: { failureClass: "unknown" },
+    });
+    expect(Buffer.byteLength(prepared?.json ?? "") <= FRAME_BYTES_MAX).toBe(true);
+    expect(runnerFrame.safeParse(JSON.parse(prepared?.json ?? "null")).success).toBe(true);
+  }
+});

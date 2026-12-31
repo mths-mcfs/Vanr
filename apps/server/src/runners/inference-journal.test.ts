@@ -743,4 +743,230 @@ describe("durable inference tool dispatch", () => {
       unregister();
     }
   });
+
+  test("re-registering the same owner preserves in-flight deduplication and settled outcomes", async () => {
+    const requestId = await seedRequest();
+    let firstCalls = 0;
+    let secondCalls = 0;
+    let thirdCalls = 0;
+    let release!: (value: { content: string; isError: boolean }) => void;
+    const gate = new Promise<{ content: string; isError: boolean }>((resolve) => {
+      release = resolve;
+    });
+    const unregister1 = registerDurableInferenceTools({
+      workspaceId: wsA,
+      runnerId: runnerA,
+      requestId,
+      onTool: async () => {
+        firstCalls += 1;
+        return gate;
+      },
+    });
+    let unregister2 = () => {};
+    let unregister3 = () => {};
+    try {
+      const runner = connection(runnerA, wsA);
+      await runner.tool({ id: requestId, callId: "c1", name: "search", input: { q: "vanr" } });
+      await waitFor(() => firstCalls === 1);
+
+      unregister2 = registerDurableInferenceTools({
+        workspaceId: wsA,
+        runnerId: runnerA,
+        requestId,
+        onTool: async () => {
+          secondCalls += 1;
+          return { content: "second-result", isError: false };
+        },
+      });
+      await runner.tool({ id: requestId, callId: "c1", name: "search", input: { q: "vanr" } });
+      expect(runner.sent).toEqual([]);
+
+      release({ content: "first-result", isError: false });
+      await waitFor(() => runner.sent.length === 2);
+      const expectedFirst = {
+        runnerId: runnerA,
+        frame: {
+          type: "harness.tool_result" as const,
+          id: requestId,
+          callId: "c1",
+          content: "first-result",
+          isError: false,
+        },
+      };
+      expect(runner.sent).toEqual([expectedFirst, expectedFirst]);
+      expect({ firstCalls, secondCalls }).toEqual({ firstCalls: 1, secondCalls: 0 });
+
+      unregister3 = registerDurableInferenceTools({
+        workspaceId: wsA,
+        runnerId: runnerA,
+        requestId,
+        onTool: async () => {
+          thirdCalls += 1;
+          return { content: "third-result", isError: false };
+        },
+      });
+      await runner.tool({ id: requestId, callId: "c1", name: "search", input: { q: "vanr" } });
+      expect(runner.sent).toEqual([expectedFirst, expectedFirst, expectedFirst]);
+      expect({ firstCalls, secondCalls, thirdCalls }).toEqual({
+        firstCalls: 1,
+        secondCalls: 0,
+        thirdCalls: 0,
+      });
+
+      await runner.tool({ id: requestId, callId: "c2", name: "search", input: { q: "next" } });
+      await waitFor(() => runner.sent.length === 4);
+      expect(runner.sent[3]).toEqual({
+        runnerId: runnerA,
+        frame: {
+          type: "harness.tool_result",
+          id: requestId,
+          callId: "c2",
+          content: "third-result",
+          isError: false,
+        },
+      });
+      expect({ firstCalls, secondCalls, thirdCalls }).toEqual({
+        firstCalls: 1,
+        secondCalls: 0,
+        thirdCalls: 1,
+      });
+    } finally {
+      unregister1();
+      unregister2();
+      unregister3();
+    }
+  });
+
+  test("stale unregister after re-registration does not remove the active registration", async () => {
+    const requestId = await seedRequest();
+    let firstCalls = 0;
+    let secondCalls = 0;
+    const unregister1 = registerDurableInferenceTools({
+      workspaceId: wsA,
+      runnerId: runnerA,
+      requestId,
+      onTool: async () => {
+        firstCalls += 1;
+        return { content: "first", isError: false };
+      },
+    });
+    const unregister2 = registerDurableInferenceTools({
+      workspaceId: wsA,
+      runnerId: runnerA,
+      requestId,
+      onTool: async () => {
+        secondCalls += 1;
+        return { content: "second", isError: false };
+      },
+    });
+    try {
+      const fallbacks: unknown[] = [];
+      const runner = connection(runnerA, wsA, opened.db, (frame) => fallbacks.push(frame));
+
+      unregister1();
+      await runner.tool({ id: requestId, callId: "c-active", name: "ping", input: {} });
+      await waitFor(() => runner.sent.length === 1);
+      expect(runner.sent[0]).toEqual({
+        runnerId: runnerA,
+        frame: {
+          type: "harness.tool_result",
+          id: requestId,
+          callId: "c-active",
+          content: "second",
+          isError: false,
+        },
+      });
+      expect({ firstCalls, secondCalls }).toEqual({ firstCalls: 0, secondCalls: 1 });
+      expect(fallbacks).toEqual([]);
+
+      unregister2();
+      await runner.tool({ id: requestId, callId: "c-after", name: "ping", input: {} });
+      expect(fallbacks).toEqual([
+        { type: "harness.tool", id: requestId, callId: "c-after", name: "ping", input: {} },
+      ]);
+      expect({ firstCalls, secondCalls }).toEqual({ firstCalls: 0, secondCalls: 1 });
+    } finally {
+      unregister1();
+      unregister2();
+    }
+  });
+
+  test("conflicting owner registration throws without replacing the active entry or its calls map", async () => {
+    const requestId = await seedRequest();
+    let ownerCalls = 0;
+    let otherCalls = 0;
+    const unregister = registerDurableInferenceTools({
+      workspaceId: wsA,
+      runnerId: runnerA,
+      requestId,
+      onTool: async () => {
+        ownerCalls += 1;
+        return { content: "owner-result", isError: false };
+      },
+    });
+    try {
+      const runner = connection(runnerA, wsA);
+      await runner.tool({ id: requestId, callId: "c-owner", name: "ping", input: {} });
+      await waitFor(() => runner.sent.length === 1);
+
+      for (const [conflictWs, conflictRunner] of [
+        [wsA, runnerA2],
+        [wsB, runnerA],
+        [wsB, runnerB],
+      ] as const) {
+        expect(() =>
+          registerDurableInferenceTools({
+            workspaceId: conflictWs,
+            runnerId: conflictRunner,
+            requestId,
+            onTool: async () => {
+              otherCalls += 1;
+              return { content: "hijacked", isError: false };
+            },
+          }),
+        ).toThrow("Durable inference tool registration conflicts with another owner");
+      }
+
+      await runner.tool({ id: requestId, callId: "c-owner", name: "ping", input: {} });
+      expect({ ownerCalls, otherCalls }).toEqual({ ownerCalls: 1, otherCalls: 0 });
+      expect(runner.sent).toEqual([
+        {
+          runnerId: runnerA,
+          frame: {
+            type: "harness.tool_result",
+            id: requestId,
+            callId: "c-owner",
+            content: "owner-result",
+            isError: false,
+          },
+        },
+        {
+          runnerId: runnerA,
+          frame: {
+            type: "harness.tool_result",
+            id: requestId,
+            callId: "c-owner",
+            content: "owner-result",
+            isError: false,
+          },
+        },
+      ]);
+
+      await runner.tool({ id: requestId, callId: "c-next", name: "ping", input: {} });
+      await waitFor(() => runner.sent.length === 3);
+      expect({ ownerCalls, otherCalls }).toEqual({ ownerCalls: 2, otherCalls: 0 });
+      expect(runner.sent[2]).toEqual({
+        runnerId: runnerA,
+        frame: {
+          type: "harness.tool_result",
+          id: requestId,
+          callId: "c-next",
+          content: "owner-result",
+          isError: false,
+        },
+      });
+    } finally {
+      unregister();
+    }
+  });
 });

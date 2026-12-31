@@ -344,10 +344,13 @@ export class Harnesses {
     if (agent.sector && !agent.scope) {
       throw new RunnerError("bad_request", "A sector harness turn requires a sector scope");
     }
-    if (agent.scope && !isolated(this.opts.sandbox.status())) {
+    const sandbox = this.opts.sandbox;
+    const sandboxStatus = sandbox.status();
+    const requireSandbox = Boolean(agent.scope);
+    if (requireSandbox && !isolated(sandboxStatus)) {
       throw new RunnerError(
         "sandbox_not_ready",
-        this.opts.sandbox.status().reason ?? "Live OS sandbox is required for sector harness turns",
+        sandboxStatus.reason ?? "Live OS sandbox is required for sector harness turns",
       );
     }
     const computeOnly = args.tools.length === 0;
@@ -365,7 +368,7 @@ export class Harnesses {
           `Executor "${args.executor}" is not supported by this runner yet`,
         );
       }
-      return await this.runAcpPresetTurn(agent, args, { ...io, callTool }, preset);
+      return await this.runAcpPresetTurn(agent, args, { ...io, callTool }, preset, sandbox);
     }
     const executor = args.executor;
     this.opts.access.requireTool(executor === "codex" ? "codex" : "claude");
@@ -388,7 +391,13 @@ export class Harnesses {
       bridge = await this.opts.bridge.open(computeOnly ? [] : args.tools, callTool);
       const link = { [MCP_TOKEN_ENV]: bridge.token, [MCP_SOCKET_ENV]: this.opts.bridge.path };
       const bin = executor === "codex" ? this.opts.bins.codex : this.opts.bins.claude;
-      cli = agentCli(executor, this.opts.policy, bin, agent, cwd, isolated(this.opts.sandbox.status()));
+      if (requireSandbox && !isolated(sandbox.status())) {
+        throw new RunnerError(
+          "sandbox_not_ready",
+          sandbox.status().reason ?? "Live OS sandbox is required for sector harness turns",
+        );
+      }
+      cli = agentCli(executor, this.opts.policy, bin, agent, cwd, isolated(sandbox.status()));
       for (const d of cli.ensure) ensureDir(d);
       const mcp = this.mcpReadable();
       const box = {
@@ -417,6 +426,8 @@ export class Harnesses {
           argv: claudeHarnessArgs({ model: args.model, systemFile, mcpFile, hasTools: !computeOnly }),
           env: harnessEnv(cwd, { MCP_TOOL_TIMEOUT: String(timeoutSeconds * 1000), ...cli.env }),
           box,
+          sandbox,
+          requireSandbox,
           cwd,
           stdin: args.prompt,
           timeoutMs: timeoutSeconds * 1000,
@@ -437,6 +448,8 @@ export class Harnesses {
         }),
         env: harnessEnv(cwd, { ...link, ...cli.env }),
         box,
+        sandbox,
+        requireSandbox,
         cwd,
         stdin: inArgv ? args.prompt : `${args.system}\n\n${args.prompt}`,
         timeoutMs: timeoutSeconds * 1000,
@@ -459,10 +472,11 @@ export class Harnesses {
       callTool: (name: string, input: unknown, callId?: string) => Promise<ToolOutcome>;
     },
     preset: AcpPreset,
+    sandbox: CommandSandbox,
   ): Promise<HarnessTurnResult> {
     this.opts.access.requireTool(preset.tool);
     this.opts.cli.requireReady(preset.executor);
-    const sandboxStatus = this.opts.sandbox.status();
+    const sandboxStatus = sandbox.status();
     if (!isolated(sandboxStatus)) {
       throw new RunnerError(
         "sandbox_not_ready",
@@ -531,7 +545,7 @@ export class Harnesses {
           allowedTools: args.tools.map((t) => t.name),
         },
         box,
-        sandbox: this.opts.sandbox,
+        sandbox,
         policy: this.opts.policy,
         timeoutMs: timeoutSeconds * 1000,
         io: {
@@ -554,6 +568,8 @@ export class Harnesses {
     argv: string[];
     env: Record<string, string>;
     box: Omit<Parameters<typeof sandboxed>[1], "command">;
+    sandbox: CommandSandbox;
+    requireSandbox: boolean;
     cwd: string;
     stdin: string;
     timeoutMs: number;
@@ -561,7 +577,22 @@ export class Harnesses {
   }): Promise<HarnessTurnResult> {
     const { io } = input;
     if (io.signal.aborted) throw new RunnerError("canceled", "Canceled");
-    const wrapped = await sandboxed(this.opts, { ...input.box, command: shellLine(input.cmd, input.argv) });
+    if (input.requireSandbox && !isolated(input.sandbox.status())) {
+      throw new RunnerError(
+        "sandbox_not_ready",
+        input.sandbox.status().reason ?? "Live OS sandbox is required for sector harness turns",
+      );
+    }
+    const wrapped = await sandboxed(
+      { sandbox: input.sandbox, policy: this.opts.policy },
+      { ...input.box, command: shellLine(input.cmd, input.argv) },
+    );
+    if (input.requireSandbox && !wrapped) {
+      throw new RunnerError(
+        "sandbox_not_ready",
+        input.sandbox.status().reason ?? "Live OS sandbox is required for sector harness turns",
+      );
+    }
     if (io.signal.aborted) {
       wrapped?.release();
       throw new RunnerError("canceled", "Canceled");

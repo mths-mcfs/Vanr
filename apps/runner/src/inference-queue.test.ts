@@ -9,6 +9,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,8 +19,14 @@ import type { HarnessEvent, HarnessTurnResult, RunnerFrame, SectorScope } from "
 import { Access, agentDir, type Principal, RunnerError, sectorPrincipal } from "./access";
 import { CliWatch } from "./cli";
 import { RunnerClient } from "./client";
+import { configPath, type RunnerConfig, writeConfig } from "./config";
 import { Harnesses, type HarnessTurnArgs } from "./harness";
-import { InferenceQueue, type InferenceQueueOptions, type InferenceStartArgs } from "./inference-queue";
+import {
+  InferenceQueue,
+  type InferenceQueueOptions,
+  type InferenceStartArgs,
+  pairingKeyOf,
+} from "./inference-queue";
 import { McpBridge, type ToolOutcome } from "./mcp";
 import { OpLedger } from "./op-ledger";
 import type { Masks } from "./outbound";
@@ -102,7 +109,7 @@ function createHarness(pairingKey = "default") {
   ) =>
     new InferenceQueue({
       home,
-      ...(pairingKey !== "default" ? { pairingKey: () => pairingKey } : {}),
+      ...(pairingKey !== "default" ? { pairingKey } : {}),
       send: (frame) => {
         if (!connected) return false;
         if (sendFilter && !sendFilter(frame)) return false;
@@ -789,12 +796,12 @@ describe("InferenceQueue durability and redelivery", () => {
     const home = fresh("repair-home");
     const sentA: RunnerFrame[] = [];
     const sentB: RunnerFrame[] = [];
-    const keyA = "https://a.example|ws_1|rnr_1";
-    const keyB = "https://b.example|ws_2|rnr_2";
+    const keyA = pairingKeyOf({ server: "https://a.example", workspaceId: "ws_1", runnerId: "rnr_1" });
+    const keyB = pairingKeyOf({ server: "https://b.example", workspaceId: "ws_2", runnerId: "rnr_2" });
 
     const queueA = new InferenceQueue({
       home,
-      pairingKey: () => keyA,
+      pairingKey: keyA,
       send: (frame) => {
         if (frame.type === "inference.done") return false;
         sentA.push(frame);
@@ -809,7 +816,7 @@ describe("InferenceQueue durability and redelivery", () => {
 
     const queueB = new InferenceQueue({
       home,
-      pairingKey: () => keyB,
+      pairingKey: keyB,
       send: (frame) => {
         sentB.push(frame);
         return true;
@@ -820,22 +827,319 @@ describe("InferenceQueue durability and redelivery", () => {
     queueB.onReconnect();
     expect(sentB).toEqual([]);
     expect(() => queueB.status(agent, "inf_pair_a_00001")).toThrow(RunnerError);
+    queueA.stopAll();
+    queueB.stopAll();
+  });
 
-    let liveKey = keyA;
-    const sentLive: RunnerFrame[] = [];
-    const liveQueue = new InferenceQueue({
+  test("RunnerClient.reloadConfig stops pairing A queue on re-pair and isolates pairing B", async () => {
+    const home = fresh("reload-repair-home");
+    const tools = { claude: true, codex: false, commands: false, browser: false };
+    const cfgA: RunnerConfig = {
+      server: "https://a.example",
+      runnerId: "rnr_a",
+      name: "runner-a",
+      token: "tok_a",
+      workspaceId: "ws_a",
+      workspaceName: "Workspace A",
+      workDir: fresh("reload-ws-a"),
+      access: { folders: [], tools },
+      paused: false,
+      maxConcurrentJobs: 2,
+      jobMaxSeconds: 60,
+      sandbox: false,
+      autoUpdate: false,
+    };
+    const cfgB: RunnerConfig = {
+      ...cfgA,
+      server: "https://b.example",
+      runnerId: "rnr_b",
+      name: "runner-b",
+      token: "tok_b",
+      workspaceId: "ws_b",
+      workspaceName: "Workspace B",
+    };
+    writeConfig(home, cfgA);
+    const client = new RunnerClient({
       home,
-      pairingKey: () => liveKey,
-      send: (frame) => {
-        sentLive.push(frame);
-        return true;
-      },
-      isConnected: () => true,
-      runTurn: async () => sampleResult("workspace-a-live"),
+      sandbox: sandboxOff(),
+      executors: [],
+      browser: null,
+      mcpCommand: testMcpCommand(),
     });
-    liveKey = keyB;
-    liveQueue.redeliver();
-    expect(sentLive).toEqual([]);
+    try {
+      const sentA: RunnerFrame[] = [];
+      const closeA: [number | undefined, string | undefined][] = [];
+      const wsA = {
+        readyState: WebSocket.OPEN,
+        send: (data: string) => sentA.push(JSON.parse(data) as RunnerFrame),
+        close: (code?: number, reason?: string) => closeA.push([code, reason]),
+      };
+      const c = client as unknown as Record<string, unknown>;
+      c.ws = wsA;
+      c.hadWelcome = true;
+      c.maskState = { kind: "empty" };
+      let liveSignal: AbortSignal | undefined;
+      let liveToolOutcome: ToolOutcome | undefined;
+      (Reflect.get(client, "harnesses") as { turn: Harnesses["turn"] }).turn = async (
+        _principal,
+        turnArgs,
+        io,
+      ) => {
+        if (turnArgs.runId === "inf_reload_done1") return sampleResult("pairing-a-completed");
+        if (turnArgs.runId === "inf_reload_live1") {
+          liveSignal = io.signal;
+          liveToolOutcome = await io.callTool("lookup_doc", { id: "a" }, "call_reload_live");
+          return sampleResult("should-not-complete");
+        }
+        return sampleResult("pairing-b-completed");
+      };
+
+      const queueA = client.inference;
+      queueA.start(agent, startArgs({ requestId: "inf_reload_done1" }));
+      await waitFor(() => queueA.status(agent, "inf_reload_done1").status === "completed");
+      expect(queueA.status(agent, "inf_reload_done1").delivered).toBe(false);
+
+      queueA.start(
+        agent,
+        startArgs({
+          requestId: "inf_reload_live1",
+          hasTools: true,
+          tools: [{ name: "lookup_doc", description: "Lookup", inputSchema: { type: "object" } }],
+        }),
+      );
+      await waitFor(() => sentA.some((f) => f.type === "harness.tool" && f.id === "inf_reload_live1"));
+
+      writeConfig(home, cfgB);
+      const bumped = new Date(Date.now() + 2000);
+      utimesSync(configPath(home), bumped, bumped);
+      (Reflect.get(client, "reloadConfig") as () => void).call(client);
+
+      expect(closeA).toEqual([[4007, "re-paired"]]);
+      expect(liveSignal?.aborted).toBe(true);
+      await waitFor(() => liveToolOutcome !== undefined);
+      expect(liveToolOutcome?.isError).toBe(true);
+      expect(client.inference).not.toBe(queueA);
+
+      const sentB: RunnerFrame[] = [];
+      c.ws = {
+        readyState: WebSocket.OPEN,
+        send: (data: string) => sentB.push(JSON.parse(data) as RunnerFrame),
+        close: () => {},
+      };
+      c.hadWelcome = true;
+      client.inference.onReconnect();
+      expect(sentB).toEqual([]);
+      expect(() => client.inference.status(agent, "inf_reload_done1")).toThrow(RunnerError);
+      expect(() => client.inference.status(agent, "inf_reload_live1")).toThrow(RunnerError);
+
+      client.inference.start(agent, startArgs({ requestId: "inf_reload_b0001" }));
+      await waitFor(() => client.inference.status(agent, "inf_reload_b0001").status === "completed");
+      const journalA = readJournal(home, pairingKeyOf(cfgA));
+      const journalB = readJournal(home, pairingKeyOf(cfgB));
+      expect(journalA.find((e) => e.requestId === "inf_reload_done1")).toMatchObject({
+        status: "completed",
+        delivered: false,
+      });
+      expect(journalA.some((e) => e.requestId === "inf_reload_b0001")).toBe(false);
+      expect(journalB.map((e) => e.requestId)).toEqual(["inf_reload_b0001"]);
+    } finally {
+      await client.stop();
+    }
+  });
+
+  test("enforces absolute reconnect deadline in onReconnect and invokeTool before JS timer fires", async () => {
+    const h1 = createHarness();
+    let signal1: AbortSignal | undefined;
+    const queue1 = h1.createQueue(async (_principal, _args, io) => {
+      signal1 = io.signal;
+      await io.callTool("lookup_doc", { id: "doc_1" }, "call_dead_1");
+      return sampleResult("never");
+    });
+    queue1.start(
+      agent,
+      startArgs({
+        requestId: "inf_dead_reconn1",
+        hasTools: true,
+        tools: [{ name: "lookup_doc", description: "Lookup", inputSchema: { type: "object" } }],
+        reconnectWindowMs: 50,
+      }),
+    );
+    await waitFor(() => h1.sent.some((f) => f.type === "harness.tool"));
+    h1.setConnected(false);
+    queue1.onDisconnect();
+    h1.setClock(1_700_000_000_100);
+    h1.setConnected(true);
+    queue1.onReconnect();
+    expect(h1.sent.filter((f) => f.type === "harness.tool")).toHaveLength(1);
+    expect(signal1?.aborted).toBe(true);
+    expect(queue1.status(agent, "inf_dead_reconn1")).toMatchObject({
+      status: "interrupted",
+      result: null,
+      error: { code: "offline", failureClass: "unknown" },
+    });
+    expect(h1.sent.find((f) => f.type === "inference.done")).toMatchObject({
+      requestId: "inf_dead_reconn1",
+      status: "interrupted",
+      result: null,
+      error: { code: "offline", failureClass: "unknown" },
+    });
+    queue1.stopAll();
+
+    const h2 = createHarness();
+    let signal2: AbortSignal | undefined;
+    const queue2 = h2.createQueue(async (_principal, _args, io) => {
+      signal2 = io.signal;
+      await io.callTool("lookup_doc", { id: "doc_2" }, "call_dead_2");
+      return sampleResult("never");
+    });
+    queue2.start(
+      agent,
+      startArgs({
+        requestId: "inf_dead_invoke1",
+        hasTools: true,
+        tools: [{ name: "lookup_doc", description: "Lookup", inputSchema: { type: "object" } }],
+        reconnectWindowMs: 50,
+      }),
+    );
+    await waitFor(() => h2.sent.some((f) => f.type === "harness.tool"));
+    h2.setConnected(false);
+    queue2.onDisconnect();
+    h2.setClock(1_700_000_000_100);
+    const lateOutcome = await queue2.invokeTool("inf_dead_invoke1", "call_dead_3", "lookup_doc", {});
+    expect(lateOutcome).toEqual({
+      content: "Connection did not recover within reconnect window",
+      isError: true,
+    });
+    expect(h2.sent.filter((f) => f.type === "harness.tool")).toHaveLength(1);
+    expect(signal2?.aborted).toBe(true);
+    expect(queue2.status(agent, "inf_dead_invoke1")).toMatchObject({
+      status: "interrupted",
+      result: null,
+      error: { code: "offline", failureClass: "unknown" },
+    });
+    queue2.stopAll();
+  });
+
+  test("downgrades oversized completed results to too_large failed without truncating and preserves attemptId", async () => {
+    const h = createHarness();
+    h.setKnownMasks([["EXPAND_ME", "X".repeat(20)]]);
+    const queue = h.createQueue(async (_principal, turnArgs) => {
+      if (turnArgs.runId === "inf_big_text0001") return sampleResult("x".repeat(400_001));
+      if (turnArgs.runId === "inf_big_model001") return { ...sampleResult("ok"), model: "m".repeat(201) };
+      if (turnArgs.runId === "inf_big_utf80001") return sampleResult("😀".repeat(1_100_000));
+      return sampleResult(`${"a".repeat(399_995)}EXPAND_ME`);
+    });
+    for (const [requestId, attemptId] of [
+      ["inf_big_text0001", "inf_att_bigtext1"],
+      ["inf_big_model001", "inf_att_bigmod01"],
+      ["inf_big_utf80001", "inf_att_bigutf81"],
+      ["inf_big_mask0001", "inf_att_bigmask1"],
+    ] as const) {
+      queue.start(agent, startArgs({ requestId, attemptId }));
+      await waitFor(() => queue.status(agent, requestId).status === "failed");
+      expect(queue.status(agent, requestId)).toMatchObject({
+        requestId,
+        status: "failed",
+        result: null,
+        error: { code: "too_large", failureClass: "unknown" },
+      });
+      expect(h.sent.find((f) => f.type === "inference.done" && f.requestId === requestId)).toMatchObject({
+        type: "inference.done",
+        requestId,
+        attemptId,
+        status: "failed",
+        result: null,
+        error: { code: "too_large", failureClass: "unknown" },
+      });
+    }
+    queue.stopAll();
+  });
+
+  test("keeps unacked entry and payload intact when ack write fails and scrubs on retry", async () => {
+    const h = createHarness();
+    const queue = h.createQueue(async () => sampleResult("keep-until-acked"));
+    queue.start(agent, startArgs({ requestId: "inf_ack_fail_001" }));
+    await waitFor(() => queue.status(agent, "inf_ack_fail_001").status === "completed");
+    expect(h.sent.filter((f) => f.type === "inference.done")).toHaveLength(1);
+
+    rmSync(h.journalPath, { force: true });
+    mkdirSync(h.journalPath, { recursive: true });
+    expect(() => queue.ack("inf_ack_fail_001")).toThrow();
+    expect(queue.status(agent, "inf_ack_fail_001")).toMatchObject({
+      requestId: "inf_ack_fail_001",
+      status: "completed",
+      delivered: false,
+      result: sampleResult("keep-until-acked"),
+    });
+    queue.redeliver();
+    expect(h.sent.filter((f) => f.type === "inference.done")).toHaveLength(2);
+
+    rmSync(h.journalPath, { recursive: true, force: true });
+    expect(queue.ack("inf_ack_fail_001")).toBe(true);
+    expect(queue.status(agent, "inf_ack_fail_001")).toMatchObject({
+      requestId: "inf_ack_fail_001",
+      status: "completed",
+      delivered: true,
+      result: null,
+      error: null,
+    });
+    const persisted = readFileSync(h.journalPath, "utf8");
+    expect(persisted).not.toContain("keep-until-acked");
+    expect(JSON.parse(persisted)[0]).toMatchObject({
+      requestId: "inf_ack_fail_001",
+      delivered: true,
+      result: null,
+      error: null,
+    });
+    queue.onReconnect();
+    expect(h.sent.filter((f) => f.type === "inference.done")).toHaveLength(2);
+    queue.stopAll();
+  });
+
+  test("redelivers unacked outcome on connected socket with backoff until ack, TTL expiry, disconnect, or stopAll", async () => {
+    const hAck = createHarness();
+    const qAck = hAck.createQueue(async () => sampleResult("retry-me"), { redeliverBaseMs: 25 });
+    qAck.start(agent, startArgs({ requestId: "inf_redeliv_ack1" }));
+    await waitFor(() => hAck.sent.filter((f) => f.type === "inference.done").length >= 3);
+    expect(qAck.ack("inf_redeliv_ack1")).toBe(true);
+    const afterAck = hAck.sent.filter((f) => f.type === "inference.done").length;
+    await Bun.sleep(160);
+    expect(hAck.sent.filter((f) => f.type === "inference.done").length).toBe(afterAck);
+    qAck.stopAll();
+
+    const hTtl = createHarness();
+    const qTtl = hTtl.createQueue(async () => sampleResult("expire-me"), {
+      redeliverBaseMs: 25,
+      ttlMs: 100,
+    });
+    qTtl.start(agent, startArgs({ requestId: "inf_redeliv_ttl1" }));
+    await waitFor(() => hTtl.sent.filter((f) => f.type === "inference.done").length >= 1);
+    hTtl.setClock(1_700_000_000_200);
+    await waitFor(() => readJournal(hTtl.home).length === 0);
+    const afterTtl = hTtl.sent.filter((f) => f.type === "inference.done").length;
+    await Bun.sleep(120);
+    expect(hTtl.sent.filter((f) => f.type === "inference.done").length).toBe(afterTtl);
+    qTtl.stopAll();
+
+    const hStop = createHarness();
+    const qStop = hStop.createQueue(async () => sampleResult("stop-me"), { redeliverBaseMs: 25 });
+    qStop.start(agent, startArgs({ requestId: "inf_redeliv_stp1" }));
+    await waitFor(() => hStop.sent.filter((f) => f.type === "inference.done").length >= 2);
+    qStop.stopAll();
+    const afterStop = hStop.sent.filter((f) => f.type === "inference.done").length;
+    await Bun.sleep(160);
+    expect(hStop.sent.filter((f) => f.type === "inference.done").length).toBe(afterStop);
+
+    const hOff = createHarness();
+    const qOff = hOff.createQueue(async () => sampleResult("offline-me"), { redeliverBaseMs: 25 });
+    qOff.start(agent, startArgs({ requestId: "inf_redeliv_off1" }));
+    await waitFor(() => hOff.sent.filter((f) => f.type === "inference.done").length >= 1);
+    hOff.setConnected(false);
+    qOff.onDisconnect();
+    const afterOff = hOff.sent.filter((f) => f.type === "inference.done").length;
+    await Bun.sleep(120);
+    expect(hOff.sent.filter((f) => f.type === "inference.done").length).toBe(afterOff);
+    qOff.stopAll();
   });
 });
 
@@ -985,6 +1289,129 @@ describe("Sector principal harness isolation and client dispatch", () => {
     }
     expect(missingScopeErr).toBeInstanceOf(RunnerError);
     expect((missingScopeErr as RunnerError).code).toBe("bad_request");
+  });
+
+  test("Harnesses.turn keeps captured sandbox across bridge.open and fails closed if it loses isolation", async () => {
+    const home = fresh("swap-home");
+    const personHome = fresh("swap-person");
+    const workDir = fresh("swap-ws");
+    const binDir = fresh("swap-bin");
+    const log = join(rootDir, `swap-claude-${++cliCounter}.jsonl`);
+    const bin = fakeCliBin(binDir, `swap-claude-${cliCounter}`, { kind: "claude", log });
+    const bins = { claude: bin, codex: "/bin/false" };
+    const tools = { claude: true, codex: true, commands: false, browser: false };
+    const access = new Access(() => ({
+      access: { folders: [], tools } as unknown as RunnerAccess,
+      workDir,
+      paused: false,
+    }));
+    const cli = new CliWatch({ bins, installed: ["claude_code"] });
+    const policy = signedInPolicy(home, personHome);
+    const io = {
+      signal: new AbortController().signal,
+      emit: (_e: HarnessEvent) => {},
+      callTool: async (): Promise<ToolOutcome> => ({ content: "unused", isError: true }),
+    };
+
+    const capturedBoxes: WrapInput[] = [];
+    const sandboxA: CommandSandbox = {
+      status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
+      wrap: async (input) => {
+        capturedBoxes.push(input);
+        return { command: input.command, blocked: () => [], release: () => {} };
+      },
+      close: async () => {},
+    };
+    let currentSandbox: CommandSandbox = sandboxA;
+    const swapBridge = {
+      path: bridge.path,
+      open: async (t: Parameters<McpBridge["open"]>[0], cb: Parameters<McpBridge["open"]>[1]) => {
+        const opened = bridge.open(t, cb);
+        currentSandbox = sandboxOff();
+        return await opened;
+      },
+    } as unknown as McpBridge;
+    const swapHarnesses = new Harnesses({
+      home,
+      access,
+      bins,
+      cli,
+      bridge: swapBridge,
+      mcpCommand: testMcpCommand(),
+      get sandbox() {
+        return currentSandbox;
+      },
+      policy,
+    });
+    const principal = sectorOf("sec_swap");
+    const res = await swapHarnesses.turn(
+      principal,
+      {
+        runId: "run_sector_swap",
+        executor: "claude_code",
+        system: "Sector swap",
+        prompt: "Test swap",
+        tools: [],
+      },
+      io,
+    );
+    expect(res.text).toBe("Hi from Claude Code.");
+    expect(capturedBoxes).toHaveLength(1);
+    expect(capturedBoxes[0]?.fs.allowWrite).toContain(agentCliStateDir(policy, principal, "claude_code"));
+    expect(capturedBoxes[0]?.fs.denyRead).toContain(personHome);
+    expect(fakeCliLog(log)).toHaveLength(1);
+
+    let isolatedNow = true;
+    const degradingBoxes: WrapInput[] = [];
+    const degradingSandbox: CommandSandbox = {
+      status: () =>
+        isolatedNow
+          ? { state: "on", engine: "bubblewrap", reason: null }
+          : { state: "off", engine: null, reason: "isolation lost" },
+      wrap: async (input) => {
+        degradingBoxes.push(input);
+        return { command: input.command, blocked: () => [], release: () => {} };
+      },
+      close: async () => {},
+    };
+    const degradeBridge = {
+      path: bridge.path,
+      open: async (t: Parameters<McpBridge["open"]>[0], cb: Parameters<McpBridge["open"]>[1]) => {
+        const opened = bridge.open(t, cb);
+        isolatedNow = false;
+        return await opened;
+      },
+    } as unknown as McpBridge;
+    const degradeHarnesses = new Harnesses({
+      home,
+      access,
+      bins,
+      cli,
+      bridge: degradeBridge,
+      mcpCommand: testMcpCommand(),
+      sandbox: degradingSandbox,
+      policy,
+    });
+    let degradeErr: unknown;
+    try {
+      await degradeHarnesses.turn(
+        principal,
+        {
+          runId: "run_sector_degrade",
+          executor: "claude_code",
+          system: "Sector degrade",
+          prompt: "Test degrade",
+          tools: [],
+        },
+        io,
+      );
+    } catch (err) {
+      degradeErr = err;
+    }
+    expect(degradeErr).toBeInstanceOf(RunnerError);
+    expect((degradeErr as RunnerError).code).toBe("sandbox_not_ready");
+    expect(degradingBoxes).toHaveLength(0);
+    expect(fakeCliLog(log)).toHaveLength(1);
   });
 
   test("RunnerClient.onRequest accepts sector principal inference ops in runner workspace and rejects cross-workspace scope", async () => {

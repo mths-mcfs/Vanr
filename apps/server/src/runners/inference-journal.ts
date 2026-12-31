@@ -54,6 +54,7 @@ interface DurableToolRegistration {
   runnerId: string;
   onTool: DurableToolHandler;
   calls: Map<string, DurableToolCall>;
+  generation: number;
 }
 
 export type ReconcileInferenceResult =
@@ -90,15 +91,30 @@ export function registerDurableInferenceTools(input: {
   requestId: string;
   onTool: DurableToolHandler;
 }): () => void {
-  const entry: DurableToolRegistration = {
-    workspaceId: input.workspaceId,
-    runnerId: input.runnerId,
-    onTool: input.onTool,
-    calls: new Map(),
-  };
-  durableTools.set(input.requestId, entry);
+  const existing = durableTools.get(input.requestId);
+  let entry: DurableToolRegistration;
+  if (existing) {
+    if (existing.workspaceId !== input.workspaceId || existing.runnerId !== input.runnerId) {
+      throw new Error("Durable inference tool registration conflicts with another owner");
+    }
+    existing.onTool = input.onTool;
+    existing.generation += 1;
+    entry = existing;
+  } else {
+    entry = {
+      workspaceId: input.workspaceId,
+      runnerId: input.runnerId,
+      onTool: input.onTool,
+      calls: new Map(),
+      generation: 1,
+    };
+    durableTools.set(input.requestId, entry);
+  }
+  const generation = entry.generation;
   return () => {
-    if (durableTools.get(input.requestId) === entry) durableTools.delete(input.requestId);
+    if (durableTools.get(input.requestId) === entry && entry.generation === generation) {
+      durableTools.delete(input.requestId);
+    }
   };
 }
 
