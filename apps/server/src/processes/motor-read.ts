@@ -320,7 +320,14 @@ export async function suspendStep(
 ): Promise<"waiting"> {
   if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
   await deps.db.transaction(async (tx) => {
+    const [cur] = await tx
+      .select({ status: processRunSteps.status })
+      .from(processRunSteps)
+      .where(eq(processRunSteps.id, row.id))
+      .for("update");
     if (!(await lockLiveRun(tx, run.id))) throw new StepError("process.run_ended", "The run ended");
+    if (cur?.status !== "running")
+      throw new StepError("process.step_timeout", "The step ran past its limit", true);
     const [mine] = await tx
       .update(processRunSteps)
       .set({ status: "waiting", ...(output ? { output } : {}) })
