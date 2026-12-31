@@ -1529,4 +1529,158 @@ describe("Sector principal harness isolation and client dispatch", () => {
       expect(resultOf(id)).toMatchObject({ ok: false, error: { code: "not_allowed" } });
     }
   });
+
+  test("reloadConfig aborts in-flight requests suspended at mask read, drops held frames, and rejects stale socket frames on re-pairing", async () => {
+    const home = fresh("repair-inflight-home");
+    const cfgA = {
+      server: "https://a.example.invalid",
+      runnerId: "rnr_a",
+      name: "A",
+      token: "tok_a",
+      workspaceId: "ws_a",
+      workspaceName: "A",
+      workDir: join(home, "ws"),
+      access: { folders: [], tools: { claude: true, codex: false, commands: false, browser: false } },
+      paused: false,
+      maxConcurrentJobs: 2,
+      jobMaxSeconds: 60,
+      sandbox: false,
+      autoUpdate: false,
+    };
+    const cfgB = {
+      ...cfgA,
+      server: "https://b.example.invalid",
+      runnerId: "rnr_b",
+      workspaceId: "ws_b",
+    };
+    writeFileSync(join(home, "config.json"), JSON.stringify(cfgA));
+    const readingGate = deferred<void>();
+    const sent: RunnerFrame[] = [];
+    const oldWs = {
+      readyState: WebSocket.OPEN,
+      send: (s: string) => sent.push(JSON.parse(s)),
+      close: () => {},
+    };
+    const newWs = {
+      readyState: WebSocket.OPEN,
+      send: (s: string) => sent.push(JSON.parse(s)),
+      close: () => {},
+    };
+    const c = Object.create(RunnerClient.prototype) as Record<string, unknown>;
+    const queueA = new InferenceQueue({
+      home,
+      pairingKey: `${cfgA.server}|${cfgA.workspaceId}|${cfgA.runnerId}`,
+      send: () => false,
+      isConnected: () => false,
+      runTurn: async () => sampleResult("from-a"),
+    });
+    Object.assign(c, {
+      ws: oldWs,
+      stopped: true,
+      mtime: 0,
+      config: cfgA,
+      inflight: new Map<string, AbortController>(),
+      terminals: new Map(),
+      toolCalls: new Map(),
+      maskState: { kind: "unknown" },
+      heldFrames: [
+        {
+          frame: {
+            type: "inference.done",
+            requestId: "inf_held_from_a",
+            status: "completed",
+            result: sampleResult("secret-from-a"),
+          },
+          masks: [],
+        },
+      ],
+      reading: readingGate.promise,
+      readFailures: 0,
+      secrets: { masks: async () => [], lock: () => {} },
+      opts: { log: () => {}, home },
+      ledger: new OpLedger(fresh("repair-ledger")),
+      inference: queueA,
+      harnesses: { turn: async () => sampleResult("never") },
+      retryLater: () => {},
+      recheckCli: () => {},
+      cliSent: "{}",
+    });
+
+    const pendingReq = (Reflect.get(c, "onRequest") as (f: unknown) => Promise<void>).call(c, {
+      type: "request",
+      id: "req_suspended_a",
+      op: "inference.start",
+      agent,
+      stream: false,
+      args: startArgs({ requestId: "inf_suspended_a1" }),
+    });
+    await waitFor(() => (Reflect.get(c, "inflight") as Map<string, AbortController>).has("req_suspended_a"));
+
+    writeFileSync(join(home, "config.json"), JSON.stringify(cfgB));
+    Reflect.set(c, "mtime", 0);
+    (Reflect.get(c, "reloadConfig") as () => void).call(c);
+
+    expect(Reflect.get(c, "heldFrames")).toEqual([]);
+    const queueB = Reflect.get(c, "inference") as InferenceQueue;
+    expect(queueB).not.toBe(queueA);
+
+    Reflect.set(c, "ws", newWs);
+    Reflect.set(c, "maskState", { kind: "empty" });
+    readingGate.resolve();
+    await pendingReq;
+
+    (Reflect.get(c, "firstRead") as () => void).call(c);
+    expect(sent.filter((f) => f.type === "inference.done")).toEqual([]);
+    expect(() => queueB.status(agent, "inf_suspended_a1")).toThrow(RunnerError);
+
+    await (Reflect.get(c, "onFrame") as (f: unknown, ws: unknown) => Promise<void>).call(
+      c,
+      {
+        type: "request",
+        id: "req_stale_socket",
+        op: "inference.start",
+        agent,
+        stream: false,
+        args: startArgs({ requestId: "inf_stale_sock01" }),
+      },
+      oldWs,
+    );
+    expect(() => queueB.status(agent, "inf_stale_sock01")).toThrow(RunnerError);
+  });
+
+  test("late harness settlement past absolute reconnect deadline interrupts fail-closed instead of completing", async () => {
+    for (const mode of ["resolve", "reject"] as const) {
+      const h = createHarness();
+      const turnGate = deferred<HarnessTurnResult>();
+      let capturedSignal: AbortSignal | undefined;
+      const queue = h.createQueue(async (_principal, _args, io) => {
+        capturedSignal = io.signal;
+        return await turnGate.promise;
+      });
+      const requestId = `inf_late_${mode}_1`;
+      queue.start(
+        agent,
+        startArgs({
+          requestId,
+          hasTools: true,
+          tools: [{ name: "lookup_doc", description: "Lookup", inputSchema: { type: "object" } }],
+          reconnectWindowMs: 50,
+        }),
+      );
+      await waitFor(() => capturedSignal !== undefined);
+      h.setConnected(false);
+      queue.onDisconnect();
+      h.setClock(1_700_000_000_100);
+      if (mode === "resolve") turnGate.resolve(sampleResult("late-win"));
+      else turnGate.reject(new RunnerError("no_slot", "late-error"));
+
+      await waitFor(() => queue.status(agent, requestId).status !== "running");
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(queue.status(agent, requestId)).toMatchObject({
+        status: "interrupted",
+        result: null,
+        error: { code: "offline", failureClass: "unknown" },
+      });
+    }
+  });
 });

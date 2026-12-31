@@ -73,7 +73,7 @@ import {
 } from "./outbound";
 import { type CommandSandbox, defaultPolicyContext, openSandbox, type PolicyContext } from "./sandbox";
 import { maskSecrets, SecretStore } from "./secrets";
-import { claimSlot, hasSlotFor, RUNNER_BASE_FEATURES, RUNNER_SECTOR_OPS } from "./slot-pools";
+import { claimSlot, hasSlotFor, heldFrameKey, RUNNER_BASE_FEATURES, RUNNER_SECTOR_OPS } from "./slot-pools";
 import { runningBundle, UpdateError, update } from "./update";
 import { openValidator, type Validator } from "./validate-run";
 
@@ -125,15 +125,6 @@ type MaskState =
   | { kind: "unknown" }
   | { kind: "empty" }
   | { kind: "known"; byAgent: ReadonlyMap<string, Masks>; all: Masks };
-
-const heldKey = (frame: RunnerFrame) =>
-  frame.type === "job.done"
-    ? `job:${frame.job.jobId}`
-    : frame.type === "inference.done"
-      ? `inf:${frame.requestId}`
-      : frame.type === "cli.changed"
-        ? "cli"
-        : null;
 
 const SECRETS_UNREAD = "The runner could not read its secrets yet; try again in a moment";
 
@@ -398,8 +389,8 @@ export class RunnerClient {
   }
 
   private hold(frame: RunnerFrame, masks: Masks, sent?: Sent) {
-    const key = heldKey(frame);
-    const at = key === null ? -1 : this.heldFrames.findIndex((h) => heldKey(h.frame) === key);
+    const key = heldFrameKey(frame);
+    const at = key === null ? -1 : this.heldFrames.findIndex((h) => heldFrameKey(h.frame) === key);
     if (at >= 0) this.heldFrames[at] = { frame, masks, sent };
     else this.heldFrames.push({ frame, masks, sent });
   }
@@ -535,17 +526,21 @@ export class RunnerClient {
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
-      this.ws = null;
-      this.secrets.lock();
-      for (const c of this.inflight.values()) c.abort();
-      this.terminals?.clear();
-      this.failToolCalls();
+      this.resetSocketState();
       this.inference?.onDisconnect();
-      if (this.watchdog) clearTimeout(this.watchdog);
-      if (this.stopped) return;
-      this.retryLater();
+      if (!this.stopped) this.retryLater();
     };
     ws.onerror = () => {};
+  }
+
+  private resetSocketState() {
+    this.ws = null;
+    this.hadWelcome = false;
+    this.secrets?.lock?.();
+    for (const c of this.inflight.values()) c.abort();
+    this.terminals?.clear();
+    if (this.toolCalls) this.failToolCalls();
+    if (this.watchdog) clearTimeout(this.watchdog);
   }
 
   private armWatchdog() {
@@ -557,6 +552,7 @@ export class RunnerClient {
   }
 
   private async onFrame(frame: ServerFrame, ws?: WsLike) {
+    if (ws && this.ws !== ws) return;
     switch (frame.type) {
       case "welcome": {
         const socket = ws ?? this.ws;
@@ -1015,9 +1011,13 @@ export class RunnerClient {
     const prev = this.config;
     this.config = next;
     if (pairingKeyOf(prev) !== pairingKeyOf(next)) {
+      const oldWs = this.ws;
+      this.resetSocketState();
+      this.heldFrames = [];
       this.inference?.stopAll();
       this.inference = this.makeInferenceQueue();
-      this.ws?.close(4007, "re-paired");
+      oldWs?.close(4007, "re-paired");
+      if (oldWs && !this.stopped) this.retryLater();
       return;
     }
     if (JSON.stringify(prev.access) !== JSON.stringify(next.access))
@@ -1035,11 +1035,8 @@ export class RunnerClient {
   }
 
   private idle(): boolean {
-    return (
-      this.inflight.size === 0 &&
-      this.jobs.runningCount() === 0 &&
-      (this.inference?.runningCount() ?? 0) === 0
-    );
+    const busy = this.inflight.size + this.jobs.runningCount() + (this.inference?.runningCount() ?? 0);
+    return busy === 0;
   }
 
   private async tryUpdate(now = false): Promise<boolean> {

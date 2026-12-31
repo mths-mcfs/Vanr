@@ -564,10 +564,12 @@ export class InferenceQueue {
       })
       .then(
         (result) => {
+          if (this.expireIfPastDeadline(live)) return;
           emitTail();
           this.finish(args.requestId, { status: "completed", result, error: null }, masks);
         },
         (err) => {
+          if (this.expireIfPastDeadline(live)) return;
           emitTail();
           const mapped = toInferenceError(err, live.progressed);
           this.finish(args.requestId, { status: mapped.status, result: null, error: mapped.error }, masks);

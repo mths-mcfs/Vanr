@@ -4,6 +4,7 @@ import {
   INFERENCE_DURABLE_FEATURE,
   JOB_DENY_FEATURE,
   MAX_INFLIGHT,
+  type RunnerFrame,
   type RunnerOp,
   SECTOR_HARNESS_FEATURE,
   SECTOR_PRINCIPAL_FEATURE,
@@ -11,6 +12,15 @@ import {
   STAGING_OVERLAY_FEATURE,
   VALIDATE_RUN_FEATURE,
 } from "@vanr/core/runner-protocol";
+
+export const heldFrameKey = (frame: RunnerFrame): string | null =>
+  frame.type === "job.done"
+    ? `job:${frame.job.jobId}`
+    : frame.type === "inference.done"
+      ? `inf:${frame.requestId}`
+      : frame.type === "cli.changed"
+        ? "cli"
+        : null;
 
 export const RUNNER_BASE_FEATURES = [
   JOB_DENY_FEATURE,
