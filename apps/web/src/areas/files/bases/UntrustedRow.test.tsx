@@ -373,6 +373,96 @@ describe("untrusted base rows", () => {
     expect(trust.updateCalls[0]?.parentVersion).toBe(3);
   });
 
+  test("clears stale draft origin after edit, manual revert, and promotion before next save", async () => {
+    const server = newServer();
+    const tasks = server.bases.bases[0];
+    const wash = tasks?.rows[0];
+    if (tasks === undefined || wash === undefined) throw new Error("no seeded base");
+    const trust = withBaseTrust(server, 0, wash.id);
+    const app = await renderApp({
+      path: `${W}/bases/${tasks.id}?row=${wash.id}`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    const bodyInput = (await within(panel).findByRole("textbox", {
+      name: "Page text",
+    })) as HTMLTextAreaElement;
+    expect(bodyInput.value).toBe("Imported notes.");
+
+    await app.user.type(bodyInput, "x");
+    expect(within(panel).getByRole("button", { name: "Mark as trusted" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    await app.user.type(bodyInput, "{Backspace}");
+    expect(bodyInput.value).toBe("Imported notes.");
+    expect(within(panel).getByRole("button", { name: "Mark as trusted" }).hasAttribute("disabled")).toBe(
+      false,
+    );
+
+    await app.user.click(within(panel).getByRole("button", { name: "Mark as trusted" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Mark this row as trusted?" });
+    await app.user.click(within(dialog).getByRole("button", { name: "Mark as trusted" }));
+    await waitFor(() => expect(trust.calls).toEqual([{ rowId: wash.id, parentVersion: 1 }]));
+    await waitFor(() => expect(within(panel).queryByText("Unverified external content") === null).toBe(true));
+
+    await app.user.type(bodyInput, " revised");
+    await app.user.click(within(panel).getByRole("button", { name: "Save text" }));
+    await waitFor(() => expect(trust.updateCalls).toHaveLength(1));
+    expect(trust.updateCalls[0]?.parentVersion).toBe(2);
+    await waitFor(() => expect(wash.body).toBe("Imported notes. revised"));
+    expect(wash.version).toBe(3);
+  });
+
+  test("does not merge old row detail across a promotion version gap when refetch fails", async () => {
+    const server = newServer();
+    const tasks = server.bases.bases[0];
+    const wash = tasks?.rows[0];
+    if (tasks === undefined || wash === undefined) throw new Error("no seeded base");
+    let trust!: ReturnType<typeof withBaseTrust>;
+    trust = withBaseTrust(server, 0, wash.id, () => {
+      wash.untrusted = false;
+      wash.version = 3;
+      wash.body = "Concurrent edit.";
+      trust.setFailReads(true);
+      const { body: _body, ...rest } = wash;
+      return Response.json({ ...rest, computed: {} });
+    });
+    const app = await renderApp({
+      path: `${W}/bases/${tasks.id}?row=${wash.id}`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const panel = await screen.findByRole("dialog", { name: "Row" });
+    await within(panel).findByText("Unverified external content");
+
+    await app.user.click(within(panel).getByRole("button", { name: "Mark as trusted" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Mark this row as trusted?" });
+    await app.user.click(within(dialog).getByRole("button", { name: "Mark as trusted" }));
+    await waitFor(() => expect(trust.calls).toEqual([{ rowId: wash.id, parentVersion: 1 }]));
+    await waitFor(() => expect(screen.queryByRole("alertdialog") === null).toBe(true));
+
+    const cachedRow = app.runtime.queryClient.getQueriesData<ResultOf<"getBaseRow">>({
+      predicate: (query) => query.queryKey.includes("getBaseRow"),
+    })[0]?.[1];
+    expect(cachedRow?.version).toBe(1);
+    expect(cachedRow?.body).toBe("Imported notes.");
+
+    const cachedTable = app.runtime.queryClient.getQueriesData<{ pages: BaseQueryResult[] }>({
+      predicate: (query) => query.queryKey.includes("createBaseTableQuery"),
+    })[0]?.[1];
+    const rowInTable = cachedTable?.pages.flatMap((page) => page.rows).find((each) => each.id === wash.id);
+    expect(rowInTable?.version).toBe(3);
+    expect(rowInTable?.untrusted).toBe(false);
+
+    const bodyInput = within(panel).getByRole("textbox", { name: "Page text" });
+    await app.user.type(bodyInput, " overwritten?");
+    await app.user.click(within(panel).getByRole("button", { name: "Save text" }));
+    await waitFor(() => expect(trust.updateCalls).toHaveLength(1));
+    expect(trust.updateCalls[0]?.parentVersion).toBe(1);
+    expect(wash.body).toBe("Concurrent edit.");
+  });
+
   test("shows error on 409 row conflict, refreshes version, and retries cleanly", async () => {
     const server = newServer();
     const tasks = server.bases.bases[0];

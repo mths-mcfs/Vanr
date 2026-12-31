@@ -35,7 +35,7 @@ export function UntrustedRowBanner({
   tableId: string;
   row: Pick<BaseRow, "id" | "version" | "untrusted">;
   unsaved: boolean;
-  onPromoted: (row: BaseRow) => void;
+  onPromoted: (row: BaseRow, parentVersion: number) => void;
 }) {
   const t = useMessages("files");
   const common = useMessages("common");
@@ -56,10 +56,16 @@ export function UntrustedRowBanner({
     onSuccess: async (promoted, args) => {
       setPending(null);
       const rowKey = queryKey(client, "getBaseRow", { workspaceId, baseId, rowId: args.rowId });
-      await queries.cancelQueries({ queryKey: rowKey, exact: true });
-      queries.setQueryData<ResultOf<"getBaseRow">>(rowKey, (prev) =>
-        prev === undefined || prev.version > promoted.version ? prev : { ...prev, ...promoted },
-      );
+      if (promoted.version === args.body.parentVersion + 1) {
+        await queries.cancelQueries({ queryKey: rowKey, exact: true });
+        let applied = false;
+        queries.setQueryData<ResultOf<"getBaseRow">>(rowKey, (prev) => {
+          if (prev === undefined || prev.version !== args.body.parentVersion) return prev;
+          applied = true;
+          return { ...prev, ...promoted };
+        });
+        if (applied) onPromoted(promoted, args.body.parentVersion);
+      }
       queries.setQueriesData<QueryPages>(
         { queryKey: prefixKey(client, { method: "createBaseTableQuery", args: { workspaceId, tableId } }) },
         (data) => {
@@ -75,7 +81,6 @@ export function UntrustedRowBanner({
           };
         },
       );
-      onPromoted(promoted);
       toast.push({ tone: "success", title: t("row.promotedTrust") });
       await Promise.all(
         staleKeys(args.rowId).map((prefix) =>
