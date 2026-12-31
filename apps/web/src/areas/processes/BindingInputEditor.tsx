@@ -288,22 +288,31 @@ function BindingSourceFields({
 
 export function TextOrBindingField({
   label,
+  hint,
   value,
   optional = false,
   multiline = false,
+  mono = false,
+  allowBindings = true,
+  emptyStepsHint,
   steps,
   onChange,
 }: {
   label: string;
+  hint?: string;
   value: string | ValueBinding | undefined;
   optional?: boolean;
   multiline?: boolean;
+  mono?: boolean;
+  allowBindings?: boolean;
+  emptyStepsHint?: string;
   steps: readonly { id: string; title: string }[];
-  onChange: (next: string | ValueBinding | undefined) => void;
+  onChange: (next: string | ValueBinding | undefined, addContextStep?: string, promote?: boolean) => void;
 }) {
   const t = useMessages("processes");
-  const mode = bindingModeOf(value);
-  const binding = isBindingCandidate(value) ? (value as ValueBinding) : null;
+  const mode = allowBindings ? bindingModeOf(value) : "literal";
+  const binding = mode !== "literal" && isBindingCandidate(value) ? (value as ValueBinding) : null;
+  const availableModes: readonly BindingMode[] = allowBindings ? BINDING_MODES : ["literal"];
 
   const switchMode = (nextMode: BindingMode) => {
     if (nextMode === mode) return;
@@ -311,9 +320,9 @@ export function TextOrBindingField({
       const fallback = typeof binding?.default === "string" ? binding.default : "";
       onChange(optional && fallback === "" ? undefined : fallback);
     } else if (nextMode === "fromInput") {
-      onChange({ fromInput: "" });
+      onChange({ fromInput: "" }, undefined, true);
     } else {
-      onChange({ fromStep: "", path: "" });
+      onChange({ fromStep: "", path: "" }, undefined, true);
     }
   };
 
@@ -322,13 +331,15 @@ export function TextOrBindingField({
       <ChoiceField
         label={t("binding.modeFor", { field: label })}
         value={mode}
-        options={BINDING_MODES.map((each) => ({ value: each, label: t(`binding.mode.${each}`) }))}
+        options={availableModes.map((each) => ({ value: each, label: t(`binding.mode.${each}`) }))}
         onChange={switchMode}
       />
       {mode === "literal" ? (
         <TextField
           label={label}
+          hint={hint}
           multiline={multiline}
+          mono={mono}
           value={typeof value === "string" ? value : ""}
           onChange={(next) => onChange(optional && next.trim() === "" ? undefined : next)}
         />
@@ -339,8 +350,9 @@ export function TextOrBindingField({
             mode={mode}
             binding={binding}
             steps={steps}
+            emptyStepsHint={emptyStepsHint}
             textDefault
-            onChange={(next) => onChange(next)}
+            onChange={(next, stepId) => onChange(next, stepId, true)}
           />
         )
       )}

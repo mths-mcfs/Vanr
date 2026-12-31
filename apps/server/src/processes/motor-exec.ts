@@ -6,6 +6,7 @@ import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { runWithLogContext } from "../log-context";
 import { log } from "../logger";
+import { browserTaskStep } from "./motor-browser";
 import { businessCiStep, debateStep } from "./motor-checks";
 import { connectorEffect } from "./motor-connector";
 import { workspaceEffect, writeSuccess } from "./motor-effects";
@@ -254,6 +255,8 @@ async function recordStepTransition(
   });
 }
 function timedOut(step: ProcessStep, limit: number, effect: EffectProgress, row: StepRow): StepError {
+  if (step.kind === "browser_task")
+    return new StepError("process.step_timeout", `The browser step ran past ${limit} ms`, false);
   if (step.kind === "connector_action" && effect.claimed)
     return new StepError(
       "process.effect_unknown",
@@ -346,6 +349,8 @@ async function runKind(
       return connectorEffect(deps, cfg, run, spec, step, row, ctx, risk, effect);
     case "mutate_workspace":
       return workspaceEffect(deps, cfg, run, spec, step, row, ctx, risk);
+    case "browser_task":
+      return browserTaskStep(deps, cfg, run, spec, step, row, ctx);
     case "wait_decision":
     case "wait_duration":
     case "wait_event":

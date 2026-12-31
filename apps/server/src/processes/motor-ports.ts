@@ -3,6 +3,7 @@ import type { BusinessCIOutcome } from "@vanr/core/business-ci";
 import type { GateCall, RiskFlag } from "@vanr/core/effects";
 import type { ProcessSpec, ProcessStep, SectorWorkerTool } from "@vanr/core/process-spec";
 import type { Db } from "@vanr/engine/db";
+import type { SectorBrowserPort } from "./browser-step";
 import type { SectorSlots } from "./motor-slots";
 import type { RunnerPort } from "./runner-port";
 import type { ProcessRunRow, ProcessRunStepRow, Tx } from "./service";
@@ -231,6 +232,7 @@ export interface ProcessExecutors {
   connector?: ConnectorActionPort;
   mutate?: WorkspaceMutationPort;
   runner?: RunnerPort;
+  browser?: SectorBrowserPort;
 }
 
 export interface EffectPolicyPort {

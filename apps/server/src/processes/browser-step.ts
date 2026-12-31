@@ -12,26 +12,13 @@ import {
   sensitiveCategory,
   siteAccess,
 } from "@vanr/core/browser-policy";
+import { BROWSER_TASK_ACTIONS, type BrowserTaskAction } from "@vanr/core/process-spec";
 import { BROWSER_HEADED_FEATURE, SECTOR_BROWSER_FEATURE } from "@vanr/core/runner-protocol";
 import type { StepContext, StepResult } from "./motor-ports";
 
+export { BROWSER_TASK_ACTIONS, type BrowserTaskAction };
+
 export const DEFAULT_SECTOR_PROCESS_BROWSER_LEVEL = "strict" as const;
-
-export const BROWSER_TASK_ACTIONS = [
-  "read",
-  "click",
-  "fill",
-  "select",
-  "check",
-  "press",
-  "scroll",
-  "wait",
-  "screenshot",
-  "upload",
-  "navigate",
-] as const;
-
-export type BrowserTaskAction = (typeof BROWSER_TASK_ACTIONS)[number];
 
 export type BrowserTaskRefusalCode =
   | "profile_missing"

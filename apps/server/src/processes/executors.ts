@@ -64,6 +64,7 @@ import {
   type StepResult,
   toolPoliciesFor,
 } from "./motor";
+import { browserPort } from "./motor-browser";
 import { mutationPort } from "./mutations";
 import { runnerPort } from "./runner-port";
 import { factsOf, inputSummary, policyVerdict, stricter } from "./simulate";
@@ -971,6 +972,7 @@ export function processExecutors(
       connector: connectorPort(getDeps),
       mutate: mutationPort(getDeps),
       runner: runnerPort(getDeps),
+      browser: browserPort(getDeps),
     },
     effects: processEffectPolicy(getDeps),
   };

@@ -89,7 +89,9 @@ export const effectTools = (spec: ProcessSpec) =>
       ? [`${s.config.service}.${s.config.action}`]
       : s.kind === "mutate_workspace"
         ? [`workspace.${s.config.target}.${s.config.operation}`]
-        : [],
+        : s.kind === "browser_task"
+          ? [`browser.${s.config.action}`]
+          : [],
   );
 
 export async function toolPoliciesFor(

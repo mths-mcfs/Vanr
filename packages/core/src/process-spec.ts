@@ -37,11 +37,25 @@ import {
   validateSpecBindings,
   valueBindingSchema,
 } from "./process-bindings.ts";
+import {
+  BROWSER_TASK_ACTIONS,
+  BROWSER_TASK_MAX_TIMEOUT_MS,
+  type BrowserTaskAction,
+  type BrowserTaskConfig,
+  browserTaskConfigV1Schema,
+  browserTaskConfigV2Schema,
+  type ResolvedBrowserTaskConfig,
+  resolveBrowserTaskConfig,
+} from "./process-browser.ts";
 
 export {
   BindingResolutionError,
   type BindingResolutionErrorCode,
   type BindingScope,
+  BROWSER_TASK_ACTIONS,
+  BROWSER_TASK_MAX_TIMEOUT_MS,
+  type BrowserTaskAction,
+  type BrowserTaskConfig,
   type CollectedBinding,
   CUSTOMER_RETURN_REASON_MAX,
   CUSTOMER_RETURN_TEXT_MAX,
@@ -65,7 +79,9 @@ export {
   processCustomerReturnSchema,
   processDeliverableSchema,
   processDeliverablesSchema,
+  type ResolvedBrowserTaskConfig,
   type ResolvedCustomerReturn,
+  resolveBrowserTaskConfig,
   resolveCustomerReturn,
   resolveInputBindings,
   specUsesBindings,
@@ -86,6 +102,7 @@ export const STEP_KINDS = [
   "wait_decision",
   "connector_action",
   "mutate_workspace",
+  "browser_task",
 ] as const;
 export type StepKind = (typeof STEP_KINDS)[number];
 
@@ -227,7 +244,7 @@ const stepBase = {
   ui: z.strictObject({ x: z.number(), y: z.number() }).optional(),
 };
 
-const makeStepSchema = (inputSchema: typeof plainPayload) =>
+const makeStepSchema = <B extends z.ZodTypeAny>(inputSchema: typeof plainPayload, browserConfig: B) =>
   z.discriminatedUnion("kind", [
     z.strictObject({
       ...stepBase,
@@ -343,10 +360,15 @@ const makeStepSchema = (inputSchema: typeof plainPayload) =>
         input: inputSchema.optional(),
       }),
     }),
+    z.strictObject({
+      ...stepBase,
+      kind: z.literal("browser_task"),
+      config: browserConfig,
+    }),
   ]);
 
-const processStepV1Schema = makeStepSchema(plainPayload);
-export const processStepSchema = makeStepSchema(payloadWithBindings);
+const processStepV1Schema = makeStepSchema(plainPayload, browserTaskConfigV1Schema);
+export const processStepSchema = makeStepSchema(payloadWithBindings, browserTaskConfigV2Schema);
 export type ProcessStep = z.infer<typeof processStepSchema>;
 
 const processEdgeSchema = z.strictObject({

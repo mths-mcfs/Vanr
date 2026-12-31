@@ -449,6 +449,11 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     runners: runnersHub,
     now,
     blobs,
+    onInterventionResumed: async (resumed) => {
+      if (resumed.payload.processRunId) {
+        await motor.wake(resumed.payload.processRunId, "decision");
+      }
+    },
   });
   const { executors, effects } = processExecutors(() => deps, budget);
   const motor = new ProcessMotor(() => deps, {
