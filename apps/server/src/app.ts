@@ -22,6 +22,7 @@ import { builderCompleter } from "./processes/completer";
 import { registerAccount } from "./routes/account";
 import { registerAgentLab } from "./routes/agent-lab";
 import { registerAgents } from "./routes/agents";
+import { registerAiAccounts } from "./routes/ai-accounts";
 import { registerAssignments } from "./routes/assignments";
 import { registerBases } from "./routes/bases";
 import { registerCalendar } from "./routes/calendar";
@@ -319,6 +320,7 @@ export function createApp(deps: AppDeps, opts: CreateAppOptions) {
   registerDesk(app);
   registerRunners(app);
   registerRunnerRequests(app);
+  registerAiAccounts(app);
   registerAssignments(app);
   registerSectors(app);
   registerProcesses(app, { motor: () => deps.processes ?? null, completer: builderCompleter(() => deps) });

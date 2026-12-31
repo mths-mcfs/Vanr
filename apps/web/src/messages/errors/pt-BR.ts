@@ -35,4 +35,11 @@ export default {
   "desk.retry_not_allowed": "Só mensagens com falha podem ser reenviadas.",
   "desk.no_agent": "Atribua um agente a esta conversa ou ponte para sugerir um rascunho.",
   "desk.mail_required": "Conecte primeiro uma caixa IMAP ativa em Fontes de dados.",
+  "ai_account.not_shared": "Ofereça esta conta pessoal ao espaço antes de conceder acesso.",
+  "ai_account.inactive": "Esta conta de execução de IA está inativa.",
+  "ai_account.owner_consent_required": "O dono da conta precisa dar consentimento antes de conceder acesso.",
+  "ai_account.owner_consent_revoked": "O dono da conta revogou o consentimento no espaço.",
+  "ai_account.grant_exists": "Já existe uma concessão ativa para esta conta e escopo de setor.",
+  "ai_account.backing_resource_unavailable": "A credencial ou o runner vinculado não está mais disponível.",
+  "ai_account.no_active_grant": "Nenhuma concessão ativa do espaço permite este uso.",
 } satisfies TranslationOf<typeof en>;

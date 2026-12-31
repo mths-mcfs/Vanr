@@ -2419,6 +2419,37 @@
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/debates/:debateId/veto"
     },
-    { "name": "voteDebate", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/debates/:debateId/vote" }
+    {
+      "name": "voteDebate",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/debates/:debateId/vote"
+    },
+    { "name": "listAiAccounts", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/ai-accounts" },
+    {
+      "name": "listEligibleAiAccounts",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/ai-accounts/eligible"
+    },
+    { "name": "createAiAccount", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/ai-accounts" },
+    {
+      "name": "consentAiAccount",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/ai-accounts/:accountId/consent"
+    },
+    {
+      "name": "revokeAiAccountConsent",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/ai-accounts/:accountId/consent"
+    },
+    {
+      "name": "grantAiAccount",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/ai-accounts/:accountId/grants"
+    },
+    {
+      "name": "revokeAiAccountGrant",
+      "verb": "DELETE",
+      "path": "/api/v1/workspaces/:workspaceId/ai-accounts/:accountId/grants/:grantId"
+    }
   ]
 }

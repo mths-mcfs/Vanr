@@ -24,6 +24,7 @@ import { AppLink, useGo, useRouteParams } from "../../app/navigation.tsx";
 import { ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
+import { AiAccountsSection } from "./AiAccountsSection.tsx";
 import { PartError, PartLoading, useAgentRights, useOutcome } from "./shared.tsx";
 
 export const RUNNER_NAME_MAX = 80;
@@ -99,7 +100,12 @@ export function RunnersSection() {
       <PartError title={t("runners.failed")} error={runners.error} onRetry={() => void runners.refetch()} />
     );
   if (runners.data.length === 0)
-    return <EmptyState title={t("runners.empty")} description={t("runners.emptyBody")} action={connect} />;
+    return (
+      <>
+        <EmptyState title={t("runners.empty")} description={t("runners.emptyBody")} action={connect} />
+        <AiAccountsSection />
+      </>
+    );
   return (
     <>
       <div className="agents-head runners-bar">{connect}</div>
@@ -114,6 +120,7 @@ export function RunnersSection() {
           />
         ))}
       </Group>
+      <AiAccountsSection />
     </>
   );
 }
