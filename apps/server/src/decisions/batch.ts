@@ -61,10 +61,13 @@ function forbidsBulkRetry(payload: DecisionRow["payload"]): boolean {
   );
 }
 
+const hasPayloadHash = (payload: DecisionRow["payload"]) =>
+  typeof payload.payloadHash === "string" && payload.payloadHash.trim() !== "";
+
 const needsSeenHash = (row: DecisionRow, approval: ApprovalRow | null) =>
   isDeskEffectApproval(row) ||
-  (row.kind === "action_approval" &&
-    (Boolean(approval?.payloadHash) || typeof row.payload.payloadHash === "string"));
+  hasPayloadHash(row.payload) ||
+  (row.kind === "action_approval" && Boolean(approval?.payloadHash));
 
 function assertBatchEligible(row: DecisionRow, approval: ApprovalRow | null, answer: BatchAnswer) {
   const effect = row.kind === "action_approval" ? (approval?.effect ?? row.effect) : row.effect;
@@ -75,7 +78,7 @@ function assertBatchEligible(row: DecisionRow, approval: ApprovalRow | null, ans
       "Browser interventions need a person and are resolved one at a time",
     );
   if (answer.outcome !== "resolved") return;
-  if (answer.choice !== "dismiss" && forbidsBulkRetry(row.payload))
+  if (forbidsBulkRetry(row.payload))
     throw refused(
       "batch.effect_unknown_forbidden",
       "The external effect is unknown; inspect each item before deciding",
@@ -83,6 +86,9 @@ function assertBatchEligible(row: DecisionRow, approval: ApprovalRow | null, ans
   if (answer.choice === "approve" && needsSeenHash(row, approval))
     throw refused("batch.approval_hash_required", "Review what would run and approve each item on its own");
 }
+
+const isStepCheck = (row: DecisionRow) =>
+  row.subjectKind === "process_step" && (row.kind === "knowledge_gap" || row.kind === "cross_sector_debate");
 
 function homogeneityKey(row: DecisionRow, outcome: BatchAnswer["outcome"], anySector: boolean): string {
   const { options, allowFreeText } = row.payload;
@@ -92,11 +98,23 @@ function homogeneityKey(row: DecisionRow, outcome: BatchAnswer["outcome"], anySe
     Array.isArray(options) &&
     options.length > 0 &&
     allowFreeText !== true;
+  const stepCheck = isStepCheck(row);
+  const deskEffect = isDeskEffectApproval(row);
+  const effectiveOptions =
+    outcome !== "resolved"
+      ? null
+      : stepCheck || deskEffect
+        ? ["approve", "reject"]
+        : restricted
+          ? [...new Set(options.map((option) => String(option).trim()))].sort()
+          : null;
   return JSON.stringify([
     row.kind,
     anySector ? null : row.sectorId,
     row.subjectKind === "process_failure_group",
-    restricted ? [...new Set(options.map((option) => String(option).trim()))].sort() : null,
+    stepCheck,
+    deskEffect,
+    effectiveOptions,
   ]);
 }
 
@@ -112,7 +130,10 @@ export async function batchResolveDecisions(
   const ids = items.map((item) => item.id);
   if (new Set(ids).size !== ids.length)
     throw refused("batch.duplicate_items", "Each item appears once in a batch");
-  const answer: BatchAnswer = { outcome: input.outcome, choice: input.choice.trim() };
+  const answer: BatchAnswer = {
+    outcome: input.outcome,
+    choice: input.outcome === "dismissed" ? "dismiss" : input.choice.trim(),
+  };
   const visible = await deps.db
     .select({ row: decisionItems, approval: approvals })
     .from(decisionItems)

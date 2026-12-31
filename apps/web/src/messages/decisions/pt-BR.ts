@@ -107,6 +107,8 @@ export default {
   "batch.ineligible.effect_unknown": "Efeito externo desconhecido. Resolução em lote bloqueada.",
   "batch.ineligible.approval_hash_required": "Aprovações precisam ser revisadas individualmente.",
   "batch.ineligible.heterogeneous": "Tipo diferente dos itens já selecionados no lote.",
+  "batch.ineligible.limit_reached": "Limite de 50 itens selecionados para este lote.",
+  "batch.limitReached": "Limite de {max} itens selecionados. Desmarque um item para escolher outro.",
   "batch.result.resolved": "{count} decididos.",
   "batch.result.dismissed": "{count} dispensados.",
   "batch.result.partial": "{resolved} atualizados, {failed} não puderam ser atualizados.",

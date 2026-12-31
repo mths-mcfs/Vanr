@@ -1,6 +1,6 @@
 import type { DecisionBrief } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, ne, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import type { BusEvent } from "../events/bus";
 import type { DecisionRow } from "./projectors";
@@ -205,9 +205,7 @@ export async function recordProcessFailureIncident(
   event: BusEvent,
 ): Promise<{ row: DecisionRow; created: boolean; updated: boolean }> {
   const ctx = await resolveFailureContext(deps, event);
-  const now = deps.now();
   const parsed = Date.parse(event.occurredAt);
-  const at = Number.isNaN(parsed) ? now.toISOString() : new Date(parsed).toISOString();
   const ws = event.workspaceId;
   return deps.db.transaction(async (tx) => {
     await tx.execute(
@@ -222,11 +220,25 @@ export async function recordProcessFailureIncident(
     if (existing && asStrings(existing.payload.recentEventIds).includes(event.id)) {
       return { row: existing, created: false, updated: false };
     }
+    if (!existing) {
+      const closed = await tx
+        .select()
+        .from(di)
+        .where(and(eq(di.workspaceId, ws), eq(di.dedupeKey, ctx.dedupeKey), ne(di.status, "pending")))
+        .orderBy(desc(di.updatedAt))
+        .limit(5);
+      const matched = closed.find((row) => asStrings(row.payload.recentEventIds).includes(event.id));
+      if (matched) return { row: matched, created: false, updated: false };
+    }
+    const now = deps.now();
+    const at = Number.isNaN(parsed) ? now.toISOString() : new Date(parsed).toISOString();
     const next = buildIncidentState(ctx, event.id, at, existing?.payload ?? null);
     if (existing) {
+      const nextUpdatedAt =
+        now.getTime() <= existing.updatedAt.getTime() ? new Date(existing.updatedAt.getTime() + 1) : now;
       const [updated] = await tx
         .update(di)
-        .set({ ...next, updatedAt: now })
+        .set({ ...next, updatedAt: nextUpdatedAt })
         .where(and(eq(di.workspaceId, ws), eq(di.id, existing.id), eq(di.status, "pending")))
         .returning();
       return { row: updated ?? existing, created: false, updated: Boolean(updated) };

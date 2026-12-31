@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { DecisionItem, Role } from "@vanr/contract";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { swapPrincipal } from "../../test/principal";
@@ -249,6 +249,14 @@ describe("whole-batch refusals", () => {
       [[await gap(), await ask({ options: [] })], people.dani],
       [[await gap(), await gap({ sectorId: null })], people.bia],
       [[await gap(), await gap({ subjectKind: "process_failure_group", subjectId: "g" })], people.dani],
+      [[await gap(), await gap({ subjectKind: "process_step", subjectId: "s" })], people.dani],
+      [
+        [
+          await gap({ kind: "cross_sector_debate", subjectKind: "debate", subjectId: "d" }),
+          await gap({ kind: "cross_sector_debate", subjectKind: "process_step", subjectId: "s" }),
+        ],
+        people.dani,
+      ],
       [[await ask({ options: ["a", "b"] }), await ask({ options: ["a", "c"] })], people.dani],
       [[await ask({ options: ["a"] }), await ask({ options: ["a"], allowFreeText: true })], people.dani],
     ];
@@ -292,8 +300,9 @@ describe("whole-batch refusals", () => {
     ]) {
       const row = await gap({ payload });
       await expectRefused([row], "batch.effect_unknown_forbidden", { choice: "retry" });
-      const out = await batch(people.dani, inputFor([row], { outcome: "dismissed", choice: "dismiss" }));
-      expect(out.resolved[0]?.status).toBe("dismissed");
+      await expectRefused([row], "batch.effect_unknown_forbidden", { choice: "dismiss" });
+      const out = await batch(people.dani, inputFor([row], { outcome: "dismissed", choice: "retry_all" }));
+      expect(out.resolved[0]).toMatchObject({ status: "dismissed", resolution: { choice: "dismiss" } });
     }
   });
 
@@ -311,6 +320,20 @@ describe("whole-batch refusals", () => {
       payload: { tool: "desk.send_message", payloadHash: "hash-seen" },
     });
     await expectRefused([desk], "batch.approval_hash_required", { choice: "approve" });
+    const stepAsk = await gap({
+      kind: "process_ask",
+      subjectKind: "process_step",
+      subjectId: "step_1",
+      effect: "K2",
+      payload: {
+        options: ["approve", "reject"],
+        allowFreeText: false,
+        effect: "K2",
+        payloadHash: "hash-step",
+        tool: "mail.send",
+      },
+    });
+    await expectRefused([stepAsk], "batch.approval_hash_required", { choice: "approve" });
   });
 
   test("duplicated ids, no items and more than fifty", async () => {
@@ -367,6 +390,35 @@ describe("item failures", () => {
       .where(eq(approvals.id, row.approvalId as string));
     expect(approval?.status).toBe("pending");
     expect(woken).not.toContain(`${row.approvalId}:rejected`);
+  });
+
+  test("stale approval requests do not cancel or reconcile before checking updatedAt", async () => {
+    const staleDate = new Date(0).toISOString();
+    const gone = await approvalItem();
+    waiting.delete(gone.approvalId as string);
+    const goneOut = await batch(people.ana, {
+      ...inputFor([gone], { choice: "reject" }),
+      items: [{ id: gone.id, updatedAt: staleDate }],
+    });
+    expect(codesOf(goneOut)).toEqual({ [gone.id]: "stale" });
+    expect((await rowOf(gone.id)).status).toBe("pending");
+    const [goneApproval] = await server.deps.db
+      .select()
+      .from(approvals)
+      .where(eq(approvals.id, gone.approvalId as string));
+    expect(goneApproval?.status).toBe("pending");
+
+    const settled = await approvalItem();
+    await server.deps.db
+      .update(approvals)
+      .set({ status: "rejected", deciderUserId: people.ana.userId, decidedAt: new Date() })
+      .where(eq(approvals.id, settled.approvalId as string));
+    const settledOut = await batch(people.ana, {
+      ...inputFor([settled], { choice: "reject" }),
+      items: [{ id: settled.id, updatedAt: staleDate }],
+    });
+    expect(codesOf(settledOut)).toEqual({ [settled.id]: "stale" });
+    expect((await rowOf(settled.id)).status).toBe("pending");
   });
 
   test("each item keeps its own permission, and a hidden one looks missing", async () => {
@@ -452,5 +504,49 @@ describe("changes between the first read and the lock", () => {
       expect((await rowOf(row.id)).status).toBe("pending");
       expect(woken).not.toContain(`${row.approvalId}:approved`);
     }
+  });
+
+  test("process_ask payloadHash added before the lock is refused", async () => {
+    const row = await gap({
+      kind: "process_ask",
+      subjectKind: "process_step",
+      subjectId: "step_race",
+      effect: "K2",
+      payload: { options: ["approve", "reject"], allowFreeText: false, tool: "mail.send" },
+    });
+    const deps = changedBeforeLock(() =>
+      server.deps.db
+        .update(decisionItems)
+        .set({
+          payload: {
+            options: ["approve", "reject"],
+            allowFreeText: false,
+            tool: "mail.send",
+            payloadHash: "hash-late",
+          },
+        })
+        .where(eq(decisionItems.id, row.id)),
+    );
+    expect(codesOf(await batch(people.bia, inputFor([row], { choice: "approve" }), deps))).toEqual({
+      [row.id]: "batch.approval_hash_required",
+    });
+    expect((await rowOf(row.id)).status).toBe("pending");
+  });
+
+  test("revoking lead role before the lock rejects the item inside the transaction", async () => {
+    const row = await gap();
+    const { db } = server.deps;
+    const whereLead = and(
+      eq(schema.sectorMembers.workspaceId, ws),
+      eq(schema.sectorMembers.sectorId, sectorA),
+      eq(schema.sectorMembers.userId, people.bia.userId),
+    );
+    const deps = changedBeforeLock(() =>
+      db.update(schema.sectorMembers).set({ role: "member" }).where(whereLead),
+    );
+    const out = await batch(people.bia, inputFor([row]), deps);
+    await db.update(schema.sectorMembers).set({ role: "lead" }).where(whereLead);
+    expect(codesOf(out)).toEqual({ [row.id]: "forbidden" });
+    expect((await rowOf(row.id)).status).toBe("pending");
   });
 });

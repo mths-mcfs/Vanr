@@ -91,12 +91,15 @@ export type IncidentGroupView = {
   bulkRetryAllowed: boolean;
 };
 
+export const MAX_BATCH_SELECTION = 50;
+
 export type BatchIneligibleReason =
   | "k3"
   | "browser_intervention"
   | "effect_unknown"
   | "approval_hash_required"
-  | "heterogeneous";
+  | "heterogeneous"
+  | "limit_reached";
 
 export function readIncidentGroup(item: Pick<DecisionItem, "payload">): IncidentGroupView | null {
   const raw = item.payload.incidentGroup;
@@ -119,7 +122,7 @@ export function readIncidentGroup(item: Pick<DecisionItem, "payload">): Incident
 
 export function batchIneligibleReason(
   item: Pick<DecisionItem, "effect" | "kind" | "subjectKind" | "payload">,
-): Exclude<BatchIneligibleReason, "heterogeneous"> | null {
+): Exclude<BatchIneligibleReason, "heterogeneous" | "limit_reached"> | null {
   if (item.effect === "K3") return "k3";
   const tool = text(item.payload.tool);
   if (
@@ -136,20 +139,40 @@ export function batchIneligibleReason(
     (incident !== null && (!incident.bulkRetryAllowed || incident.errorCode === "process.effect_unknown"))
   )
     return "effect_unknown";
-  if (item.kind === "action_approval" || isDeskEffectApprovalItem(item)) return "approval_hash_required";
+  if (
+    item.kind === "action_approval" ||
+    isDeskEffectApprovalItem(item) ||
+    text(item.payload.payloadHash) !== null
+  )
+    return "approval_hash_required";
   return null;
 }
+
+const isStepCheckItem = (item: Pick<DecisionItem, "kind" | "subjectKind">) =>
+  item.subjectKind === "process_step" &&
+  (item.kind === "knowledge_gap" || item.kind === "cross_sector_debate");
 
 export function batchCompatibilityKey(
   item: Pick<DecisionItem, "kind" | "sectorId" | "subjectKind" | "payload">,
   isAdmin: boolean,
 ): string {
   const view = item.kind === "process_ask" ? readPayload(item) : null;
+  const stepCheck = isStepCheckItem(item);
+  const deskEffect = isDeskEffectApprovalItem(item);
   const opts =
-    view?.kind === "process_ask" && view.options.length > 0 && !view.allowFreeText
-      ? [...new Set(view.options.map((each) => each.trim()))].sort().join("|")
-      : "";
-  return `${item.kind}:${isAdmin ? "*" : (item.sectorId ?? "")}:${item.subjectKind === "process_failure_group" ? 1 : 0}:${opts}`;
+    stepCheck || deskEffect
+      ? ["approve", "reject"]
+      : view?.kind === "process_ask" && view.options.length > 0 && !view.allowFreeText
+        ? [...new Set(view.options.map((each) => each.trim()))].sort()
+        : null;
+  return JSON.stringify([
+    item.kind,
+    isAdmin ? null : item.sectorId,
+    item.subjectKind === "process_failure_group",
+    stepCheck,
+    deskEffect,
+    opts,
+  ]);
 }
 
 export function readPayload(item: Pick<DecisionItem, "kind" | "payload">): KindView {

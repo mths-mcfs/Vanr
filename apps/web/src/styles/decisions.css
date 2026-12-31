@@ -376,6 +376,10 @@
       align-items: stretch;
     }
 
+    .decisions-batch__controls > .vr-input {
+      flex: 0 0 auto;
+    }
+
     .decision-batch-row {
       padding-inline: var(--vr-space-4);
     }

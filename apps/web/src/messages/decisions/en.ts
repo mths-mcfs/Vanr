@@ -108,6 +108,8 @@ export default {
   "batch.ineligible.effect_unknown": "External effect is unknown. Bulk resolution is blocked.",
   "batch.ineligible.approval_hash_required": "Approvals must be reviewed individually.",
   "batch.ineligible.heterogeneous": "Different type from the current batch selection.",
+  "batch.ineligible.limit_reached": "Maximum of 50 items selected for this batch.",
+  "batch.limitReached": "Maximum of {max} items selected. Unselect an item to pick another.",
   "batch.result.resolved": "{count} decided.",
   "batch.result.dismissed": "{count} dismissed.",
   "batch.result.partial": "{resolved} updated, {failed} could not be updated.",

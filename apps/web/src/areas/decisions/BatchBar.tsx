@@ -5,9 +5,10 @@ import { useEffect, useMemo, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { type Preset, presetAction, presetsOf } from "./kinds.tsx";
-import { CHOICE_MAX, readPayload } from "./payload.ts";
+import { CHOICE_MAX, MAX_BATCH_SELECTION, readPayload } from "./payload.ts";
 
 export type BatchFeedback = { tone: "success" | "decision" | "danger"; text: string };
+const DROP_FAILED_CODES = new Set(["stale", "decision.already_resolved", "not_found"]);
 
 function optionsForBatch(item: DecisionItem, t: ReturnType<typeof useMessages<"decisions">>) {
   const presets = presetsOf(item);
@@ -63,10 +64,23 @@ export function BatchBar({
   const [freeText, setFreeText] = useState("");
   const [errorText, setErrorText] = useState<string | null>(null);
 
+  const clearAll = () => {
+    setFreeText("");
+    setErrorText(null);
+    onClear();
+  };
+
   useEffect(() => {
     setChoice(firstValue);
     setErrorText(null);
   }, [firstValue]);
+
+  useEffect(() => {
+    if (selected.length === 0) {
+      setFreeText("");
+      setErrorText(null);
+    }
+  }, [selected.length]);
 
   const invalidates = (): KeyPrefix[] => [
     { method: "listDecisions", args: { workspaceId } },
@@ -104,13 +118,15 @@ export function BatchBar({
         onSuccess: (result) => {
           const resolvedIds = result.resolved.map((item) => item.id);
           const staleCount = result.failed.filter((entry) => entry.code === "stale").length;
+          const dropped = result.failed.filter((entry) => DROP_FAILED_CODES.has(entry.code));
+          const dropIds = [...new Set([...resolvedIds, ...dropped.map((entry) => entry.id)])];
           if (result.failed.length === 0) {
             const msg = t(outcome === "dismissed" ? "batch.result.dismissed" : "batch.result.resolved", {
               count: resolvedIds.length,
             });
             toast.push({ tone: "success", title: msg });
             setFreeText("");
-            onDone(resolvedIds, { tone: "success", text: msg });
+            onDone(dropIds, { tone: "success", text: msg });
             return;
           }
           const summary =
@@ -119,7 +135,7 @@ export function BatchBar({
               : t("batch.result.failed", { count: result.failed.length });
           const text =
             staleCount > 0 ? `${summary} ${t("batch.result.stale", { count: staleCount })}` : summary;
-          onDone(resolvedIds, { tone: staleCount > 0 ? "decision" : "danger", text });
+          onDone(dropIds, { tone: staleCount > 0 ? "decision" : "danger", text });
         },
         onError: (err) => setErrorText(describe(err)),
       },
@@ -137,7 +153,7 @@ export function BatchBar({
                 : t("batch.selected.many", { count: selected.length })}
               {first !== undefined && <> · {t(`kind.${first.kind}`)}</>}
             </span>
-            <Button variant="quiet" size="sm" disabled={batch.isPending} onClick={onClear}>
+            <Button variant="quiet" size="sm" disabled={batch.isPending} onClick={clearAll}>
               {t("batch.clear")}
             </Button>
           </div>
@@ -177,6 +193,11 @@ export function BatchBar({
             </Button>
           </div>
         </>
+      )}
+      {selected.length >= MAX_BATCH_SELECTION && (
+        <p className="decisions-batch__feedback" data-tone="decision" role="status">
+          {t("batch.limitReached", { max: MAX_BATCH_SELECTION })}
+        </p>
       )}
       {shown !== null && (
         <p

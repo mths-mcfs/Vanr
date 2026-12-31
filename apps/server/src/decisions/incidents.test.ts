@@ -370,4 +370,58 @@ describe("process failure incident grouping", () => {
     );
     expect(emitted.some((e) => e.event.type === "decision.updated")).toBe(true);
   });
+
+  test("advances updatedAt monotonically when the clock returns the same timestamp", async () => {
+    const fixedDate = new Date("2026-12-30T12:00:00.000Z");
+    const fixedDeps = { ...server.deps, now: () => fixedDate };
+    const first = await recordProcessFailureIncident(
+      fixedDeps,
+      makeEvent({
+        id: "evt_mono_1",
+        payload: { processRunId: "prun_mono_1", errorCode: "connector.timeout", resource: "mono-api" },
+      }),
+    );
+    const second = await recordProcessFailureIncident(
+      fixedDeps,
+      makeEvent({
+        id: "evt_mono_2",
+        payload: { processRunId: "prun_mono_2", errorCode: "connector.timeout", resource: "mono-api" },
+      }),
+    );
+    expect(first.created).toBe(true);
+    expect(second.updated).toBe(true);
+    expect(second.row.updatedAt.getTime()).toBeGreaterThan(first.row.updatedAt.getTime());
+  });
+
+  test("ignores redelivered event ids after the incident is closed, but opens a new one for new events", async () => {
+    const firstEvent = makeEvent({
+      id: "evt_closed_1",
+      payload: { processRunId: "prun_closed_1", errorCode: "connector.timeout", resource: "closed-api" },
+    });
+    const first = await recordProcessFailureIncident(server.deps, firstEvent);
+    expect(first.created).toBe(true);
+    await server.deps.db
+      .update(decisionItems)
+      .set({ status: "dismissed", resolvedAt: new Date(), updatedAt: new Date() })
+      .where(eq(decisionItems.id, first.row.id));
+
+    const redelivery = await recordProcessFailureIncident(server.deps, firstEvent);
+    expect(redelivery.created).toBe(false);
+    expect(redelivery.updated).toBe(false);
+    expect(redelivery.row.id).toBe(first.row.id);
+
+    const key = failureIncidentDedupeKey(sectorA, "connector.timeout", "closed-api");
+    expect((await listGroupItems(key)).filter((row) => row.status === "pending")).toHaveLength(0);
+
+    const next = await recordProcessFailureIncident(
+      server.deps,
+      makeEvent({
+        id: "evt_closed_2",
+        payload: { processRunId: "prun_closed_2", errorCode: "connector.timeout", resource: "closed-api" },
+      }),
+    );
+    expect(next.created).toBe(true);
+    expect(next.row.id).not.toBe(first.row.id);
+    expect((next.row.payload.incidentGroup as Record<string, unknown>).occurrenceCount).toBe(1);
+  });
 });

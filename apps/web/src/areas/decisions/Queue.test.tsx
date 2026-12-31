@@ -344,6 +344,18 @@ describe("grouped failure incidents and homogeneous batch resolution", () => {
           subjectKind: "browser_intervention",
           payload: { profileId: "prof_1" },
         }),
+        item("dec_step_hash", "process_ask", {
+          title: "Approve outgoing step",
+          subjectKind: "process_step",
+          effect: "K2",
+          payload: {
+            options: ["approve", "reject"],
+            allowFreeText: false,
+            effect: "K2",
+            payloadHash: "hash_step_1",
+            tool: "mail.send",
+          },
+        }),
       ];
     });
 
@@ -381,6 +393,15 @@ describe("grouped failure incidents and homogeneous batch resolution", () => {
       (
         browserCard.getByRole("checkbox", {
           name: "Select Complete bank captcha for batch",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+
+    const stepHashCard = await group("Approve outgoing step");
+    expect(
+      (
+        stepHashCard.getByRole("checkbox", {
+          name: "Select Approve outgoing step for batch",
         }) as HTMLButtonElement
       ).disabled,
     ).toBe(true);
@@ -442,5 +463,86 @@ describe("grouped failure incidents and homogeneous batch resolution", () => {
     expect(
       await screen.findByText(/1 updated, 1 could not be updated\..*1 changed since you loaded the queue/),
     ).toBeDefined();
+
+    await waitFor(() => {
+      const box = within(screen.getByRole("article", { name: "Refund policy B" })).getByRole("checkbox", {
+        name: "Select Refund policy B for batch",
+      });
+      expect(box.getAttribute("aria-checked")).toBe("false");
+    });
+
+    const refreshedGap2 = await group("Refund policy B");
+    await app.user.click(refreshedGap2.getByRole("checkbox", { name: "Select Refund policy B for batch" }));
+    const retryBar = within(await screen.findByRole("region", { name: "Batch resolution" }));
+    const retryInput = retryBar.getByRole("textbox", { name: "Batch action" }) as HTMLInputElement;
+    expect(retryInput.value).toBe("");
+    await app.user.type(retryInput, "Apply standard refund");
+    await app.user.click(retryBar.getByRole("button", { name: "Apply to selected" }));
+    await waitFor(() =>
+      expect(state.batched.at(-1)).toEqual({
+        items: [{ id: "dec_gap_2", updatedAt: "2026-11-14T10:05:00.000Z" }],
+        outcome: "resolved",
+        choice: "Apply standard refund",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("region", { name: "Batch resolution" })).getByText("1 decided."),
+      ).toBeDefined(),
+    );
+  });
+
+  test("caps batch selection at 50 items across pages and re-enables the 51st when one is cleared", async () => {
+    const { app } = await open(({ state }) => {
+      state.items = Array.from({ length: 51 }, (_, n) =>
+        item(`dec_cap_${String(n).padStart(2, "0")}`, "knowledge_gap", {
+          title: `Cap question ${n}`,
+          payload: { gap: "gap_criterion" },
+        }),
+      );
+    });
+    await screen.findByRole("article", { name: "Cap question 49" });
+    await app.user.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByRole("article", { name: "Cap question 50" });
+
+    for (let n = 0; n < 50; n++) {
+      const card = within(screen.getByRole("article", { name: `Cap question ${n}` }));
+      await app.user.click(card.getByRole("checkbox", { name: `Select Cap question ${n} for batch` }));
+    }
+    const bar = within(await screen.findByRole("region", { name: "Batch resolution" }));
+    expect(bar.getByText(/Maximum of 50 items selected/)).toBeDefined();
+
+    const extra = within(screen.getByRole("article", { name: "Cap question 50" }));
+    const extraBox = extra.getByRole("checkbox", {
+      name: "Select Cap question 50 for batch",
+    }) as HTMLButtonElement;
+    expect(extraBox.disabled).toBe(true);
+    expect(extra.getByText("Maximum of 50 items selected for this batch.")).toBeDefined();
+
+    const first = within(screen.getByRole("article", { name: "Cap question 0" }));
+    await app.user.click(first.getByRole("checkbox", { name: "Select Cap question 0 for batch" }));
+    await waitFor(() => expect(extraBox.disabled).toBe(false));
+  });
+
+  test("clears batch free-text draft and validation error when selection is cleared", async () => {
+    const { app } = await open(({ state }) => {
+      state.items = [
+        item("dec_d1", "knowledge_gap", { title: "Draft gap A", payload: { gap: "gap_criterion" } }),
+        item("dec_d2", "knowledge_gap", { title: "Draft gap B", payload: { gap: "gap_criterion" } }),
+      ];
+    });
+    const gapA = await group("Draft gap A");
+    await app.user.click(gapA.getByRole("checkbox", { name: "Select Draft gap A for batch" }));
+    const bar = within(await screen.findByRole("region", { name: "Batch resolution" }));
+    await app.user.click(bar.getByRole("button", { name: "Apply to selected" }));
+    expect(await bar.findByText("Pick or write an answer first.")).toBeDefined();
+    await app.user.type(bar.getByRole("textbox", { name: "Batch action" }), "Temporary draft");
+    await app.user.click(bar.getByRole("button", { name: "Clear selection" }));
+
+    const gapB = await group("Draft gap B");
+    await app.user.click(gapB.getByRole("checkbox", { name: "Select Draft gap B for batch" }));
+    const nextBar = within(await screen.findByRole("region", { name: "Batch resolution" }));
+    expect((nextBar.getByRole("textbox", { name: "Batch action" }) as HTMLInputElement).value).toBe("");
+    expect(nextBar.queryByText("Pick or write an answer first.")).toBeNull();
   });
 });
