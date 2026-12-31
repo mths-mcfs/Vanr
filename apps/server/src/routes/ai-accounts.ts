@@ -185,11 +185,13 @@ export function registerAiAccounts(app: Hono<AppEnv>) {
           list.push(toGrantDto(row));
           grantsByAccount.set(row.accountId, list);
         }
-        const linkedWorkspaceRunnerIds = new Set(
-          accountRows
-            .filter((row) => row.sharing === "workspace" && row.runnerId !== null)
-            .map((row) => row.runnerId as string),
-        );
+        const workspaceOwnersByRunner = new Map<string, Set<string>>();
+        for (const row of accountRows) {
+          if (row.sharing !== "workspace" || row.runnerId === null) continue;
+          const owners = workspaceOwnersByRunner.get(row.runnerId) ?? new Set<string>();
+          owners.add(row.ownerUserId);
+          workspaceOwnersByRunner.set(row.runnerId, owners);
+        }
         return {
           accounts: accountRows.map((row) => ({
             account: toAccountDto(row),
@@ -200,7 +202,7 @@ export function registerAiAccounts(app: Hono<AppEnv>) {
               (row) =>
                 row.scope === "workspace" ||
                 row.pairedByUserId === me.userId ||
-                linkedWorkspaceRunnerIds.has(row.id),
+                (workspaceOwnersByRunner.get(row.id)?.has(row.pairedByUserId) ?? false),
             )
             .map((row) => ({
               id: row.id,

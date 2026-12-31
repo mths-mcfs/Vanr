@@ -230,6 +230,15 @@ describe("AI execution accounts HTTP routes", () => {
     });
     expect(adminPersonalOnFlip.status).toBe(201);
 
+    const adminWorkspaceOnFlip = await adminBrowser.json(base(), "POST", {
+      label: "Admin Workspace On Flip",
+      kind: "runner_harness",
+      sharing: "workspace",
+      runnerId: scopeFlipRunnerId,
+      executor: "claude_code",
+    });
+    expect(adminWorkspaceOnFlip.status).toBe(201);
+
     await server.deps.db
       .update(schema.runners)
       .set({ scope: "personal" })
@@ -237,6 +246,18 @@ describe("AI execution accounts HTTP routes", () => {
 
     const adminAfterFlip = await body(await adminBrowser.fetch(base()));
     expect(adminAfterFlip.runners.map((r: { id: string }) => r.id)).not.toContain(scopeFlipRunnerId);
+
+    const memberSharedOnFlip = await memberBrowser.json(base(), "POST", {
+      label: "Member Shared On Flip",
+      kind: "runner_harness",
+      sharing: "workspace",
+      runnerId: scopeFlipRunnerId,
+      executor: "claude_code",
+    });
+    expect(memberSharedOnFlip.status).toBe(201);
+
+    const adminAfterOwnerShared = await body(await adminBrowser.fetch(base()));
+    expect(adminAfterOwnerShared.runners.map((r: { id: string }) => r.id)).toContain(scopeFlipRunnerId);
   });
 
   test("full two-key lifecycle, strict personal isolation, fleet summary, and independent revocation", async () => {
