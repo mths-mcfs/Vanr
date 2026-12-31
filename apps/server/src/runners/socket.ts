@@ -24,6 +24,7 @@ import {
 } from "./browser-live";
 import { CONNECTION_MAX_MS, consumeSession } from "./credentials";
 import type { RunnerSocket, RunnerSocketData } from "./hub";
+import { reconcileInferenceDone } from "./inference-journal";
 import { applyJobEvent, finishJob } from "./jobs";
 import { agentsUsing, runnerSealer } from "./runners";
 import { offeredUpdate } from "./update";
@@ -115,6 +116,11 @@ export async function runnerMessage(deps: AppDeps, ws: RunnerSocket, raw: string
       await finishJob(deps, runnerId, frame.job);
       deps.runners.send(runnerId, { type: "job.ack", jobId: frame.job.jobId });
       return;
+    case "inference.done": {
+      const out = await reconcileInferenceDone(deps, { workspaceId, runnerId }, frame);
+      if (out.shouldAck) deps.runners.send(runnerId, { type: "inference.ack", requestId: frame.requestId });
+      return;
+    }
     case "runner.state": {
       await deps.db
         .update(runners)

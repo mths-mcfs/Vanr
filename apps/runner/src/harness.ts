@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { AgentRef, HarnessEvent, HarnessTurnResult, opArgs } from "@vanr/core/runner-protocol";
+import type { HarnessEvent, HarnessTurnResult, opArgs } from "@vanr/core/runner-protocol";
 import { z } from "zod";
-import { type Access, inside, RunnerError } from "./access";
+import { type Access, inside, type Principal, RunnerError } from "./access";
 import { runAcpTurn } from "./acp";
 import { type AcpPreset, getAcpPreset } from "./acp-presets";
 import { type CliBins, type CliWatch, cliEnv } from "./cli";
@@ -35,7 +35,12 @@ const CODEX_SYSTEM_ARGV_BYTES = 100_000;
 const codexSystemFitsArgv = (system: string) =>
   Buffer.byteLength(`developer_instructions=${JSON.stringify(system)}`) <= CODEX_SYSTEM_ARGV_BYTES;
 
-function claudeHarnessArgs(input: { model?: string; systemFile: string; mcpFile: string }): string[] {
+function claudeHarnessArgs(input: {
+  model?: string;
+  systemFile: string;
+  mcpFile: string;
+  hasTools: boolean;
+}): string[] {
   return [
     "-p",
     "--output-format",
@@ -47,11 +52,9 @@ function claudeHarnessArgs(input: { model?: string; systemFile: string; mcpFile:
     "--strict-mcp-config",
     "--mcp-config",
     input.mcpFile,
-    "--allowedTools",
-    `mcp__${MCP_SERVER_NAME}`,
+    ...(input.hasTools ? ["--allowedTools", `mcp__${MCP_SERVER_NAME}`] : []),
     "--permission-mode",
     "dontAsk",
-    // "local" only: skips user settings.json (API keys/hooks) and parent CLAUDE.md.
     "--setting-sources",
     "local",
     "--no-session-persistence",
@@ -330,14 +333,24 @@ export class Harnesses {
   }
 
   async turn(
-    agent: AgentRef,
+    agent: Principal,
     args: HarnessTurnArgs,
     io: {
       signal: AbortSignal;
       emit: (event: HarnessEvent) => void;
-      callTool: (name: string, input: unknown) => Promise<ToolOutcome>;
+      callTool: (name: string, input: unknown, callId?: string) => Promise<ToolOutcome>;
     },
   ): Promise<HarnessTurnResult> {
+    if (agent.sector && !agent.scope) {
+      throw new RunnerError("bad_request", "A sector harness turn requires a sector scope");
+    }
+    const computeOnly = args.tools.length === 0;
+    const callTool = computeOnly
+      ? async (): Promise<ToolOutcome> => ({
+          content: "Tools are disabled in compute-only mode",
+          isError: true,
+        })
+      : io.callTool;
     if (args.executor !== "claude_code" && args.executor !== "codex") {
       const preset = getAcpPreset(args.executor);
       if (!preset) {
@@ -346,7 +359,7 @@ export class Harnesses {
           `Executor "${args.executor}" is not supported by this runner yet`,
         );
       }
-      return await this.runAcpPresetTurn(agent, args, io, preset);
+      return await this.runAcpPresetTurn(agent, args, { ...io, callTool }, preset);
     }
     const executor = args.executor;
     this.opts.access.requireTool(executor === "codex" ? "codex" : "claude");
@@ -366,7 +379,7 @@ export class Harnesses {
       ensureDir(turns);
       dir = mkdtempSync(join(turns, `${args.runId}-`));
       const cwd = this.opts.access.agentRoot(agent, join(this.opts.home, "harness", "work"));
-      bridge = await this.opts.bridge.open(args.tools, io.callTool);
+      bridge = await this.opts.bridge.open(computeOnly ? [] : args.tools, callTool);
       const link = { [MCP_TOKEN_ENV]: bridge.token, [MCP_SOCKET_ENV]: this.opts.bridge.path };
       const bin = executor === "codex" ? this.opts.bins.codex : this.opts.bins.claude;
       cli = agentCli(executor, this.opts.policy, bin, agent, cwd, isolated(this.opts.sandbox.status()));
@@ -395,7 +408,7 @@ export class Harnesses {
         return await this.spawnTurn({
           executor: "claude_code",
           cmd: this.opts.bins.claude,
-          argv: claudeHarnessArgs({ model: args.model, systemFile, mcpFile }),
+          argv: claudeHarnessArgs({ model: args.model, systemFile, mcpFile, hasTools: !computeOnly }),
           env: harnessEnv(cwd, { MCP_TOOL_TIMEOUT: String(timeoutSeconds * 1000), ...cli.env }),
           box,
           cwd,
@@ -432,12 +445,12 @@ export class Harnesses {
   }
 
   private async runAcpPresetTurn(
-    agent: AgentRef,
+    agent: Principal,
     args: HarnessTurnArgs,
     io: {
       signal: AbortSignal;
       emit: (event: HarnessEvent) => void;
-      callTool: (name: string, input: unknown) => Promise<ToolOutcome>;
+      callTool: (name: string, input: unknown, callId?: string) => Promise<ToolOutcome>;
     },
     preset: AcpPreset,
   ): Promise<HarnessTurnResult> {

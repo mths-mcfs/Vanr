@@ -30,13 +30,14 @@ export interface ToolOutcome {
 interface Turn {
   digest: Buffer;
   tools: Map<string, BridgeTool & { real: string }>;
-  call: (name: string, input: unknown) => Promise<ToolOutcome>;
+  call: (name: string, input: unknown, callId?: string) => Promise<ToolOutcome>;
   sockets: Set<Socket>;
 }
 
 const bridgeRequest = z.object({
   token: maybe.string,
   id: z.unknown().optional(),
+  callId: maybe.string,
   op: z.unknown().optional(),
   name: maybe.string,
   input: z.unknown().optional(),
@@ -167,7 +168,7 @@ export class McpBridge {
           reply({ id, content: `Unknown tool ${msg.name}`, isError: true });
           return;
         }
-        current.call(tool.real, msg.input ?? {}).then(
+        current.call(tool.real, msg.input ?? {}, msg.callId || undefined).then(
           (out) => reply({ id, ...out }),
           (err) => reply({ id, content: err instanceof Error ? err.message : String(err), isError: true }),
         );

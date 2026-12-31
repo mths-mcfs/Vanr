@@ -8,6 +8,7 @@ import {
   type RunnerOp,
   type StoredSecretInfo,
 } from "@vanr/core/runner-protocol";
+import type { InferenceQueue } from "./inference-queue";
 import type { Jobs } from "./jobs";
 import type {
   codeEvalOp,
@@ -45,6 +46,9 @@ type OpResults = {
   "secret.remove": ReturnType<SecretStore["remove"]>;
   "access.reduce": { access: RunnerAccess };
   "harness.turn": HarnessTurnResult;
+  "inference.start": ReturnType<InferenceQueue["start"]>;
+  "inference.status": ReturnType<InferenceQueue["status"]>;
+  "inference.cancel": ReturnType<InferenceQueue["cancel"]>;
   "browser.open": BrowserActResult;
   "browser.act": BrowserActResult;
   "browser.inspect": BrowserInspectResult;

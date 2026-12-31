@@ -3,18 +3,15 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import type { HarnessExecutor, RunnerAccess } from "@vanr/contract";
 import {
-  ACP_HARNESS_FEATURE,
   type AgentRef,
   BROWSER_FILL_EXPECT_FEATURE,
   BROWSER_GUARD_FEATURE,
   type CliStates,
-  CODE_EVAL_FEATURE,
   CODE_MODE_FEATURE,
   connectUrl,
   HEARTBEAT_MS,
   IDEMPOTENT_OPS,
   INTERACTIVE_TERMINAL_FEATURE,
-  JOB_DENY_FEATURE,
   opArgs,
   type RejectReason,
   RUNNER_PROTOCOL,
@@ -22,13 +19,9 @@ import {
   type RunnerFrame,
   type RunnerOp,
   type RunnerTool,
-  SECTOR_PRINCIPAL_FEATURE,
   SECTOR_PRINCIPAL_OPS,
-  SECTOR_SCOPE_FEATURE,
   type ServerFrame,
-  STAGING_OVERLAY_FEATURE,
   serverFrame,
-  VALIDATE_RUN_FEATURE,
 } from "@vanr/core/runner-protocol";
 import { compareVersions } from "@vanr/engine/runner-update";
 import { z } from "zod";
@@ -47,6 +40,7 @@ import {
   writePrivate,
 } from "./config";
 import { Harnesses } from "./harness";
+import { InferenceQueue } from "./inference-queue";
 import { Jobs, which } from "./jobs";
 import { McpBridge, type ToolOutcome } from "./mcp";
 import { type LedgerRun, OpLedger } from "./op-ledger";
@@ -79,7 +73,7 @@ import {
 } from "./outbound";
 import { type CommandSandbox, defaultPolicyContext, openSandbox, type PolicyContext } from "./sandbox";
 import { maskSecrets, SecretStore } from "./secrets";
-import { claimSlot, hasSlotFor } from "./slot-pools";
+import { claimSlot, hasSlotFor, RUNNER_BASE_FEATURES, RUNNER_SECTOR_OPS } from "./slot-pools";
 import { runningBundle, UpdateError, update } from "./update";
 import { openValidator, type Validator } from "./validate-run";
 
@@ -116,52 +110,12 @@ export interface RunnerClientOptions {
   validator?: Validator;
 }
 
-const FEATURES = [
-  JOB_DENY_FEATURE,
-  CODE_EVAL_FEATURE,
-  SECTOR_SCOPE_FEATURE,
-  SECTOR_PRINCIPAL_FEATURE,
-  VALIDATE_RUN_FEATURE,
-  STAGING_OVERLAY_FEATURE,
-  ACP_HARNESS_FEATURE,
-];
-
-/** Harness lacks sector state; access.reduce is env-wide; both refuse sectors. */
-const SECTOR_OPS: ReadonlySet<string> = new Set<RunnerOp>([
-  "exec",
-  "code.eval",
-  "code.mode",
-  "read",
-  "write",
-  "list",
-  "job.start",
-  "job.status",
-  "job.cancel",
-  "job.output",
-  "secret.prepare",
-  "secret.store",
-  "secret.list",
-  "secret.remove",
-  "browser.open",
-  "browser.act",
-  "browser.inspect",
-  "browser.close",
-  "browser.policy",
-  "live_view.start",
-  "live_view.stop",
-  "live_view.input",
-  "validate.run",
-  "staging.create",
-  "staging.write",
-  "staging.diff",
-  "staging.promote",
-  "staging.discard",
-]);
+const SECTOR_OPS = RUNNER_SECTOR_OPS;
 const SECTOR_SELF_OPS: ReadonlySet<string> = new Set(SECTOR_PRINCIPAL_OPS);
 const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
 export const featuresOf = (hasBrowser: boolean, codeMode = true) => [
   ...(hasBrowser ? [BROWSER_GUARD_FEATURE, BROWSER_FILL_EXPECT_FEATURE] : []),
-  ...FEATURES,
+  ...RUNNER_BASE_FEATURES,
   ...(codeMode ? [CODE_MODE_FEATURE] : []),
   ...(ptyAvailable() ? [INTERACTIVE_TERMINAL_FEATURE] : []),
 ];
@@ -175,7 +129,13 @@ type MaskState =
   | { kind: "known"; byAgent: ReadonlyMap<string, Masks>; all: Masks };
 
 const heldKey = (frame: RunnerFrame) =>
-  frame.type === "job.done" ? `job:${frame.job.jobId}` : frame.type === "cli.changed" ? "cli" : null;
+  frame.type === "job.done"
+    ? `job:${frame.job.jobId}`
+    : frame.type === "inference.done"
+      ? `inf:${frame.requestId}`
+      : frame.type === "cli.changed"
+        ? "cli"
+        : null;
 
 const SECRETS_UNREAD = "The runner could not read its secrets yet; try again in a moment";
 
@@ -209,6 +169,7 @@ export class RunnerClient {
   readonly access: Access;
   readonly secrets: SecretStore;
   readonly jobs: Jobs;
+  readonly inference: InferenceQueue;
   readonly cli: CliWatch;
   private readonly bridge: McpBridge;
   private readonly harnesses: Harnesses;
@@ -323,6 +284,14 @@ export class RunnerClient {
       policy: this.policy,
       acp: () => this.config.acp,
     });
+    this.inference = new InferenceQueue({
+      home: opts.home,
+      send: (frame, masks) => this.send(frame, masks),
+      isConnected: () => this.connected,
+      knownMasks: (agentId) => this.masksOf(agentId),
+      allMasks: () => this.allMasks() ?? [],
+      runTurn: (agent, turnArgs, io) => this.harnesses.turn(agent, turnArgs, io),
+    });
   }
 
   private currentExecutors(): HarnessExecutor[] {
@@ -392,6 +361,7 @@ export class RunnerClient {
     for (const c of this.inflight.values()) c.abort();
     this.terminals?.clear();
     this.jobs.stopAll();
+    this.inference?.stopAll();
     this.harnesses.close();
     this.bridge.close();
     await this.browser?.close().catch(() => {});
@@ -568,6 +538,7 @@ export class RunnerClient {
       for (const c of this.inflight.values()) c.abort();
       this.terminals?.clear();
       this.failToolCalls();
+      this.inference?.onDisconnect();
       if (this.watchdog) clearTimeout(this.watchdog);
       if (this.stopped) return;
       this.retryLater();
@@ -594,6 +565,7 @@ export class RunnerClient {
         if (frame.name !== this.config.name) this.saveConfig({ name: frame.name });
         this.log(`connected as ${frame.name}`);
         this.jobs.redeliver();
+        this.inference?.onReconnect();
         if (this.cliSent === "") this.recheckCli();
         if (this.settled) for (const w of this.welcomeWaiters.splice(0)) w();
         if (frame.update && this.config.autoUpdate && newer(frame.update.version, this.version)) {
@@ -629,7 +601,17 @@ export class RunnerClient {
       case "job.ack":
         this.jobs.ack(frame.jobId);
         return;
+      case "inference.ack":
+        this.inference?.ack(frame.requestId);
+        return;
       case "harness.tool_result": {
+        if (
+          this.inference?.onToolResult(frame.id, frame.callId, {
+            content: frame.content,
+            isError: frame.isError,
+          })
+        )
+          return;
         const done = this.toolCalls.get(frame.callId);
         this.toolCalls.delete(frame.callId);
         done?.({ content: frame.content, isError: frame.isError });
@@ -866,6 +848,12 @@ export class RunnerClient {
         return { access: this.reduceAccess(args) };
       case "harness.turn":
         throw new RunnerError("bad_request", "harness.turn is handled before run()");
+      case "inference.start":
+        return this.inference.start(this.needAgent(ctx.agent), args, masks);
+      case "inference.status":
+        return this.inference.status(this.needAgent(ctx.agent), args.requestId);
+      case "inference.cancel":
+        return this.inference.cancel(this.needAgent(ctx.agent), args.requestId);
       case "validate.run":
         return validateRunOp(ctx, args, {
           home: this.opts.home,
@@ -1041,7 +1029,11 @@ export class RunnerClient {
   }
 
   private idle(): boolean {
-    return this.inflight.size === 0 && this.jobs.runningCount() === 0;
+    return (
+      this.inflight.size === 0 &&
+      this.jobs.runningCount() === 0 &&
+      (this.inference?.runningCount() ?? 0) === 0
+    );
   }
 
   /** now=true skips idle wait when the server rejected this runner version. */

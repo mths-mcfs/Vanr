@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   BROWSER_HEADED_FEATURE,
+  featureFor,
   HARNESS_MODEL_ID_RE,
   INFERENCE_DURABLE_FEATURE,
   opArgs,
@@ -9,6 +10,8 @@ import {
   runnerFrame,
   SECTOR_BROWSER_FEATURE,
   SECTOR_HARNESS_FEATURE,
+  SECTOR_PRINCIPAL_OPS,
+  serverFrame,
 } from "./runner-protocol";
 
 describe("HARNESS_MODEL_ID_RE and harness.turn model validation", () => {
@@ -119,5 +122,108 @@ describe("Wave 0 runner capability constants and no_slot error code", () => {
       error: { code: "unknown_error_code", message: "nope" },
     });
     expect(badFrame.success).toBe(false);
+  });
+});
+
+describe("durable inference and sector harness protocol", () => {
+  test("includes harness.turn and inference ops in SECTOR_PRINCIPAL_OPS", () => {
+    expect(SECTOR_PRINCIPAL_OPS).toContain("harness.turn");
+    expect(SECTOR_PRINCIPAL_OPS).toContain("inference.start");
+    expect(SECTOR_PRINCIPAL_OPS).toContain("inference.status");
+    expect(SECTOR_PRINCIPAL_OPS).toContain("inference.cancel");
+  });
+
+  test("maps feature gates for harness.turn and durable inference ops", () => {
+    expect(featureFor("harness.turn")).toBeNull();
+    expect(featureFor("harness.turn", { sector: true })).toBe(SECTOR_HARNESS_FEATURE);
+    expect(featureFor("inference.start")).toBe(INFERENCE_DURABLE_FEATURE);
+    expect(featureFor("inference.status")).toBe(INFERENCE_DURABLE_FEATURE);
+    expect(featureFor("inference.cancel")).toBe(INFERENCE_DURABLE_FEATURE);
+  });
+
+  test("validates inference opArgs and enforces hasTools when tools are non-empty", () => {
+    const validNoTools = opArgs["inference.start"].safeParse({
+      requestId: "inf_req_1234",
+      attemptId: "inf_att_1234",
+      executor: "claude_code",
+      model: "claude-sonnet-4",
+      system: "system",
+      prompt: "hello",
+      tools: [],
+      hasTools: false,
+      reconnectWindowMs: 1000,
+    });
+    expect(validNoTools.success).toBe(true);
+
+    const validWithTools = opArgs["inference.start"].safeParse({
+      requestId: "inf_req_5678",
+      executor: "codex",
+      system: "system",
+      prompt: "hello",
+      tools: [{ name: "search", description: "Search", inputSchema: { type: "object" } }],
+      hasTools: true,
+    });
+    expect(validWithTools.success).toBe(true);
+
+    const mismatchTools = opArgs["inference.start"].safeParse({
+      requestId: "inf_req_9999",
+      executor: "claude_code",
+      system: "system",
+      prompt: "hello",
+      tools: [{ name: "search", description: "Search", inputSchema: { type: "object" } }],
+      hasTools: false,
+    });
+    expect(mismatchTools.success).toBe(false);
+
+    expect(opArgs["inference.status"].safeParse({ requestId: "inf_req_1234" }).success).toBe(true);
+    expect(opArgs["inference.status"].safeParse({ requestId: "bad" }).success).toBe(false);
+    expect(opArgs["inference.cancel"].safeParse({ requestId: "inf_req_1234" }).success).toBe(true);
+    expect(opArgs["inference.cancel"].safeParse({ requestId: "bad" }).success).toBe(false);
+  });
+
+  test("validates inference.done/inference.ack and rejects empty callId frames", () => {
+    expect(
+      runnerFrame.safeParse({
+        type: "inference.done",
+        requestId: "inf_req_1234",
+        attemptId: "inf_att_1234",
+        status: "completed",
+        result: {
+          text: "ok",
+          usage: { inputTokens: 1, outputTokens: 2, cachedTokens: 0 },
+          model: "claude-sonnet-4",
+        },
+        error: null,
+        startedAt: "2026-01-01T00:00:00.000Z",
+        endedAt: "2026-01-01T00:00:01.000Z",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      runnerFrame.safeParse({
+        type: "harness.tool",
+        id: "req_1",
+        callId: "",
+        name: "search",
+        input: {},
+      }).success,
+    ).toBe(false);
+
+    expect(
+      serverFrame.safeParse({
+        type: "inference.ack",
+        requestId: "inf_req_1234",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      serverFrame.safeParse({
+        type: "harness.tool_result",
+        id: "req_1",
+        callId: "",
+        content: "ok",
+        isError: false,
+      }).success,
+    ).toBe(false);
   });
 });

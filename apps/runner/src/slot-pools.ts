@@ -1,4 +1,28 @@
-import { MAX_INFLIGHT, type RunnerOp } from "@vanr/core/runner-protocol";
+import {
+  ACP_HARNESS_FEATURE,
+  CODE_EVAL_FEATURE,
+  INFERENCE_DURABLE_FEATURE,
+  JOB_DENY_FEATURE,
+  MAX_INFLIGHT,
+  type RunnerOp,
+  SECTOR_HARNESS_FEATURE,
+  SECTOR_PRINCIPAL_FEATURE,
+  SECTOR_SCOPE_FEATURE,
+  STAGING_OVERLAY_FEATURE,
+  VALIDATE_RUN_FEATURE,
+} from "@vanr/core/runner-protocol";
+
+export const RUNNER_BASE_FEATURES = [
+  JOB_DENY_FEATURE,
+  CODE_EVAL_FEATURE,
+  SECTOR_SCOPE_FEATURE,
+  SECTOR_PRINCIPAL_FEATURE,
+  SECTOR_HARNESS_FEATURE,
+  INFERENCE_DURABLE_FEATURE,
+  VALIDATE_RUN_FEATURE,
+  STAGING_OVERLAY_FEATURE,
+  ACP_HARNESS_FEATURE,
+] as const;
 
 export type SlotPool = "inference" | "short" | "control";
 
@@ -12,10 +36,13 @@ export const SLOT_POOL_LIMITS: Readonly<Record<SlotPool, number>> = {
 
 const OP_SLOT_POOL: Readonly<Record<RunnerOp, SlotPool>> = {
   "harness.turn": "inference",
+  "inference.start": "inference",
   "access.reduce": "control",
   "browser.policy": "control",
   "live_view.stop": "control",
   "job.cancel": "control",
+  "inference.cancel": "control",
+  "inference.status": "short",
   exec: "short",
   "code.eval": "short",
   "code.mode": "short",
@@ -55,6 +82,41 @@ export function allocateOrderSeq(): number {
 export function orderSeqOf(signal?: AbortSignal): number {
   return (signal ? signalOrderSeq.get(signal) : undefined) ?? allocateOrderSeq();
 }
+
+export const RUNNER_SECTOR_OPS: ReadonlySet<string> = new Set<RunnerOp>([
+  "exec",
+  "code.eval",
+  "code.mode",
+  "read",
+  "write",
+  "list",
+  "job.start",
+  "job.status",
+  "job.cancel",
+  "job.output",
+  "harness.turn",
+  "inference.start",
+  "inference.status",
+  "inference.cancel",
+  "secret.prepare",
+  "secret.store",
+  "secret.list",
+  "secret.remove",
+  "browser.open",
+  "browser.act",
+  "browser.inspect",
+  "browser.close",
+  "browser.policy",
+  "live_view.start",
+  "live_view.stop",
+  "live_view.input",
+  "validate.run",
+  "staging.create",
+  "staging.write",
+  "staging.diff",
+  "staging.promote",
+  "staging.discard",
+]);
 
 export function slotPoolFor(op: RunnerOp): SlotPool {
   return OP_SLOT_POOL[op];

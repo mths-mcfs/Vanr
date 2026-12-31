@@ -182,7 +182,7 @@ test("schema-driven, in the three states: what the runner does not know as safe 
     console.log(
       `[schema:${knowing}] ${frames} frames, ${wire} on the wire, ${held} held; positions by type ${JSON.stringify(counts)}; kept: ${[...leaked].sort().join(", ")}`,
     );
-    expect(Object.keys(counts).length).toBe(15);
+    expect(Object.keys(counts).length).toBe(16);
     const ids = [...Object.keys(EXEMPT_IDS), ...[...PROTOCOL_KEYS].map((k) => `${k}{key}`)];
     if (knowing === "known") {
       expect([...leaked].sort()).toEqual(ids.sort());
@@ -254,6 +254,8 @@ test("every frame type, invalid, becomes its minimal valid form or is dropped, a
       },
       "minimal",
     ],
+    ["inference.done", { type: "inference.done", requestId: "inf_req_1", status: "bogus" }, "minimal"],
+    ["inference.done", { type: "inference.done", requestId: "", status: "bogus" }, "dropped"],
     ["runner.state", { type: "runner.state", paused: "yes" }, "dropped"],
     [
       "cli.changed",

@@ -15,6 +15,8 @@ export const EXEMPT_IDS: Record<string, string> = {
   "harness.tool:callId": "made by the runner (randomUUID) for this tool call",
   "job.event:jobId": "the job id the server chose in job.start",
   "job.done:job.jobId": "the job id the server chose in job.start",
+  "inference.done:requestId": "the request id the server chose in inference.start",
+  "inference.done:attemptId": "the attempt id the server chose in inference.start",
   "live_view.frame:agentId": "the agent id the server sent with the request",
   "live_view.stream_ended:agentId": "the agent id the server sent with the request",
   "live_view.dialog:agentId": "the agent id the server sent with the request",
@@ -356,6 +358,7 @@ export const INVALID: Record<RunnerFrame["type"], string> = {
   "job.event": "a line that says the event could not be sent",
   "job.done":
     "the failing field dropped (usage, diff, an item); the job failed with the error only without a valid status",
+  "inference.done": "failed with error when invalid; dropped without a valid requestId",
   "runner.state": "dropped; the state goes again in the next hello",
   "cli.changed": "the failing CLI left out; dropped if nothing is left",
   "harness.event": "a text that says the event could not be sent",
@@ -387,33 +390,10 @@ const HELLO_NEUTRAL: Record<string, unknown> = {
   features: [],
 };
 
-const OS_NAMES = new Set([
-  "aix",
-  "android",
-  "cygwin",
-  "darwin",
-  "freebsd",
-  "haiku",
-  "linux",
-  "netbsd",
-  "openbsd",
-  "sunos",
-  "win32",
-]);
-const ARCH_NAMES = new Set([
-  "arm",
-  "arm64",
-  "ia32",
-  "loong64",
-  "mips",
-  "mipsel",
-  "ppc",
-  "ppc64",
-  "riscv64",
-  "s390",
-  "s390x",
-  "x64",
-]);
+const OS_NAMES = new Set(
+  "aix android cygwin darwin freebsd haiku linux netbsd openbsd sunos win32".split(" "),
+);
+const ARCH_NAMES = new Set("arm arm64 ia32 loong64 mips mipsel ppc ppc64 riscv64 s390 s390x x64".split(" "));
 const VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 
 /** Neutral hello omits external text until masks load; reconnects for real hello. */
@@ -473,6 +453,20 @@ function minimal(type: string, frame: unknown, why: string): unknown {
             denied: [],
             blocked: [],
           },
+        }
+      );
+    }
+    case "inference.done": {
+      const requestId = idOf(field(frame, "requestId"));
+      return (
+        requestId && {
+          type,
+          requestId,
+          status: "failed",
+          result: null,
+          error: { code: "internal", message: why, failureClass: "unknown" },
+          startedAt: null,
+          endedAt: at,
         }
       );
     }

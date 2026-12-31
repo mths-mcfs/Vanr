@@ -133,7 +133,19 @@ export const SECTOR_PRINCIPAL_OPS = [
   "staging.diff",
   "staging.promote",
   "staging.discard",
+  "harness.turn",
+  "inference.start",
+  "inference.status",
+  "inference.cancel",
 ] as const;
+export const INFERENCE_REQUEST_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+export const INFERENCE_TERMINAL_STATUSES = ["completed", "failed", "canceled", "interrupted"] as const;
+export type InferenceTerminalStatus = (typeof INFERENCE_TERMINAL_STATUSES)[number];
+export const INFERENCE_STATUSES = ["queued", "running", ...INFERENCE_TERMINAL_STATUSES] as const;
+export type InferenceStatus = (typeof INFERENCE_STATUSES)[number];
+export const INFERENCE_RECONNECT_WINDOW_DEFAULT_MS = 20_000;
+export const INFERENCE_RECONNECT_WINDOW_MIN_MS = 50;
+export const INFERENCE_RECONNECT_WINDOW_MAX_MS = 120_000;
 export const VALIDATE_RUN_DEFAULT_SECONDS = 120;
 export const VALIDATE_RUN_MAX_SECONDS = 600;
 export const STAGING_ID_RE = /^staging-[A-Za-z0-9]{6}$/;
