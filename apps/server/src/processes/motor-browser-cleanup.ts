@@ -1,6 +1,6 @@
 import type { ProcessStep } from "@vanr/core/process-spec";
 import { schema } from "@vanr/engine/db";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
 import { type CloseProfileTarget, closeRunnerProfileIfIdle } from "../runners/browser-interventions-runner";
@@ -120,7 +120,7 @@ export async function releaseWaitingLease(
       inArray(bs.state, [...states]),
       ...(input.leaseId ? [eq(bs.id, input.leaseId)] : []),
       ...(input.profileId ? [eq(bs.profileId, input.profileId)] : []),
-      ...(typeof input.generation === "number" ? [eq(bs.generation, input.generation)] : []),
+      ...(typeof input.generation === "number" ? [gte(bs.generation, input.generation)] : []),
     ];
     const leases = await tx
       .select()
@@ -191,31 +191,104 @@ export async function readLeaseStatus(
   workspaceId: string,
   sectorId: string,
   leaseId: string | null,
-): Promise<{ state: string; expiresAt: Date } | null> {
+): Promise<{ state: string; expiresAt: Date; generation: number; releasedAt: Date | null } | null> {
   if (!leaseId) return null;
   const [row] = await deps.db
-    .select({ state: bs.state, expiresAt: bs.expiresAt })
+    .select({
+      state: bs.state,
+      expiresAt: bs.expiresAt,
+      generation: bs.generation,
+      releasedAt: bs.releasedAt,
+    })
     .from(bs)
     .where(and(eq(bs.workspaceId, workspaceId), eq(bs.sectorId, sectorId), eq(bs.id, leaseId)));
   return row ?? null;
 }
 
 export async function transitionOwnedEffectKey(
-  deps: Pick<AppDeps, "db">,
+  deps: Pick<AppDeps, "db" | "now">,
   key: string,
   ownerId: string,
   status: "done" | "failed",
   output: { content: string; isError: boolean },
   parseMeta: (raw: { content: string; isError: boolean } | null) => Record<string, unknown> = fromKey,
-): Promise<boolean> {
+): Promise<"ok" | "expired" | "lost"> {
   const { effectKeys } = schema;
   return deps.db.transaction(async (tx) => {
     const [row] = await tx.select().from(effectKeys).where(eq(effectKeys.key, key)).for("update");
     const meta = row?.output ? parseMeta(row.output) : null;
-    if (row?.status !== "pending" || meta?.ownerId !== ownerId) return false;
+    if (row?.status !== "pending" || meta?.ownerId !== ownerId) return "lost";
+    if (status === "done") {
+      const expMs = typeof meta.expiresAt === "string" ? Date.parse(meta.expiresAt) : Number.NaN;
+      if (Number.isFinite(expMs) && deps.now().getTime() >= expMs) {
+        await tx
+          .update(effectKeys)
+          .set({
+            status: "failed",
+            output: {
+              content: JSON.stringify({
+                errorCode: "process.step_timeout",
+                message: "Approved browser execution claim expired before completion",
+              }),
+              isError: true,
+            },
+          })
+          .where(eq(effectKeys.key, key));
+        return "expired";
+      }
+    }
     await tx.update(effectKeys).set({ status, output }).where(eq(effectKeys.key, key));
-    return true;
+    return "ok";
   });
+}
+
+export async function assertApprovedDispatchEligible(
+  deps: Pick<AppDeps, "db" | "now">,
+  input: {
+    workspaceId: string;
+    sectorId: string;
+    runId: string;
+    stepRowId: string;
+    key: string;
+    ownerId: string;
+    leaseId: string;
+    leaseGeneration: number;
+  },
+): Promise<void> {
+  const { effectKeys } = schema;
+  const [curRun] = await deps.db
+    .select({ status: processRuns.status })
+    .from(processRuns)
+    .where(eq(processRuns.id, input.runId));
+  if (!curRun || isTerminal(curRun.status)) {
+    throw new StepError("process.run_ended", "The run ended before browser dispatch", false);
+  }
+  const [curStep] = await deps.db
+    .select({ status: processRunSteps.status })
+    .from(processRunSteps)
+    .where(eq(processRunSteps.id, input.stepRowId));
+  if (curStep?.status !== "waiting") {
+    throw new StepError("process.run_ended", "The step is no longer waiting for browser dispatch", false);
+  }
+  const [curKey] = await deps.db.select().from(effectKeys).where(eq(effectKeys.key, input.key));
+  const curMeta = curKey?.output ? fromKey(curKey.output) : null;
+  if (curKey?.status !== "pending" || curMeta?.ownerId !== input.ownerId) {
+    throw new StepError("process.effect_unknown", "Approved execution lost ownership before dispatch", false);
+  }
+  const nowMs = deps.now().getTime();
+  const expMs = typeof curMeta.expiresAt === "string" ? Date.parse(curMeta.expiresAt) : Number.NaN;
+  if (Number.isFinite(expMs) && nowMs >= expMs) {
+    throw new StepError("process.step_timeout", "Approved execution claim expired before dispatch", false);
+  }
+  const lease = await readLeaseStatus(deps, input.workspaceId, input.sectorId, input.leaseId);
+  if (
+    lease?.state !== "active" ||
+    lease.releasedAt !== null ||
+    lease.generation !== input.leaseGeneration ||
+    lease.expiresAt.getTime() <= nowMs
+  ) {
+    throw new StepError("process.run_ended", "Browser lease is no longer active before dispatch", false);
+  }
 }
 
 export async function failWaitingStep(
@@ -259,12 +332,12 @@ export async function completeWaitingStep(
   const bigMsg = "The browser step's output exceeds the size limit";
   if (big) {
     if (ownerId) {
-      const owned = await transitionOwnedEffectKey(deps, key, ownerId, "failed", {
+      const outcome = await transitionOwnedEffectKey(deps, key, ownerId, "failed", {
         content: JSON.stringify({ errorCode: "process.output_too_large", message: bigMsg }),
         isError: true,
       });
       await finalizeLease?.();
-      if (!owned) return;
+      if (outcome !== "ok") return;
     } else {
       await finalizeLease?.();
     }
@@ -272,9 +345,22 @@ export async function completeWaitingStep(
     return;
   }
   if (ownerId) {
-    const owned = await transitionOwnedEffectKey(deps, key, ownerId, "done", keyOutput(persistedOutput));
+    const outcome = await transitionOwnedEffectKey(deps, key, ownerId, "done", keyOutput(persistedOutput));
     await finalizeLease?.();
-    if (!owned) return;
+    if (outcome === "expired") {
+      await failWaitingStep(
+        deps,
+        run,
+        row,
+        new StepError(
+          "process.step_timeout",
+          "Approved browser execution claim expired before completion",
+          false,
+        ),
+      );
+      return;
+    }
+    if (outcome !== "ok") return;
   } else {
     await finalizeLease?.();
   }

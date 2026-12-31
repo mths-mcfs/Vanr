@@ -231,6 +231,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
           sector: scope,
           signal: task.input.ctx.signal,
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(op === "browser.act" && task.input.onBeforeSend ? { beforeSend: task.input.onBeforeSend } : {}),
         },
       );
       task.markRunnerUsed?.();

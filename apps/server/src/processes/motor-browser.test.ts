@@ -1942,4 +1942,304 @@ describe("browser_task simulate, routing parity, and builder", () => {
       .where(eq(schema.effectKeys.key, `process:${expRunId}:exp_step`));
     expect(expKey?.status).toBe("failed");
   });
+
+  test("R5 regressions: fingerprinted K2->K3 escalation blocked, cancel during stopReason blocks dispatch, expired claim fails without recovery worker, and finalization cap releases incremented generation", async () => {
+    const { sectorId, runnerId, profile } = await seedBrowserSector();
+    let clockMs = Date.parse("2026-12-31T20:00:00.000Z");
+    const now = () => new Date(clockMs);
+    const cfg: MotorConfig = { budget, executors: {}, stepsPerSector: 4 };
+
+    await seedOfficialPolicy(sectorId, {
+      version: 1,
+      appliesTo: { tools: ["browser.click"] },
+      rules: [
+        { id: "cap_k2", kind: "max_effect", max: "K2", message: "No K3 clicks" },
+        {
+          id: "need_ticket",
+          kind: "compare",
+          left: { fact: "ticket_ok" },
+          op: "==",
+          right: { value: 1 },
+          message: "Need ticket",
+        },
+      ],
+    });
+    let fpEscActCalls = 0;
+    const fpEscHub: BrowserRunnerHub = {
+      isOnline: (id) => id === runnerId,
+      has: (id, f) => id === runnerId && f === SECTOR_BROWSER_FEATURE,
+      async call(_id, op) {
+        if (op === "browser.inspect") {
+          return {
+            allowed: true,
+            url: "https://portal.example.com/form",
+            fingerprint: "fp_already_open",
+            element: {
+              tag: "button",
+              type: "submit",
+              label: "Send",
+              submits: true,
+              form: { method: "post" },
+            },
+          } as never;
+        }
+        if (op === "browser.act") {
+          fpEscActCalls++;
+          return { ok: true, url: "https://portal.example.com/form", title: "Sent" } as never;
+        }
+        return { closed: true } as never;
+      },
+    };
+    let fpEscDeps!: AppDeps;
+    const fpEscPort = createSectorBrowserPort({
+      db,
+      runners: fpEscHub,
+      now,
+      onInterventionResumed: createProcessBrowserResumeHandler(() => fpEscDeps, { getConfig: () => cfg }),
+    });
+    fpEscDeps = makeDeps(now, { sectorBrowser: fpEscPort, runners: fpEscHub });
+    const { runId: fpEscRunId } = await createRun(
+      sectorId,
+      [
+        {
+          id: "fp_k2",
+          title: "Fingerprinted K2 click",
+          kind: "browser_task",
+          config: {
+            profileId: profile.id,
+            action: "click",
+            url: "https://portal.example.com/form",
+            selector: "button",
+          },
+        },
+      ],
+      {},
+    );
+    expect(await drive(fpEscDeps, cfg, fpEscRunId)).toBe("waiting");
+    const [fpDec] = await db.select().from(decisionItems).where(eq(decisionItems.processRunId, fpEscRunId));
+    if (!fpDec) throw new Error("expected fp decision");
+    expect(fpDec.effect).toBe("K2");
+    await resolveDecision(fpEscDeps, decisionPorts, me, fpDec.id, {
+      outcome: "resolved",
+      choice: "approve",
+      note: "Approve K2",
+    });
+    expect(await drive(fpEscDeps, cfg, fpEscRunId)).toBe("failed");
+    expect(fpEscActCalls).toBe(0);
+    const [fpRun] = await db.select().from(processRuns).where(eq(processRuns.id, fpEscRunId));
+    expect(fpRun?.errorCode).toBe("process.policy_blocked");
+
+    const { sectorId: s2, runnerId: r2, profile: p2 } = await seedBrowserSector();
+    let cancelBudgetActCalls = 0;
+    let budgetCheckCount = 0;
+    let cancelRunRefId = "";
+    const cancelDuringBudgetCfg: MotorConfig = {
+      budget: {
+        ...budget,
+        async check(input) {
+          budgetCheckCount++;
+          if (budgetCheckCount === 3 && cancelRunRefId) {
+            const [r] = await db.select().from(processRuns).where(eq(processRuns.id, cancelRunRefId));
+            if (r) {
+              await finishRun(cancelBudgetDeps, r, "canceled", {
+                errorCode: "process.canceled",
+                error: "Canceled during stopReason",
+              });
+            }
+          }
+          return budget.check(input);
+        },
+      },
+      executors: {},
+      stepsPerSector: 4,
+    };
+    const cancelBudgetHub: BrowserRunnerHub = {
+      isOnline: (id) => id === r2,
+      has: (id, f) => id === r2 && f === SECTOR_BROWSER_FEATURE,
+      async call(_id, op, _args, opts) {
+        if (op === "browser.inspect") {
+          return { allowed: true, url: "https://portal.example.com/b", fingerprint: "fp_b" } as never;
+        }
+        if (op === "browser.act") {
+          await opts?.beforeSend?.();
+          cancelBudgetActCalls++;
+          return { ok: true, url: "https://portal.example.com/b", title: "B" } as never;
+        }
+        return { closed: true } as never;
+      },
+    };
+    let cancelBudgetDeps!: AppDeps;
+    const cancelBudgetPort = createSectorBrowserPort({
+      db,
+      runners: cancelBudgetHub,
+      now,
+      onInterventionResumed: createProcessBrowserResumeHandler(() => cancelBudgetDeps, {
+        getConfig: () => cancelDuringBudgetCfg,
+      }),
+    });
+    cancelBudgetDeps = makeDeps(now, { sectorBrowser: cancelBudgetPort, runners: cancelBudgetHub });
+    const { runId: cbRunId } = await createRun(
+      s2,
+      [
+        {
+          id: "cb_step",
+          title: "Cancel during stopReason",
+          kind: "browser_task",
+          config: {
+            profileId: p2.id,
+            action: "click",
+            url: "https://portal.example.com/b",
+            selector: "#go",
+            submits: true,
+          },
+        },
+      ],
+      {},
+    );
+    cancelRunRefId = cbRunId;
+    expect(await drive(cancelBudgetDeps, cancelDuringBudgetCfg, cbRunId)).toBe("waiting");
+    const [cbDec] = await db.select().from(decisionItems).where(eq(decisionItems.processRunId, cbRunId));
+    if (!cbDec) throw new Error("expected cb decision");
+    await resolveDecision(cancelBudgetDeps, decisionPorts, me, cbDec.id, {
+      outcome: "resolved",
+      choice: "approve",
+      note: "Approve cb",
+    });
+    expect(cancelBudgetActCalls).toBe(0);
+
+    const selfExpHub: BrowserRunnerHub = {
+      isOnline: (id) => id === r2,
+      has: (id, f) => id === r2 && f === SECTOR_BROWSER_FEATURE,
+      async call(_id, op) {
+        if (op === "browser.inspect") {
+          return { allowed: true, url: "https://portal.example.com/se", fingerprint: "fp_se" } as never;
+        }
+        if (op === "browser.act") {
+          clockMs += 20 * 60_000;
+          return { ok: true, url: "https://portal.example.com/se", title: "Too Late" } as never;
+        }
+        return { closed: true } as never;
+      },
+    };
+    let selfExpDeps!: AppDeps;
+    const selfExpPort = createSectorBrowserPort({
+      db,
+      runners: selfExpHub,
+      now,
+      onInterventionResumed: createProcessBrowserResumeHandler(() => selfExpDeps, { getConfig: () => cfg }),
+    });
+    selfExpDeps = makeDeps(now, { sectorBrowser: selfExpPort, runners: selfExpHub });
+    const { runId: selfExpRunId } = await createRun(
+      s2,
+      [
+        {
+          id: "se_step",
+          title: "Expires before completion without recovery worker",
+          kind: "browser_task",
+          config: {
+            profileId: p2.id,
+            action: "click",
+            url: "https://portal.example.com/se",
+            selector: "#go",
+            submits: true,
+          },
+        },
+      ],
+      {},
+    );
+    expect(await drive(selfExpDeps, cfg, selfExpRunId)).toBe("waiting");
+    const [seDec] = await db.select().from(decisionItems).where(eq(decisionItems.processRunId, selfExpRunId));
+    if (!seDec) throw new Error("expected se decision");
+    await resolveDecision(selfExpDeps, decisionPorts, me, seDec.id, {
+      outcome: "resolved",
+      choice: "approve",
+      note: "Approve se",
+    });
+    expect(await drive(selfExpDeps, cfg, selfExpRunId)).toBe("failed");
+    const [seKey] = await db
+      .select()
+      .from(schema.effectKeys)
+      .where(eq(schema.effectKeys.key, `process:${selfExpRunId}:se_step`));
+    expect(seKey?.status).toBe("failed");
+
+    let markGenClose!: () => void;
+    const genCloseStarted = new Promise<void>((r) => {
+      markGenClose = r;
+    });
+    let unblockGenClose!: () => void;
+    const genCloseGate = new Promise<void>((r) => {
+      unblockGenClose = r;
+    });
+    let delayGenClose = false;
+    const genHub: BrowserRunnerHub = {
+      isOnline: (id) => id === r2,
+      has: (id, f) => id === r2 && f === SECTOR_BROWSER_FEATURE,
+      async call(_id, op) {
+        if (op === "browser.inspect") {
+          return { allowed: true, url: "https://portal.example.com/g1", fingerprint: "fp_g" } as never;
+        }
+        if (op === "browser.close") {
+          if (delayGenClose) {
+            delayGenClose = false;
+            markGenClose();
+            await genCloseGate;
+          }
+          return { closed: true } as never;
+        }
+        return { ok: true, url: "https://portal.example.com/g2", title: "G" } as never;
+      },
+    };
+    let genDeps!: AppDeps;
+    const genPort = createSectorBrowserPort({
+      db,
+      runners: genHub,
+      now,
+      onInterventionResumed: createProcessBrowserResumeHandler(() => genDeps, { getConfig: () => cfg }),
+    });
+    genDeps = makeDeps(now, { sectorBrowser: genPort, runners: genHub });
+    const { runId: genRunId } = await createRun(
+      s2,
+      [
+        {
+          id: "g1",
+          title: "Step 1 short timeout",
+          kind: "browser_task",
+          caps: { timeoutMs: 5_000 },
+          config: {
+            profileId: p2.id,
+            action: "click",
+            url: "https://portal.example.com/g1",
+            selector: "#go",
+            submits: true,
+          },
+        },
+        {
+          id: "g2",
+          title: "Step 2 same profile",
+          kind: "browser_task",
+          config: {
+            profileId: p2.id,
+            action: "read",
+            url: "https://portal.example.com/g2",
+          },
+        },
+      ],
+      {},
+      { edges: [{ from: "g1", to: "g2" }] },
+    );
+    expect(await drive(genDeps, cfg, genRunId)).toBe("waiting");
+    const [genDec] = await db.select().from(decisionItems).where(eq(decisionItems.processRunId, genRunId));
+    if (!genDec) throw new Error("expected gen decision");
+    delayGenClose = true;
+    const genResolve = resolveDecision(genDeps, decisionPorts, me, genDec.id, {
+      outcome: "resolved",
+      choice: "approve",
+      note: "Approve gen",
+    });
+    await genCloseStarted;
+    clockMs += 21_000;
+    expect(await drive(genDeps, cfg, genRunId)).toBe("succeeded");
+    unblockGenClose();
+    await genResolve;
+  });
 });

@@ -21,6 +21,7 @@ import {
   isResolvedBrowserTask,
 } from "./motor-browser";
 import {
+  assertApprovedDispatchEligible,
   completeWaitingStep,
   failWaitingStep,
   readLeaseStatus,
@@ -266,6 +267,17 @@ export async function executeApprovedBrowserStep(
     };
 
     let policyBlockedError: string | null = null;
+    const verifyDispatchEligible = () =>
+      assertApprovedDispatchEligible(deps, {
+        workspaceId: run.workspaceId,
+        sectorId: run.sectorId,
+        runId: run.id,
+        stepRowId: stepRow.id,
+        key,
+        ownerId,
+        leaseId: resumed.lease.id,
+        leaseGeneration: resumed.lease.generation,
+      });
     const work = port.executeApprovedTask({
       ctx,
       ...resolved,
@@ -305,41 +317,6 @@ export async function executeApprovedBrowserStep(
         return { ok: true };
       },
       onBeforeAct: async () => {
-        const [curRun] = await deps.db
-          .select({ status: processRuns.status })
-          .from(processRuns)
-          .where(eq(processRuns.id, run.id));
-        if (!curRun || isTerminal(curRun.status)) {
-          throw new StepError("process.run_ended", "The run ended before browser dispatch", false);
-        }
-        const [curStep] = await deps.db
-          .select({ status: processRunSteps.status })
-          .from(processRunSteps)
-          .where(eq(processRunSteps.id, stepRow.id));
-        if (curStep?.status !== "waiting") {
-          throw new StepError(
-            "process.run_ended",
-            "The step is no longer waiting for browser dispatch",
-            false,
-          );
-        }
-        const [curKey] = await deps.db.select().from(effectKeys).where(eq(effectKeys.key, key));
-        const curMeta = curKey?.output ? fromKey(curKey.output) : null;
-        if (curKey?.status !== "pending" || curMeta?.ownerId !== ownerId) {
-          throw new StepError(
-            "process.effect_unknown",
-            "Approved execution lost ownership before dispatch",
-            false,
-          );
-        }
-        const expMs = typeof curMeta.expiresAt === "string" ? Date.parse(curMeta.expiresAt) : Number.NaN;
-        if (Number.isFinite(expMs) && deps.now().getTime() >= expMs) {
-          throw new StepError(
-            "process.step_timeout",
-            "Approved execution claim expired before dispatch",
-            false,
-          );
-        }
         if (cfg) {
           const stop = await stopReason(deps, cfg, run, spec, step);
           if (stop) {
@@ -350,7 +327,9 @@ export async function executeApprovedBrowserStep(
             );
           }
         }
+        await verifyDispatchEligible();
       },
+      onBeforeSend: verifyDispatchEligible,
     });
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -364,7 +343,7 @@ export async function executeApprovedBrowserStep(
       outcome = await Promise.race([work, timeout]);
     } catch (err) {
       const code = err instanceof StepError ? err.code : "process.effect_unknown";
-      const owned = await transitionOwnedEffectKey(
+      const transition = await transitionOwnedEffectKey(
         deps,
         key,
         ownerId,
@@ -373,7 +352,9 @@ export async function executeApprovedBrowserStep(
         fromKey,
       );
       await finalizeLease?.();
-      if (owned) await failWaitingStep(deps, run, stepRow, new StepError(code, errorText(err), false));
+      if (transition === "ok") {
+        await failWaitingStep(deps, run, stepRow, new StepError(code, errorText(err), false));
+      }
       return;
     }
 
@@ -391,7 +372,7 @@ export async function executeApprovedBrowserStep(
       : outcome.kind === "refused"
         ? `process.browser_${outcome.code}`
         : "process.browser_not_executed";
-    const owned = await transitionOwnedEffectKey(
+    const transition = await transitionOwnedEffectKey(
       deps,
       key,
       ownerId,
@@ -400,7 +381,7 @@ export async function executeApprovedBrowserStep(
       fromKey,
     );
     await finalizeLease?.();
-    if (owned) await failWaitingStep(deps, run, stepRow, new StepError(code, message, false));
+    if (transition === "ok") await failWaitingStep(deps, run, stepRow, new StepError(code, message, false));
   } finally {
     if (timer) clearTimeout(timer);
     if (cfg?.controllers) {

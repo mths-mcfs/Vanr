@@ -90,6 +90,7 @@ export interface BrowserRunnerCallOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   idempotencyKey?: string;
+  beforeSend?: () => Promise<void>;
 }
 
 export interface BrowserRunnerHub {

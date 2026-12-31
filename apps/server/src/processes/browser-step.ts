@@ -53,6 +53,7 @@ export interface BrowserTaskInput {
   requireApproval?: boolean;
   idempotencyKey: string;
   onBeforeAct?: () => Promise<void>;
+  onBeforeSend?: () => Promise<void>;
 }
 
 export interface ApprovedBrowserTaskInput extends BrowserTaskInput {

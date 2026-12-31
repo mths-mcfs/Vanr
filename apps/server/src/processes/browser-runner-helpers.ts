@@ -265,17 +265,65 @@ export async function runApprovedTaskBody<
     if (cat) return refuseBlocked(res.url || url, `Sensitive site (${cat}) blocked approved action`, res);
     return ops.complete(task, res, visited);
   };
+  const checkEscalation = async (
+    inspected: BrowserInspectResult,
+    targetUrl: string,
+  ): Promise<BrowserTaskOutcome | null> => {
+    if (!isAimed(input.action)) return null;
+    const consequence = consequenceOf(inspected.element, input.action, consequenceDetailOf(input));
+    if (consequence === null) return null;
+    const escalated = classifyBrowserTaskEffect({
+      action: input.action,
+      url: targetUrl,
+      submits: true,
+      irreversible: true,
+    });
+    if (input.onEscalatedEffect) {
+      const verdict = await input.onEscalatedEffect(escalated, targetUrl, consequence);
+      if (!verdict.ok) return refuseBlocked(targetUrl, verdict.message);
+    }
+    if (input.approvedEffectClass && input.approvedEffectClass !== "K3" && escalated === "K3") {
+      return refuseBlocked(
+        targetUrl,
+        `Browser action escalated to ${escalated} (${consequence}) after approval and requires K3 approval`,
+      );
+    }
+    return null;
+  };
   const visited = [url];
   try {
     if (input.expectedFingerprint !== null) {
-      const res =
-        input.action === "navigate"
-          ? await ops.openPage(task)
-          : await ops.actOnPage(task, url, input.expectedFingerprint);
-      if (input.action === "navigate" && res.url && !sameHttpOrigin(res.url, approvedOriginUrl)) {
-        return refuseBlocked(res.url, "Browser redirected to a different origin than approved", res);
+      if (input.action === "navigate") {
+        const res = await ops.openPage(task);
+        if (res.url && !sameHttpOrigin(res.url, approvedOriginUrl)) {
+          return refuseBlocked(res.url, "Browser redirected to a different origin than approved", res);
+        }
+        return finishApproved(res, visited);
       }
-      return finishApproved(res, visited);
+      let targetUrl = url;
+      if (isAimed(input.action) && input.approvedEffectClass !== "K3") {
+        const inspected = await ops.inspectTarget(task, url);
+        targetUrl = [inspected.url, url].find((u) => httpUrl(u)) ?? url;
+        if (!sameHttpOrigin(targetUrl, approvedOriginUrl)) {
+          return refuseBlocked(targetUrl, "Browser page origin changed before executing approved action");
+        }
+        const inspSens = approvedSensitiveHit(
+          { ok: true, url: targetUrl, title: "" },
+          approvedOriginUrl,
+          allowSensitive,
+        );
+        if (inspSens) return refuseBlocked(targetUrl, `Sensitive site (${inspSens}) blocked approved action`);
+        if (!inspected.allowed) {
+          return refuseBlocked(targetUrl, "Browser action is not allowed on the current page");
+        }
+        const fp = validFingerprint(inspected.fingerprint);
+        if (!fp || fp !== input.expectedFingerprint) {
+          return refuseBlocked(targetUrl, "Browser page changed before executing approved action");
+        }
+        const blocked = await checkEscalation(inspected, targetUrl);
+        if (blocked) return blocked;
+      }
+      return finishApproved(await ops.actOnPage(task, targetUrl, input.expectedFingerprint), visited);
     }
     const opened = await ops.openPage(task);
     if (opened.url && !sameHttpOrigin(opened.url, approvedOriginUrl)) {
@@ -309,27 +357,8 @@ export async function runApprovedTaskBody<
         await ops.record(task, { url: targetUrl, outcome: "error", message: msg });
         return refused("runner_error", msg);
       }
-      if (isAimed(input.action)) {
-        const consequence = consequenceOf(inspected.element, input.action, consequenceDetailOf(input));
-        if (consequence !== null) {
-          const escalated = classifyBrowserTaskEffect({
-            action: input.action,
-            url: targetUrl,
-            submits: true,
-            irreversible: true,
-          });
-          if (input.onEscalatedEffect) {
-            const verdict = await input.onEscalatedEffect(escalated, targetUrl, consequence);
-            if (!verdict.ok) return refuseBlocked(targetUrl, verdict.message);
-          }
-          if (input.approvedEffectClass && input.approvedEffectClass !== "K3" && escalated === "K3") {
-            return refuseBlocked(
-              targetUrl,
-              `Browser action escalated to ${escalated} (${consequence}) after approval and requires K3 approval`,
-            );
-          }
-        }
-      }
+      const blocked = await checkEscalation(inspected, targetUrl);
+      if (blocked) return blocked;
       expect = fp;
     }
     return finishApproved(await ops.actOnPage(task, targetUrl, expect), visited);
