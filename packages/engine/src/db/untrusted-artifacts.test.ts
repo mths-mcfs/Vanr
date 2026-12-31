@@ -1,11 +1,39 @@
 import { expect, test } from "bun:test";
-import { eq, sql } from "drizzle-orm";
-import { openDb, schema } from "./index";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
+import { drizzle } from "drizzle-orm/pglite";
+import { migrate } from "drizzle-orm/pglite/migrator";
+import { MIGRATIONS_DIR, openDb, schema } from "./index";
 
 const SLOW = 60_000;
 const ACTOR = { id: "u1", type: "person" as const };
+const ACTOR_JSON = JSON.stringify(ACTOR);
 
-async function seedWorkspaceAndRun(db: Awaited<ReturnType<typeof openDb>>["db"], suffix: string) {
+async function runMigrationTag(pg: PGlite, tag: string) {
+  const text = readFileSync(join(MIGRATIONS_DIR, `${tag}.sql`), "utf8");
+  await pg.exec("begin");
+  try {
+    for (const statement of text.split("--> statement-breakpoint")) {
+      if (statement.trim()) await pg.exec(statement);
+    }
+    await pg.exec("commit");
+  } catch (err) {
+    await pg.exec("rollback");
+    throw err;
+  }
+}
+
+async function pgRefusal(pg: PGlite, statement: string) {
+  const err = await pg.exec(statement).then(
+    () => null,
+    (e: { code?: string; constraint?: string }) => e,
+  );
+  return { code: err?.code, constraint: err?.constraint };
+}
+
+async function seedWorkspaceAndRun(db: ReturnType<typeof drizzle<typeof schema>>, suffix: string) {
   const wsId = `ws_${suffix}`;
   const secA = `sec_a_${suffix}`;
   const secB = `sec_b_${suffix}`;
@@ -126,8 +154,10 @@ test(
 test(
   "process_artifacts enforces tenant, sector, kind constraints and run cascade",
   async () => {
-    const { db, close } = await openDb({ kind: "pglite", dataDir: null });
+    const pg = new PGlite({ extensions: { pg_trgm } });
     try {
+      const db = drizzle({ client: pg, schema });
+      await migrate(db, { migrationsFolder: MIGRATIONS_DIR });
       const a = await seedWorkspaceAndRun(db, "1");
       const b = await seedWorkspaceAndRun(db, "2");
 
@@ -147,52 +177,148 @@ test(
       expect(stored[0]?.untrusted).toBe(true);
       expect(stored[0]?.artifactKind).toBe("wiki_page");
 
-      await expect(
-        db
-          .insert(schema.processArtifacts)
-          .values({
-            id: "art_wrong_sector",
-            workspaceId: a.wsId,
-            processRunId: a.runId,
-            stepId: "write_draft",
-            sectorId: a.secB,
-            artifactKind: "base_row",
-            artifactId: "row_1",
-          })
-          .execute(),
-      ).rejects.toThrow();
+      expect(
+        await pgRefusal(
+          pg,
+          `insert into process_artifacts (id, workspace_id, process_run_id, step_id, sector_id, artifact_kind, artifact_id) values ('art_wrong_sector', '${a.wsId}', '${a.runId}', 'write_draft', '${a.secB}', 'base_row', 'row_1')`,
+        ),
+      ).toEqual({ code: "23503", constraint: "process_artifacts_run_sector_fk" });
 
-      await expect(
-        db
-          .insert(schema.processArtifacts)
-          .values({
-            id: "art_wrong_workspace",
-            workspaceId: b.wsId,
-            processRunId: a.runId,
-            stepId: "write_draft",
-            sectorId: a.secA,
-            artifactKind: "base_row",
-            artifactId: "row_1",
-          })
-          .execute(),
-      ).rejects.toThrow();
+      expect(
+        await pgRefusal(
+          pg,
+          `insert into process_artifacts (id, workspace_id, process_run_id, step_id, sector_id, artifact_kind, artifact_id) values ('art_wrong_workspace', '${b.wsId}', '${a.runId}', 'write_draft', '${a.secA}', 'base_row', 'row_1')`,
+        ),
+      ).toEqual({ code: "23503", constraint: "process_artifacts_run_sector_fk" });
 
-      await expect(
-        db
-          .execute(
-            sql`insert into process_artifacts (id, workspace_id, process_run_id, step_id, sector_id, artifact_kind, artifact_id) values ('art_bad_kind', ${a.wsId}, ${a.runId}, 's1', ${a.secA}, 'invalid_kind', 'x1')`,
-          )
-          .execute(),
-      ).rejects.toThrow();
+      expect(
+        await pgRefusal(
+          pg,
+          `insert into process_artifacts (id, workspace_id, process_run_id, step_id, sector_id, artifact_kind, artifact_id) values ('art_bad_kind', '${a.wsId}', '${a.runId}', 's1', '${a.secA}', 'invalid_kind', 'x1')`,
+        ),
+      ).toEqual({ code: "23514", constraint: "process_artifacts_kind_chk" });
 
-      await expect(
-        db.delete(schema.sectors).where(eq(schema.sectors.id, a.secA)).execute(),
-      ).rejects.toThrow();
+      await pg.exec("begin");
+      try {
+        await pg.exec("alter table process_artifacts drop constraint process_artifacts_run_sector_fk");
+        expect(
+          await pgRefusal(
+            pg,
+            `insert into process_artifacts (id, workspace_id, process_run_id, step_id, sector_id, artifact_kind, artifact_id) values ('art_cross_ws_sector', '${a.wsId}', '${a.runId}', 's1', '${b.secA}', 'base_row', 'row_1')`,
+          ),
+        ).toEqual({ code: "23503", constraint: "process_artifacts_sector_tenant_fk" });
+      } finally {
+        await pg.exec("rollback");
+      }
 
-      await db.delete(schema.processRuns).where(eq(schema.processRuns.id, a.runId));
+      await pg.exec("begin");
+      try {
+        await pg.exec("alter table process_runs drop constraint process_runs_process_sector_fk");
+        expect(await pgRefusal(pg, `delete from sectors where id = '${a.secA}'`)).toEqual({
+          code: "23001",
+          constraint: "process_artifacts_sector_tenant_fk",
+        });
+      } finally {
+        await pg.exec("rollback");
+      }
+
+      await pg.exec(`delete from process_runs where id = '${a.runId}'`);
       expect(await db.select().from(schema.processArtifacts)).toHaveLength(0);
     } finally {
-      await close();
+      await pg.close();
+    }
+  },
+  SLOW,
+);
+
+test(
+  "upgrading from 0038 to 0039 preserves pre-existing knowledge_pages and db_rows with safe defaults",
+  async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const journal = JSON.parse(readFileSync(join(MIGRATIONS_DIR, "meta", "_journal.json"), "utf8")) as {
+        entries: { tag: string }[];
+      };
+      const tags = journal.entries.map((e) => e.tag);
+      const target = "0039_untrusted_provenance_and_artifacts";
+      const targetIdx = tags.indexOf(target);
+      expect(targetIdx).toBeGreaterThan(0);
+
+      for (const tag of tags.slice(0, targetIdx)) await runMigrationTag(pg, tag);
+
+      await pg.exec(`
+        insert into workspaces (id, name) values ('w_pre', 'Pre Workspace');
+        insert into knowledge_pages (id, workspace_id, slug, title, updated_by)
+          values ('pg_pre', 'w_pre', 'existing-page', 'Existing', '${ACTOR_JSON}'::jsonb);
+        insert into db_databases (id, workspace_id, title, created_by)
+          values ('db_pre', 'w_pre', 'Leads', '${ACTOR_JSON}'::jsonb);
+        insert into db_tables (id, workspace_id, database_id, name, title_prop_id)
+          values ('tbl_pre', 'w_pre', 'db_pre', 'Leads', 'title');
+        insert into db_rows (id, workspace_id, table_id, position, created_by, edited_by)
+          values ('row_pre', 'w_pre', 'tbl_pre', 'a0', '${ACTOR_JSON}'::jsonb, '${ACTOR_JSON}'::jsonb);
+      `);
+
+      await runMigrationTag(pg, target);
+
+      expect(
+        (
+          await pg.query(
+            "select id, title, untrusted, untrusted_reason from knowledge_pages where id = 'pg_pre'",
+          )
+        ).rows,
+      ).toEqual([{ id: "pg_pre", title: "Existing", untrusted: false, untrusted_reason: null }]);
+
+      expect(
+        (await pg.query("select id, position, untrusted from db_rows where id = 'row_pre'")).rows,
+      ).toEqual([{ id: "row_pre", position: "a0", untrusted: false }]);
+    } finally {
+      await pg.close();
+    }
+  },
+  SLOW,
+);
+
+test(
+  "deleting a workspace cascades cleanly and removes process_artifacts",
+  async () => {
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    try {
+      const db = drizzle({ client: pg, schema });
+      await migrate(db, { migrationsFolder: MIGRATIONS_DIR });
+      const a = await seedWorkspaceAndRun(db, "a");
+      const b = await seedWorkspaceAndRun(db, "b");
+
+      await db.insert(schema.processArtifacts).values([
+        {
+          id: "art_a",
+          workspaceId: a.wsId,
+          processRunId: a.runId,
+          stepId: "s1",
+          sectorId: a.secA,
+          artifactKind: "wiki_page",
+          artifactId: "pg_a",
+        },
+        {
+          id: "art_b",
+          workspaceId: b.wsId,
+          processRunId: b.runId,
+          stepId: "s1",
+          sectorId: b.secA,
+          artifactKind: "wiki_page",
+          artifactId: "pg_b",
+        },
+      ]);
+
+      await pg.exec(`delete from workspaces where id = '${a.wsId}'`);
+
+      const remaining = await db.select().from(schema.processArtifacts);
+      expect(remaining.map((r) => r.id)).toEqual(["art_b"]);
+      expect((await pg.query(`select id from process_runs where workspace_id = '${a.wsId}'`)).rows).toEqual(
+        [],
+      );
+      expect((await pg.query(`select id from workspaces where id = '${a.wsId}'`)).rows).toEqual([]);
+    } finally {
+      await pg.close();
     }
   },
   SLOW,

@@ -1,8 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 type Node =
-  | { k: "kw"; name: "string" | "number" | "boolean" | "unknown" | "null" | "undefined" }
+  | { k: "kw"; name: "string" | "number" | "boolean" | "unknown" | "null" | "undefined" | "never" }
   | { k: "lit"; value: string | number | boolean }
   | { k: "ref"; name: string; args: Node[] }
   | { k: "array"; item: Node }
@@ -125,7 +125,7 @@ class Parser {
       return { k: "lit", value: JSON.parse(`"${tok.slice(1, -1)}"`) };
     if (/^-?\d/.test(tok)) return { k: "lit", value: Number(tok) };
     if (tok === "true" || tok === "false") return { k: "lit", value: tok === "true" };
-    if (["string", "number", "boolean", "unknown", "null", "undefined"].includes(tok)) {
+    if (["string", "number", "boolean", "unknown", "null", "undefined", "never"].includes(tok)) {
       return { k: "kw", name: tok as "string" };
     }
     if (tok === "readonly") return this.primary();
@@ -243,11 +243,13 @@ class Emitter {
   emit(n: Node): string {
     switch (n.k) {
       case "kw":
-        return n.name === "null"
-          ? "s.nullValue"
-          : n.name === "undefined"
-            ? "s.optional(s.unknown)"
-            : `s.${n.name}`;
+        return n.name === "never"
+          ? "s.never"
+          : n.name === "null"
+            ? "s.nullValue"
+            : n.name === "undefined"
+              ? "s.optional(s.unknown)"
+              : `s.${n.name}`;
       case "lit":
         return `s.literal(${JSON.stringify(n.value)})`;
       case "array":
@@ -342,18 +344,34 @@ class Emitter {
 export function exportedTypes(dir: string): Set<string> {
   const names = new Set<string>();
   const visited = new Set<string>();
-  const visit = (file: string) => {
-    if (visited.has(file)) return;
-    visited.add(file);
-    const src = stripComments(readFileSync(join(dir, file), "utf8"));
+  const visit = (file: string, viaStar = false) => {
+    const abs = resolve(file);
+    if (visited.has(abs)) return;
+    visited.add(abs);
+    const src = stripComments(readFileSync(abs, "utf8"));
     for (const block of src.matchAll(/export type \{([^}]*)\}/g)) {
-      for (const name of (block[1] ?? "").split(",")) if (name.trim()) names.add(name.trim());
+      for (const entry of (block[1] ?? "").split(",")) {
+        const trimmed = entry.trim();
+        if (!trimmed) continue;
+        const exportedName = trimmed
+          .replace(/^type\s+/, "")
+          .split(/\s+as\s+/)
+          .pop()
+          ?.trim();
+        if (exportedName) names.add(exportedName);
+      }
     }
-    for (const match of src.matchAll(/export (?:type )?\* from ["']\.\/([^"']+)["']/g)) {
-      if (match[1]) visit(match[1]);
+    if (viaStar) {
+      for (const match of src.matchAll(/\bexport\s+(?:interface\s+([\w$]+)|type\s+([\w$]+)\s*=)/g)) {
+        const name = match[1] ?? match[2];
+        if (name) names.add(name);
+      }
+    }
+    for (const match of src.matchAll(/export (?:type )?\* from ["'](\.[^"']+)["']/g)) {
+      if (match[1]) visit(resolve(dirname(abs), match[1]), true);
     }
   };
-  visit("index.ts");
+  visit(resolve(dir, "index.ts"));
   return names;
 }
 

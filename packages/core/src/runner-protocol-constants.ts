@@ -52,9 +52,6 @@ export const JOB_STATUSES = [
   "canceled",
 ] as const satisfies readonly JobStatus[];
 
-export const REJECT_REASONS = ["invalid_token", "revoked", "outdated", "replaced"] as const;
-export type RejectReason = (typeof REJECT_REASONS)[number];
-
 export const RUNNER_ERROR_CODES = [
   "bad_request",
   "not_found",

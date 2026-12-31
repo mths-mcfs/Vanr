@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DEFAULT_MCP_SCOPES } from "@vanr/contract";
-import { CONTRACT_DIR, generate, OUTPUT } from "../scripts/gen-schemas.ts";
+import { CONTRACT_DIR, exportedTypes, generate, OUTPUT } from "../scripts/gen-schemas.ts";
 import { integrations } from "../src/api/integrations.ts";
 import * as C from "../src/contract-schemas.ts";
 import * as s from "../src/schema.ts";
@@ -331,6 +333,52 @@ describe("contract schemas", () => {
       updatedAt: "2026-12-30T10:00:00.000Z",
     };
     expect(s.parse(C.ActionableDecisionsSummary, summary)).toEqual(summary);
+  });
+
+  test("ValueBinding enforces mutually exclusive input vs step sources", () => {
+    expect(s.parse(C.ValueBinding, { fromInput: "customer" })).toEqual({ fromInput: "customer" });
+    expect(s.parse(C.ValueBinding, { fromInput: "customer", default: "fallback" })).toEqual({
+      fromInput: "customer",
+      default: "fallback",
+    });
+    expect(s.parse(C.ValueBinding, { fromStep: "draft", path: "body" })).toEqual({
+      fromStep: "draft",
+      path: "body",
+    });
+    expect(C.ValueBinding.check({ fromInput: "customer", fromStep: "draft", path: "body" }, "$").ok).toBe(
+      false,
+    );
+    expect(C.ValueBinding.check({ fromInput: "customer", path: "body" }, "$").ok).toBe(false);
+    expect(C.ValueBinding.check({ fromStep: "draft" }, "$").ok).toBe(false);
+  });
+
+  test("exportedTypes handles nested barrels, cycles, aliases, and star re-exported declarations", () => {
+    const dir = mkdtempSync(join(tmpdir(), "vanr-exported-types-"));
+    try {
+      mkdirSync(join(dir, "nested"));
+      writeFileSync(
+        join(dir, "index.ts"),
+        'export type * from "./nested/barrel.ts";\nexport * from "./a.ts";\n',
+      );
+      writeFileSync(join(dir, "nested", "barrel.ts"), 'export type * from "../leaf.ts";\n');
+      writeFileSync(
+        join(dir, "leaf.ts"),
+        "export interface LeafInterface { id: string; }\nexport type LeafAlias = string;\nexport type { InternalA, InternalB as AliasedB };\n",
+      );
+      writeFileSync(join(dir, "a.ts"), 'export * from "./b.ts";\nexport interface CycleA { a: string; }\n');
+      writeFileSync(join(dir, "b.ts"), 'export * from "./a.ts";\nexport type CycleB = number;\n');
+      const found = exportedTypes(dir);
+      expect([...found].sort()).toEqual([
+        "AliasedB",
+        "CycleA",
+        "CycleB",
+        "InternalA",
+        "LeafAlias",
+        "LeafInterface",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

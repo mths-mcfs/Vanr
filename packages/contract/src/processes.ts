@@ -104,8 +104,8 @@ export interface ProcessRunStep {
 }
 
 export type ValueBinding =
-  | { default?: unknown; fromInput: string }
-  | { default?: unknown; fromStep: string; path: string };
+  | { default?: unknown; fromInput: string; fromStep?: never; path?: never }
+  | { default?: unknown; fromInput?: never; fromStep: string; path: string };
 
 export type ProcessCustomerReturnKind = "handoff" | "none" | "reply";
 

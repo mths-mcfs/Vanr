@@ -21,7 +21,6 @@ import {
   MAX_CODE_MODE_LOGS,
   MAX_SECTOR_FOLDERS,
   MAX_SECTOR_SECRETS,
-  REJECT_REASONS,
   RUNNER_ERROR_CODES,
   RUNNER_TOOLS,
   STAGING_ID_RE,
@@ -36,6 +35,9 @@ import {
 } from "./runner-protocol-constants";
 
 export * from "./runner-protocol-constants";
+
+const REJECT_REASONS = ["invalid_token", "revoked", "outdated", "replaced"] as const;
+export type RejectReason = (typeof REJECT_REASONS)[number];
 
 const runnerAccess = z.object({
   /** Granted folders; empty `agents` grants access to every agent on the runner. */
