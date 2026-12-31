@@ -192,6 +192,7 @@ export function DeskScreen() {
               rows={queue.waiting.rows}
               nextCursor={queue.waiting.nextCursor}
               loadingMore={queue.waiting.loadingMore}
+              busy={queue.waiting.busy}
               onLoadMore={queue.waiting.loadMore}
               waiting
               workspaceId={workspaceId}
@@ -204,6 +205,7 @@ export function DeskScreen() {
               rows={queue.rest.rows}
               nextCursor={queue.rest.nextCursor}
               loadingMore={queue.rest.loadingMore}
+              busy={queue.rest.busy}
               onLoadMore={queue.rest.loadMore}
               workspaceId={workspaceId}
               search={convSearch}
@@ -343,6 +345,7 @@ export function DeskScreen() {
                   rows={queue.waiting.rows}
                   nextCursor={queue.waiting.nextCursor}
                   loadingMore={queue.waiting.loadingMore}
+                  busy={queue.waiting.busy}
                   onLoadMore={queue.waiting.loadMore}
                   waiting
                   workspaceId={workspaceId}
@@ -356,6 +359,7 @@ export function DeskScreen() {
                   rows={queue.rest.rows}
                   nextCursor={queue.rest.nextCursor}
                   loadingMore={queue.rest.loadingMore}
+                  busy={queue.rest.busy}
                   onLoadMore={queue.rest.loadMore}
                   workspaceId={workspaceId}
                   search={convSearch}
@@ -409,6 +413,7 @@ function QueueSection({
   rows,
   nextCursor,
   loadingMore,
+  busy,
   onLoadMore,
   waiting = false,
   workspaceId,
@@ -419,6 +424,7 @@ function QueueSection({
   rows: readonly DeskConversation[];
   nextCursor: string | null;
   loadingMore: boolean;
+  busy: boolean;
   onLoadMore: () => Promise<void>;
   waiting?: boolean;
   workspaceId: string;
@@ -434,7 +440,13 @@ function QueueSection({
       </Group>
       {nextCursor !== null && (
         <div className="desk-queue__load-more">
-          <Button variant="quiet" size="sm" loading={loadingMore} onClick={() => void onLoadMore()}>
+          <Button
+            variant="quiet"
+            size="sm"
+            loading={loadingMore}
+            disabled={busy}
+            onClick={() => void onLoadMore()}
+          >
             {t("queue.loadMore")}
           </Button>
         </div>
@@ -490,6 +502,7 @@ function SideList({
   rows,
   nextCursor,
   loadingMore,
+  busy,
   onLoadMore,
   waiting = false,
   workspaceId,
@@ -499,6 +512,7 @@ function SideList({
   rows: readonly DeskConversation[];
   nextCursor: string | null;
   loadingMore: boolean;
+  busy: boolean;
   onLoadMore: () => Promise<void>;
   waiting?: boolean;
   workspaceId: string;
@@ -538,7 +552,13 @@ function SideList({
       </ul>
       {nextCursor !== null && (
         <div className="desk-side__load-more">
-          <Button variant="quiet" size="sm" loading={loadingMore} onClick={() => void onLoadMore()}>
+          <Button
+            variant="quiet"
+            size="sm"
+            loading={loadingMore}
+            disabled={busy}
+            onClick={() => void onLoadMore()}
+          >
             {t("queue.loadMore")}
           </Button>
         </div>

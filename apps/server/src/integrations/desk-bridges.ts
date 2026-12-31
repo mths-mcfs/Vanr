@@ -944,8 +944,9 @@ export async function updateDeskBridge(
   cancelDeskBridgeTurns(deps, bridgeId, res.reason);
   if (res.replanned > 0) nudgeDeskBridgeTurns(deps);
   await emitDeskBridgeEvent(deps, me.workspaceId, bridgeId);
-  if (res.previousSectorId && res.previousSectorId !== res.response.bridge.sectorId) {
-    await sectorChanged(deps, me.workspaceId, res.previousSectorId);
+  if (res.previousSectorId !== res.nextSectorId) {
+    if (res.previousSectorId) await sectorChanged(deps, me.workspaceId, res.previousSectorId);
+    if (res.nextSectorId) await sectorChanged(deps, me.workspaceId, res.nextSectorId);
   }
   const [hydrated] = await attachDeskBridgeFilterDrift(deps.db, me.workspaceId, [res.response.bridge]);
   return { ...res.response, bridge: hydrated ?? res.response.bridge };
@@ -990,6 +991,7 @@ export async function deleteDeskBridge(deps: AppDeps, me: WorkspaceMember, bridg
   rates.i.delete(row.id);
   rates.o.delete(row.id);
   await emitDeskBridgeEvent(deps, me.workspaceId, row.id, { deletedSectorId: row.sectorId });
+  if (row.sectorId) await sectorChanged(deps, me.workspaceId, row.sectorId);
 }
 
 export async function testDeskBridge(

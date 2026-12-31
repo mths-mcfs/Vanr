@@ -27,6 +27,7 @@ type SectionState = {
   rows: DeskConversation[];
   nextCursor: string | null;
   loadingMore: boolean;
+  busy: boolean;
   loadMore: () => Promise<void>;
 };
 
@@ -108,9 +109,10 @@ export function useDeskQueue(
     rows: flattenPages(q.data?.pages),
     nextCursor: q.hasNextPage ? (q.data?.pages.at(-1)?.nextCursor ?? null) : null,
     loadingMore: q.isFetchingNextPage,
+    busy: q.isFetching,
     loadMore: async () => {
-      if (!q.hasNextPage || q.isFetchingNextPage) return;
-      const res = await q.fetchNextPage();
+      if (!q.hasNextPage || q.isFetching) return;
+      const res = await q.fetchNextPage({ cancelRefetch: false });
       if (res.isError) onErrorRef.current(res.error);
     },
   });
@@ -120,6 +122,7 @@ export function useDeskQueue(
     rows: [],
     nextCursor: null,
     loadingMore: false,
+    busy: false,
     loadMore: async () => {},
   };
   return {

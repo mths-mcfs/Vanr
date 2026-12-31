@@ -998,6 +998,63 @@ describe("Desk queue and conversation", () => {
     await within(backQueue).findByText("Camila Ferreira");
     expect(within(backQueue).queryByText("Studio Maré") === null).toBe(true);
   });
+
+  test("disables Load more during a realtime refresh so in-flight updates are not canceled", async () => {
+    const server = newServer();
+    server.desk.queuePageLimit = 2;
+    const app = await renderApp({ path: DESK, signedInAs: "usr_ana", server });
+    const queue = await screen.findByRole("region", { name: "Conversation queue" });
+    const openEl = queue.querySelector('[data-section="open"]') as HTMLElement;
+    await within(openEl).findByText("Camila Ferreira");
+    const loadMoreBtn = within(openEl).getByRole("button", { name: "Load more" });
+    expect(loadMoreBtn.hasAttribute("disabled")).toBe(false);
+
+    const callsBefore = server.calls.filter((c) => c.method === "listDeskConversations").length;
+    const held = server.hold("listDeskConversations");
+    await act(async () => {
+      const sample = server.desk.conversations.find((c) => c.id === "conv_wa_1");
+      if (!sample) throw new Error("missing conv_wa_1");
+      const newerAt = new Date(
+        Date.parse(sample.lastMessageAt ?? sample.createdAt) + 6 * 60_000,
+      ).toISOString();
+      server.desk.conversations.push({
+        ...sample,
+        id: "conv_wa_refresh",
+        externalKey: "refresh-open-contact",
+        contactName: "Cliente Recente",
+        contactHandle: "+55 11 91111-2222",
+        lastMessageAt: newerAt,
+        createdAt: newerAt,
+        updatedAt: newerAt,
+      });
+      server.emit(WS, {
+        type: "desk.conversation_updated",
+        conversationId: "conv_wa_refresh",
+        bridgeId: "brg_wa_uazapi",
+      });
+    });
+
+    await waitFor(() =>
+      expect(within(openEl).getByRole("button", { name: "Load more" }).hasAttribute("disabled")).toBe(true),
+    );
+    const callsDuring = server.calls.filter((c) => c.method === "listDeskConversations");
+    expect(callsDuring.length).toBeGreaterThan(callsBefore);
+    expect(callsDuring.slice(callsBefore).every((c) => c.params.cursor === undefined)).toBe(true);
+
+    await act(async () => {
+      held.release();
+    });
+
+    await within(openEl).findByText("Cliente Recente");
+    await waitFor(() =>
+      expect(within(openEl).getByRole("button", { name: "Load more" }).hasAttribute("disabled")).toBe(false),
+    );
+    await app.user.click(within(openEl).getByRole("button", { name: "Load more" }));
+    await within(openEl).findByText("Studio Maré");
+    expect(within(openEl).getByText("Marina Costa")).toBeDefined();
+    expect(within(openEl).getByText("Cliente Recente")).toBeDefined();
+    expect(within(openEl).getByText("Camila Ferreira")).toBeDefined();
+  });
 });
 
 describe("Settings -> Bridges", () => {

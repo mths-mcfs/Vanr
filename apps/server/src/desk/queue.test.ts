@@ -722,7 +722,7 @@ describe("GET /api/v1/workspaces/:workspaceId/desk/conversations queue", () => {
         platform: "whatsapp",
         provider: "uazapi",
         label: "WA Rebind",
-        sectorId: sectorA,
+        sectorId: null,
       });
 
       const deliveredToUser: Array<{ workspaceId: string; userId: string; type: string }> = [];
@@ -742,6 +742,27 @@ describe("GET /api/v1/workspaces/:workspaceId/desk/conversations queue", () => {
         originalToWorkspace(wsId, event);
       };
       try {
+        const bindRes = await call(admin, "PATCH", `${w}/desk/bridges/${bridge.id}`, {
+          sectorId: sectorA,
+        });
+        expect(bindRes.status).toBe(200);
+        const bindRecipients = new Set(
+          deliveredToUser
+            .filter((e) => e.workspaceId === workspaceId && e.type === "desk.bridge_updated")
+            .map((e) => e.userId),
+        );
+        expect(bindRecipients.has(admin.user.id)).toBe(true);
+        expect(bindRecipients.has(memberA.user.id)).toBe(true);
+        expect(bindRecipients.has(memberB.user.id)).toBe(false);
+        expect(bindRecipients.has(memberC.user.id)).toBe(false);
+        expect(
+          deliveredToWorkspace.some(
+            (e) => e.workspaceId === workspaceId && e.type === "sector.updated" && e.sectorId === sectorA,
+          ),
+        ).toBe(true);
+
+        deliveredToUser.length = 0;
+        deliveredToWorkspace.length = 0;
         const rebindRes = await call(admin, "PATCH", `${w}/desk/bridges/${bridge.id}`, {
           sectorId: sectorB,
         });
@@ -758,6 +779,11 @@ describe("GET /api/v1/workspaces/:workspaceId/desk/conversations queue", () => {
         expect(
           deliveredToWorkspace.some(
             (e) => e.workspaceId === workspaceId && e.type === "sector.updated" && e.sectorId === sectorA,
+          ),
+        ).toBe(true);
+        expect(
+          deliveredToWorkspace.some(
+            (e) => e.workspaceId === workspaceId && e.type === "sector.updated" && e.sectorId === sectorB,
           ),
         ).toBe(true);
 
@@ -779,6 +805,26 @@ describe("GET /api/v1/workspaces/:workspaceId/desk/conversations queue", () => {
         expect(
           deliveredToWorkspace.some(
             (e) => e.workspaceId === workspaceId && e.type === "sector.updated" && e.sectorId === sectorB,
+          ),
+        ).toBe(true);
+
+        await call(admin, "PATCH", `${w}/desk/bridges/${bridge.id}`, { sectorId: sectorA });
+        deliveredToUser.length = 0;
+        deliveredToWorkspace.length = 0;
+        const deleteRes = await call(admin, "DELETE", `${w}/desk/bridges/${bridge.id}`);
+        expect(deleteRes.status).toBe(204);
+        const deleteRecipients = new Set(
+          deliveredToUser
+            .filter((e) => e.workspaceId === workspaceId && e.type === "desk.bridge_updated")
+            .map((e) => e.userId),
+        );
+        expect(deleteRecipients.has(admin.user.id)).toBe(true);
+        expect(deleteRecipients.has(memberA.user.id)).toBe(true);
+        expect(deleteRecipients.has(memberB.user.id)).toBe(false);
+        expect(deleteRecipients.has(memberC.user.id)).toBe(false);
+        expect(
+          deliveredToWorkspace.some(
+            (e) => e.workspaceId === workspaceId && e.type === "sector.updated" && e.sectorId === sectorA,
           ),
         ).toBe(true);
       } finally {
