@@ -377,14 +377,14 @@ export const payloadWithBindings = z.unknown().transform((value, ctx): { [key: s
   return z.NEVER;
 });
 
-const nonEmptyText = (max: number) =>
+export const nonEmptyText = (max: number) =>
   z
     .string()
     .min(1)
     .max(max)
     .refine((value) => value.trim().length > 0, "Expected a non-empty string");
 
-const textOrBinding = (max: number) =>
+export const textOrBinding = (max: number) =>
   z.union([
     nonEmptyText(max),
     valueBindingSchema.superRefine((binding, ctx) => {
@@ -510,9 +510,14 @@ export function validateSpecBindings(
   if (specUsesBindings(spec)) {
     for (let i = 0; i < spec.steps.length; i++) {
       const step = spec.steps[i];
-      if (step === undefined || (step.kind !== "mutate_workspace" && step.kind !== "connector_action"))
-        continue;
-      for (const { binding, path } of collectBindings(step.config.input, ["steps", i, "config", "input"])) {
+      if (step === undefined) continue;
+      const collected =
+        step.kind === "mutate_workspace" || step.kind === "connector_action"
+          ? collectBindings(step.config.input, ["steps", i, "config", "input"])
+          : step.kind === "browser_task"
+            ? collectBindings(step.config, ["steps", i, "config"])
+            : [];
+      for (const { binding, path } of collected) {
         if (binding.fromStep === undefined) continue;
         if (!ids.has(binding.fromStep)) {
           issues.push({
@@ -709,6 +714,31 @@ export function resolveInputBindings(
     throw new BindingResolutionError("invalid_root", "Resolved input must be a plain object", []);
   }
   return copied.copy;
+}
+
+export function resolveTextBinding(
+  value: unknown,
+  scope: BindingScope,
+  path: (string | number)[],
+  max: number,
+): string {
+  const resolved =
+    typeof value === "string"
+      ? value
+      : isBindingCandidate(value)
+        ? resolveBindingCopied(value, scope, path, 0).copy
+        : value;
+  if (typeof resolved !== "string" || resolved.trim().length === 0) {
+    throw new BindingResolutionError(
+      "invalid_binding",
+      `${path.join(".")} must resolve to a non-empty string`,
+      path,
+    );
+  }
+  if (resolved.length > max) {
+    throw new BindingResolutionError("invalid_binding", `${path.join(".")} exceeds ${max} characters`, path);
+  }
+  return resolved;
 }
 
 function resolveReturnField(

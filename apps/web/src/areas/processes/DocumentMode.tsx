@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Braces,
   GitFork,
+  Globe,
   Hourglass,
   type LucideIcon,
   MessagesSquare,
@@ -60,6 +61,7 @@ const KIND_ICON: Record<StepKind, LucideIcon> = {
   wait_decision: UserCheck,
   connector_action: Plug,
   mutate_workspace: PencilLine,
+  browser_task: Globe,
 };
 
 export function useStepMaker() {

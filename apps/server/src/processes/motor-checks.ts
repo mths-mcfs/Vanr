@@ -46,9 +46,13 @@ async function ciVerdict(
   evidence: EvidenceLookup | null,
 ): Promise<CiVerdict> {
   const gated = gatedEffects(spec, step.id);
-  const { inputs, unresolved } = prepareGatedPreviews(spec, gated, ctx);
+  const { inputs, browserCalls, unresolved } = prepareGatedPreviews(spec, gated, ctx);
   const calls = await Promise.all(
-    gated.map(async (s) => effectCall(s, await effectContextFor(deps, cfg, run, s, inputs.get(s.id)))),
+    gated.map(async (s) =>
+      s.kind === "browser_task"
+        ? (browserCalls.get(s.id) as NonNullable<ReturnType<typeof browserCalls.get>>)
+        : effectCall(s, await effectContextFor(deps, cfg, run, s, inputs.get(s.id))),
+    ),
   );
   const port = cfg.executors.businessCi;
   const verdict = port

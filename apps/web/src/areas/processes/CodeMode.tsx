@@ -15,6 +15,7 @@ import { FORMULA_THEME } from "../files/bases/FormulaEditor.tsx";
 import { type CodeProblem, type CodeReading, lineOf, readCode, specToCode } from "./code.ts";
 import { useIssueText } from "./shared.tsx";
 import {
+  BROWSER_TASK_ACTIONS,
   EFFECT_CLASSES,
   EFFORTS,
   MUTATE_OPERATIONS,
@@ -46,6 +47,7 @@ const WORDS = [
     ...["id", "title", "config", "context", "model", "ui", "from", "to", "when", "x", "y"],
     ...["source", "baseId", "viewId", "limit", "instructions", "action", "policyPageIds", "question"],
     ...["sectorIds", "durationMs", "timeoutMs", "service", "effect", "input", "target", "operation"],
+    ...["profileId", "url", "headed", "selector", "key", "submits", "irreversible"],
     ...["wikiPages", "bases", "memory", "effort", "maxTokens", "maxCostCents", "maxAttempts"],
     ...[
       "fromInput",
@@ -60,6 +62,7 @@ const WORDS = [
       "text",
     ],
     ...STEP_KINDS,
+    ...BROWSER_TASK_ACTIONS,
     ...TRIGGER_KINDS,
     ...PROCESS_ARTIFACT_KINDS,
     ...PROCESS_CUSTOMER_RETURN_KINDS,

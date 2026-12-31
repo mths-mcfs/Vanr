@@ -3,6 +3,7 @@ import { SECTOR_WORKER_TOOLS, type SectorWorkerTool } from "@vanr/core/process-s
 import { Callout, Checkbox, Field } from "@vanr/ui";
 import { useMessages } from "../../i18n/react.tsx";
 import { BindingInputEditor } from "./BindingInputEditor.tsx";
+import { BrowserTaskConfig } from "./BrowserTaskConfig.tsx";
 import { ChoiceField, IdListField, JsonField, NumberField, TextField } from "./fields.tsx";
 import {
   collectBindings,
@@ -494,5 +495,7 @@ export function StepConfig({
           )}
         </>
       );
+    case "browser_task":
+      return <BrowserTaskConfig spec={spec} step={step} legacySteps={legacySteps} onChange={onChange} />;
   }
 }

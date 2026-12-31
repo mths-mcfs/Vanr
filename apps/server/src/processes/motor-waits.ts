@@ -8,6 +8,7 @@ import { fromProcessAsk } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
 import { sectorStopped } from "../sectors";
 import { recordStepArtifacts } from "./artifacts";
+import { settleBrowserWait } from "./motor-browser";
 import { riskBefore } from "./motor-policies";
 import {
   errorText,
@@ -115,6 +116,10 @@ export async function settleWait(
   if (!step) {
     await failStep(deps, run, row, new StepError("process.step_missing", "The step left the pinned version"));
     return null;
+  }
+
+  if (step.kind === "browser_task") {
+    return settleBrowserWait(deps, run, spec, step, row, until, now, waitFor, { succeedWait, failStep });
   }
 
   if (step.kind === "connector_action" || step.kind === "mutate_workspace") {

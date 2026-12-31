@@ -13,6 +13,7 @@ import {
   runCompletedEventExtras,
   summarizeDeliverables,
 } from "./artifacts";
+import { releaseRunBrowserInterventions } from "./motor-browser-cleanup";
 import { provenanceOf } from "./motor-policies";
 import {
   estimateUsd,
@@ -137,7 +138,8 @@ export async function finishRun(
   } = {},
 ): Promise<boolean> {
   const at = deps.now();
-  return deps.db.transaction(async (tx) => {
+  let endedStatus: "canceled" | "failed" | "succeeded" | null = null;
+  const finished = await deps.db.transaction(async (tx) => {
     const [current] = await tx
       .select()
       .from(processRuns)
@@ -236,8 +238,13 @@ export async function finishRun(
     if (row.mode !== "dry_run") {
       await insertDomainEvent(tx, runEvent(row, RUN_EVENT[finalStatus], eventPayloadExtra, eventUntrusted));
     }
+    endedStatus = finalStatus;
     return true;
   });
+  if (finished && endedStatus !== "succeeded") {
+    await releaseRunBrowserInterventions(deps, run.workspaceId, run.id);
+  }
+  return finished;
 }
 export async function stopReason(
   deps: AppDeps,

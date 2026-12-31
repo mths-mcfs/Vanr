@@ -12,26 +12,13 @@ import {
   sensitiveCategory,
   siteAccess,
 } from "@vanr/core/browser-policy";
+import { BROWSER_TASK_ACTIONS, type BrowserTaskAction } from "@vanr/core/process-spec";
 import { BROWSER_HEADED_FEATURE, SECTOR_BROWSER_FEATURE } from "@vanr/core/runner-protocol";
 import type { StepContext, StepResult } from "./motor-ports";
 
+export { BROWSER_TASK_ACTIONS, type BrowserTaskAction };
+
 export const DEFAULT_SECTOR_PROCESS_BROWSER_LEVEL = "strict" as const;
-
-export const BROWSER_TASK_ACTIONS = [
-  "read",
-  "click",
-  "fill",
-  "select",
-  "check",
-  "press",
-  "scroll",
-  "wait",
-  "screenshot",
-  "upload",
-  "navigate",
-] as const;
-
-export type BrowserTaskAction = (typeof BROWSER_TASK_ACTIONS)[number];
 
 export type BrowserTaskRefusalCode =
   | "profile_missing"
@@ -63,7 +50,24 @@ export interface BrowserTaskInput {
   instructions?: string;
   submits?: boolean;
   irreversible?: boolean;
+  requireApproval?: boolean;
   idempotencyKey: string;
+  onBeforeAct?: () => Promise<void>;
+  onBeforeSend?: () => Promise<void>;
+}
+
+export interface ApprovedBrowserTaskInput extends BrowserTaskInput {
+  lease: BrowserSessionLease;
+  profile: BrowserProfile;
+  expectedFingerprint: string | null;
+  allowSensitive?: boolean;
+  approvedUrl?: string;
+  approvedEffectClass?: EffectClass;
+  onEscalatedEffect?: (
+    effect: EffectClass,
+    targetUrl: string,
+    consequence: string,
+  ) => Promise<{ ok: true } | { ok: false; message: string }>;
 }
 
 export type BrowserTaskOutcome =
@@ -77,11 +81,13 @@ export type BrowserTaskOutcome =
       kind: "intervention_required";
       payload: BrowserInterventionDecisionPayload;
       effectClass: EffectClass;
+      dispatched?: boolean;
     }
   | {
       kind: "refused";
       code: BrowserTaskRefusalCode;
       message: string;
+      dispatched?: boolean;
     };
 
 export interface BrowserResumeVerificationInput {
@@ -110,6 +116,7 @@ export type BrowserResumeVerificationResult =
 
 export interface SectorBrowserPort {
   executeTask(input: BrowserTaskInput): Promise<BrowserTaskOutcome>;
+  executeApprovedTask?(input: ApprovedBrowserTaskInput): Promise<BrowserTaskOutcome>;
   verifyResume(input: BrowserResumeVerificationInput): Promise<BrowserResumeVerificationResult>;
 }
 

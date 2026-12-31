@@ -17,7 +17,9 @@ import {
 } from "@vanr/core/effects";
 import type { ProcessSpec, ProcessStep } from "@vanr/core/process-spec";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
+import { raiseBrowserTaskRisk, simulateBrowserTask } from "./browser-simulate";
 import * as effectInput from "./effect-input";
+import type { EffectStep, GatedStep } from "./motor-ports";
 
 export interface StepState {
   status: "failed" | "pending" | "running" | "skipped" | "succeeded" | "waiting";
@@ -130,9 +132,9 @@ export function walk(spec: ProcessSpec, states: ReadonlyMap<string, StepState>):
       continue;
     }
     if (undecided) continue;
-    // Refusals hold side effects/leaves, not checks; skipped checks still hold steps behind them.
     const acts =
       isEffect(step) ||
+      step.kind === "browser_task" ||
       ((step.kind === "agent_task" || step.kind === "fan_out") &&
         ![...reach(spec, [step.id])].some((id) => CHECKS.has(kindOf.get(id) as ProcessStep["kind"])));
     const allowed =
@@ -428,7 +430,6 @@ function recipientsOf(input: Record<string, unknown>): string[] {
   return out.length > 20 ? [...out.slice(0, 20), more(out.length - 20)] : out;
 }
 
-type EffectStep = Extract<ProcessStep, { kind: "connector_action" | "mutate_workspace" }>;
 const isEffect = (s: ProcessStep): s is EffectStep =>
   s.kind === "connector_action" || s.kind === "mutate_workspace";
 
@@ -515,6 +516,7 @@ export function riskOf(
 export function raiseAfter(risk: RiskTracker, step: ProcessStep, call?: GateCall) {
   if (step.kind === "query_base" || step.kind === "agent_task" || step.kind === "fan_out")
     risk.raise({ flag: "B", source: `${step.kind} ${step.id}` });
+  else if (step.kind === "browser_task") raiseBrowserTaskRisk(risk, step, call);
   else if (step.kind === "connector_action" || step.kind === "mutate_workspace")
     risk.record(call ?? effectCall(step));
 }
@@ -551,19 +553,19 @@ export function factsOf(
   return facts;
 }
 
-export function gatedEffects(spec: ProcessSpec, stepId: string): EffectStep[] {
+export function gatedEffects(spec: ProcessSpec, stepId: string): GatedStep[] {
   const byId = new Map(spec.steps.map((s) => [s.id, s]));
   const seen = new Set<string>();
   const queue = spec.edges
     .filter((e) => e.from === stepId && (e.when === undefined || isAffirmative(e.when)))
     .map((e) => e.to);
-  const out: EffectStep[] = [];
+  const out: GatedStep[] = [];
   while (queue.length > 0) {
     const id = queue.shift() as string;
     if (seen.has(id) || id === stepId) continue;
     seen.add(id);
     const step = byId.get(id);
-    if (step && isEffect(step)) out.push(step);
+    if (step && (isEffect(step) || step.kind === "browser_task")) out.push(step);
     for (const e of spec.edges) if (e.from === id) queue.push(e.to);
   }
   return out;
@@ -734,7 +736,7 @@ export function simulateProcess(sim: SimulationInput): Simulation {
     if (error === null && !checkRouted(spec, step, outcome))
       error = step.kind === "wait_decision" ? `Not approved: ${outcome}` : `Blocked: ${outcome}`;
     const status = error === null ? "succeeded" : "failed";
-    if (status === "succeeded" && !isEffect(step)) raiseAfter(risk, step);
+    if (status === "succeeded" && !isEffect(step) && step.kind !== "browser_task") raiseAfter(risk, step);
     states.set(step.id, { status, outcome });
     outputs.set(step.id, output);
     steps.push({ stepId: step.id, kind: step.kind, status, outcome, output, error });
@@ -784,29 +786,23 @@ function simulateStep(
       return { simulated: true, instructions: step.config.instructions };
     case "fan_out": {
       const maxItems = step.config.maxItems ?? 50;
-      if (step.config.mode === "map") {
-        const rawPath = (step.config.itemsPath ?? "").trim();
-        const normalized = rawPath.startsWith("$.") ? rawPath.slice(2) : rawPath;
-        const resolved = normalized ? read(ctx, normalized) : null;
-        const totalFound = Array.isArray(resolved) ? resolved.length : null;
-        return {
-          simulated: true,
-          mode: "map",
-          itemsPath: rawPath,
-          ...(totalFound !== null ? { itemCount: Math.min(totalFound, maxItems), totalFound } : {}),
-          maxItems,
-          instructions: step.config.instructions,
-          ...(step.config.reduceInstructions ? { reduceInstructions: step.config.reduceInstructions } : {}),
-          items: [],
-        };
-      }
-      return {
+      const base = {
         simulated: true,
-        mode: "orchestrate",
+        mode: step.config.mode,
         maxItems,
         instructions: step.config.instructions,
         ...(step.config.reduceInstructions ? { reduceInstructions: step.config.reduceInstructions } : {}),
         items: [],
+      };
+      if (step.config.mode !== "map") return base;
+      const rawPath = (step.config.itemsPath ?? "").trim();
+      const normalized = rawPath.startsWith("$.") ? rawPath.slice(2) : rawPath;
+      const resolved = normalized ? read(ctx, normalized) : null;
+      const totalFound = Array.isArray(resolved) ? resolved.length : null;
+      return {
+        ...base,
+        itemsPath: rawPath,
+        ...(totalFound !== null ? { itemCount: Math.min(totalFound, maxItems), totalFound } : {}),
       };
     }
     case "business_ci": {
@@ -816,8 +812,10 @@ function simulateStep(
         ctx,
         (s, resolvedInput) => effectCall(s, effectInput.withPreviewInput(contextFor(s), resolvedInput)),
       );
-      const base = businessCiVerdict(step, ctx, sim.policies ?? [], risk, calls, { dry: true });
-      const verdict = effectInput.mergeUnresolvedFindings(base, unresolved);
+      const verdict = effectInput.mergeUnresolvedFindings(
+        businessCiVerdict(step, ctx, sim.policies ?? [], risk, calls, { dry: true }),
+        unresolved,
+      );
       const checks = (step.config.checks ?? []).map((c) => ({
         name: c.name,
         runnerId: c.runnerId,
@@ -838,6 +836,8 @@ function simulateStep(
       return { simulated: true, outcome: "matched", event: step.config.event };
     case "wait_decision":
       return { simulated: true, outcome: sim.answers?.[step.id] ?? "approve" };
+    case "browser_task":
+      return simulateBrowserTask(sim.spec, step, ctx, risk, sim.toolPolicies ?? [], wouldDo);
     case "connector_action":
     case "mutate_workspace": {
       const ec = contextFor(step);

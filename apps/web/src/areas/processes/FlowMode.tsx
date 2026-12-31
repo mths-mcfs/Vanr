@@ -9,6 +9,7 @@ import type { ProcessSpec, ProcessStep } from "./spec.ts";
 const PALETTE_KINDS = [
   "agent_task",
   "fan_out",
+  "browser_task",
   "wait_decision",
   "business_ci",
   "connector_action",
@@ -43,6 +44,10 @@ export function FlowMode({
       (step: ProcessStep, entry: boolean): StepCardData => {
         const fanOut = step.kind === "fan_out" ? step.config : null;
         const fanOutMode = fanOut === null ? undefined : t(`fanOut.mode.${fanOut.mode}`);
+        const browser = step.kind === "browser_task" ? step.config : null;
+        const browserAction = browser === null ? undefined : t(`browserAction.${browser.action}`);
+        const browserUrl =
+          browser !== null && typeof browser.url === "string" && browser.url !== "" ? browser.url : undefined;
         return {
           title: step.title || step.id,
           eyebrow: t(`kind.${step.kind}`),
@@ -53,7 +58,9 @@ export function FlowMode({
                     ? t("flow.fanOut.summary", { mode: fanOutMode, max: fanOut.maxConcurrency })
                     : fanOutMode,
               }
-            : {}),
+            : browser !== null && browserAction !== undefined
+              ? { subtitle: browserAction }
+              : {}),
           ...(entry ? { badge: t("flow.entry") } : {}),
           awaitingDecision: step.kind === "wait_decision",
           tone:
@@ -73,6 +80,12 @@ export function FlowMode({
                   ...(fanOut.maxConcurrency !== undefined
                     ? [{ label: t("flow.detail.concurrency"), value: String(fanOut.maxConcurrency) }]
                     : []),
+                ]
+              : []),
+            ...(browser !== null && browserAction !== undefined
+              ? [
+                  { label: t("flow.detail.action"), value: browserAction },
+                  ...(browserUrl !== undefined ? [{ label: t("flow.detail.url"), value: browserUrl }] : []),
                 ]
               : []),
           ],

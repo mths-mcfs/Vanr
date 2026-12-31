@@ -3,6 +3,7 @@ import type { BusinessCIOutcome } from "@vanr/core/business-ci";
 import type { GateCall, RiskFlag } from "@vanr/core/effects";
 import type { ProcessSpec, ProcessStep, SectorWorkerTool } from "@vanr/core/process-spec";
 import type { Db } from "@vanr/engine/db";
+import type { SectorBrowserPort } from "./browser-step";
 import type { SectorSlots } from "./motor-slots";
 import type { RunnerPort } from "./runner-port";
 import type { ProcessRunRow, ProcessRunStepRow, Tx } from "./service";
@@ -58,6 +59,7 @@ export interface StepContext {
 export interface StepRiskProvenance {
   readExternal?: boolean;
   readPrivate?: boolean;
+  externalEffect?: boolean;
   sources?: string[];
 }
 
@@ -231,6 +233,7 @@ export interface ProcessExecutors {
   connector?: ConnectorActionPort;
   mutate?: WorkspaceMutationPort;
   runner?: RunnerPort;
+  browser?: SectorBrowserPort;
 }
 
 export interface EffectPolicyPort {
@@ -359,10 +362,11 @@ export function withServerRisk(
   risk?: StepRiskProvenance,
 ): Record<string, unknown> {
   const clean = stripInternalOutput(output);
-  if (!risk?.readExternal && !risk?.readPrivate) return clean;
+  if (!risk?.readExternal && !risk?.readPrivate && !risk?.externalEffect) return clean;
   const meta: StepRiskProvenance = {
     ...(risk.readExternal ? { readExternal: true } : {}),
     ...(risk.readPrivate ? { readPrivate: true } : {}),
+    ...(risk.externalEffect ? { externalEffect: true } : {}),
     ...(risk.sources?.length ? { sources: [...new Set(risk.sources)].slice(0, 20) } : {}),
   };
   return { ...clean, _risk: meta };
@@ -375,13 +379,15 @@ export function readStepRisk(output: Record<string, unknown> | null | undefined)
   const rec = raw as Record<string, unknown>;
   const readExternal = rec.readExternal === true;
   const readPrivate = rec.readPrivate === true;
-  if (!readExternal && !readPrivate) return null;
+  const externalEffect = rec.externalEffect === true;
+  if (!readExternal && !readPrivate && !externalEffect) return null;
   const sources = Array.isArray(rec.sources)
     ? rec.sources.filter((s): s is string => typeof s === "string" && s.length > 0).slice(0, 20)
     : undefined;
   return {
     ...(readExternal ? { readExternal: true } : {}),
     ...(readPrivate ? { readPrivate: true } : {}),
+    ...(externalEffect ? { externalEffect: true } : {}),
     ...(sources?.length ? { sources } : {}),
   };
 }
@@ -426,3 +432,4 @@ export function tooLarge(output: unknown) {
 export const missing = (what: string) =>
   new StepError("process.executor_missing", `This server has no ${what} for process steps yet`);
 export type EffectStep = Extract<ProcessStep, { kind: "connector_action" | "mutate_workspace" }>;
+export type GatedStep = EffectStep | Extract<ProcessStep, { kind: "browser_task" }>;

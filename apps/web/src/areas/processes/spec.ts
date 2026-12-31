@@ -1,4 +1,6 @@
 import {
+  BROWSER_TASK_ACTIONS,
+  type BrowserTaskAction,
   collectBindings,
   type ProcessSpecIssue as EngineIssue,
   isBindingCandidate,
@@ -25,6 +27,7 @@ import {
 } from "@vanr/core/process-spec";
 
 export type {
+  BrowserTaskAction,
   ProcessArtifactKind,
   ProcessCustomerReturn,
   ProcessCustomerReturnKind,
@@ -40,6 +43,7 @@ export type {
 
 export type ProcessSpecIssue = Omit<EngineIssue, "code"> & { code: string };
 export {
+  BROWSER_TASK_ACTIONS,
   collectBindings,
   isBindingCandidate,
   PROCESS_ARTIFACT_KINDS,
@@ -121,6 +125,8 @@ export function newStep(
       return { ...base, kind, config: { service: "", action: "", effect: "K1" } };
     case "mutate_workspace":
       return { ...base, kind, config: { target: "base_row", operation: "create" } };
+    case "browser_task":
+      return { ...base, kind, config: { profileId: "", action: "read", url: "" } };
   }
 }
 

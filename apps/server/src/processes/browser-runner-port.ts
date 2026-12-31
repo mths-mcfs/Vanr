@@ -5,20 +5,11 @@ import type {
   EffectClass,
   InjectionSignal,
 } from "@vanr/contract";
-import {
-  type AimedAction,
-  actionAllowed,
-  type BrowserPolicy,
-  consequenceOf,
-  sensitiveCategory,
-  siteAccess,
-} from "@vanr/core/browser-policy";
-import { type GateCall, type GateDecision, gate, RiskTracker, type RunRisk } from "@vanr/core/effects";
-import { pageSignals } from "@vanr/core/injection";
+import { actionAllowed, type BrowserPolicy, consequenceOf, siteAccess } from "@vanr/core/browser-policy";
+import { type GateCall, type GateDecision, gate, type RunRisk } from "@vanr/core/effects";
 import {
   BROWSER_FILL_EXPECT_FEATURE,
   BROWSER_HEADED_FEATURE,
-  type BrowserActResult,
   type BrowserInspectResult,
   SECTOR_BROWSER_FEATURE,
 } from "@vanr/core/runner-protocol";
@@ -55,15 +46,28 @@ import {
 import {
   AUTH_MESSAGES,
   acquireRefusal,
+  actionDetails,
+  consequenceDetailOf,
+  DispatchRefusedError,
+  fingerprintOf,
+  gateCallOf,
   httpUrl,
+  inspectActionOf,
+  isAimed,
   mapRunnerError,
+  type PageResult,
   type Refused,
-  readableUrl,
   refused,
+  riskOf,
+  runApprovedTaskBody,
   SITE_REFUSALS,
+  sameHttpOrigin,
+  sensitiveHit,
+  signalsOf,
   validFingerprint,
 } from "./browser-runner-helpers";
 import {
+  type ApprovedBrowserTaskInput,
   type BrowserTaskAction,
   type BrowserTaskInput,
   type BrowserTaskOutcome,
@@ -75,8 +79,6 @@ import {
 } from "./browser-step";
 
 type RunnerHubLike = Pick<RunnerHub, "isOnline" | "has" | "call">;
-type InspectAction = AimedAction | "fill";
-type PageResult = BrowserActResult & { fingerprint?: unknown; pageFingerprint?: unknown };
 type PageState = { url: string; fingerprint: string | null };
 type ActionCheck = { ok: true; url: string; expect?: string } | { ok: false; outcome: BrowserTaskOutcome };
 
@@ -84,15 +86,6 @@ const MAX_WAIT_ACTION_MS = 30_000;
 const WAIT_CALL_ALLOWANCE_MS = 10_000;
 const INSTRUCTIONS_MAX = 4_000;
 const SUMMARY_MAX = 4_000;
-
-class DispatchRefusedError extends Error {
-  constructor(
-    readonly url: string,
-    readonly reason: { sensitive: string } | { refusal: Refused; blocked: boolean },
-  ) {
-    super("Browser dispatch was refused");
-  }
-}
 
 export interface SectorBrowserPortDeps {
   db: Db;
@@ -105,6 +98,7 @@ export interface SectorBrowserPortDeps {
   evaluateEffect?: (run: RunRisk, call: GateCall) => GateDecision;
   onInterventionResumed?: (
     resumed: Extract<ResumeProcessBrowserInterventionResult, { ok: true }>,
+    finalizeLease?: () => Promise<void>,
   ) => Promise<void>;
 }
 
@@ -124,6 +118,9 @@ interface LeasedTask {
   lease: BrowserSessionLease;
   url: string;
   markRunnerUsed?: () => void;
+  markActDispatched?: () => void;
+  wasActDispatched?: () => boolean;
+  allowSensitive?: boolean;
 }
 
 interface RunnableTask extends LeasedTask {
@@ -139,87 +136,6 @@ interface PauseInput {
 }
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
-
-function isAimed(action: BrowserTaskAction): action is AimedAction {
-  switch (action) {
-    case "click":
-    case "press":
-    case "upload":
-    case "check":
-    case "select":
-      return true;
-    default:
-      return false;
-  }
-}
-
-const inspectActionOf = (action: BrowserTaskAction): InspectAction =>
-  isAimed(action) || action === "fill" ? action : "click";
-
-function consequenceDetailOf(input: BrowserTaskInput): string | undefined {
-  if (input.action === "press") return input.key;
-  return input.action === "select" ? input.text : undefined;
-}
-
-function sensitiveHit(res: PageResult): string | null {
-  const landed = httpUrl(res.url);
-  const category = landed ? sensitiveCategory(landed.hostname) : null;
-  if (category) return category;
-  const hit = res.blocked?.find((load) => load.reason === "sensitive" && !load.before);
-  return hit ? (hit.detail ?? "sensitive") : null;
-}
-
-const fingerprintOf = (res: PageResult): string | null =>
-  validFingerprint(res.fingerprint) ?? validFingerprint(res.pageFingerprint);
-
-const signalsOf = (res: PageResult): InjectionSignal[] =>
-  pageSignals(
-    readableUrl(res.url),
-    res.title,
-    res.text,
-    ...(res.dialogs ?? []).map((dialog) => dialog.message),
-    ...(res.tabs ?? []).flatMap((tab) => [tab.title, readableUrl(tab.url)]),
-  );
-
-function actionDetails(input: BrowserTaskInput, url: string): Record<string, unknown> {
-  return {
-    action: input.action,
-    url,
-    ...(input.selector ? { selector: input.selector } : {}),
-    ...(input.text ? { text: input.text } : {}),
-    ...(input.key ? { key: input.key } : {}),
-  };
-}
-
-const describeAction = (input: BrowserTaskInput, url: string) =>
-  Object.entries(actionDetails(input, url))
-    .map(([name, value]) => `${name}: ${String(value)}`)
-    .join("\n");
-
-function riskOf(ctx: BrowserTaskInput["ctx"]): RiskTracker {
-  const tracker = new RiskTracker(ctx.risk.reasons);
-  for (const flag of ctx.risk.flags) {
-    if (!tracker.flags.has(flag)) tracker.raise({ flag, source: "process.risk" });
-  }
-  if (ctx.untrusted) tracker.raise({ flag: "A", source: "process.untrusted" });
-  return tracker;
-}
-
-function gateCallOf(input: BrowserTaskInput, url: string, effect: EffectClass): GateCall {
-  const target = new URL(url).origin;
-  return {
-    tool: `browser.${input.action}`,
-    effect,
-    destination: { kind: "external", allowed: true, target },
-    input: {
-      ...actionDetails(input, url),
-      profileId: input.profileId,
-      ...(input.submits ? { submits: true } : {}),
-      ...(input.irreversible ? { irreversible: true } : {}),
-    },
-    preview: { title: `Browser ${input.action} on ${target}`, body: describeAction(input, url) },
-  };
-}
 
 export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrowserRuntimePort {
   const getNow = deps.now ?? (() => new Date());
@@ -284,6 +200,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     const verdict = actionAllowed(siteAccess(policy, targetUrl), action === "navigate" ? "read" : action);
     if (verdict.ok) return { scope: auth.scope, policy };
     if (verdict.reason === "sensitive") {
+      if (task.allowSensitive && sameHttpOrigin(targetUrl, task.url)) return { scope: auth.scope, policy };
       throw new DispatchRefusedError(targetUrl, { sensitive: verdict.category ?? "sensitive" });
     }
     throw refuse(SITE_REFUSALS[verdict.reason], true);
@@ -297,6 +214,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     timeoutMs = task.input.timeoutMs,
   ): Promise<T> {
     const { scope, policy } = await prepareDispatch(task, targetUrl, task.input.action);
+    if (op === "browser.act") await task.input.onBeforeAct?.();
     try {
       const res = await hub.call<T>(
         task.profile.runnerId,
@@ -313,12 +231,17 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
           sector: scope,
           signal: task.input.ctx.signal,
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(op === "browser.act" && task.input.onBeforeSend ? { beforeSend: task.input.onBeforeSend } : {}),
         },
       );
       task.markRunnerUsed?.();
+      if (op === "browser.act") task.markActDispatched?.();
       return res;
     } catch (err) {
-      if (!(err instanceof RunnerCallError && !err.reached)) task.markRunnerUsed?.();
+      if (!(err instanceof RunnerCallError && !err.reached)) {
+        task.markRunnerUsed?.();
+        if (op === "browser.act") task.markActDispatched?.();
+      }
       throw err;
     }
   }
@@ -414,7 +337,10 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
         stepId: input.ctx.stepId,
         profileId: profile.id,
         tool: `browser.${input.action}`,
-        action: actionDetails(input, task.url),
+        action: {
+          ...actionDetails(input, task.url),
+          ...(task.wasActDispatched?.() ? { dispatched: true } : {}),
+        },
         url: step.url,
         outcome: step.outcome,
         message: step.message,
@@ -453,6 +379,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
       kind: "intervention_required",
       payload: opened.payload,
       effectClass: pauseInput.effectClass,
+      ...(task.wasActDispatched?.() ? { dispatched: true } : {}),
     };
   }
 
@@ -481,17 +408,18 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     task: RunnableTask,
     err: unknown,
     lastUrl: string,
+    allowPause = true,
   ): Promise<BrowserTaskOutcome> {
     if (err instanceof DispatchRefusedError) throw err;
     const code = err instanceof RunnerCallError ? err.code : null;
     const message = messageOf(err);
-    const needsPerson = code === "person_driving" || code === "not_logged_in";
+    const needsPerson = allowPause && (code === "person_driving" || code === "not_logged_in");
     await record(task, {
       url: lastUrl,
       outcome: needsPerson || code === "not_allowed" ? "blocked" : "error",
       message,
     });
-    if (!needsPerson) return refused(mapRunnerError(err), message);
+    if (!needsPerson) return refused(mapRunnerError(err), message, task.wasActDispatched?.());
     return pause(task, {
       kind: code === "not_logged_in" ? "login" : "intervention",
       effectClass: "K3",
@@ -739,8 +667,46 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     const call = gateCallOf(input, url, effectClass);
     const decision = evaluateEffect(riskOf(ctx), call);
     return withLease(input, profile, (lease, markRunnerUsed) => {
-      const task = { ...base, lease, headed: precond.headed, markRunnerUsed };
+      let actDispatched = false;
+      const task: RunnableTask = {
+        ...base,
+        lease,
+        headed: precond.headed,
+        markRunnerUsed,
+        markActDispatched: () => {
+          actDispatched = true;
+        },
+        wasActDispatched: () => actDispatched,
+      };
       return runGated(task, call, decision).catch((err) => settleRefusedDispatch(task, err));
+    });
+  }
+
+  async function executeApprovedTask(input: ApprovedBrowserTaskInput): Promise<BrowserTaskOutcome> {
+    const parsed = httpUrl(input.url);
+    if (!parsed) return refused("invalid_url", "URL is not valid");
+    const url = parsed.toString();
+    let actDispatched = false;
+    const task: RunnableTask = {
+      input,
+      profile: input.profile,
+      lease: input.lease,
+      url,
+      headed: input.headed === true || input.profile.headed,
+      allowSensitive: input.allowSensitive === true,
+      markActDispatched: () => {
+        actDispatched = true;
+      },
+      wasActDispatched: () => actDispatched,
+    };
+    return runApprovedTaskBody(input, task, url, {
+      hasFillExpect: hub.has(input.profile.runnerId, BROWSER_FILL_EXPECT_FEATURE),
+      openPage,
+      actOnPage,
+      inspectTarget,
+      complete,
+      record,
+      handleFailure: (t, err, lastUrl) => handleRunnerFailure(t, err, lastUrl, false),
     });
   }
 
@@ -749,9 +715,10 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
   ): Promise<ResumeProcessBrowserInterventionResult> {
     const resumed = await resumeProcessBrowserIntervention(interventionDeps, input);
     if (!resumed.ok) return resumed;
-    try {
-      await deps.onInterventionResumed?.(resumed);
-    } finally {
+    let finalized = false;
+    const finalize = async () => {
+      if (finalized) return;
+      finalized = true;
       await finalizeTaskBrowserLease(interventionDeps, {
         workspaceId: input.workspaceId,
         sectorId: input.sectorId,
@@ -760,12 +727,18 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
         runnerUsed: true,
         now: getNow(),
       });
+    };
+    try {
+      await deps.onInterventionResumed?.(resumed, finalize);
+    } finally {
+      await finalize();
     }
     return resumed;
   }
 
   return {
     executeTask,
+    executeApprovedTask,
     verifyResume: async (input) => verifyBrowserResumeState(input),
     resumeIntervention: (input) => resumeProcessBrowserIntervention(interventionDeps, input),
     settleInterventionDecision,
