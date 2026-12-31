@@ -138,6 +138,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("listApprovals"),
       ws(ctx)("getAgentInbox", { agentId: p.agentId }),
       ws(ctx)("listDecisions"),
+      ws(ctx)("listSectorSummaries"),
     ],
   },
   "approval.resolved": {
@@ -147,6 +148,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("getAgentInbox", { agentId: p.agentId }),
       ws(ctx)("listApprovalStats"),
       ws(ctx)("listDecisions"),
+      ws(ctx)("listSectorSummaries"),
       ws(ctx)("getDecisionCoverage"),
     ],
   },
@@ -641,7 +643,6 @@ function hasRepublishSignals(message: Message): boolean {
 }
 
 function isAmbiguousMainFeedInsert(current: readonly Message[], message: Message): boolean {
-  // Unseen republishes or moved thread roots cannot be proved to belong in the main feed.
   if (hasRepublishSignals(message)) return true;
   const last = current.at(-1);
   if (last !== undefined && compareIsoTimestamps(message.createdAt, last.createdAt) < 0) return true;
@@ -675,7 +676,6 @@ function unDeletesFileAttachment(existing: Message, incoming: Message): boolean 
 }
 
 function classifyEditOrder(existing: Message, incoming: Message): "apply" | "stale" | "tie" {
-  // Deletions and entering retraction are authoritative even when `editedAt` is unchanged.
   if (incoming.deletedAt != null) return "apply";
   const wasRetracted = existing.meta?.retracted !== undefined;
   const isRetracted = incoming.meta?.retracted !== undefined;

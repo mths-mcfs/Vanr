@@ -278,6 +278,14 @@ describe("invalidation table", () => {
         "w",
       ).map((k) => [k.method, k.args]),
     ).toContainEqual(["listSectorSummaries", { workspaceId: "w" }]);
+    for (const type of ["approval.requested", "approval.resolved"] as const) {
+      expect(
+        keysForEvent(
+          { type, payload: { approvalId: "apr_1", agentId: "agt_1" }, scope: { kind: "workspace" } },
+          "w",
+        ).map((k) => [k.method, k.args]),
+      ).toContainEqual(["listSectorSummaries", { workspaceId: "w" }]);
+    }
     expect(sectorKeys).toContain("listWorkTags");
     expect(sectorKeys).toContain("listWorkTemplates");
     expect(sectorKeys).toContain("listIssueViews");
