@@ -29,7 +29,10 @@ async function openArea(tab: Page, t: Text, area: Area) {
   await expect(
     drawer.getByRole("heading", { level: 2, name: t("shell", `rail.${PLACE[area]}`), exact: true }),
   ).toBeVisible();
-  await drawer.getByRole("link", { name: t("shell", `route.${area}`), exact: true }).click();
+  await drawer
+    .locator(".col")
+    .getByRole("link", { name: t("shell", `route.${area}`), exact: true })
+    .click();
   await expect(drawer).toHaveCount(0);
 }
 

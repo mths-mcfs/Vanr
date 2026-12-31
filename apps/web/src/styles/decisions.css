@@ -1,4 +1,24 @@
 @layer vanr.app {
+  .decisions-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+    margin: 0 0 var(--vr-space-4);
+    padding: 0;
+    border: 0;
+    min-inline-size: 0;
+  }
+
+  .decisions-bar .vr-select {
+    width: auto;
+    max-width: 100%;
+  }
+
+  .decisions-bar__order {
+    margin-inline-start: auto;
+  }
+
   .decisions-list {
     display: flex;
     flex-direction: column;
@@ -238,6 +258,20 @@
   }
 
   @media (max-width: 40rem) {
+    .decisions-bar {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .decisions-bar .vr-select {
+      width: 100%;
+    }
+
+    .decisions-bar__order {
+      grid-column: 1 / -1;
+      margin-inline-start: 0;
+    }
+
     .decision-page .decision-fact .vr-row__value {
       text-align: start;
     }

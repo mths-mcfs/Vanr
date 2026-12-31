@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 describe("navigation", () => {
-  test("the rail leads to the six places, and says which one the open screen is in", async () => {
+  test("the rail leads to the seven places, and says which one the open screen is in", async () => {
     await open(`${HOME}/wiki`);
     await screen.findByRole("heading", { level: 1, name: "Wiki" });
     const links = within(rail()).getAllByRole("link");
@@ -35,6 +35,7 @@ describe("navigation", () => {
       expect(links.map((link) => link.getAttribute("aria-label")?.split(",")[0])).toEqual([
         "Scout",
         "Decisions",
+        "Debates",
         "Sectors",
         "Conversations",
         "Work",
@@ -49,6 +50,7 @@ describe("navigation", () => {
     expect(links.map((link) => link.getAttribute("href"))).toEqual([
       HOME,
       `${HOME}/decisions`,
+      `${HOME}/debates`,
       `${HOME}/sectors`,
       `${HOME}/threads`,
       `${HOME}/issues`,
@@ -63,6 +65,17 @@ describe("navigation", () => {
     const app = await open();
     const columns: [path: string, head: string, links: string[]][] = [
       ["/decisions", "Decisions", ["/decisions", "/decisions?status=closed", "/approvals", "/proposals"]],
+      [
+        "/debates",
+        "Debates",
+        [
+          "/debates",
+          "/debates?filter=waiting",
+          "/debates?filter=running",
+          "/debates?filter=concluded",
+          "/debates?view=metrics",
+        ],
+      ],
       ["/sectors", "Sectors", ["/processes", "/routines", "/debates"]],
       ["/wiki", "Knowledge", ["/wiki", "/files", "/bases", "/search"]],
     ];
@@ -246,15 +259,35 @@ describe("navigation", () => {
     );
   });
 
-  test("what waits for a decision is counted on its place alone; the inbox is a dot on the bell", async () => {
+  test("what waits for a decision or debate is counted on its place; the inbox is a dot on the bell", async () => {
     await open();
     await screen.findByRole("heading", { level: 1, name: "Birchwood Labs" });
     const decisions = await both("Decisions, 2 waiting");
     expect(decisions.map((link) => [rail().contains(link), link.textContent])).toEqual([[true, "2"]]);
+    const debates = await within(rail()).findByRole("link", { name: "Debates, 1 waiting" });
+    expect(debates.textContent).toBe("1");
     expect(screen.getByRole("link", { name: "Inbox, something new" })).toBeDefined();
     expect(within(rail()).getByRole("link", { name: "Conversations, something unread" })).toBeDefined();
     expect(within(rail()).getByRole("link", { name: "Sectors" })).toBeDefined();
     expect(within(rail()).getByRole("link", { name: "Work" })).toBeDefined();
+  });
+
+  test("the Debates column filters waiting debates and starts a new debate", async () => {
+    const app = await open(`${HOME}/debates`);
+    const side = await findColumn();
+    await within(side).findByRole("heading", { level: 2, name: "Debates" });
+    expect(
+      within(rail())
+        .getByRole("link", { name: /^Debates/ })
+        .getAttribute("aria-current"),
+    ).toBe("page");
+    await app.user.click(within(side).getByRole("link", { name: "Waiting for you" }));
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/debates?filter=waiting`));
+    const running = within(await screen.findByRole("list", { name: "Running" }));
+    expect(running.getByRole("link", { name: /Which paper supplier do we keep\?/ })).toBeDefined();
+    expect(running.queryByRole("link", { name: /Should we switch to refillable ink\?/ })).toBeNull();
+    await app.user.click(within(side).getByRole("button", { name: "New debate" }));
+    await waitFor(() => expect(app.address()).toBe(`${HOME}/debates?view=new`));
   });
 
   test("a count that fails to refresh leaves the place, and comes back with the next answer", async () => {

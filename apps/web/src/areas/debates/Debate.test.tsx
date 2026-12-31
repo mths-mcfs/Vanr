@@ -92,6 +92,30 @@ describe("an open debate", () => {
     await waitFor(() => expect(screen.queryByRole("form", { name: "It's your turn" }) === null).toBe(true));
   });
 
+  test("submitting a turn that concludes the debate still shows the confirmation toast while listDebates refreshes", async () => {
+    const server = newServer();
+    const paper = server.debates.debates.find((row) => row.id === "deb_paper");
+    if (paper === undefined) throw new Error("the seed has no paper debate");
+    const app = await renderApp({ path: PAGE("deb_paper"), signedInAs: "usr_ana", server });
+    const turn = within(await screen.findByRole("form", { name: "It's your turn" }));
+    await chooseOption(app, turn.getByRole("combobox", { name: "Your answer" }), "Northpaper");
+    await app.user.type(turn.getByRole("textbox", { name: "Your argument" }), "Final word.");
+    const listHeld = server.hold("listDebates");
+    await app.user.click(turn.getByRole("button", { name: "Give my position" }));
+    await waitFor(() => expect(server.calls.some((call) => call.method === "createDebatePost")).toBe(true));
+    paper.status = "done";
+    paper.phase = null;
+    await act(async () => server.emit(WORKSPACE, { type: "debate.updated", debateId: "deb_paper" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("form", { name: "It's your turn" }) === null &&
+          screen.queryByRole("form", { name: "Add a comment" }) === null,
+      ).toBe(true),
+    );
+    listHeld.release();
+    expect(await screen.findByText("Your position is in")).toBeDefined();
+  });
+
   test("a turn that moved on keeps the draft and says so", async () => {
     const server = newServer();
     server.force("createDebatePost", { kind: "error", status: 409, code: "debate.turn_changed" }, 1);
@@ -435,7 +459,7 @@ describe("a debate that can't be read", () => {
   test("one that doesn't exist", async () => {
     await renderApp({ path: PAGE("deb_nope"), signedInAs: "usr_ana" });
     expect(await screen.findByText("This debate isn't here")).toBeDefined();
-    expect(screen.getByRole("link", { name: "All debates" })).toBeDefined();
+    expect(within(screen.getByRole("main")).getByRole("link", { name: "All debates" })).toBeDefined();
   });
 
   test("one in a channel the person doesn't read is the same as one that doesn't exist", async () => {

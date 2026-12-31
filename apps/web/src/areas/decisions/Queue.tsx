@@ -1,9 +1,9 @@
 import { useApiQuery } from "@vanr/client/react";
 import type { DecisionItem, DecisionKind } from "@vanr/contract";
-import { Button, ErrorState, Group, GroupActions, Row, Screen, Skeleton } from "@vanr/ui";
-import { type ReactNode, useState } from "react";
+import { Button, ErrorState, Group, GroupActions, Row, Screen, Select, SelectItem, Skeleton } from "@vanr/ui";
+import { type ReactNode, type RefObject, useMemo, useRef, useState } from "react";
 import { z } from "zod";
-import { AppLink, useRouteParams, useSearch } from "../../app/navigation.tsx";
+import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
@@ -13,40 +13,107 @@ import { ItemTile, type Processes, type Sectors, useProcesses, useSectors } from
 
 export const PAGE_SIZE = 50;
 
+const ALL = "__all__";
+
 const Address = z.object({
   status: z.enum(["open", "closed"]).optional(),
   sector: z.string().min(1).optional(),
   kind: z.enum(DECISION_KINDS).optional(),
+  urgent: z.enum(["1", "true"]).optional(),
+  order: z.enum(["oldest", "newest"]).optional(),
 });
 type Address = z.infer<typeof Address>;
 const EVERYTHING: Address = {};
 
 type View = "waiting" | "decided";
-type Filter = { view: View; kind: DecisionKind | null; sectorId: string | null };
+type QueueOrder = "oldest" | "newest";
+type Filter = {
+  view: View;
+  kind: DecisionKind | null;
+  sectorId: string | null;
+  urgent: boolean;
+  order: QueueOrder;
+};
+
+type SearchPatch = {
+  status?: "open" | "closed";
+  sector?: string | null;
+  kind?: DecisionKind | null;
+  urgent?: boolean;
+  order?: QueueOrder | null;
+};
+
+const defaultOrderFor = (view: View): QueueOrder => (view === "waiting" ? "oldest" : "newest");
+
+function nextQueueSearch(current: Filter, patch: SearchPatch): Record<string, string> {
+  const status = patch.status ?? (current.view === "decided" ? "closed" : "open");
+  const nextView: View = status === "closed" ? "decided" : "waiting";
+  const statusChanged = patch.status !== undefined && nextView !== current.view;
+  const sector = patch.sector === undefined ? current.sectorId : patch.sector;
+  const kind = patch.kind === undefined ? current.kind : patch.kind;
+  const urgent = patch.urgent === undefined ? current.urgent : patch.urgent;
+  const order =
+    patch.order !== undefined ? patch.order : statusChanged ? defaultOrderFor(nextView) : current.order;
+  const search: Record<string, string> = {};
+  if (nextView === "decided") search.status = "closed";
+  if (sector !== null) search.sector = sector;
+  if (kind !== null) search.kind = kind;
+  if (urgent) search.urgent = "1";
+  if (order !== null && order !== defaultOrderFor(nextView)) search.order = order;
+  return search;
+}
 
 export function DecisionsScreen() {
   const { workspaceId } = useRouteParams("decisions");
   const address = useSearch(Address, EVERYTHING);
+  const view: View = address.status === "closed" ? "decided" : "waiting";
   const filter: Filter = {
-    view: address.status === "closed" ? "decided" : "waiting",
+    view,
     kind: address.kind ?? null,
     sectorId: address.sector ?? null,
+    urgent: address.urgent === "1" || address.urgent === "true",
+    order: address.order ?? defaultOrderFor(view),
   };
-  return (
-    <QueueView
-      key={`${workspaceId}|${filter.view}|${filter.kind ?? ""}|${filter.sectorId ?? ""}`}
-      workspaceId={workspaceId}
-      filter={filter}
-    />
-  );
+  return <QueueView workspaceId={workspaceId} filter={filter} />;
 }
 
 function QueueView({ workspaceId, filter }: { workspaceId: string; filter: Filter }) {
-  const t = useMessages("decisions");
   const shell = useMessages("shell");
   useDocumentTitle(shell("route.decisions"));
   const sectors = useSectors(workspaceId);
   const processes = useProcesses(workspaceId);
+  const statusRef = useRef<HTMLButtonElement>(null);
+  const listKey = `${workspaceId}|${filter.view}|${filter.kind ?? ""}|${filter.sectorId ?? ""}|${filter.urgent ? "1" : ""}|${filter.order}`;
+  return (
+    <Screen width="narrow" className="decisions">
+      <h1 className="vr-visually-hidden">{shell("route.decisions")}</h1>
+      <QueueFilters workspaceId={workspaceId} filter={filter} sectors={sectors} statusRef={statusRef} />
+      <QueueList
+        key={listKey}
+        workspaceId={workspaceId}
+        filter={filter}
+        sectors={sectors}
+        processes={processes}
+        onClearFocus={() => statusRef.current?.focus()}
+      />
+    </Screen>
+  );
+}
+
+function QueueList({
+  workspaceId,
+  filter,
+  sectors,
+  processes,
+  onClearFocus,
+}: {
+  workspaceId: string;
+  filter: Filter;
+  sectors: Sectors;
+  processes: Processes;
+  onClearFocus: () => void;
+}) {
+  const t = useMessages("decisions");
   const [count, setCount] = useState(1);
   const pages = (
     <QueuePage
@@ -57,21 +124,107 @@ function QueueView({ workspaceId, filter }: { workspaceId: string; filter: Filte
       processes={processes}
       left={count - 1}
       onMore={() => setCount((current) => current + 1)}
+      onClearFocus={onClearFocus}
     />
   );
+  return filter.view === "waiting" ? (
+    <ul className="decisions-list" aria-label={t("view.waiting")}>
+      {pages}
+    </ul>
+  ) : (
+    <Group list aria-label={t("view.decided")}>
+      {pages}
+    </Group>
+  );
+}
+
+function QueueFilters({
+  workspaceId,
+  filter,
+  sectors,
+  statusRef,
+}: {
+  workspaceId: string;
+  filter: Filter;
+  sectors: Sectors;
+  statusRef: RefObject<HTMLButtonElement | null>;
+}) {
+  const t = useMessages("decisions");
+  const go = useGo();
+  const sortedSectors = useMemo(
+    () => [...sectors.list].sort((a, b) => a.name.localeCompare(b.name)),
+    [sectors.list],
+  );
+  const update = (patch: SearchPatch) =>
+    void go("decisions", { workspaceId }, { search: nextQueueSearch(filter, patch) });
+
   return (
-    <Screen width="narrow" className="decisions">
-      <h1 className="vr-visually-hidden">{shell("route.decisions")}</h1>
-      {filter.view === "waiting" ? (
-        <ul className="decisions-list" aria-label={t("view.waiting")}>
-          {pages}
-        </ul>
-      ) : (
-        <Group list aria-label={t("view.decided")}>
-          {pages}
-        </Group>
-      )}
-    </Screen>
+    <fieldset className="decisions-bar" aria-label={t("filter.bar")}>
+      <Select
+        ref={statusRef}
+        aria-label={t("filter.status")}
+        value={filter.view === "decided" ? "closed" : "open"}
+        onValueChange={(value) => {
+          if (value === "open" || value === "closed") update({ status: value });
+        }}
+      >
+        <SelectItem value="open">{t("view.waiting")}</SelectItem>
+        <SelectItem value="closed">{t("view.decided")}</SelectItem>
+      </Select>
+      <Select
+        aria-label={t("filter.sector")}
+        value={filter.sectorId ?? ALL}
+        onValueChange={(value) => update({ sector: value === ALL ? null : value })}
+      >
+        <SelectItem value={ALL}>{t("filter.sector.all")}</SelectItem>
+        {sortedSectors.map((sector) => (
+          <SelectItem key={sector.id} value={sector.id}>
+            {sector.name}
+          </SelectItem>
+        ))}
+        {filter.sectorId !== null && sectors.byId(filter.sectorId) === undefined && (
+          <SelectItem value={filter.sectorId}>{t("filter.sector.unknown")}</SelectItem>
+        )}
+      </Select>
+      <Select
+        aria-label={t("filter.kind")}
+        value={filter.kind ?? ALL}
+        onValueChange={(value) => {
+          if (value === ALL) {
+            update({ kind: null });
+            return;
+          }
+          const picked = DECISION_KINDS.find((candidate) => candidate === value);
+          if (picked !== undefined) update({ kind: picked });
+        }}
+      >
+        <SelectItem value={ALL}>{t("filter.kind.all")}</SelectItem>
+        {DECISION_KINDS.map((kind) => (
+          <SelectItem key={kind} value={kind}>
+            {t(`kind.${kind}`)}
+          </SelectItem>
+        ))}
+      </Select>
+      <Select
+        aria-label={t("filter.urgency")}
+        value={filter.urgent ? "urgent" : ALL}
+        onValueChange={(value) => update({ urgent: value === "urgent" })}
+      >
+        <SelectItem value={ALL}>{t("filter.urgency.all")}</SelectItem>
+        <SelectItem value="urgent">{t("filter.urgency.urgent")}</SelectItem>
+      </Select>
+      <Select
+        className="decisions-bar__order"
+        aria-label={t("filter.order")}
+        value={filter.order}
+        onValueChange={(value) => {
+          if (value === "oldest" || value === "newest") update({ order: value });
+        }}
+      >
+        <SelectItem value="oldest">{t("filter.order.oldest")}</SelectItem>
+        <SelectItem value="newest">{t("filter.order.newest")}</SelectItem>
+      </Select>
+    </fieldset>
   );
 }
 
@@ -83,6 +236,7 @@ function QueuePage({
   processes,
   left,
   onMore,
+  onClearFocus,
 }: {
   workspaceId: string;
   filter: Filter;
@@ -91,6 +245,7 @@ function QueuePage({
   processes: Processes;
   left: number;
   onMore: () => void;
+  onClearFocus: () => void;
 }) {
   const t = useMessages("decisions");
   const describe = useErrorMessage("decisions");
@@ -99,9 +254,11 @@ function QueuePage({
     workspaceId,
     query: {
       status: waiting ? "open" : "closed",
+      order: filter.order,
       limit: PAGE_SIZE,
       ...(filter.kind !== null && { kind: filter.kind }),
       ...(filter.sectorId !== null && { sectorId: filter.sectorId }),
+      ...(filter.urgent && { urgent: "1" as const }),
       ...(cursor !== null && { cursor }),
     },
   });
@@ -125,6 +282,7 @@ function QueuePage({
       </li>
     );
   const { decisions, nextCursor } = page.data;
+  const narrowed = filter.sectorId !== null || filter.kind !== null || filter.urgent;
   const more: ReactNode =
     nextCursor === null ? null : left > 0 ? (
       <QueuePage
@@ -136,6 +294,7 @@ function QueuePage({
         processes={processes}
         left={left - 1}
         onMore={onMore}
+        onClearFocus={onClearFocus}
       />
     ) : waiting ? (
       <li className="decisions-more">
@@ -152,7 +311,9 @@ function QueuePage({
     );
   return (
     <>
-      {cursor === null && decisions.length === 0 && <Empty workspaceId={workspaceId} view={filter.view} />}
+      {cursor === null && decisions.length === 0 && (
+        <Empty workspaceId={workspaceId} view={filter.view} narrowed={narrowed} onClearFocus={onClearFocus} />
+      )}
       {decisions.map((item) =>
         waiting ? (
           <li key={item.id}>
@@ -195,15 +356,42 @@ function DecidedRow({
   );
 }
 
-function Empty({ workspaceId, view }: { workspaceId: string; view: View }) {
+function Empty({
+  workspaceId,
+  view,
+  narrowed,
+  onClearFocus,
+}: {
+  workspaceId: string;
+  view: View;
+  narrowed: boolean;
+  onClearFocus: () => void;
+}) {
   const t = useMessages("decisions");
   return (
     <li className="decisions-empty">
-      <p>{view === "waiting" ? t("list.empty.waiting") : t("list.empty.decided")}</p>
-      {view === "waiting" && (
-        <AppLink route="decisions" params={{ workspaceId }} search={{ status: "closed" }}>
-          {t("list.empty.seeDecided")}
+      <p>
+        {narrowed
+          ? t("list.empty.narrowed")
+          : view === "waiting"
+            ? t("list.empty.waiting")
+            : t("list.empty.decided")}
+      </p>
+      {narrowed ? (
+        <AppLink
+          route="decisions"
+          params={{ workspaceId }}
+          search={view === "decided" ? { status: "closed" } : {}}
+          onClick={onClearFocus}
+        >
+          {t("filter.clear")}
         </AppLink>
+      ) : (
+        view === "waiting" && (
+          <AppLink route="decisions" params={{ workspaceId }} search={{ status: "closed" }}>
+            {t("list.empty.seeDecided")}
+          </AppLink>
+        )
       )}
     </li>
   );

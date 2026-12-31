@@ -3,6 +3,7 @@ import {
   BookOpen,
   ListChecks,
   type LucideIcon,
+  MessageSquareQuote,
   MessagesSquare,
   Network,
   Scale,
@@ -11,7 +12,15 @@ import {
 } from "lucide-react";
 import type { RouteId, SettingsSection } from "../routes.ts";
 
-export type PlaceId = "scout" | "decisions" | "sectors" | "conversations" | "work" | "knowledge" | "settings";
+export type PlaceId =
+  | "scout"
+  | "decisions"
+  | "debates"
+  | "sectors"
+  | "conversations"
+  | "work"
+  | "knowledge"
+  | "settings";
 
 export type AreaRoute =
   | "home"
@@ -53,10 +62,16 @@ export const PLACES: readonly Place[] = [
     inside: ["decisions", "decision", "approvals", "proposals"],
   },
   {
+    id: "debates",
+    icon: MessageSquareQuote,
+    route: "debates",
+    inside: ["debates", "debate"],
+  },
+  {
     id: "sectors",
     icon: Network,
     route: "sectors",
-    inside: ["sectors", "sector", "processes", "process", "processRun", "routines", "debates", "debate"],
+    inside: ["sectors", "sector", "processes", "process", "processRun", "routines"],
   },
   {
     id: "conversations",

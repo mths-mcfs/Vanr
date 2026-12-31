@@ -22,7 +22,6 @@ export function decisionsServer() {
     items: seedItems(),
     sectors: [sector("sec_print", "Print room"), sector("sec_sales", "Sales")],
     members: [] as SectorMember[],
-    /** The hash each approval expects when approved; a different one answers 409. */
     hashes: new Map<string, string>([["apr_post", "hash_post_1"]]),
     coverage: (query: URLSearchParams): Answer =>
       ok({
@@ -45,14 +44,31 @@ export function decisionsServer() {
     if (verb === "GET" && path === `${W}/decisions/coverage`) return state.coverage(query);
     if (verb === "GET" && path === `${W}/decisions`) {
       const status = query.get("status");
-      const rows = state.items.filter(
-        (row) =>
-          (status === null || (status === "open") === (row.status === "pending")) &&
-          (query.get("kind") === null || row.kind === query.get("kind")) &&
-          (query.get("sectorId") === null || row.sectorId === query.get("sectorId")),
-      );
+      const order = query.get("order") === "oldest" ? "oldest" : "newest";
+      const urgent = query.get("urgent") === "1" || query.get("urgent") === "true";
+      const cutoff = Date.parse(AT) + 24 * 60 * 60 * 1000;
+      const rows = state.items
+        .filter(
+          (row) =>
+            (status === null || (status === "open") === (row.status === "pending")) &&
+            (query.get("kind") === null || row.kind === query.get("kind")) &&
+            (query.get("sectorId") === null || row.sectorId === query.get("sectorId")) &&
+            (!urgent ||
+              (row.dueAt !== null && Date.parse(row.dueAt) <= cutoff) ||
+              (row.kind === "action_approval" && row.status === "pending")),
+        )
+        .sort((a, b) => {
+          const cmp = Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id.localeCompare(b.id);
+          return order === "oldest" ? cmp : -cmp;
+        });
       const after = query.get("cursor");
-      const rest = after === null ? rows : rows.filter((row) => row.id > after);
+      const afterIndex = after === null ? -1 : rows.findIndex((row) => row.id === after);
+      const rest =
+        after === null
+          ? rows
+          : afterIndex >= 0
+            ? rows.slice(afterIndex + 1)
+            : rows.filter((row) => (order === "oldest" ? row.id > after : row.id < after));
       const limit = Number(query.get("limit") ?? "50");
       const page = rest.slice(0, limit);
       return ok({ decisions: page, nextCursor: rest.length > limit ? (page.at(-1)?.id ?? null) : null });

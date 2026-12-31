@@ -48,6 +48,7 @@ export function Column(props: ColumnProps) {
     <div className="col">
       {place === "scout" && <ScoutColumn {...props} />}
       {place === "decisions" && <DecisionsColumn workspaceId={workspaceId} routeId={routeId} />}
+      {place === "debates" && <DebatesColumn workspaceId={workspaceId} routeId={routeId} />}
       {place === "sectors" && <SectorsColumn workspaceId={workspaceId} />}
       {place === "conversations" && <ConversationsColumn workspaceId={workspaceId} />}
       {place === "work" && <WorkColumn key={workspaceId} workspaceId={workspaceId} />}
@@ -117,7 +118,6 @@ function Item({
   );
 }
 
-// One promise per slot for the life of the page, so `use` sees a stable value.
 const slots = new Map<SidebarSlot, Promise<ComponentType | undefined>>();
 
 function AreaSlot({ slot, reserved }: { slot: SidebarSlot; reserved?: string }) {
@@ -213,6 +213,75 @@ function DecisionsColumn({ workspaceId, routeId }: { workspaceId: string; routeI
           </Item>
           <Item route="proposals" workspaceId={workspaceId}>
             {t("route.proposals")}
+          </Item>
+        </Items>
+      </Group>
+    </>
+  );
+}
+
+function DebatesColumn({ workspaceId, routeId }: { workspaceId: string; routeId: RouteId | undefined }) {
+  const t = useMessages("shell");
+  const go = useGo();
+  const filter = useCurrentParam("filter");
+  const view = useCurrentParam("view");
+  const onList = routeId === "debates";
+  return (
+    <>
+      <Head
+        action={
+          <Button
+            variant="secondary"
+            size="sm"
+            className="col__add"
+            icon={<Icon icon={Plus} />}
+            aria-label={t("debates.new")}
+            onClick={() => void go("debates", { workspaceId }, { search: { view: "new" } })}
+          />
+        }
+      >
+        {t("rail.debates")}
+      </Head>
+      <Group>
+        <Items>
+          <Item
+            route="debates"
+            workspaceId={workspaceId}
+            current={(onList || routeId === "debate") && view === undefined && filter === undefined}
+          >
+            {t("debates.all")}
+          </Item>
+          <Item
+            route="debates"
+            workspaceId={workspaceId}
+            search={{ filter: "waiting" }}
+            current={onList && view === undefined && filter === "waiting"}
+          >
+            {t("debates.waiting")}
+          </Item>
+          <Item
+            route="debates"
+            workspaceId={workspaceId}
+            search={{ filter: "running" }}
+            current={onList && view === undefined && filter === "running"}
+          >
+            {t("debates.running")}
+          </Item>
+          <Item
+            route="debates"
+            workspaceId={workspaceId}
+            search={{ filter: "concluded" }}
+            current={onList && view === undefined && filter === "concluded"}
+          >
+            {t("debates.concluded")}
+          </Item>
+          <Item
+            route="debates"
+            workspaceId={workspaceId}
+            search={{ view: "metrics" }}
+            current={onList && view === "metrics"}
+          >
+            {t("debates.metrics")}
           </Item>
         </Items>
       </Group>

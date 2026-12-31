@@ -32,6 +32,8 @@ export const decisions = {
     status?: "open" | "closed";
     sectorId?: string;
     kind?: T.DecisionKind;
+    order?: "oldest" | "newest";
+    urgent?: "1" | "true";
     cursor?: string;
     limit?: number;
   }>(),

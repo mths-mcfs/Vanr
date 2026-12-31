@@ -31,6 +31,8 @@ const listQuery = z.object({
   status: z.enum(["open", "closed"]).optional(),
   sectorId: id.optional(),
   kind: z.enum(KINDS).optional(),
+  order: z.enum(["oldest", "newest"]).optional(),
+  urgent: z.enum(["1", "true"]).optional(),
   cursor: z.string().max(200).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
@@ -109,16 +111,20 @@ async function notifyDecision(
 export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
   app.get(`${WORKSPACE}/decisions`, async (c) => {
     const me = requireMember(c);
-    const filter = readQuery(c, listQuery);
+    const { db, now } = c.get("deps");
+    const { urgent, ...rest } = readQuery(c, listQuery);
     return c.json(
-      (await listDecisions(c.get("deps").db, me, filter)) satisfies {
+      (await listDecisions(db, me, {
+        ...rest,
+        ...(urgent !== undefined ? { urgent: true } : {}),
+        now: now(),
+      })) satisfies {
         decisions: DecisionItem[];
         nextCursor: string | null;
       },
     );
   });
 
-  // Before `/decisions/:decisionId`, which would take "coverage" for an id.
   app.get(`${WORKSPACE}/decisions/coverage`, async (c) => {
     const me = requireMember(c);
     const { db, now } = c.get("deps");
