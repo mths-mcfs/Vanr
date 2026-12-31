@@ -5,6 +5,8 @@ import {
   COMMAND_RULE_KINDS,
   COMMAND_RULES_MAX,
   HARNESS_EXECUTORS,
+  INFERENCE_FAILURE_CLASSES,
+  type InferenceFailureClass,
   type RunnerAccess,
   type RunnerCli,
   type RunnerSandbox,
@@ -17,12 +19,20 @@ import {
   HARNESS_PROMPT_MAX,
   HARNESS_SYSTEM_MAX,
   IDEMPOTENCY_KEY_RE,
+  INFERENCE_DURABLE_FEATURE,
+  INFERENCE_RECONNECT_WINDOW_MAX_MS,
+  INFERENCE_RECONNECT_WINDOW_MIN_MS,
+  INFERENCE_REQUEST_ID_RE,
+  INFERENCE_TERMINAL_STATUSES,
+  type InferenceStatus,
+  type InferenceTerminalStatus,
   JOB_STATUSES,
   MAX_CODE_MODE_LOGS,
   MAX_SECTOR_FOLDERS,
   MAX_SECTOR_SECRETS,
   RUNNER_ERROR_CODES,
   RUNNER_TOOLS,
+  SECTOR_HARNESS_FEATURE,
   STAGING_ID_RE,
   STAGING_OVERLAY_FEATURE,
   TERMINAL_COLS_MAX,
@@ -166,6 +176,48 @@ export type HelloFrame = z.infer<typeof helloFrame>;
 const errorBody = z.object({ code: z.enum(RUNNER_ERROR_CODES), message: z.string().max(2000) });
 export type RunnerError = z.infer<typeof errorBody>;
 
+const harnessTurnResultSchema = z.object({
+  text: z.string().max(HARNESS_PROMPT_MAX),
+  usage: z.object({
+    inputTokens: z.number().int().min(0),
+    outputTokens: z.number().int().min(0),
+    cachedTokens: z.number().int().min(0),
+  }),
+  model: z.string().max(200).nullable(),
+});
+
+const inferenceErrorBody = z.object({
+  code: z.enum(RUNNER_ERROR_CODES),
+  message: z.string().max(2000),
+  failureClass: z.enum(INFERENCE_FAILURE_CLASSES),
+});
+export type InferenceErrorBody = z.infer<typeof inferenceErrorBody>;
+
+export const inferenceDoneFrame = z
+  .object({
+    type: z.literal("inference.done"),
+    requestId: z.string().min(1).max(64),
+    attemptId: z.string().min(1).max(64).optional(),
+    status: z.enum(INFERENCE_TERMINAL_STATUSES),
+    result: harnessTurnResultSchema.nullable().optional(),
+    error: inferenceErrorBody.nullable().optional(),
+    startedAt: z.string().max(64).nullable().optional(),
+    endedAt: z.string().max(64).nullable().optional(),
+  })
+  .superRefine((frame, ctx) => {
+    if (frame.status === "completed" && !frame.result) {
+      ctx.addIssue({ code: "custom", path: ["status"], message: "completed inference requires result" });
+    }
+    if (frame.status !== "completed" && frame.result) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["result"],
+        message: "non-completed inference cannot carry result",
+      });
+    }
+  });
+export type InferenceDoneFrame = z.infer<typeof inferenceDoneFrame>;
+
 export const terminalState = z.object({
   state: z.enum(["ready", "closed"]),
   interactive: z.boolean(),
@@ -197,6 +249,7 @@ export const runnerFrame = z.discriminatedUnion("type", [
     at: z.string(),
   }),
   z.object({ type: z.literal("job.done"), job: jobSnapshot }),
+  inferenceDoneFrame,
   z.object({ type: z.literal("runner.state"), paused: z.boolean() }),
   z.object({ type: z.literal("cli.changed"), cli: cliStates }),
   z.object({ type: z.literal("harness.event"), id: z.string().max(64), event: harnessEvent }),
@@ -204,7 +257,7 @@ export const runnerFrame = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("harness.tool"),
     id: z.string().max(64),
-    callId: z.string().max(64),
+    callId: z.string().min(1).max(64),
     name: z.string().max(200),
     input: z.unknown(),
   }),
@@ -284,10 +337,11 @@ export const serverFrame = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("cancel"), id: z.string().max(64) }),
   z.object({ type: z.literal("job.ack"), jobId: z.string().max(64) }),
+  z.object({ type: z.literal("inference.ack"), requestId: z.string().min(1).max(64) }),
   z.object({
     type: z.literal("harness.tool_result"),
     id: z.string().max(64),
-    callId: z.string().max(64),
+    callId: z.string().min(1).max(64),
     content: z.string().max(400_000),
     isError: z.boolean(),
   }),
@@ -312,6 +366,16 @@ export const serverFrame = z.discriminatedUnion("type", [
 export type ServerFrame = z.infer<typeof serverFrame>;
 
 const watch = z.number().int().optional();
+
+const harnessToolsSchema = z
+  .array(
+    z.object({
+      name: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+      description: z.string().max(10_000),
+      inputSchema: z.record(z.string(), z.unknown()),
+    }),
+  )
+  .max(300);
 
 export const opArgs = {
   exec: z.object({
@@ -368,18 +432,38 @@ export const opArgs = {
     model: z.string().regex(HARNESS_MODEL_ID_RE).optional(),
     system: z.string().max(HARNESS_SYSTEM_MAX),
     prompt: z.string().min(1).max(HARNESS_PROMPT_MAX),
-    /** Tools executed on the server with the same permissions and approvals as API tools. */
-    tools: z
-      .array(
-        z.object({
-          name: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
-          description: z.string().max(10_000),
-          inputSchema: z.record(z.string(), z.unknown()),
-        }),
-      )
-      .max(300),
+    tools: harnessToolsSchema,
     timeoutSeconds: z.number().int().min(10).max(86_400).optional(),
     network: networkPolicy.optional(),
+  }),
+  "inference.start": z
+    .object({
+      requestId: z.string().regex(INFERENCE_REQUEST_ID_RE),
+      attemptId: z.string().regex(INFERENCE_REQUEST_ID_RE).optional(),
+      executor: z.enum(EXECUTORS),
+      model: z.string().regex(HARNESS_MODEL_ID_RE).optional(),
+      system: z.string().max(HARNESS_SYSTEM_MAX),
+      prompt: z.string().min(1).max(HARNESS_PROMPT_MAX),
+      tools: harnessToolsSchema,
+      hasTools: z.boolean(),
+      timeoutSeconds: z.number().int().min(10).max(86_400).optional(),
+      network: networkPolicy.optional(),
+      reconnectWindowMs: z
+        .number()
+        .int()
+        .min(INFERENCE_RECONNECT_WINDOW_MIN_MS)
+        .max(INFERENCE_RECONNECT_WINDOW_MAX_MS)
+        .optional(),
+    })
+    .refine((value) => value.hasTools || value.tools.length === 0, {
+      message: "hasTools must be true when tools are provided",
+      path: ["hasTools"],
+    }),
+  "inference.status": z.object({
+    requestId: z.string().regex(INFERENCE_REQUEST_ID_RE),
+  }),
+  "inference.cancel": z.object({
+    requestId: z.string().regex(INFERENCE_REQUEST_ID_RE),
   }),
   "job.status": z.object({ jobId: z.string().min(1).max(64) }),
   "job.cancel": z.object({ jobId: z.string().min(1).max(64) }),
@@ -479,9 +563,12 @@ export const opArgs = {
 
 export type RunnerOp = keyof typeof opArgs;
 
-export function featureFor(op: RunnerOp): string | null {
+export function featureFor(op: RunnerOp, opts?: { sector?: boolean }): string | null {
   if (op === "validate.run") return VALIDATE_RUN_FEATURE;
   if (op.startsWith("staging.")) return STAGING_OVERLAY_FEATURE;
+  if (op === "inference.start" || op === "inference.status" || op === "inference.cancel")
+    return INFERENCE_DURABLE_FEATURE;
+  if (op === "harness.turn" && opts?.sector) return SECTOR_HARNESS_FEATURE;
   return null;
 }
 export type OpArgs<O extends RunnerOp> = z.input<(typeof opArgs)[O]>;
@@ -602,6 +689,33 @@ export interface HarnessTurnResult {
   usage: { inputTokens: number; outputTokens: number; cachedTokens: number };
   model: string | null;
 }
+
+export interface InferenceStartResult {
+  requestId: string;
+  status: InferenceStatus;
+  startedAt: string;
+  endedAt: string | null;
+  deduplicated: boolean;
+}
+
+export interface InferenceStatusResult {
+  requestId: string;
+  status: InferenceStatus;
+  hasTools: boolean;
+  delivered: boolean;
+  startedAt: string | null;
+  endedAt: string | null;
+  result: HarnessTurnResult | null;
+  error: InferenceErrorBody | null;
+}
+
+export interface InferenceCancelResult {
+  requestId: string;
+  status: InferenceTerminalStatus;
+  canceled: boolean;
+}
+
+export type { InferenceFailureClass };
 
 export interface BlockedLoad {
   url: string;

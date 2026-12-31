@@ -11,7 +11,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  INFERENCE_DURABLE_FEATURE,
   type RunnerFrame,
+  SECTOR_HARNESS_FEATURE,
   SECTOR_PRINCIPAL_FEATURE,
   SECTOR_PRINCIPAL_OPS,
   type SectorScope,
@@ -67,8 +69,10 @@ function setup(folders: { path: string; agents: string[] }[]) {
   return { access, home, ctx };
 }
 
-test("the runner says it takes the sector without an agent, for validations and stagings only", () => {
+test("the runner says it takes the sector without an agent, for validations, stagings, and durable inference", () => {
   expect(featuresOf(false)).toContain(SECTOR_PRINCIPAL_FEATURE);
+  expect(featuresOf(false)).toContain(SECTOR_HARNESS_FEATURE);
+  expect(featuresOf(false)).toContain(INFERENCE_DURABLE_FEATURE);
   expect([...SECTOR_PRINCIPAL_OPS]).toEqual([
     "validate.run",
     "staging.create",
@@ -76,6 +80,10 @@ test("the runner says it takes the sector without an agent, for validations and 
     "staging.diff",
     "staging.promote",
     "staging.discard",
+    "harness.turn",
+    "inference.start",
+    "inference.status",
+    "inference.cancel",
   ]);
 });
 

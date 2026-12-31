@@ -652,14 +652,16 @@ describe("runner hub", () => {
     const ops = Object.keys(opArgs) as RunnerOp[];
     const byPool: Record<SlotPool, RunnerOp[]> = { inference: [], short: [], control: [] };
     for (const op of ops) byPool[slotPoolFor(op)].push(op);
-    expect(byPool.inference).toEqual(["harness.turn"]);
+    expect(byPool.inference).toEqual(["harness.turn", "inference.start"]);
     expect(byPool.control.sort()).toEqual([
       "access.reduce",
       "browser.policy",
+      "inference.cancel",
       "job.cancel",
       "live_view.stop",
     ]);
-    expect(byPool.short.length).toBe(ops.length - 5);
+    expect(byPool.short.length).toBe(ops.length - 7);
+    expect(byPool.short).toContain("inference.status");
     expect(SLOT_POOL_LIMITS).toEqual({
       inference: MAX_INFLIGHT,
       short: MAX_INFLIGHT,
