@@ -89,10 +89,14 @@ function attachFakeRunner(
           const data = handler(frame);
           server.deps.runners.onResult(socket, { id: frame.id, ok: true, data });
         } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
           server.deps.runners.onResult(socket, {
             id: frame.id,
             ok: false,
-            error: { code: "internal", message: err instanceof Error ? err.message : String(err) },
+            error: {
+              code: message.startsWith("no_slot:") ? "no_slot" : "internal",
+              message,
+            },
           });
         }
       });
@@ -238,6 +242,7 @@ describe("Wave 3 end-to-end integration", () => {
       const inspectUrl = "https://portal.example.com/submit";
       let inspectFingerprint = "fp_confirm_1";
       let onInspect: (() => void) | null = null;
+      let failNextClose = false;
       const profileOwners = new Map<string, string>();
       const keyOf = (req: CapturedRequest) =>
         `${req.scope?.workspaceId}/${req.scope?.sectorId}:${String(req.args.profileId)}`;
@@ -280,6 +285,10 @@ describe("Wave 3 end-to-end integration", () => {
           };
         }
         if (req.op === "browser.close") {
+          if (failNextClose) {
+            failNextClose = false;
+            throw new Error("transient close timeout");
+          }
           assertOwner(key, ownerId);
           profileOwners.delete(key);
           return { closed: true };
@@ -372,6 +381,30 @@ describe("Wave 3 end-to-end integration", () => {
         });
         expect(fakeRunner.requests[2]?.args.leaseOwner).not.toBe(fakeRunner.requests[0]?.args.leaseOwner);
 
+        failNextClose = true;
+        const strandedNav = await port.executeTask({
+          ctx: taskCtx("step_nav_stranded"),
+          profileId: profile.id,
+          action: "navigate",
+          url: "https://portal.example.com/stranded",
+          idempotencyKey: "process:wave3:step_nav_stranded",
+        });
+        expect(strandedNav).toMatchObject({ kind: "completed" });
+        expect(profileOwners.has(`${workspaceId}/${sectorId}:portal_crm`)).toBe(true);
+
+        const recoveredNav = await port.executeTask({
+          ctx: taskCtx("step_nav_recovered"),
+          profileId: profile.id,
+          action: "navigate",
+          url: "https://portal.example.com/recovered",
+          idempotencyKey: "process:wave3:step_nav_recovered",
+        });
+        expect(recoveredNav).toMatchObject({
+          kind: "completed",
+          url: "https://portal.example.com/recovered",
+        });
+        expect(profileOwners.has(`${workspaceId}/${sectorId}:portal_crm`)).toBe(false);
+
         const confirmPause = await port.executeTask({
           ctx: taskCtx("step_approve"),
           profileId: profile.id,
@@ -403,6 +436,7 @@ describe("Wave 3 end-to-end integration", () => {
         );
         expect(forbiddenRes.status).toBe(403);
 
+        const closesBeforeApprove = fakeRunner.requests.filter((r) => r.op === "browser.close").length;
         const approvedRes = await api(owner, "POST", `${base}/decisions/${approveDecision.id}/resolve`, {
           choice: "approve",
           note: "Verified on portal",
@@ -414,18 +448,16 @@ describe("Wave 3 end-to-end integration", () => {
           .from(schema.browserInterventions)
           .where(eq(schema.browserInterventions.id, confirmPause.payload.interventionId));
         expect(doneInt?.status).toBe("done");
-        const [activeLease] = await server.deps.db
+        const [settledLease] = await server.deps.db
           .select()
           .from(schema.browserSessions)
           .where(eq(schema.browserSessions.id, confirmPause.payload.leaseId));
-        expect(activeLease?.state).toBe("active");
-        expect(activeLease?.generation).toBe(confirmPause.payload.generation + 1);
-
-        await server.deps.db
-          .update(schema.browserSessions)
-          .set({ state: "released", releasedAt: currentNow })
-          .where(eq(schema.browserSessions.id, confirmPause.payload.leaseId));
-        profileOwners.delete(`${workspaceId}/${sectorId}:portal_crm`);
+        expect(settledLease?.generation).toBe(confirmPause.payload.generation + 1);
+        expect(settledLease?.state).toBe("released");
+        expect(fakeRunner.requests.filter((r) => r.op === "browser.close").length).toBe(
+          closesBeforeApprove + 1,
+        );
+        expect(profileOwners.has(`${workspaceId}/${sectorId}:portal_crm`)).toBe(false);
 
         inspectFingerprint = "fp_confirm_deadline";
         const deadlinePause = await port.executeTask({
@@ -446,6 +478,7 @@ describe("Wave 3 end-to-end integration", () => {
         expect(deadlineDecision).toBeDefined();
         if (!deadlineDecision) return;
 
+        const closesBeforeLate = fakeRunner.requests.filter((r) => r.op === "browser.close").length;
         onInspect = () => {
           currentNow = new Date(currentNow.getTime() + 20 * 60_000);
           onInspect = null;
@@ -454,17 +487,33 @@ describe("Wave 3 end-to-end integration", () => {
           choice: "approve",
         });
         expect(lateApproveRes.status).toBe(200);
-        const [lateLease] = await server.deps.db
+        const [lateLeaseImmediate] = await server.deps.db
           .select()
           .from(schema.browserSessions)
           .where(eq(schema.browserSessions.id, deadlinePause.payload.leaseId));
-        expect(lateLease?.state).toBe("expired");
-        const [lateInt] = await server.deps.db
+        expect(lateLeaseImmediate?.state).not.toBe("active");
+        const [lateIntImmediate] = await server.deps.db
           .select()
           .from(schema.browserInterventions)
           .where(eq(schema.browserInterventions.id, deadlinePause.payload.interventionId));
-        expect(lateInt?.status).not.toBe("done");
-        profileOwners.delete(`${workspaceId}/${sectorId}:portal_crm`);
+        expect(lateIntImmediate?.status).not.toBe("done");
+
+        await waitFor(async () => {
+          const [row] = await server.deps.db
+            .select({ status: schema.browserInterventions.status })
+            .from(schema.browserInterventions)
+            .where(eq(schema.browserInterventions.id, deadlinePause.payload.interventionId));
+          return row?.status === "expired";
+        });
+        const [lateLeaseExpired] = await server.deps.db
+          .select()
+          .from(schema.browserSessions)
+          .where(eq(schema.browserSessions.id, deadlinePause.payload.leaseId));
+        expect(lateLeaseExpired?.state).toBe("expired");
+        await waitFor(
+          async () => fakeRunner.requests.filter((r) => r.op === "browser.close").length > closesBeforeLate,
+        );
+        expect(profileOwners.has(`${workspaceId}/${sectorId}:portal_crm`)).toBe(false);
 
         inspectFingerprint = "fp_confirm_2";
         const rejectPause = await port.executeTask({

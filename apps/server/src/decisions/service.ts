@@ -570,7 +570,7 @@ export async function resolveDecision(
     next.sectorId !== null
   ) {
     try {
-      const resumed = await deps.sectorBrowser.resumeIntervention({
+      const resumed = await deps.sectorBrowser.settleInterventionDecision({
         workspaceId: me.workspaceId,
         sectorId: next.sectorId,
         interventionId: next.subjectId,
