@@ -223,7 +223,7 @@ export async function resolveWorkspaceReadiness(
     rawIssue === "no_primary_credential" && !canManageCredentials ? "no_credential" : rawIssue;
   const aiRouteKind: WorkspaceAiRouteKind = !principalOnModel
     ? "harness"
-    : forcedFake
+    : forcedFake || target.kind === "any"
       ? "test"
       : target.kind !== "none"
         ? resolution.cred && resolution.cred.revokedAt === null

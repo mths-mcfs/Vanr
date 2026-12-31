@@ -136,6 +136,27 @@ export function deskDecisionRelay(
     async handle(event) {
       const input = parseRelayEvent(event);
       if (!input) return;
+      if (input.destinationEpochInvalid) {
+        await deps.db.transaction(async (rawTx) => {
+          const tx = rawTx as unknown as typeof deps.db;
+          await lockWorkspaceKeyShare(tx, event.workspaceId);
+          await skipDeskDecisionRelayInTx(tx, {
+            workspaceId: event.workspaceId,
+            sectorId: null,
+            decisionId: input.decisionId,
+            conversationId: input.conversationId,
+            bridgeId: input.bridgeId,
+            destinationEpoch: null,
+            sourceEventId: event.id,
+            resolvedByUserId: input.resolvedByUserId,
+            replyText: input.replyText,
+            resumeAi: input.resumeAi,
+            reason: "destination_epoch_invalid",
+            now: deps.now(),
+          });
+        });
+        return;
+      }
       if (input.tool === DESK_SEND_MESSAGE_TOOL) {
         if (input.choice === "approve" && input.payloadHash !== null) {
           await approveDeskSendEffect(
@@ -154,7 +175,6 @@ export function deskDecisionRelay(
       if (!input.replyText && !input.resumeAi) return;
       const result: RelayResult = await deps.db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as typeof deps.db;
-        const now = deps.now();
         const skip = async (
           reason: DeskDecisionRelaySkipReason,
           sectorId: string | null,
@@ -175,15 +195,12 @@ export function deskDecisionRelay(
             replyText: input.replyText,
             resumeAi: input.resumeAi,
             reason,
-            now,
+            now: deps.now(),
             extra,
           });
           return { kind: "skipped" };
         };
         await lockWorkspaceKeyShare(tx, event.workspaceId);
-        if (input.destinationEpochInvalid) {
-          return skip("destination_epoch_invalid", null, input.conversationId, input.bridgeId, null);
-        }
 
         const [convRef] = await tx
           .select({ id: convs.id, bridgeId: convs.bridgeId })
@@ -301,6 +318,7 @@ export function deskDecisionRelay(
           });
         }
 
+        const now = deps.now();
         const [claimed] = await tx
           .insert(domainEvents)
           .values({

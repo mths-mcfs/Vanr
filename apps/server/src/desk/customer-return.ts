@@ -19,7 +19,7 @@ import {
   type SendDeskMessageEffectResult,
 } from "./effects-policy";
 import type { DeskIntentRow } from "./intent-queries";
-import { notifyDeskHandoff } from "./notify";
+import { notifyDeskProcessHandoff } from "./notify";
 
 const {
   decisionItems,
@@ -47,6 +47,21 @@ export type CustomerReturnInvalidReason =
   | "invalid_handoff_summary"
   | "invalid_reply_text"
   | "unresolved_value_binding";
+
+const INVALID_REASONS: ReadonlySet<string> = new Set<CustomerReturnInvalidReason>([
+  "invalid_customer_return",
+  "invalid_handoff_reason",
+  "invalid_handoff_summary",
+  "invalid_reply_text",
+  "unresolved_value_binding",
+]);
+
+const readInvalidReason = (value: unknown): CustomerReturnInvalidReason => {
+  const text = cleanText(value);
+  return text && INVALID_REASONS.has(text)
+    ? (text as CustomerReturnInvalidReason)
+    : "invalid_customer_return";
+};
 
 export type ParsedProcessCustomerReturn =
   | { explicit: boolean; kind: "none"; reason: string | null }
@@ -309,79 +324,141 @@ async function queueHandoffOnce(
   return { decisionId: row.id, queued, pending: queued || row.status === "pending" };
 }
 
-async function executeHandoff(
-  ctx: ReturnContext,
-  parsed: Extract<ParsedProcessCustomerReturn, { kind: "handoff" }>,
-): Promise<DeskProcessCustomerReturnResult> {
-  const { deps, provenance } = ctx;
-  const { intent } = ctx.input;
-  const dedupeKey = deskIntentHandoffDedupeKey(intent.id);
-  const txOut = await deps.db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as Db;
-    await lockWorkspaceKeyShare(tx, intent.workspaceId);
-    await tx.execute(
-      sql`select pg_advisory_xact_lock(hashtextextended(${`${intent.workspaceId}:${dedupeKey}`}, 0))`,
-    );
-    const target = await loadHandoffTargetInTx(tx, intent);
-    if (!target.ok) {
-      const recordedEventId = await recordReturnEvent(tx, ctx, {
-        outcome: "handoff_skipped",
-        customerReturnKind: "handoff",
-        reason: target.reason,
-      });
-      return { kind: "skipped" as const, recordedEventId };
-    }
-    const { conv } = target;
-    const contactLabel = conv.contactName?.trim() || conv.contactHandle;
-    const decision = await queueHandoffOnce(tx, ctx, parsed, conv, contactLabel, dedupeKey);
-    const recordedEventId = await recordReturnEvent(tx, ctx, {
-      outcome: "handoff",
-      customerReturnKind: "handoff",
-      decisionId: decision.decisionId,
-      reason: parsed.reason,
-      summary: parsed.summary,
-    });
-    return { kind: "queued" as const, conv, contactLabel, ...decision, recordedEventId };
-  });
-  if (txOut.kind === "skipped") {
+async function loadAuthoritativeRunCompletedPayload(
+  db: Db,
+  workspaceId: string,
+  processRunId: string,
+): Promise<JsonRecord | null> {
+  const [row] = await db
+    .select({ payload: domainEvents.payload })
+    .from(domainEvents)
+    .where(
+      and(
+        eq(domainEvents.workspaceId, workspaceId),
+        eq(domainEvents.type, "process.run_completed"),
+        eq(domainEvents.subjectKind, "process_run"),
+        eq(domainEvents.subjectId, processRunId),
+      ),
+    )
+    .orderBy(desc(domainEvents.createdAt), desc(domainEvents.id))
+    .limit(1);
+  return row && isRecord(row.payload) ? row.payload : null;
+}
+
+type ReturnTxOutcome =
+  | { kind: "quiet" }
+  | { kind: "already_replied"; recordedEventId: string }
+  | { kind: "none_explicit"; reason: string | null; recordedEventId: string | null }
+  | { kind: "invalid"; reason: CustomerReturnInvalidReason; recordedEventId: string | null; isNew: boolean }
+  | { kind: "proceed_reply"; text: string }
+  | { kind: "handoff_skipped"; recordedEventId: string | null }
+  | { kind: "handoff_settled"; decisionId: string | null; recordedEventId: string }
+  | {
+      kind: "handoff_ready";
+      conversationId: string;
+      bridgeId: string;
+      contactLabel: string;
+      reason: string;
+      summary: string | null;
+      decisionId: string;
+      queued: boolean;
+      pending: boolean;
+      recordedEventId: string | null;
+    };
+
+async function resolveExistingDispositionInTx(
+  tx: Db,
+  intent: DeskIntentRow,
+  parsed: ParsedProcessCustomerReturn,
+  existing: { id: string; payload: unknown },
+): Promise<ReturnTxOutcome> {
+  const payload = isRecord(existing.payload) ? existing.payload : {};
+  const outcome = cleanText(payload.outcome);
+  if (outcome === "no_reply") {
+    return { kind: "none_explicit", reason: cleanText(payload.reason), recordedEventId: existing.id };
+  }
+  if (outcome === "invalid") {
     return {
-      kind: "handoff",
-      decisionId: null,
-      queued: false,
-      notifiedUserIds: [],
-      provenance,
-      recordedEventId: txOut.recordedEventId,
+      kind: "invalid",
+      reason: readInvalidReason(payload.reason),
+      recordedEventId: existing.id,
+      isNew: false,
     };
   }
-  const { conv, contactLabel, decisionId, queued, pending, recordedEventId } = txOut;
-  if (queued) {
-    await decisionChanged(deps, intent.workspaceId, { decisionId, sectorId: intent.sectorId }).catch((err) =>
-      log.warn("realtime.signal_failed", { type: "decision.updated", decisionId, err }),
-    );
+  if (outcome === "handoff_skipped") {
+    return { kind: "handoff_skipped", recordedEventId: existing.id };
   }
-  let notifiedUserIds: string[] = [];
-  if (pending) {
-    notifiedUserIds = await notifyDeskHandoff(deps, {
-      workspaceId: intent.workspaceId,
+  if (outcome === "handoff") {
+    const existingDecisionId = cleanText(payload.decisionId);
+    const [decision] = existingDecisionId
+      ? await tx
+          .select({ id: decisionItems.id, status: decisionItems.status })
+          .from(decisionItems)
+          .where(
+            and(eq(decisionItems.workspaceId, intent.workspaceId), eq(decisionItems.id, existingDecisionId)),
+          )
+          .limit(1)
+      : await tx
+          .select({ id: decisionItems.id, status: decisionItems.status })
+          .from(decisionItems)
+          .where(
+            and(
+              eq(decisionItems.workspaceId, intent.workspaceId),
+              eq(decisionItems.dedupeKey, deskIntentHandoffDedupeKey(intent.id)),
+            ),
+          )
+          .orderBy(desc(decisionItems.createdAt), desc(decisionItems.id))
+          .limit(1);
+    if (!decision) {
+      return { kind: "handoff_settled", decisionId: existingDecisionId, recordedEventId: existing.id };
+    }
+    if (decision.status !== "pending") {
+      return { kind: "handoff_settled", decisionId: decision.id, recordedEventId: existing.id };
+    }
+    const [conv] = await tx
+      .select({
+        id: convs.id,
+        bridgeId: convs.bridgeId,
+        contactName: convs.contactName,
+        contactHandle: convs.contactHandle,
+      })
+      .from(convs)
+      .where(and(eq(convs.workspaceId, intent.workspaceId), eq(convs.id, intent.conversationId)))
+      .limit(1);
+    if (!conv) {
+      return { kind: "handoff_settled", decisionId: decision.id, recordedEventId: existing.id };
+    }
+    const contactLabel = conv.contactName?.trim() || conv.contactHandle;
+    const reason = cleanText(payload.reason) ?? (parsed.kind === "handoff" ? parsed.reason : "handoff");
+    const summary = Object.hasOwn(payload, "summary")
+      ? cleanText(payload.summary)
+      : parsed.kind === "handoff"
+        ? parsed.summary
+        : null;
+    return {
+      kind: "handoff_ready",
       conversationId: conv.id,
       bridgeId: conv.bridgeId,
-      sectorId: intent.sectorId,
-      decisionId,
-      eventId: `intent:${intent.id}`,
-      reason: parsed.reason,
-      summary: parsed.summary,
       contactLabel,
-    }).catch((err) => {
-      log.warn("desk.notify_failed", {
-        kind: "desk_handoff",
-        conversationId: conv.id,
-        intentId: intent.id,
-        err,
-      });
-      return [];
-    });
+      reason,
+      summary,
+      decisionId: decision.id,
+      queued: false,
+      pending: true,
+      recordedEventId: existing.id,
+    };
   }
-  return { kind: "handoff", decisionId, queued, notifiedUserIds, provenance, recordedEventId };
+  if (outcome === "reply") {
+    return parsed.kind === "reply"
+      ? { kind: "proceed_reply", text: parsed.text }
+      : { kind: "already_replied", recordedEventId: existing.id };
+  }
+  return {
+    kind: "invalid",
+    reason: "invalid_customer_return",
+    recordedEventId: existing.id,
+    isNew: false,
+  };
 }
 
 export async function executeDeskProcessCustomerReturn(
@@ -390,17 +467,19 @@ export async function executeDeskProcessCustomerReturn(
   opts?: SendDeskMessageEffectOpts,
 ): Promise<DeskProcessCustomerReturnResult> {
   const { intent, processRunId } = input;
+  const resolvedEventPayload =
+    input.eventPayload === undefined || input.eventPayload === null
+      ? await loadAuthoritativeRunCompletedPayload(deps.db, intent.workspaceId, processRunId)
+      : input.eventPayload;
+  const resolvedInput: DeskProcessCustomerReturnInput = { ...input, eventPayload: resolvedEventPayload };
   const steps = await loadRunSteps(deps.db, intent.workspaceId, processRunId);
   const stepOrder = steps.filter((s) => s.status === "succeeded").map((s) => s.stepId);
   const parsed = parseProcessCustomerReturn(
-    input.output,
-    input.eventPayload,
+    resolvedInput.output,
+    resolvedEventPayload,
     steps.length > 0 ? stepOrder : undefined,
   );
-  if (parsed.kind === "none" && !parsed.explicit) {
-    return { kind: "none", explicit: false, reason: null, recordedEventId: null };
-  }
-  const risk = buildRiskSession(input, steps);
+  const risk = buildRiskSession(resolvedInput, steps);
   const provenance: TrustProvenance = {
     trust: "untrusted",
     originKind: "process",
@@ -408,27 +487,158 @@ export async function executeDeskProcessCustomerReturn(
     reason: `desk:intent:${intent.id}`,
     markedAt: deps.now().toISOString(),
   };
-  const ctx: ReturnContext = { deps, input, provenance, flags: risk.flags };
-  switch (parsed.kind) {
-    case "none": {
-      const recordedEventId = await recordReturnEvent(deps.db, ctx, {
+  const ctx: ReturnContext = { deps, input: resolvedInput, provenance, flags: risk.flags };
+  const dedupeKey = deskIntentCustomerReturnDedupeKey(intent.id);
+  const handoffDedupeKey = deskIntentHandoffDedupeKey(intent.id);
+
+  const txOut: ReturnTxOutcome = await deps.db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    await lockWorkspaceKeyShare(tx, intent.workspaceId);
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${`${intent.workspaceId}:${dedupeKey}`}, 0))`,
+    );
+    const [existing] = await tx
+      .select({ id: domainEvents.id, payload: domainEvents.payload })
+      .from(domainEvents)
+      .where(and(eq(domainEvents.workspaceId, intent.workspaceId), eq(domainEvents.dedupeKey, dedupeKey)))
+      .limit(1);
+    if (existing) {
+      return resolveExistingDispositionInTx(tx, intent, parsed, existing);
+    }
+    if (parsed.kind === "none" && !parsed.explicit) {
+      return { kind: "quiet" };
+    }
+    if (parsed.kind === "none") {
+      const recordedEventId = await recordReturnEvent(tx, ctx, {
         outcome: "no_reply",
         customerReturnKind: "none",
         reason: parsed.reason ?? "customer_return_none",
       });
-      return { kind: "none", explicit: true, reason: parsed.reason, recordedEventId };
+      return { kind: "none_explicit", reason: parsed.reason, recordedEventId };
     }
-    case "invalid": {
-      const recordedEventId = await recordReturnEvent(deps.db, ctx, {
+    if (parsed.kind === "invalid") {
+      const recordedEventId = await recordReturnEvent(tx, ctx, {
         outcome: "invalid",
         reason: parsed.reason,
       });
-      log.warn("desk.customer_return_invalid", { intentId: intent.id, processRunId, reason: parsed.reason });
-      return { kind: "invalid", reason: parsed.reason, recordedEventId };
+      return { kind: "invalid", reason: parsed.reason, recordedEventId, isNew: true };
     }
-    case "handoff":
-      return executeHandoff(ctx, parsed);
-    case "reply": {
+    if (parsed.kind === "reply") {
+      await recordReturnEvent(tx, ctx, {
+        outcome: "reply",
+        customerReturnKind: parsed.explicit ? "reply" : "legacy_reply",
+      });
+      return { kind: "proceed_reply", text: parsed.text };
+    }
+    const target = await loadHandoffTargetInTx(tx, intent);
+    if (!target.ok) {
+      const recordedEventId = await recordReturnEvent(tx, ctx, {
+        outcome: "handoff_skipped",
+        customerReturnKind: "handoff",
+        reason: target.reason,
+      });
+      return { kind: "handoff_skipped", recordedEventId };
+    }
+    const { conv } = target;
+    const contactLabel = conv.contactName?.trim() || conv.contactHandle;
+    const decision = await queueHandoffOnce(tx, ctx, parsed, conv, contactLabel, handoffDedupeKey);
+    const recordedEventId = await recordReturnEvent(tx, ctx, {
+      outcome: "handoff",
+      customerReturnKind: "handoff",
+      decisionId: decision.decisionId,
+      reason: parsed.reason,
+      summary: parsed.summary,
+    });
+    return {
+      kind: "handoff_ready",
+      conversationId: conv.id,
+      bridgeId: conv.bridgeId,
+      contactLabel,
+      reason: parsed.reason,
+      summary: parsed.summary,
+      decisionId: decision.decisionId,
+      queued: decision.queued,
+      pending: decision.pending,
+      recordedEventId,
+    };
+  });
+
+  switch (txOut.kind) {
+    case "quiet":
+      return { kind: "none", explicit: false, reason: null, recordedEventId: null };
+    case "already_replied":
+      return {
+        kind: "none",
+        explicit: false,
+        reason: "already_replied",
+        recordedEventId: txOut.recordedEventId,
+      };
+    case "none_explicit":
+      return { kind: "none", explicit: true, reason: txOut.reason, recordedEventId: txOut.recordedEventId };
+    case "invalid":
+      if (txOut.isNew) {
+        log.warn("desk.customer_return_invalid", { intentId: intent.id, processRunId, reason: txOut.reason });
+      }
+      return { kind: "invalid", reason: txOut.reason, recordedEventId: txOut.recordedEventId };
+    case "handoff_skipped":
+      return {
+        kind: "handoff",
+        decisionId: null,
+        queued: false,
+        notifiedUserIds: [],
+        provenance,
+        recordedEventId: txOut.recordedEventId,
+      };
+    case "handoff_settled":
+      return {
+        kind: "handoff",
+        decisionId: txOut.decisionId,
+        queued: false,
+        notifiedUserIds: [],
+        provenance,
+        recordedEventId: txOut.recordedEventId,
+      };
+    case "handoff_ready": {
+      if (txOut.queued) {
+        await decisionChanged(deps, intent.workspaceId, {
+          decisionId: txOut.decisionId,
+          sectorId: intent.sectorId,
+        }).catch((err) =>
+          log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: txOut.decisionId, err }),
+        );
+      }
+      let notifiedUserIds: string[] = [];
+      if (txOut.pending) {
+        notifiedUserIds = await notifyDeskProcessHandoff(deps, {
+          workspaceId: intent.workspaceId,
+          conversationId: txOut.conversationId,
+          bridgeId: txOut.bridgeId,
+          sectorId: intent.sectorId,
+          decisionId: txOut.decisionId,
+          eventId: `intent:${intent.id}`,
+          reason: txOut.reason,
+          summary: txOut.summary,
+          contactLabel: txOut.contactLabel,
+        }).catch((err) => {
+          log.warn("desk.notify_failed", {
+            kind: "desk_handoff",
+            conversationId: txOut.conversationId,
+            intentId: intent.id,
+            err,
+          });
+          return [];
+        });
+      }
+      return {
+        kind: "handoff",
+        decisionId: txOut.decisionId,
+        queued: txOut.queued,
+        notifiedUserIds,
+        provenance,
+        recordedEventId: txOut.recordedEventId,
+      };
+    }
+    case "proceed_reply": {
       const effect = await sendDeskMessageWithEffect(
         deps,
         {
@@ -436,7 +646,7 @@ export async function executeDeskProcessCustomerReturn(
           conversationId: intent.conversationId,
           effectKey: deskIntentReturnEffectKey(intent.id),
           origin: "process",
-          body: parsed.text,
+          body: txOut.text,
           risk,
           expectedBridgeId: intent.bridgeId,
           expectedDestinationEpoch: intent.destinationEpoch,

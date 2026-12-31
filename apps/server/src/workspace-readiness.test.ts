@@ -514,6 +514,26 @@ describe("workspace readiness and first-credential activation", () => {
         });
         expect(detail.aiRouteKind).toBe("test");
       });
+
+      await withModelConfig({ provider: "workspace_only" }, async () => {
+        const { owner, workspaceId, w } = await setup();
+        const created = await call(owner, "POST", `${w}/credentials`, {
+          label: "Active OpenAI under any target",
+          provider: "openai",
+          apiKey: TEST_OPENAI_KEY,
+        });
+        expect(created.status).toBe(201);
+        const detail = await resolveWorkspaceReadiness(
+          { ...server.deps, testModelFor: async () => () => true },
+          {
+            workspaceId,
+            userId: owner.user.id,
+            role: "owner",
+            handle: "owner",
+          },
+        );
+        expect(detail.aiRouteKind).toBe("test");
+      });
     },
     SERVER_TEST_MS,
   );

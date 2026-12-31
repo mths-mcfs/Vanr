@@ -259,6 +259,46 @@ export function notifyDeskHandoff(
   });
 }
 
+export async function notifyDeskProcessHandoff(
+  deps: AppDeps,
+  input: {
+    workspaceId: string;
+    conversationId: string;
+    bridgeId: string;
+    sectorId?: string | null;
+    decisionId?: string | null;
+    eventId: string;
+    reason: string;
+    summary?: string | null;
+    contactLabel?: string | null;
+    urgent?: boolean;
+  },
+): Promise<string[]> {
+  const target = await resolveDeskNotificationRecipients(deps.db, input.workspaceId, input.conversationId);
+  if (!target || target.userIds.length === 0) return [];
+  if (input.sectorId !== undefined && target.sectorId !== input.sectorId) return [];
+  const visSectorId = input.sectorId === undefined ? target.sectorId : input.sectorId;
+  const visible = await decisionVisibleRecipients(deps.db, input.workspaceId, visSectorId, target.userIds);
+  const urgent = input.urgent ?? URGENT_HANDOFF_REASONS.has(input.reason);
+  const text = input.summary?.trim() || input.reason;
+  const redactedText =
+    "A linked workflow requested human handoff for this conversation. Review the conversation to follow up.";
+  return emitDeskNotification(deps, {
+    workspaceId: input.workspaceId,
+    conversationId: input.conversationId,
+    kind: "desk_handoff",
+    priority: urgent ? "critical" : "action_needed",
+    dedupeToken: `desk_handoff:${input.eventId}`,
+    slaMs: DESK_HANDOFF_SLA_MS,
+    sectorId: input.sectorId,
+    decisionId: input.decisionId,
+    contactLabel: input.contactLabel,
+    text,
+    target,
+    contentFor: (userId) => (visible.has(userId) ? { text } : { text: redactedText }),
+  });
+}
+
 export function notifyDeskGap(
   deps: AppDeps,
   input: {

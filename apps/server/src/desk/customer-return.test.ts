@@ -23,7 +23,11 @@ import {
   executeDeskProcessCustomerReturn,
   parseProcessCustomerReturn,
 } from "./effects";
-import { createDeskIntentInTx, handleDeskProcessRunTerminal } from "./intents";
+import {
+  createDeskIntentInTx,
+  handleDeskProcessRunTerminal,
+  reconcileDeskIntentRunTerminal,
+} from "./intents";
 
 const {
   decisionItems,
@@ -647,7 +651,222 @@ describe("desk process customer return", () => {
         recordedEventId: null,
       });
       expect(await world.outbound(quiet.cid)).toHaveLength(0);
-      expect(await auditOf(world)).toHaveLength(0);
+      const events = await auditOf(world);
+      expect(events.filter((e) => e.subjectId === quiet.cid)).toHaveLength(0);
+      const legacyEvents = events.filter((e) => e.subjectId === legacy.cid);
+      expect(legacyEvents).toHaveLength(1);
+      expect(legacyEvents[0]?.payload).toMatchObject({
+        outcome: "reply",
+        customerReturnKind: "legacy_reply",
+      });
+      expect(JSON.stringify(legacyEvents)).not.toContain("Legacy ready");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "handoff notification redacts private details and decisionId for outsider assignees while showing them to sector members",
+    async () => {
+      const db = server.deps.db;
+      const world = await intakeWorld();
+      const outsiderWorld = await deskWorld(server, model);
+      const outsiderId = outsiderWorld.member.user.id;
+      await db.insert(members).values({
+        workspaceId: world.workspaceId,
+        userId: outsiderId,
+        role: "member",
+        handle: `outsider-${newId("h").toLowerCase().slice(-8)}`,
+      });
+      const secretReason = `SECRET-REASON-${newId("r")}`;
+      const secretSummary = `SECRET-SUMMARY-${newId("s")}`;
+      const outsiderRun = await completedRun(
+        world,
+        { customerReturn: { kind: "handoff", reason: secretReason, summary: secretSummary } },
+        [{ stepId: "read_private", kind: "query_base" }],
+      );
+      await db
+        .update(externalConversations)
+        .set({ assignedUserId: outsiderId })
+        .where(eq(externalConversations.id, outsiderRun.cid));
+
+      const outsiderRes = expectHandoff(await outsiderRun.execute());
+      expect(outsiderRes.notifiedUserIds).toEqual([outsiderId]);
+      const outsiderNotices = await noticesOf(world, outsiderRun.cid);
+      expect(outsiderNotices).toHaveLength(1);
+      expect(outsiderNotices[0]?.userId).toBe(outsiderId);
+      expect(outsiderNotices[0]?.latest.text).toBe(
+        "A linked workflow requested human handoff for this conversation. Review the conversation to follow up.",
+      );
+      expect(outsiderNotices[0]?.source.decisionId).toBeUndefined();
+      expect(JSON.stringify(outsiderNotices[0])).not.toContain(secretReason);
+      expect(JSON.stringify(outsiderNotices[0])).not.toContain(secretSummary);
+
+      const adminRun = await completedRun(
+        world,
+        { customerReturn: { kind: "handoff", reason: secretReason, summary: secretSummary } },
+        [{ stepId: "read_private", kind: "query_base" }],
+      );
+      const adminRes = expectHandoff(await adminRun.execute());
+      expect(adminRes.notifiedUserIds).toEqual([world.admin.user.id]);
+      const adminNotices = await noticesOf(world, adminRun.cid);
+      expect(adminNotices).toHaveLength(1);
+      expect(adminNotices[0]?.userId).toBe(world.admin.user.id);
+      expect(adminNotices[0]?.latest.text).toContain(secretSummary);
+      expect(adminNotices[0]?.source.decisionId).toBe(adminRes.decisionId ?? undefined);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "resolves authoritative process.run_completed payload and enforces a single durable disposition per intent",
+    async () => {
+      const db = server.deps.db;
+      const world = await intakeWorld();
+      const persistCompletedEvent = async (run: Awaited<ReturnType<typeof completedRun>>, payload: Json) => {
+        await db.insert(domainEvents).values({
+          id: run.event.id,
+          workspaceId: world.workspaceId,
+          sectorId: world.sectorId,
+          type: "process.run_completed",
+          subjectKind: "process_run",
+          subjectId: run.runId,
+          payload: { ...run.event.payload, ...payload },
+          untrusted: false,
+          source: "process",
+          status: "delivered",
+          deliveredAt: clock,
+          occurredAt: clock,
+        });
+        return { ...run.event, payload: { ...run.event.payload, ...payload } };
+      };
+      const opts = (dispatched: string[]) => ({
+        dispatch: async (_deps: AppDeps, messageId: string) => {
+          dispatched.push(messageId);
+          return true;
+        },
+      });
+
+      const noneReconcileFirst = await completedRun(world, { returnMessage: "Legacy fallback" });
+      const noneEvent = await persistCompletedEvent(noneReconcileFirst, {
+        customerReturn: { kind: "none", reason: "event_wins" },
+      });
+      const d1: string[] = [];
+      await reconcileDeskIntentRunTerminal(
+        server.deps,
+        {
+          workspaceId: world.workspaceId,
+          processRunId: noneReconcileFirst.runId,
+          runStatus: "succeeded",
+          output: { returnMessage: "Legacy fallback" },
+        },
+        opts(d1),
+      );
+      await handleDeskProcessRunTerminal(server.deps, noneEvent, opts(d1));
+      expect(await world.outbound(noneReconcileFirst.cid)).toHaveLength(0);
+      expect(d1).toHaveLength(0);
+      const noneEvents1 = (await auditOf(world)).filter((e) => e.subjectId === noneReconcileFirst.cid);
+      expect(noneEvents1).toHaveLength(1);
+      expect(noneEvents1[0]?.payload).toMatchObject({ outcome: "no_reply", reason: "event_wins" });
+
+      const handoffReconcileFirst = await completedRun(world, { returnMessage: "Legacy fallback" });
+      const handoffEvent = await persistCompletedEvent(handoffReconcileFirst, {
+        customerReturn: { kind: "handoff", reason: "vip_review", summary: "Review first" },
+      });
+      const d2: string[] = [];
+      await reconcileDeskIntentRunTerminal(
+        server.deps,
+        {
+          workspaceId: world.workspaceId,
+          processRunId: handoffReconcileFirst.runId,
+          runStatus: "succeeded",
+          output: { returnMessage: "Legacy fallback" },
+        },
+        opts(d2),
+      );
+      await handleDeskProcessRunTerminal(server.deps, handoffEvent, opts(d2));
+      expect(await world.outbound(handoffReconcileFirst.cid)).toHaveLength(0);
+      expect(d2).toHaveLength(0);
+      expect(await decisionsOf(world, handoffReconcileFirst.cid)).toHaveLength(1);
+      const handoffEvents1 = (await auditOf(world)).filter((e) => e.subjectId === handoffReconcileFirst.cid);
+      expect(handoffEvents1).toHaveLength(1);
+      expect(handoffEvents1[0]?.payload).toMatchObject({ outcome: "handoff", reason: "vip_review" });
+
+      const noneSubFirst = await completedRun(world, { returnMessage: "Legacy fallback" });
+      const noneSubEvent = await persistCompletedEvent(noneSubFirst, {
+        customerReturn: { kind: "none", reason: "subscriber_settled" },
+      });
+      await handleDeskProcessRunTerminal(server.deps, noneSubEvent, opts([]));
+      expect(await noneSubFirst.deliver()).toBeNull();
+      expect(await world.outbound(noneSubFirst.cid)).toHaveLength(0);
+      expect(noneSubFirst.dispatched).toHaveLength(0);
+
+      const handoffSubFirst = await completedRun(world, { returnMessage: "Legacy fallback" });
+      const handoffSubEvent = await persistCompletedEvent(handoffSubFirst, {
+        customerReturn: { kind: "handoff", reason: "escalation", summary: "Human handles" },
+      });
+      await handleDeskProcessRunTerminal(server.deps, handoffSubEvent, opts([]));
+      expect(await handoffSubFirst.deliver()).toBeNull();
+      expect(await world.outbound(handoffSubFirst.cid)).toHaveLength(0);
+      expect(await decisionsOf(world, handoffSubFirst.cid)).toHaveLength(1);
+
+      const concurrentPersisted = await completedRun(world, { returnMessage: "Legacy fallback" });
+      const concurrentPersistedEvent = await persistCompletedEvent(concurrentPersisted, {
+        customerReturn: { kind: "handoff", reason: "concurrent_handoff", summary: "Handoff wins" },
+      });
+      const d3: string[] = [];
+      await Promise.all([
+        reconcileDeskIntentRunTerminal(
+          server.deps,
+          {
+            workspaceId: world.workspaceId,
+            processRunId: concurrentPersisted.runId,
+            runStatus: "succeeded",
+            output: { returnMessage: "Legacy fallback" },
+          },
+          opts(d3),
+        ),
+        handleDeskProcessRunTerminal(server.deps, concurrentPersistedEvent, opts(d3)),
+      ]);
+      expect(await world.outbound(concurrentPersisted.cid)).toHaveLength(0);
+      expect(await decisionsOf(world, concurrentPersisted.cid)).toHaveLength(1);
+      expect((await auditOf(world)).filter((e) => e.subjectId === concurrentPersisted.cid)).toHaveLength(1);
+
+      const concurrentConflict = await completedRun(world, { returnMessage: "Legacy fallback" });
+      const d4: string[] = [];
+      await Promise.all([
+        reconcileDeskIntentRunTerminal(
+          server.deps,
+          {
+            workspaceId: world.workspaceId,
+            processRunId: concurrentConflict.runId,
+            runStatus: "succeeded",
+            output: { returnMessage: "Legacy fallback" },
+          },
+          opts(d4),
+        ),
+        handleDeskProcessRunTerminal(
+          server.deps,
+          {
+            ...concurrentConflict.event,
+            payload: {
+              ...concurrentConflict.event.payload,
+              customerReturn: { kind: "none", reason: "conflict_none" },
+            },
+          },
+          opts(d4),
+        ),
+      ]);
+      const conflictAudit = (await auditOf(world)).filter((e) => e.subjectId === concurrentConflict.cid);
+      expect(conflictAudit).toHaveLength(1);
+      const conflictOutbound = await world.outbound(concurrentConflict.cid);
+      const outcome = conflictAudit[0]?.payload.outcome;
+      expect(outcome === "reply" || outcome === "no_reply").toBe(true);
+      if (outcome === "reply") {
+        expect(conflictOutbound).toHaveLength(1);
+      } else {
+        expect(conflictOutbound).toHaveLength(0);
+        expect(d4).toHaveLength(0);
+      }
     },
     SERVER_TEST_MS,
   );
