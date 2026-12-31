@@ -4,7 +4,16 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunnerAccess } from "@vanr/contract";
-import { Access, real, realExisting, rejectedFolder } from "./access";
+import {
+  Access,
+  RunnerError,
+  real,
+  realExisting,
+  rejectedFolder,
+  sectorPrincipal,
+  validateLeaseOwner,
+  validateProfileId,
+} from "./access";
 
 const dir = mkdtempSync(join(tmpdir(), "runner-access-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -156,4 +165,27 @@ test("POSIX realExisting, real, and Access.resolve follow symlinks before collap
   symlinkSync(outsideSub, join(agentDir, "escape-lnk"));
   expect(() => bsAccess.resolve(agent, "escape-lnk/..")).toThrow(/leaves the agent folder/);
   expect(() => bsAccess.resolve(agent, `${agentDir}/escape-lnk/..`)).toThrow(/not in a folder/);
+});
+
+test("sectorPrincipal accepts validated profileId and rejects traversal or invalid IDs", () => {
+  const scope = { workspaceId: "workspace_1", sectorId: "sec_a", secretAllowlist: [], folders: [] };
+  expect(sectorPrincipal(scope)).toEqual({
+    id: "sector:sec_a",
+    handle: "sector",
+    scope,
+    sector: true,
+  });
+  expect(sectorPrincipal(scope, "crm_prod-1")).toEqual({
+    id: "sector:sec_a",
+    handle: "sector",
+    scope,
+    sector: true,
+    profileId: "crm_prod-1",
+  });
+  expect(validateProfileId("ok_1-A")).toBe("ok_1-A");
+  expect(validateLeaseOwner("proc:run_1")).toBe("proc:run_1");
+  for (const bad of ["", "..", "../etc", "a/b", "a:b"]) {
+    expect(() => sectorPrincipal(scope, bad)).toThrow(RunnerError);
+    expect(() => validateProfileId(bad)).toThrow(RunnerError);
+  }
 });
