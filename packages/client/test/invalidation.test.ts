@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { InfiniteQueryObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
 import type { Message } from "@vanr/contract";
 import { endpoints } from "../src/api/index.ts";
 import { createClient, type ResultOf } from "../src/client.ts";
@@ -2392,6 +2392,22 @@ describe("incremental message cache patching", () => {
     };
     expect(keysForEvent(ev, "w")).toEqual([
       { method: "listDeskConversations", args: { workspaceId: "w" } },
+      { method: "listDeskConversationsPage", args: { workspaceId: "w" } },
+      { method: "getDeskConversation", args: { workspaceId: "w", conversationId: "ecv_1" } },
+      { method: "listDeskMessages", args: { workspaceId: "w", conversationId: "ecv_1" } },
+    ]);
+    expect(
+      keysForEvent(
+        {
+          type: "desk.message_created" as const,
+          payload: { conversationId: "ecv_1", messageId: "msg_1", bridgeId: "ebr_1" },
+          scope: { kind: "workspace" as const },
+        },
+        "w",
+      ),
+    ).toEqual([
+      { method: "listDeskConversations", args: { workspaceId: "w" } },
+      { method: "listDeskConversationsPage", args: { workspaceId: "w" } },
       { method: "getDeskConversation", args: { workspaceId: "w", conversationId: "ecv_1" } },
       { method: "listDeskMessages", args: { workspaceId: "w", conversationId: "ecv_1" } },
     ]);
@@ -2407,10 +2423,16 @@ describe("incremental message cache patching", () => {
     qc.clear();
   });
 
-  test("a sector or bridge change refreshes every open desk conversation's header", async () => {
+  test("a sector or bridge change refreshes every open desk conversation's header and desk queues", async () => {
     const client = createClient();
     const conv = queryKey(client, "getDeskConversation", { workspaceId: "w", conversationId: "ecv_1" });
     const other = queryKey(client, "getDeskConversation", { workspaceId: "w2", conversationId: "ecv_1" });
+    const list = queryKey(client, "listDeskConversations", { workspaceId: "w" });
+    const pageList = [
+      ...queryKey(client, "listDeskConversationsPage", { workspaceId: "w", query: { status: "open" } }),
+      "pages",
+    ];
+    const otherList = queryKey(client, "listDeskConversationsPage", { workspaceId: "w2" });
     for (const ev of [
       {
         type: "sector.updated" as const,
@@ -2423,14 +2445,86 @@ describe("incremental message cache patching", () => {
         scope: { kind: "workspace" as const },
       },
     ]) {
+      const methods = keysForEvent(ev, "w").map((k) => k.method);
+      expect(methods).toContain("listDeskConversations");
+      expect(methods).toContain("listDeskConversationsPage");
       const qc = new QueryClient();
       qc.setQueryData(conv, { id: "ecv_1" });
       qc.setQueryData(other, { id: "ecv_1" });
+      qc.setQueryData(list, { conversations: [] });
+      qc.setQueryData(pageList, { pages: [], pageParams: [] });
+      qc.setQueryData(otherList, { conversations: [], nextCursor: null });
       await invalidateForEvent(qc, ev, "w", client);
       expect([ev.type, qc.getQueryState(conv)?.isInvalidated]).toEqual([ev.type, true]);
+      expect([ev.type, qc.getQueryState(list)?.isInvalidated]).toEqual([ev.type, true]);
+      expect([ev.type, qc.getQueryState(pageList)?.isInvalidated]).toEqual([ev.type, true]);
       expect(qc.getQueryState(other)?.isInvalidated).toBe(false);
+      expect(qc.getQueryState(otherList)?.isInvalidated).toBe(false);
       qc.clear();
     }
+  });
+
+  test("desk.conversation_updated cancels an in-flight initial listDeskConversationsPage infinite fetch so the fresh page wins", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createClient();
+    const listKey = [
+      ...queryKey(client, "listDeskConversationsPage", { workspaceId: "w", query: { status: "open" } }),
+      "pages",
+    ];
+    type Page = { conversations: { id: string }[]; nextCursor: string | null };
+    let fetches = 0;
+    let releaseFirst: ((page: Page) => void) | undefined;
+    let off: (() => void) | undefined;
+    const firstStarted = new Promise<void>((resolve) => {
+      const observer = new InfiniteQueryObserver<Page>(qc, {
+        queryKey: listKey,
+        initialPageParam: undefined as string | undefined,
+        getNextPageParam: (last) => last.nextCursor ?? undefined,
+        queryFn: () => {
+          fetches += 1;
+          if (fetches === 1) {
+            resolve();
+            return new Promise<Page>((done) => {
+              releaseFirst = done;
+            });
+          }
+          return Promise.resolve({ conversations: [{ id: "ecv_fresh" }], nextCursor: null });
+        },
+        staleTime: Number.POSITIVE_INFINITY,
+      });
+      off = observer.subscribe(() => {});
+    });
+
+    await firstStarted;
+    expect(qc.getQueryState(listKey)?.status).toBe("pending");
+    expect(qc.getQueryState(listKey)?.fetchStatus).toBe("fetching");
+    expect(qc.getQueryData(listKey)).toBeUndefined();
+
+    await invalidateForEvent(
+      qc,
+      {
+        type: "desk.conversation_updated",
+        payload: { conversationId: "ecv_fresh", bridgeId: "ebr_1" },
+        scope: { kind: "workspace" },
+      },
+      "w",
+      client,
+    );
+
+    releaseFirst?.({ conversations: [{ id: "ecv_stale" }], nextCursor: null });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(fetches).toBe(2);
+    expect(qc.getQueryState(listKey)?.status).toBe("success");
+    expect(qc.getQueryState(listKey)?.isInvalidated).toBe(false);
+    expect(
+      (qc.getQueryData(listKey) as { pages: Page[] } | undefined)?.pages.flatMap((p) =>
+        p.conversations.map((c) => c.id),
+      ),
+    ).toEqual(["ecv_fresh"]);
+
+    off?.();
+    qc.clear();
   });
 
   test("sector.updated and desk.bridge_updated reconcile an in-flight initial getDeskConversation fetch", async () => {

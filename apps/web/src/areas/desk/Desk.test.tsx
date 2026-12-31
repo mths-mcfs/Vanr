@@ -676,6 +676,385 @@ describe("Desk queue and conversation", () => {
     expect(app.server.calls.some((c) => c.method === "listDeskBridges")).toBe(false);
     expect(screen.queryByRole("link", { name: "Manage bridges in Settings" }) === null).toBe(true);
   });
+
+  test("persists operational filters in URL and restores them on direct navigation", async () => {
+    const server = newServer();
+    for (const bridge of server.desk.bridges) {
+      if (bridge.id === "brg_wa_uazapi" || bridge.id === "brg_ig_meta") bridge.sectorId = "sec_sales";
+      if (bridge.id === "brg_fb_meta") bridge.sectorId = "sec_support";
+    }
+    for (const c of server.desk.conversations) {
+      if (c.id === "conv_wa_1") c.pauseReason = "takeover";
+      if (c.id === "conv_ig_1") {
+        c.assignedUserId = null;
+        c.pauseReason = "handoff";
+      }
+      if (c.id === "conv_fb_1") c.pauseReason = "handoff";
+    }
+    const baseAt = "2026-11-14T11:00:00.000Z";
+    const mkSector = (id: string, name: string) => ({
+      id,
+      archivedAt: null,
+      budgetPerMonthUsd: null,
+      createdAt: baseAt,
+      description: "",
+      executionProfile: {},
+      name,
+      pausedAt: null,
+      pausedReason: null,
+      policy: {},
+      slug: id,
+      status: "active",
+      updatedAt: baseAt,
+    });
+    const original = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const fetch = original(jar);
+      return async (url, init) => {
+        const path = new URL(String(url), "https://vanr.test").pathname;
+        if (path === `/api/v1/workspaces/${WS}/sectors` && (init?.method ?? "GET").toUpperCase() === "GET") {
+          return Response.json({
+            sectors: [mkSector("sec_sales", "Sales"), mkSector("sec_support", "Support")],
+          });
+        }
+        return fetch(url, init);
+      };
+    };
+
+    const app = await renderApp({ path: DESK, signedInAs: "usr_ana", server });
+    const queue = await screen.findByRole("region", { name: "Conversation queue" });
+    await within(queue).findByText("Camila Ferreira");
+
+    await app.user.click(within(queue).getByRole("button", { name: "Mine" }));
+    await waitFor(() => expect(app.address()).toBe(`${DESK}?assignee=mine`));
+    await waitFor(() => expect(within(queue).queryByText("Studio Maré") === null).toBe(true));
+    expect(within(queue).getByText("Camila Ferreira")).toBeDefined();
+    expect(within(queue).getByText("Rafael Nogueira")).toBeDefined();
+
+    await app.user.click(within(queue).getByRole("button", { name: "Unassigned" }));
+    await waitFor(() => expect(app.address()).toBe(`${DESK}?assignee=unassigned`));
+    await waitFor(() => expect(within(queue).queryByText("Camila Ferreira") === null).toBe(true));
+    expect(within(queue).getByText("Studio Maré")).toBeDefined();
+    expect(within(queue).getByText("Marina Costa")).toBeDefined();
+
+    await app.user.click(within(queue).getByRole("button", { name: "Filter" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "Sales" }));
+    await waitFor(() => expect(app.address()).toBe(`${DESK}?assignee=unassigned&sectorId=sec_sales`));
+    await waitFor(() => expect(within(queue).queryByText("Marina Costa") === null).toBe(true));
+    expect(within(queue).getByText("Studio Maré")).toBeDefined();
+
+    await app.user.click(within(queue).getByRole("button", { name: "Filter: Sales" }));
+    await app.user.click(await screen.findByRole("menuitemradio", { name: "Handoff" }));
+    await waitFor(() =>
+      expect(app.address()).toBe(`${DESK}?assignee=unassigned&sectorId=sec_sales&pauseReason=handoff`),
+    );
+
+    await app.user.type(
+      within(queue).getByRole("searchbox", { name: "Search contact or subject" }),
+      "Studio",
+    );
+    await waitFor(() =>
+      expect(app.address()).toBe(
+        `${DESK}?assignee=unassigned&sectorId=sec_sales&pauseReason=handoff&q=Studio`,
+      ),
+    );
+    await app.user.click(within(queue).getByRole("link", { name: /Studio Maré/ }));
+    await waitFor(() =>
+      expect(app.address()).toBe(
+        `${DESK}/conv_ig_1?assignee=unassigned&sectorId=sec_sales&pauseReason=handoff&q=Studio`,
+      ),
+    );
+    app.unmount();
+
+    const restored = await renderApp({
+      path: `${DESK}?assignee=unassigned&pauseReason=handoff&sectorId=sec_sales&platform=invalid`,
+      signedInAs: "usr_ana",
+      server,
+    });
+    const restoredQueue = await screen.findByRole("region", { name: "Conversation queue" });
+    expect(await within(restoredQueue).findByText("Studio Maré")).toBeDefined();
+    expect(within(restoredQueue).queryByText("Camila Ferreira") === null).toBe(true);
+    expect(within(restoredQueue).queryByText("Marina Costa") === null).toBe(true);
+    expect(
+      within(restoredQueue).getByRole("button", { name: "Unassigned" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(within(restoredQueue).getByRole("button", { name: "Filter: Sales · Handoff" })).toBeDefined();
+    restored.unmount();
+  });
+
+  test("paginates waiting and open sections independently with Load more and resets on filter change", async () => {
+    const server = newServer();
+    server.desk.queuePageLimit = 2;
+    server.desk.conversations = [];
+    const baseMs = Date.UTC(2026, 10, 14, 10, 0);
+    for (let i = 1; i <= 5; i += 1) {
+      const pTs = new Date(baseMs + i * 60_000).toISOString();
+      server.desk.conversations.push({
+        id: `conv_p_${i}`,
+        workspaceId: WS,
+        bridgeId: "brg_wa_uazapi",
+        platform: "whatsapp",
+        destinationEpoch: 1,
+        externalKey: `p_${i}`,
+        contactName: `Pending ${i}`,
+        contactHandle: `+55110000000${i}`,
+        contactAvatarUrl: null,
+        subject: null,
+        status: "pending",
+        assignedUserId: i <= 2 ? "usr_ana" : null,
+        autoReplyOverride: "inherit",
+        unreadCount: 0,
+        lastMessageAt: pTs,
+        lastMessagePreview: `Waiting preview ${i}`,
+        createdAt: pTs,
+        updatedAt: pTs,
+      });
+      const oTs = new Date(baseMs + (10 + i) * 60_000).toISOString();
+      server.desk.conversations.push({
+        id: `conv_o_${i}`,
+        workspaceId: WS,
+        bridgeId: "brg_wa_uazapi",
+        platform: "whatsapp",
+        destinationEpoch: 1,
+        externalKey: `o_${i}`,
+        contactName: `Open ${i}`,
+        contactHandle: `+55119999000${i}`,
+        contactAvatarUrl: null,
+        subject: null,
+        status: "open",
+        assignedUserId: i <= 2 ? "usr_ana" : null,
+        autoReplyOverride: "inherit",
+        unreadCount: 0,
+        lastMessageAt: oTs,
+        lastMessagePreview: `Open preview ${i}`,
+        createdAt: oTs,
+        updatedAt: oTs,
+      });
+    }
+
+    const app = await renderApp({ path: DESK, signedInAs: "usr_ana", server });
+    const queue = await screen.findByRole("region", { name: "Conversation queue" });
+    const waitingEl = queue.querySelector('[data-section="waiting"]') as HTMLElement;
+    const openEl = queue.querySelector('[data-section="open"]') as HTMLElement;
+    await within(waitingEl).findByText("Pending 1");
+    expect(within(waitingEl).getByText("Pending 2")).toBeDefined();
+    expect(within(waitingEl).queryByText("Pending 3") === null).toBe(true);
+    expect(within(openEl).getByText("Open 5")).toBeDefined();
+    expect(within(openEl).getByText("Open 4")).toBeDefined();
+    expect(within(openEl).queryByText("Open 3") === null).toBe(true);
+
+    await app.user.click(within(waitingEl).getByRole("button", { name: "Load more" }));
+    await within(waitingEl).findByText("Pending 3");
+    expect(within(waitingEl).getByText("Pending 4")).toBeDefined();
+    expect(within(waitingEl).getAllByText(/^Pending \d$/)).toHaveLength(4);
+    expect(within(waitingEl).queryByText("Pending 5") === null).toBe(true);
+
+    await app.user.click(within(waitingEl).getByRole("button", { name: "Load more" }));
+    await within(waitingEl).findByText("Pending 5");
+    expect(within(waitingEl).getAllByText(/^Pending \d$/)).toHaveLength(5);
+    expect(within(waitingEl).queryByRole("button", { name: "Load more" }) === null).toBe(true);
+
+    expect(within(openEl).getByRole("button", { name: "Load more" })).toBeDefined();
+    await app.user.click(within(openEl).getByRole("button", { name: "Load more" }));
+    await within(openEl).findByText("Open 3");
+    expect(within(openEl).getByText("Open 2")).toBeDefined();
+
+    await app.user.click(within(queue).getByRole("button", { name: "Mine" }));
+    await waitFor(() => {
+      const nextOpen = queue.querySelector('[data-section="open"]') as HTMLElement;
+      expect(within(nextOpen).queryByText("Open 5") === null).toBe(true);
+      expect(within(nextOpen).getByText("Open 2")).toBeDefined();
+      expect(within(nextOpen).queryByRole("button", { name: "Load more" }) === null).toBe(true);
+    });
+
+    await app.user.click(within(queue).getByRole("button", { name: "Unassigned" }));
+    await waitFor(() => {
+      const nextOpen = queue.querySelector('[data-section="open"]') as HTMLElement;
+      expect(within(nextOpen).getAllByText(/^Open \d$/)).toHaveLength(2);
+      expect(within(nextOpen).getByText("Open 5")).toBeDefined();
+      expect(within(nextOpen).getByText("Open 4")).toBeDefined();
+      expect(within(nextOpen).queryByText("Open 3") === null).toBe(true);
+      expect(within(nextOpen).getByRole("button", { name: "Load more" })).toBeDefined();
+    });
+
+    await app.user.click(within(queue).getByRole("button", { name: "Unassigned" }));
+    await waitFor(() => {
+      const nextOpen = queue.querySelector('[data-section="open"]') as HTMLElement;
+      expect(within(nextOpen).getAllByText(/^Open \d$/)).toHaveLength(4);
+      expect(within(nextOpen).getByRole("button", { name: "Load more" })).toBeDefined();
+    });
+  });
+
+  test("keeps already-loaded rows and shows an error toast when Load more fails", async () => {
+    const server = newServer();
+    server.desk.queuePageLimit = 2;
+    server.force(
+      "listDeskConversations",
+      { kind: "error", status: 500, code: "internal" },
+      4,
+      (params) => typeof params.cursor === "string",
+    );
+    const app = await renderApp({ path: DESK, signedInAs: "usr_ana", server });
+    const queue = await screen.findByRole("region", { name: "Conversation queue" });
+    const openEl = queue.querySelector('[data-section="open"]') as HTMLElement;
+    await within(openEl).findByText("Camila Ferreira");
+    expect(within(openEl).getByText("Studio Maré")).toBeDefined();
+    expect(within(openEl).queryByText("Marina Costa") === null).toBe(true);
+
+    await app.user.click(within(openEl).getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(screen.getAllByRole("status").length).toBeGreaterThan(0));
+    expect(within(openEl).getByText("Camila Ferreira")).toBeDefined();
+    expect(within(openEl).getByText("Studio Maré")).toBeDefined();
+    expect(within(openEl).getByRole("button", { name: "Load more" })).toBeDefined();
+  });
+
+  test("reconciles all loaded Open pages when a newer open conversation arrives over realtime", async () => {
+    const server = newServer();
+    server.desk.queuePageLimit = 2;
+    const app = await renderApp({ path: DESK, signedInAs: "usr_ana", server });
+    const queue = await screen.findByRole("region", { name: "Conversation queue" });
+    const openEl = queue.querySelector('[data-section="open"]') as HTMLElement;
+    await within(openEl).findByText("Camila Ferreira");
+    expect(within(openEl).getByText("Studio Maré")).toBeDefined();
+    expect(within(openEl).queryByText("Marina Costa") === null).toBe(true);
+
+    await app.user.click(within(openEl).getByRole("button", { name: "Load more" }));
+    await within(openEl).findByText("Marina Costa");
+
+    await act(async () => {
+      const sample = server.desk.conversations.find((c) => c.id === "conv_wa_1");
+      if (!sample) throw new Error("missing conv_wa_1");
+      const newerAt = new Date(
+        Date.parse(sample.lastMessageAt ?? sample.createdAt) + 6 * 60_000,
+      ).toISOString();
+      server.desk.conversations.push({
+        ...sample,
+        id: "conv_wa_new",
+        externalKey: "new-open-contact",
+        contactName: "Nova Cliente",
+        contactHandle: "+55 11 90000-1234",
+        lastMessageAt: newerAt,
+        createdAt: newerAt,
+        updatedAt: newerAt,
+      });
+      server.emit(WS, {
+        type: "desk.conversation_updated",
+        conversationId: "conv_wa_new",
+        bridgeId: "brg_wa_uazapi",
+      });
+    });
+
+    await within(openEl).findByText("Nova Cliente");
+    expect(within(openEl).getByText("Camila Ferreira")).toBeDefined();
+    expect(within(openEl).getByText("Studio Maré")).toBeDefined();
+    expect(within(openEl).getByText("Marina Costa")).toBeDefined();
+  });
+
+  test("moves a conversation loaded on page 2 from Open to Waiting on realtime update", async () => {
+    const server = newServer();
+    server.desk.queuePageLimit = 2;
+    const app = await renderApp({ path: DESK, signedInAs: "usr_ana", server });
+    const queue = await screen.findByRole("region", { name: "Conversation queue" });
+    const waitingEl = queue.querySelector('[data-section="waiting"]') as HTMLElement;
+    const openEl = queue.querySelector('[data-section="open"]') as HTMLElement;
+    await within(openEl).findByText("Camila Ferreira");
+    expect(within(openEl).queryByText("Marina Costa") === null).toBe(true);
+
+    await app.user.click(within(openEl).getByRole("button", { name: "Load more" }));
+    await within(openEl).findByText("Marina Costa");
+
+    await act(async () => {
+      const marina = server.desk.conversations.find((c) => c.id === "conv_fb_1");
+      if (!marina) throw new Error("missing conv_fb_1");
+      marina.status = "pending";
+      server.emit(WS, {
+        type: "desk.conversation_updated",
+        conversationId: "conv_fb_1",
+        bridgeId: "brg_fb_meta",
+      });
+    });
+
+    await within(waitingEl).findByText("Marina Costa");
+    await waitFor(() => expect(within(openEl).queryByText("Marina Costa") === null).toBe(true));
+  });
+
+  test("preserves Mine filter on Back to queue", async () => {
+    const app = await renderApp({ path: DESK, signedInAs: "usr_ana" });
+    const queue = await screen.findByRole("region", { name: "Conversation queue" });
+    await within(queue).findByText("Camila Ferreira");
+
+    await app.user.click(within(queue).getByRole("button", { name: "Mine" }));
+    await waitFor(() => expect(app.address()).toBe(`${DESK}?assignee=mine`));
+    await waitFor(() => expect(within(queue).queryByText("Studio Maré") === null).toBe(true));
+
+    await app.user.click(within(queue).getByRole("link", { name: /Camila Ferreira/ }));
+    await waitFor(() => expect(app.address()).toBe(`${DESK}/conv_wa_1?assignee=mine`));
+    await screen.findByText("Camila Ferreira", { selector: "h2" });
+
+    await app.user.click(screen.getByRole("button", { name: "Back to queue" }));
+    await waitFor(() => expect(app.address()).toBe(`${DESK}?assignee=mine`));
+    const backQueue = await screen.findByRole("region", { name: "Conversation queue" });
+    expect(within(backQueue).getByRole("button", { name: "Mine" }).getAttribute("aria-pressed")).toBe("true");
+    await within(backQueue).findByText("Camila Ferreira");
+    expect(within(backQueue).queryByText("Studio Maré") === null).toBe(true);
+  });
+
+  test("disables Load more during a realtime refresh so in-flight updates are not canceled", async () => {
+    const server = newServer();
+    server.desk.queuePageLimit = 2;
+    const app = await renderApp({ path: DESK, signedInAs: "usr_ana", server });
+    const queue = await screen.findByRole("region", { name: "Conversation queue" });
+    const openEl = queue.querySelector('[data-section="open"]') as HTMLElement;
+    await within(openEl).findByText("Camila Ferreira");
+    const loadMoreBtn = within(openEl).getByRole("button", { name: "Load more" });
+    expect(loadMoreBtn.hasAttribute("disabled")).toBe(false);
+
+    const callsBefore = server.calls.filter((c) => c.method === "listDeskConversations").length;
+    const held = server.hold("listDeskConversations");
+    await act(async () => {
+      const sample = server.desk.conversations.find((c) => c.id === "conv_wa_1");
+      if (!sample) throw new Error("missing conv_wa_1");
+      const newerAt = new Date(
+        Date.parse(sample.lastMessageAt ?? sample.createdAt) + 6 * 60_000,
+      ).toISOString();
+      server.desk.conversations.push({
+        ...sample,
+        id: "conv_wa_refresh",
+        externalKey: "refresh-open-contact",
+        contactName: "Cliente Recente",
+        contactHandle: "+55 11 91111-2222",
+        lastMessageAt: newerAt,
+        createdAt: newerAt,
+        updatedAt: newerAt,
+      });
+      server.emit(WS, {
+        type: "desk.conversation_updated",
+        conversationId: "conv_wa_refresh",
+        bridgeId: "brg_wa_uazapi",
+      });
+    });
+
+    await waitFor(() =>
+      expect(within(openEl).getByRole("button", { name: "Load more" }).hasAttribute("disabled")).toBe(true),
+    );
+    const callsDuring = server.calls.filter((c) => c.method === "listDeskConversations");
+    expect(callsDuring.length).toBeGreaterThan(callsBefore);
+    expect(callsDuring.slice(callsBefore).every((c) => c.params.cursor === undefined)).toBe(true);
+
+    await act(async () => {
+      held.release();
+    });
+
+    await within(openEl).findByText("Cliente Recente");
+    await waitFor(() =>
+      expect(within(openEl).getByRole("button", { name: "Load more" }).hasAttribute("disabled")).toBe(false),
+    );
+    await app.user.click(within(openEl).getByRole("button", { name: "Load more" }));
+    await within(openEl).findByText("Studio Maré");
+    expect(within(openEl).getByText("Marina Costa")).toBeDefined();
+    expect(within(openEl).getByText("Cliente Recente")).toBeDefined();
+    expect(within(openEl).getByText("Camila Ferreira")).toBeDefined();
+  });
 });
 
 describe("Settings -> Bridges", () => {

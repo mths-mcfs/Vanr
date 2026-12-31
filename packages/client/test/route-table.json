@@ -1320,6 +1320,11 @@
       "path": "/api/v1/workspaces/:workspaceId/desk/conversations"
     },
     {
+      "name": "listDeskConversationsPage",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/desk/conversations"
+    },
+    {
       "name": "listDeskMessages",
       "verb": "GET",
       "path": "/api/v1/workspaces/:workspaceId/desk/conversations/:conversationId/messages"

@@ -42,6 +42,13 @@ const runEnded = (p: { agentId: string; runId?: string | undefined }, ctx: Inval
     k("getUsage"),
   ];
 };
+const DESK_LISTS = ["listDeskConversations", "listDeskConversationsPage"] as const;
+const deskLists = (ctx: InvalidationContext) => DESK_LISTS.map((m) => ws(ctx)(m));
+const deskConv = (p: { conversationId: string }, ctx: InvalidationContext) => [
+  ...deskLists(ctx),
+  ws(ctx)("getDeskConversation", { conversationId: p.conversationId }),
+  ws(ctx)("listDeskMessages", { conversationId: p.conversationId }),
+];
 
 const STREAMED = "streamed run output: rendered as it arrives; nothing cached changes until the run ends";
 const PRESENCE = "presence: shown live and gone after ttlMs";
@@ -389,22 +396,10 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
     ],
   },
   "desk.bridge_updated": {
-    keys: (_p, ctx) => [ws(ctx)("listDeskBridges"), ws(ctx)("getDeskConversation")],
+    keys: (_p, ctx) => [ws(ctx)("listDeskBridges"), ...deskLists(ctx), ws(ctx)("getDeskConversation")],
   },
-  "desk.conversation_updated": {
-    keys: (p, ctx) => [
-      ws(ctx)("listDeskConversations"),
-      ws(ctx)("getDeskConversation", { conversationId: p.conversationId }),
-      ws(ctx)("listDeskMessages", { conversationId: p.conversationId }),
-    ],
-  },
-  "desk.message_created": {
-    keys: (p, ctx) => [
-      ws(ctx)("listDeskMessages", { conversationId: p.conversationId }),
-      ws(ctx)("listDeskConversations"),
-      ws(ctx)("getDeskConversation", { conversationId: p.conversationId }),
-    ],
-  },
+  "desk.conversation_updated": { keys: deskConv },
+  "desk.message_created": { keys: deskConv },
 
   "sector.updated": {
     keys: (p, ctx) => {
@@ -436,6 +431,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
         k("getFile"),
         k("listNotifications"),
         k("listNotificationCounts"),
+        ...deskLists(ctx),
         k("getDeskConversation"),
         k("getDeskSectorResources", { sectorId }),
       ];
@@ -1191,6 +1187,8 @@ export async function invalidateForChannelResync(
   await Promise.all(prefixes.map((p) => invalidatePrefixReconcilingInFlight(qc, prefixKey(client, p))));
 }
 
+const RECONCILE = new Set<MethodName>(["listChannelMessages", "getDeskConversation", ...DESK_LISTS]);
+
 export async function invalidateForEvent(
   qc: QueryClient,
   event: AnyRealtimeEvent,
@@ -1220,7 +1218,7 @@ export async function invalidateForEvent(
   await Promise.all(
     keysForEvent(event, workspaceId).map((p) => {
       const queryKey = prefixKey(client, p);
-      return p.method === "listChannelMessages" || p.method === "getDeskConversation"
+      return RECONCILE.has(p.method)
         ? invalidatePrefixReconcilingInFlight(qc, queryKey)
         : qc.invalidateQueries({ queryKey });
     }),
