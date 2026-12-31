@@ -1537,20 +1537,26 @@ async function recalcBatch(
     return { done: false, changed };
   });
   if (step.checkDone === undefined) return step;
-  const [ok] = await db
-    .update(dbTables)
-    .set({ calcDoneVersion: step.checkDone })
-    .where(
-      and(
-        eq(dbTables.id, tableId),
-        eq(dbTables.calcVersion, step.checkDone),
-        sql`not exists (select 1 from ${dbRows} where ${dbRows.tableId} = ${tableId} and ${dbRows.calcVersion} < ${step.checkDone})`,
-      ),
-    )
-    .returning({ id: dbTables.id });
-  if (ok) return { done: true, changed: [] };
-  const [again] = await db.select({ v: dbTables.calcVersion }).from(dbTables).where(eq(dbTables.id, tableId));
-  return { done: false, changed: [], busy: again?.v === step.checkDone };
+  const checkDone = step.checkDone;
+  return writeTx(db, async (tx) => {
+    const [ok] = await tx
+      .update(dbTables)
+      .set({ calcDoneVersion: checkDone })
+      .where(
+        and(
+          eq(dbTables.id, tableId),
+          eq(dbTables.calcVersion, checkDone),
+          sql`not exists (select 1 from ${dbRows} where ${dbRows.tableId} = ${tableId} and ${dbRows.calcVersion} < ${checkDone})`,
+        ),
+      )
+      .returning({ id: dbTables.id });
+    if (ok) return { done: true, changed: [] as RowRow[] };
+    const [again] = await tx
+      .select({ v: dbTables.calcVersion })
+      .from(dbTables)
+      .where(eq(dbTables.id, tableId));
+    return { done: false, changed: [] as RowRow[], busy: again?.v === checkDone };
+  });
 }
 
 export async function runRecalc(deps: AppDeps, tableId: string): Promise<void> {
