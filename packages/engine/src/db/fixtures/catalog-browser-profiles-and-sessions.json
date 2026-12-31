@@ -443,15 +443,15 @@
     },
     {
       "table": "browser_profiles",
-      "name": "browser_profiles_workspace_sector_id_uq",
-      "type": "u",
-      "definition": "UNIQUE (workspace_id, sector_id, id)"
-    },
-    {
-      "table": "browser_profiles",
       "name": "browser_profiles_workspace_sector_key_uq",
       "type": "u",
       "definition": "UNIQUE (workspace_id, sector_id, profile_key)"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_sector_runner_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, sector_id, runner_id, id)"
     },
     {
       "table": "browser_sessions",
@@ -523,7 +523,7 @@
       "table": "browser_sessions",
       "name": "browser_sessions_profile_tenant_fk",
       "type": "f",
-      "definition": "FOREIGN KEY (workspace_id, sector_id, profile_id) REFERENCES browser_profiles(workspace_id, sector_id, id) ON DELETE CASCADE"
+      "definition": "FOREIGN KEY (workspace_id, sector_id, runner_id, profile_id) REFERENCES browser_profiles(workspace_id, sector_id, runner_id, id) ON DELETE CASCADE"
     },
     {
       "table": "browser_sessions",
@@ -614,11 +614,6 @@
     },
     {
       "table": "browser_profiles",
-      "name": "browser_profiles_workspace_sector_id_uq",
-      "definition": "CREATE UNIQUE INDEX browser_profiles_workspace_sector_id_uq ON public.browser_profiles USING btree (workspace_id, sector_id, id)"
-    },
-    {
-      "table": "browser_profiles",
       "name": "browser_profiles_workspace_sector_idx",
       "definition": "CREATE INDEX browser_profiles_workspace_sector_idx ON public.browser_profiles USING btree (workspace_id, sector_id, status)"
     },
@@ -626,6 +621,11 @@
       "table": "browser_profiles",
       "name": "browser_profiles_workspace_sector_key_uq",
       "definition": "CREATE UNIQUE INDEX browser_profiles_workspace_sector_key_uq ON public.browser_profiles USING btree (workspace_id, sector_id, profile_key)"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_sector_runner_id_uq",
+      "definition": "CREATE UNIQUE INDEX browser_profiles_workspace_sector_runner_id_uq ON public.browser_profiles USING btree (workspace_id, sector_id, runner_id, id)"
     },
     {
       "table": "browser_sessions",

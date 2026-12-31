@@ -2,7 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { BrowserInterventionDecisionPayload } from "@vanr/contract";
 import { SITES_MAX } from "@vanr/core/browser-policy";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { testDatabaseUrl } from "../../test/postgres";
 import { HttpError } from "../http";
 import { createWorkspace, joinWorkspace } from "../members";
 import { verifyBrowserResumeState } from "../processes/browser-step";
@@ -993,13 +994,16 @@ describe("browser session lease concurrency and lifecycle", () => {
       now: at(6_000),
     });
     expect(expiredResume.ok).toBe(false);
-    if (expiredResume.ok || expiredResume.reason !== "lease_expired") return;
+    if (expiredResume.ok) return;
+    expect(expiredResume.reason).toBe("lease_expired");
+    if (expiredResume.reason !== "lease_expired") return;
     expect(expiredResume.lease.state).toBe("expired");
     expect(expiredResume.lease.releasedAt).toBe(at(6_000).toISOString());
 
     const releaseExpired = await releaseBrowserSessionLease(opened.db, {
       workspaceId: wsA,
       leaseId: a1.lease.id,
+      expectedGeneration: 1,
       now: at(7_000),
     });
     expect(releaseExpired).toEqual({ ok: true, lease: expiredResume.lease, releasedNow: false });
@@ -1139,11 +1143,10 @@ describe("browser session lease concurrency and lifecycle", () => {
       now: at(30_000),
     });
     expect(expiredOnWait.ok).toBe(false);
-    if (!expiredOnWait.ok && expiredOnWait.reason === "lease_expired") {
-      expect(expiredOnWait.lease.state).toBe("expired");
-    } else {
-      throw new Error("expected lease_expired");
-    }
+    if (expiredOnWait.ok) return;
+    expect(expiredOnWait.reason).toBe("lease_expired");
+    if (expiredOnWait.reason !== "lease_expired") return;
+    expect(expiredOnWait.lease.state).toBe("expired");
 
     const archivedProfile = await createSampleProfile(fix2, { profileKey: "sweep_arch" });
     await archiveBrowserProfile(opened.db, { workspaceId: wsA, profileId: archivedProfile.id });
@@ -1155,4 +1158,339 @@ describe("browser session lease concurrency and lifecycle", () => {
       }),
     ).toEqual({ ok: false, reason: "profile_inactive", status: "archived" });
   });
+
+  test("requires expectedGeneration on releaseBrowserSessionLease while keeping terminal releases idempotent", async () => {
+    const fix = await seedFixture();
+    const profile = await createSampleProfile(fix, { profileKey: "fence_release" });
+    const a1 = await acquireBrowserSessionLease(opened.db, {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      profileId: profile.id,
+      now: at(0),
+    });
+    expect(a1.ok).toBe(true);
+    if (!a1.ok) return;
+    const w1 = await enterBrowserHumanWait(opened.db, {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      leaseId: a1.lease.id,
+      expectedGeneration: 1,
+      now: at(1_000),
+    });
+    expect(w1.ok).toBe(true);
+    if (!w1.ok) return;
+    const resumed = await resumeBrowserSessionLease(opened.db, {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      leaseId: a1.lease.id,
+      expectedGeneration: 1,
+      now: at(2_000),
+    });
+    expect(resumed.ok).toBe(true);
+    if (!resumed.ok) return;
+    expect(resumed.lease.generation).toBe(2);
+
+    await expectHttpError(
+      releaseBrowserSessionLease(opened.db, {
+        workspaceId: wsA,
+        sectorId: fix.sectorId,
+        leaseId: a1.lease.id,
+        now: at(3_000),
+      } as unknown as Parameters<typeof releaseBrowserSessionLease>[1]),
+      400,
+      "invalid_request",
+    );
+
+    const stale = await releaseBrowserSessionLease(opened.db, {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      leaseId: a1.lease.id,
+      expectedGeneration: 1,
+      now: at(3_000),
+    });
+    expect(stale).toEqual({ ok: false, reason: "stale_generation", lease: resumed.lease });
+
+    const [stillActive] = await opened.db
+      .select()
+      .from(schema.browserSessions)
+      .where(eq(schema.browserSessions.id, a1.lease.id));
+    expect(stillActive?.state).toBe("active");
+    expect(stillActive?.generation).toBe(2);
+    expect(stillActive?.releasedAt).toBeNull();
+
+    const released = await releaseBrowserSessionLease(opened.db, {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      leaseId: a1.lease.id,
+      expectedGeneration: 2,
+      now: at(4_000),
+    });
+    expect(released.ok).toBe(true);
+    if (!released.ok) return;
+    expect(released.releasedNow).toBe(true);
+
+    const repeatedReleased = await releaseBrowserSessionLease(opened.db, {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      leaseId: a1.lease.id,
+      expectedGeneration: 1,
+      now: at(5_000),
+    });
+    expect(repeatedReleased).toEqual({ ok: true, lease: released.lease, releasedNow: false });
+
+    const a2 = await acquireBrowserSessionLease(opened.db, {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      profileId: profile.id,
+      ttlMs: 1_000,
+      now: at(6_000),
+    });
+    expect(a2.ok).toBe(true);
+    if (!a2.ok) return;
+    const [expired] = await expireStaleBrowserSessions(opened.db, {
+      workspaceId: wsA,
+      profileId: profile.id,
+      now: at(8_000),
+    });
+    expect(expired?.state).toBe("expired");
+    if (!expired) return;
+
+    const repeatedExpired = await releaseBrowserSessionLease(opened.db, {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      leaseId: a2.lease.id,
+      expectedGeneration: 99,
+      now: at(9_000),
+    });
+    expect(repeatedExpired).toEqual({ ok: true, lease: expired, releasedNow: false });
+  });
+
+  test("evaluates implicit now inside transactions after lock waits", async () => {
+    const withDelayedTransaction = (db: OpenDb["db"], delayMs: number, onEntered?: (ms: number) => void) =>
+      new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return (...args: Parameters<typeof target.transaction>) => {
+              const [fn, config] = args;
+              return target.transaction(async (tx) => {
+                await Bun.sleep(delayMs);
+                onEntered?.(Date.now());
+                return fn(tx);
+              }, config);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+
+    const fix = await seedFixture();
+    const p1 = await createSampleProfile(fix, { profileKey: "clock_resume" });
+    const p2 = await createSampleProfile(fix, { profileKey: "clock_acquire" });
+
+    const a1 = await acquireBrowserSessionLease(opened.db, {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      profileId: p1.id,
+      ttlMs: 10_000,
+    });
+    expect(a1.ok).toBe(true);
+    if (!a1.ok) return;
+
+    const w1 = await enterBrowserHumanWait(opened.db, {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      leaseId: a1.lease.id,
+      expectedGeneration: 1,
+      humanWaitMs: 60,
+    });
+    expect(w1.ok).toBe(true);
+    if (!w1.ok) return;
+
+    const expiredResume = await resumeBrowserSessionLease(withDelayedTransaction(opened.db, 120), {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      leaseId: a1.lease.id,
+      expectedGeneration: 1,
+    });
+    expect(expiredResume.ok).toBe(false);
+    if (expiredResume.ok) return;
+    expect(expiredResume.reason).toBe("lease_expired");
+    if (expiredResume.reason !== "lease_expired") return;
+    expect(expiredResume.lease.state).toBe("expired");
+    expect(expiredResume.lease.generation).toBe(1);
+
+    let acquireTxEnteredAt = 0;
+    const delayedAcquire = await acquireBrowserSessionLease(
+      withDelayedTransaction(opened.db, 100, (ms) => {
+        acquireTxEnteredAt = ms;
+      }),
+      {
+        workspaceId: wsA,
+        sectorId: fix.sectorId,
+        profileId: p2.id,
+      },
+    );
+    expect(delayedAcquire.ok).toBe(true);
+    if (!delayedAcquire.ok) return;
+    expect(acquireTxEnteredAt).toBeGreaterThan(0);
+    expect(new Date(delayedAcquire.lease.acquiredAt).getTime()).toBeGreaterThanOrEqual(acquireTxEnteredAt);
+  });
+
+  test.skipIf(!process.env.VANR_TEST_POSTGRES_URL)(
+    "does not deadlock between sector deletion and browser profile/lease locks on Postgres",
+    async () => {
+      const url = await testDatabaseUrl("bp_sector_lock");
+      const pgA = await openDb({ kind: "postgres", url });
+      const pgB = await openDb({ kind: "postgres", url });
+      try {
+        const userId = "u_bp_pg_owner";
+        await pgA.db
+          .insert(schema.users)
+          .values({ id: userId, name: "PG Owner", email: "bp-pg-owner@example.com" });
+        const { workspaceId } = await createWorkspace(pgA.db, {
+          name: "PG Deadlock WS",
+          context: "",
+          user: { id: userId, name: "PG Owner" },
+        });
+        const runnerId = "rnr_bp_pg_1";
+        await pgA.db.insert(schema.runners).values({
+          id: runnerId,
+          workspaceId,
+          name: "pg-runner",
+          tokenHash: "tok_pg_1",
+          storeKey: "key_pg_1",
+          pairedByUserId: userId,
+        });
+
+        const raceDeleteSector = async <T>(sectorId: string, op: () => Promise<T>): Promise<T> => {
+          const where = and(eq(schema.sectors.workspaceId, workspaceId), eq(schema.sectors.id, sectorId));
+          let markLocked!: () => void;
+          let markLockFailed!: (err: unknown) => void;
+          const sectorLocked = new Promise<void>((resolve, reject) => {
+            markLocked = resolve;
+            markLockFailed = reject;
+          });
+          let opDone = false;
+          let opPromise: Promise<T> | undefined;
+          const deletePromise = pgB.db.transaction(async (tx) => {
+            try {
+              await tx.select({ id: schema.sectors.id }).from(schema.sectors).where(where).for("update");
+              markLocked();
+            } catch (err) {
+              markLockFailed(err);
+              throw err;
+            }
+            const deadline = Date.now() + 5_000;
+            while (!opDone && Date.now() < deadline) {
+              const rows = await tx.execute(sql`
+                select pid
+                from pg_stat_activity
+                where datname = current_database()
+                  and pid <> pg_backend_pid()
+                  and wait_event_type = 'Lock'
+              `);
+              if (Array.isArray(rows) && rows.length > 0) break;
+              await Bun.sleep(10);
+            }
+            await tx.delete(schema.sectors).where(where);
+          });
+          try {
+            await sectorLocked;
+            opPromise = op().finally(() => {
+              opDone = true;
+            });
+            const [opResult] = await Promise.all([opPromise, deletePromise]);
+            return opResult;
+          } finally {
+            await Promise.allSettled([deletePromise, opPromise]);
+          }
+        };
+
+        const seedScenario = async (key: string) => {
+          const sectorId = `sec_pg_${key}`;
+          await pgA.db.insert(schema.sectors).values({
+            id: sectorId,
+            workspaceId,
+            name: `sector-${key}`,
+            slug: `sector-${key}`,
+          });
+          await pgA.db.insert(schema.sectorGrants).values({
+            id: `sg_pg_${key}`,
+            workspaceId,
+            sectorId,
+            resourceKind: "runner",
+            resourceId: runnerId,
+            mode: "use",
+          });
+          const profile = await createBrowserProfile(pgA.db, {
+            workspaceId,
+            sectorId,
+            runnerId,
+            profileKey: `pg_${key}`,
+            label: `PG ${key}`,
+          });
+          return { sectorId, profile };
+        };
+
+        const acq = await seedScenario("acq");
+        const acqResult = await raceDeleteSector(acq.sectorId, () =>
+          acquireBrowserSessionLease(pgA.db, {
+            workspaceId,
+            sectorId: acq.sectorId,
+            profileId: acq.profile.id,
+          }),
+        );
+        expect(acqResult).toEqual({ ok: false, reason: "profile_not_found" });
+
+        const res = await seedScenario("res");
+        const leased = await acquireBrowserSessionLease(pgA.db, {
+          workspaceId,
+          sectorId: res.sectorId,
+          profileId: res.profile.id,
+          ttlMs: 60_000,
+        });
+        expect(leased.ok).toBe(true);
+        if (!leased.ok) return;
+        const waited = await enterBrowserHumanWait(pgA.db, {
+          workspaceId,
+          sectorId: res.sectorId,
+          leaseId: leased.lease.id,
+          expectedGeneration: 1,
+          humanWaitMs: 60_000,
+        });
+        expect(waited.ok).toBe(true);
+        const resResult = await raceDeleteSector(res.sectorId, () =>
+          resumeBrowserSessionLease(pgA.db, {
+            workspaceId,
+            sectorId: res.sectorId,
+            leaseId: leased.lease.id,
+            expectedGeneration: 1,
+          }),
+        );
+        expect(resResult).toEqual({ ok: false, reason: "not_found" });
+
+        const upd = await seedScenario("upd");
+        await updateBrowserProfile(pgA.db, {
+          workspaceId,
+          profileId: upd.profile.id,
+          status: "disabled",
+        });
+        await expectHttpError(
+          raceDeleteSector(upd.sectorId, () =>
+            updateBrowserProfile(pgA.db, {
+              workspaceId,
+              profileId: upd.profile.id,
+              status: "active",
+            }),
+          ),
+          404,
+          "not_found",
+        );
+      } finally {
+        await pgA.close();
+        await pgB.close();
+      }
+    },
+    30_000,
+  );
 });

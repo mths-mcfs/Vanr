@@ -58,7 +58,7 @@ export const browserProfiles = pgTable(
   },
   (t) => [
     unique("browser_profiles_workspace_id_id_uq").on(t.workspaceId, t.id),
-    unique("browser_profiles_workspace_sector_id_uq").on(t.workspaceId, t.sectorId, t.id),
+    unique("browser_profiles_workspace_sector_runner_id_uq").on(t.workspaceId, t.sectorId, t.runnerId, t.id),
     unique("browser_profiles_workspace_sector_key_uq").on(t.workspaceId, t.sectorId, t.profileKey),
     foreignKey({
       name: "browser_profiles_sector_tenant_fk",
@@ -112,8 +112,13 @@ export const browserSessions = pgTable(
     index("browser_sessions_workspace_sector_acquired_idx").on(t.workspaceId, t.sectorId, t.acquiredAt),
     foreignKey({
       name: "browser_sessions_profile_tenant_fk",
-      columns: [t.workspaceId, t.sectorId, t.profileId],
-      foreignColumns: [browserProfiles.workspaceId, browserProfiles.sectorId, browserProfiles.id],
+      columns: [t.workspaceId, t.sectorId, t.runnerId, t.profileId],
+      foreignColumns: [
+        browserProfiles.workspaceId,
+        browserProfiles.sectorId,
+        browserProfiles.runnerId,
+        browserProfiles.id,
+      ],
     }).onDelete("cascade"),
     foreignKey({
       name: "browser_sessions_sector_tenant_fk",

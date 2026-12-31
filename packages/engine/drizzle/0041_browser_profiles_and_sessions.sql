@@ -13,7 +13,7 @@ CREATE TABLE "browser_profiles" (
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "browser_profiles_workspace_id_id_uq" UNIQUE("workspace_id","id"),
-	CONSTRAINT "browser_profiles_workspace_sector_id_uq" UNIQUE("workspace_id","sector_id","id"),
+	CONSTRAINT "browser_profiles_workspace_sector_runner_id_uq" UNIQUE("workspace_id","sector_id","runner_id","id"),
 	CONSTRAINT "browser_profiles_workspace_sector_key_uq" UNIQUE("workspace_id","sector_id","profile_key"),
 	CONSTRAINT "browser_profiles_profile_key_chk" CHECK ("browser_profiles"."profile_key" ~ '^[a-zA-Z0-9_-]{1,64}$'),
 	CONSTRAINT "browser_profiles_label_nonempty_chk" CHECK (length(btrim("browser_profiles"."label")) > 0),
@@ -59,7 +59,7 @@ ALTER TABLE "browser_profiles" ADD CONSTRAINT "browser_profiles_created_by_users
 ALTER TABLE "browser_profiles" ADD CONSTRAINT "browser_profiles_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "browser_profiles" ADD CONSTRAINT "browser_profiles_runner_tenant_fk" FOREIGN KEY ("workspace_id","runner_id") REFERENCES "public"."runners"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "browser_sessions" ADD CONSTRAINT "browser_sessions_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "browser_sessions" ADD CONSTRAINT "browser_sessions_profile_tenant_fk" FOREIGN KEY ("workspace_id","sector_id","profile_id") REFERENCES "public"."browser_profiles"("workspace_id","sector_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "browser_sessions" ADD CONSTRAINT "browser_sessions_profile_tenant_fk" FOREIGN KEY ("workspace_id","sector_id","runner_id","profile_id") REFERENCES "public"."browser_profiles"("workspace_id","sector_id","runner_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "browser_sessions" ADD CONSTRAINT "browser_sessions_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "browser_sessions" ADD CONSTRAINT "browser_sessions_runner_tenant_fk" FOREIGN KEY ("workspace_id","runner_id") REFERENCES "public"."runners"("workspace_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "browser_profiles_workspace_sector_idx" ON "browser_profiles" USING btree ("workspace_id","sector_id","status");--> statement-breakpoint

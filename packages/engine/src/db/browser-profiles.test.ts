@@ -113,6 +113,7 @@ describe("0041 browser profiles and sessions schema", () => {
                  ('sec_2', 'w2', 'Sales', 'sales');
         insert into runners (id, workspace_id, name, token_hash, store_key, paired_by_user_id)
           values ('rnr_1', 'w1', 'Runner W1', 'th1', 'sk1', 'u1'),
+                 ('rnr_1b', 'w1', 'Runner W1B', 'th1b', 'sk1b', 'u1'),
                  ('rnr_2', 'w2', 'Runner W2', 'th2', 'sk2', 'u1');
         insert into browser_profiles (id, workspace_id, sector_id, runner_id, profile_key, label, portal_domains, created_by)
           values ('bp_1', 'w1', 'sec_1', 'rnr_1', 'erp_main-01', 'ERP Principal', '["erp.example.com"]'::jsonb, 'u1'),
@@ -234,7 +235,12 @@ describe("0041 browser profiles and sessions schema", () => {
         ],
         [
           "23503",
-          "browser_sessions_runner_tenant_fk",
+          "browser_sessions_profile_tenant_fk",
+          "insert into browser_sessions (id, workspace_id, sector_id, profile_id, runner_id, state, generation, acquired_at, expires_at, released_at) values ('bsl_xrnr_same_ws', 'w1', 'sec_1', 'bp_1', 'rnr_1b', 'released', 99, '2026-01-01T10:00:00Z', '2026-01-01T10:10:00Z', '2026-01-01T10:05:00Z')",
+        ],
+        [
+          "23503",
+          "browser_sessions_profile_tenant_fk",
           "insert into browser_sessions (id, workspace_id, sector_id, profile_id, runner_id, state, generation, acquired_at, expires_at, released_at) values ('bsl_xrnr', 'w1', 'sec_1', 'bp_1', 'rnr_2', 'released', 99, '2026-01-01T10:00:00Z', '2026-01-01T10:10:00Z', '2026-01-01T10:05:00Z')",
         ],
       ] as const) {

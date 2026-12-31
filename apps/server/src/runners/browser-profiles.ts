@@ -28,6 +28,7 @@ const PROFILE_STATUSES = [
 const OPEN_LEASE_STATES = ["active", "waiting_human"] as const satisfies readonly BrowserSessionLeaseState[];
 const USABLE_GRANT_MODES = ["use", "write"] as const;
 const DUPLICATE_KEY_CONSTRAINT = "browser_profiles_workspace_sector_key_uq";
+const SWEEP_BATCH_SIZE = 500;
 
 const nonEmptyId = z.string().trim().min(1);
 const validDate = z.date().refine((value) => Number.isFinite(value.getTime()));
@@ -98,7 +99,7 @@ const resumeBrowserSessionLeaseSchema = leaseTransitionSchema.extend({ ttlMs: po
 const releaseBrowserSessionLeaseSchema = wsScope.extend({
   sectorId: nonEmptyId.optional(),
   leaseId: nonEmptyId,
-  expectedGeneration: z.number().int().optional(),
+  expectedGeneration: z.number().int(),
   now: validDate.optional(),
 });
 
@@ -161,6 +162,8 @@ function parseInput<T extends z.ZodType>(validator: T, input: unknown): z.infer<
   }
   return result.data;
 }
+
+const resolveNow = (explicit?: Date) => explicit ?? new Date();
 
 function addMs(base: Date, durationMs: number): Date {
   const next = new Date(base.getTime() + durationMs);
@@ -296,21 +299,20 @@ async function withLockedLease<T>(
 ): Promise<T | { ok: false; reason: "not_found" }> {
   const where = sessionWhere(scope.workspaceId, scope.leaseId, scope.sectorId);
   const [target] = await db
-    .select({ profileId: sessions.profileId, runnerId: sessions.runnerId })
+    .select({ profileId: sessions.profileId, runnerId: sessions.runnerId, sectorId: sessions.sectorId })
     .from(sessions)
     .where(where);
   if (!target) return { ok: false, reason: "not_found" };
   return db.transaction(async (tx) => {
     const runner = await lockRunner(tx, scope.workspaceId, target.runnerId, "share");
+    const gov = scope.checkGovernance
+      ? await lockSectorAndGrant(tx, scope.workspaceId, scope.sectorId ?? target.sectorId, target.runnerId)
+      : null;
     const [profile] = await tx
       .select({ id: profiles.id, runnerId: profiles.runnerId, status: profiles.status })
       .from(profiles)
       .where(profileWhere(scope.workspaceId, target.profileId, scope.sectorId))
       .for("update");
-    const gov =
-      scope.checkGovernance && scope.sectorId !== undefined
-        ? await lockSectorAndGrant(tx, scope.workspaceId, scope.sectorId, target.runnerId)
-        : null;
     const [lease] = await tx.select().from(sessions).where(where).for("update");
     if (
       !runner ||
@@ -318,7 +320,8 @@ async function withLockedLease<T>(
       !lease ||
       profile.runnerId !== runner.id ||
       lease.profileId !== profile.id ||
-      lease.runnerId !== runner.id
+      lease.runnerId !== runner.id ||
+      lease.sectorId !== target.sectorId
     ) {
       return { ok: false, reason: "not_found" };
     }
@@ -379,7 +382,6 @@ export async function createBrowserProfile(
 ): Promise<BrowserProfile> {
   const data = parseInput(createBrowserProfileSchema, input);
   const createdBy = data.createdBy ?? null;
-  const now = data.now ?? new Date();
   return db.transaction(async (tx) => {
     const [workspace] = await tx
       .select({ id: workspaces.id })
@@ -409,6 +411,7 @@ export async function createBrowserProfile(
         ),
       );
     if (duplicate) throw duplicateKeyError();
+    const now = resolveNow(data.now);
     let created: ProfileRow | undefined;
     try {
       [created] = await tx
@@ -473,14 +476,23 @@ export async function updateBrowserProfile(
   input: UpdateBrowserProfileInput,
 ): Promise<BrowserProfile> {
   const data = parseInput(updateBrowserProfileSchema, input);
-  const now = data.now ?? new Date();
   const where = profileWhere(data.workspaceId, data.profileId, data.sectorId);
-  const [target] = await db.select({ runnerId: profiles.runnerId }).from(profiles).where(where);
+  const [target] = await db
+    .select({ runnerId: profiles.runnerId, sectorId: profiles.sectorId })
+    .from(profiles)
+    .where(where);
   if (!target) throw notFound("Browser profile not found");
   return db.transaction(async (tx) => {
     const runner = await lockRunner(tx, data.workspaceId, target.runnerId, "share");
+    const gov =
+      data.status === "active"
+        ? await lockSectorAndGrant(tx, data.workspaceId, target.sectorId, target.runnerId)
+        : null;
     const [profile] = await tx.select().from(profiles).where(where).for("update");
-    if (!runner || !profile || profile.runnerId !== runner.id) throw notFound("Browser profile not found");
+    if (!runner || !profile || profile.runnerId !== runner.id || profile.sectorId !== target.sectorId) {
+      throw notFound("Browser profile not found");
+    }
+    const now = resolveNow(data.now);
     const isArchivedNoOp =
       data.status === "archived" &&
       data.label === undefined &&
@@ -501,7 +513,7 @@ export async function updateBrowserProfile(
     }
     if (profile.status === "disabled" && data.status === "active") {
       if (!isRunnerLive(runner)) throw notFound("Runner not found");
-      throwForSectorGrant(await lockSectorAndGrant(tx, data.workspaceId, profile.sectorId, runner.id));
+      if (gov !== null) throwForSectorGrant(gov);
     }
     const [updated] = await tx
       .update(profiles)
@@ -531,7 +543,6 @@ export async function expireStaleBrowserSessions(
   input: ExpireStaleBrowserSessionsInput = {},
 ): Promise<BrowserSessionLease[]> {
   const data = parseInput(expireStaleBrowserSessionsSchema, input);
-  const now = data.now ?? new Date();
   if (data.profileId !== undefined || data.runnerId !== undefined) {
     const target =
       data.profileId !== undefined
@@ -571,6 +582,7 @@ export async function expireStaleBrowserSessions(
         if (!profile || profile.runnerId !== runner.id) return [];
         profileId = profile.id;
       }
+      const now = resolveNow(data.now);
       const where = and(
         eq(sessions.workspaceId, target.workspaceId),
         eq(sessions.runnerId, runner.id),
@@ -581,26 +593,32 @@ export async function expireStaleBrowserSessions(
     });
   }
   return db.transaction(async (tx) => {
+    const now = resolveNow(data.now);
     const where = and(
       data.workspaceId !== undefined ? eq(sessions.workspaceId, data.workspaceId) : undefined,
       staleOpenSessionWhere(now),
     );
-    const ids = (
-      await tx
-        .select({ id: sessions.id })
-        .from(sessions)
-        .where(where)
-        .orderBy(asc(sessions.id))
-        .for("update", { skipLocked: true })
-    ).map((r) => r.id);
-    if (ids.length === 0) return [];
-    return (
-      await expireSessionsWhere(
+    const expired: BrowserSessionLease[] = [];
+    while (true) {
+      const ids = (
+        await tx
+          .select({ id: sessions.id })
+          .from(sessions)
+          .where(where)
+          .orderBy(asc(sessions.id))
+          .limit(SWEEP_BATCH_SIZE)
+          .for("update", { skipLocked: true })
+      ).map((r) => r.id);
+      if (ids.length === 0) break;
+      const rows = await expireSessionsWhere(
         tx,
         and(inArray(sessions.id, ids), inArray(sessions.state, OPEN_LEASE_STATES)),
         now,
-      )
-    ).map(toLease);
+      );
+      expired.push(...rows.map(toLease));
+      if (ids.length < SWEEP_BATCH_SIZE) break;
+    }
+    return expired;
   });
 }
 
@@ -609,8 +627,6 @@ export async function acquireBrowserSessionLease(
   input: AcquireBrowserSessionLeaseInput,
 ): Promise<AcquireBrowserSessionLeaseResult> {
   const data = parseInput(acquireBrowserSessionLeaseSchema, input);
-  const now = data.now ?? new Date();
-  const expiresAt = addMs(now, data.ttlMs ?? DEFAULT_LEASE_TTL_MS);
   const maxConcurrentBrowsers = data.maxConcurrentBrowsers ?? DEFAULT_MAX_CONCURRENT_BROWSERS;
   const where = profileWhere(data.workspaceId, data.profileId, data.sectorId);
   const [target] = await db.select({ runnerId: profiles.runnerId }).from(profiles).where(where);
@@ -618,13 +634,15 @@ export async function acquireBrowserSessionLease(
   return db.transaction(async (tx) => {
     const runner = await lockRunner(tx, data.workspaceId, target.runnerId, "update");
     if (!isRunnerLive(runner)) return { ok: false, reason: "runner_unavailable" };
-    const [profile] = await tx.select().from(profiles).where(where).for("update");
-    if (!profile) return { ok: false, reason: "profile_not_found" };
-    if (profile.runnerId !== runner.id) return { ok: false, reason: "runner_unavailable" };
-    if (profile.status !== "active") return { ok: false, reason: "profile_inactive", status: profile.status };
     const govRefusal = govRefusalReason(
       await lockSectorAndGrant(tx, data.workspaceId, data.sectorId, runner.id),
     );
+    const [profile] = await tx.select().from(profiles).where(where).for("update");
+    const now = resolveNow(data.now);
+    const expiresAt = addMs(now, data.ttlMs ?? DEFAULT_LEASE_TTL_MS);
+    if (!profile) return { ok: false, reason: "profile_not_found" };
+    if (profile.runnerId !== runner.id) return { ok: false, reason: "runner_unavailable" };
+    if (profile.status !== "active") return { ok: false, reason: "profile_inactive", status: profile.status };
     if (govRefusal) return { ok: false, reason: govRefusal };
     await expireSessionsWhere(
       tx,
@@ -690,9 +708,9 @@ export async function enterBrowserHumanWait(
   input: EnterBrowserHumanWaitInput,
 ): Promise<EnterBrowserHumanWaitResult> {
   const data = parseInput(enterBrowserHumanWaitSchema, input);
-  const now = data.now ?? new Date();
-  const humanWaitUntil = addMs(now, data.humanWaitMs ?? DEFAULT_HUMAN_WAIT_TTL_MS);
   return withLockedLease(db, data, async ({ tx, lease }) => {
+    const now = resolveNow(data.now);
+    const humanWaitUntil = addMs(now, data.humanWaitMs ?? DEFAULT_HUMAN_WAIT_TTL_MS);
     const refusal = await checkOpenLeaseTransition(tx, lease, data.expectedGeneration, "active", now);
     if (refusal) return refusal;
     const patch: Partial<typeof sessions.$inferInsert> = {
@@ -712,12 +730,12 @@ export async function resumeBrowserSessionLease(
   input: ResumeBrowserSessionLeaseInput,
 ): Promise<ResumeBrowserSessionLeaseResult> {
   const data = parseInput(resumeBrowserSessionLeaseSchema, input);
-  const now = data.now ?? new Date();
-  const requestedExpiresAt = addMs(now, data.ttlMs ?? DEFAULT_LEASE_TTL_MS);
   return withLockedLease(
     db,
     { ...data, checkGovernance: true },
     async ({ tx, runner, profile, lease, gov }) => {
+      const now = resolveNow(data.now);
+      const requestedExpiresAt = addMs(now, data.ttlMs ?? DEFAULT_LEASE_TTL_MS);
       const refusal = await checkOpenLeaseTransition(
         tx,
         lease,
@@ -753,12 +771,12 @@ export async function releaseBrowserSessionLease(
   input: ReleaseBrowserSessionLeaseInput,
 ): Promise<ReleaseBrowserSessionLeaseResult> {
   const data = parseInput(releaseBrowserSessionLeaseSchema, input);
-  const now = data.now ?? new Date();
   return withLockedLease(db, data, async ({ tx, lease }) => {
+    const now = resolveNow(data.now);
     if (lease.state === "released" || lease.state === "expired") {
       return { ok: true, lease: toLease(lease), releasedNow: false };
     }
-    if (data.expectedGeneration !== undefined && lease.generation !== data.expectedGeneration) {
+    if (lease.generation !== data.expectedGeneration) {
       return { ok: false, reason: "stale_generation", lease: toLease(lease) };
     }
     const [updated] = await tx
