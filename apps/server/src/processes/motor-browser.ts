@@ -404,6 +404,7 @@ export async function browserTaskStep(
         tool: call.tool,
         runId: run.id,
         status: "pending",
+        createdAt: deps.now(),
         output: keyOutput({ phase: "pre_dispatch" }),
       })
       .onConflictDoNothing()

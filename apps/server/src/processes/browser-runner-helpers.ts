@@ -1,17 +1,18 @@
 import type { EffectClass, InjectionSignal } from "@vanr/contract";
-import { type AimedAction, sensitiveCategory } from "@vanr/core/browser-policy";
+import { type AimedAction, consequenceOf, sensitiveCategory } from "@vanr/core/browser-policy";
 import { type GateCall, RiskTracker } from "@vanr/core/effects";
 import { pageSignals } from "@vanr/core/injection";
 import type { BrowserActResult, BrowserInspectResult } from "@vanr/core/runner-protocol";
 import type { AcquireBrowserSessionLeaseResult } from "../runners/browser-profiles";
 import { RunnerCallError } from "../runners/hub";
 import type { SectorScopeRefusal } from "../runners/sector-scope";
-import type {
-  ApprovedBrowserTaskInput,
-  BrowserTaskAction,
-  BrowserTaskInput,
-  BrowserTaskOutcome,
-  BrowserTaskRefusalCode,
+import {
+  type ApprovedBrowserTaskInput,
+  type BrowserTaskAction,
+  type BrowserTaskInput,
+  type BrowserTaskOutcome,
+  type BrowserTaskRefusalCode,
+  classifyBrowserTaskEffect,
 } from "./browser-step";
 
 export type Refused = Extract<BrowserTaskOutcome, { kind: "refused" }>;
@@ -307,6 +308,27 @@ export async function runApprovedTaskBody<
         const msg = "Browser inspection did not return a page fingerprint";
         await ops.record(task, { url: targetUrl, outcome: "error", message: msg });
         return refused("runner_error", msg);
+      }
+      if (isAimed(input.action)) {
+        const consequence = consequenceOf(inspected.element, input.action, consequenceDetailOf(input));
+        if (consequence !== null) {
+          const escalated = classifyBrowserTaskEffect({
+            action: input.action,
+            url: targetUrl,
+            submits: true,
+            irreversible: true,
+          });
+          if (input.onEscalatedEffect) {
+            const verdict = await input.onEscalatedEffect(escalated, targetUrl, consequence);
+            if (!verdict.ok) return refuseBlocked(targetUrl, verdict.message);
+          }
+          if (input.approvedEffectClass && input.approvedEffectClass !== "K3" && escalated === "K3") {
+            return refuseBlocked(
+              targetUrl,
+              `Browser action escalated to ${escalated} (${consequence}) after approval and requires K3 approval`,
+            );
+          }
+        }
       }
       expect = fp;
     }

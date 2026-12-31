@@ -12,7 +12,6 @@ import type { AppDeps } from "../context";
 import { log } from "../logger";
 import type { ResumeProcessBrowserInterventionResult } from "../runners/browser-interventions";
 import { DEFAULT_LEASE_TTL_MS } from "../runners/browser-profiles";
-import { recordStepArtifacts } from "./artifacts";
 import { buildBrowserGateCall, evaluateBrowserToolPolicies, parseHttpUrl } from "./browser-simulate";
 import type { BrowserTaskOutcome } from "./browser-step";
 import {
@@ -21,7 +20,14 @@ import {
   failedKeyOutput,
   isResolvedBrowserTask,
 } from "./motor-browser";
-import { releaseBrowserInterventionById, releaseWaitingLease } from "./motor-browser-cleanup";
+import {
+  completeWaitingStep,
+  failWaitingStep,
+  readLeaseStatus,
+  releaseBrowserInterventionById,
+  releaseWaitingLease,
+  transitionOwnedEffectKey,
+} from "./motor-browser-cleanup";
 import { effectKeyOf, effectUnknown, fromKey, keyOutput } from "./motor-effects";
 import { riskBefore, toolPoliciesFor } from "./motor-policies";
 import {
@@ -41,97 +47,12 @@ import {
   withServerRisk,
 } from "./motor-ports";
 import { decisionOf, finishRun, latestSteps, pinnedSpec, runById, stopReason } from "./motor-read";
-import { contextOf, isPlain, outputTooLarge, stricter } from "./simulate";
+import { contextOf, isPlain, stricter } from "./simulate";
 
-const { browserInterventions, browserSessions, decisionItems, effectKeys, processRuns, processRunSteps } =
-  schema;
+const { browserInterventions, decisionItems, effectKeys, processRuns, processRunSteps } = schema;
 
 const RESUME_CLAIM_GRACE_MS = 10_000;
 const APPROVED_EXECUTION_GRACE_MS = 15_000;
-
-async function failWaitingStep(deps: AppDeps, run: RunRow, row: StepRow, err: StepError): Promise<void> {
-  const at = deps.now();
-  await deps.db.transaction(async (tx) => {
-    const [failed] = await tx
-      .update(processRunSteps)
-      .set({
-        status: "failed",
-        error: errorText(err),
-        output: { errorCode: err.code, retryable: false },
-        finishedAt: at,
-      })
-      .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "waiting")))
-      .returning({ id: processRunSteps.id });
-    if (!failed) return;
-    await tx
-      .update(processRuns)
-      .set({ status: "running", wait: null, waitUntil: null, updatedAt: at })
-      .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
-  });
-}
-
-async function completeWaitingStep(
-  deps: AppDeps,
-  run: RunRow,
-  step: Extract<ProcessStep, { kind: "browser_task" }>,
-  row: StepRow,
-  key: string,
-  persistedOutput: Record<string, unknown>,
-  finalizeLease?: () => Promise<void>,
-): Promise<void> {
-  const at = deps.now();
-  const big = outputTooLarge(persistedOutput);
-  const bigMsg = "The browser step's output exceeds the size limit";
-  if (big) {
-    await deps.db
-      .update(effectKeys)
-      .set({
-        status: "failed",
-        output: failedKeyOutput("process.output_too_large", bigMsg),
-      })
-      .where(eq(effectKeys.key, key));
-    await finalizeLease?.();
-    await failWaitingStep(deps, run, row, new StepError("process.output_too_large", bigMsg, false));
-    return;
-  }
-  await deps.db
-    .update(effectKeys)
-    .set({ status: "done", output: keyOutput(persistedOutput) })
-    .where(eq(effectKeys.key, key));
-  await finalizeLease?.();
-  await deps.db.transaction(async (tx) => {
-    const [cur] = await tx
-      .select({ status: processRunSteps.status })
-      .from(processRunSteps)
-      .where(eq(processRunSteps.id, row.id))
-      .for("update");
-    if (cur?.status !== "waiting") return;
-    const [liveRun] = await tx
-      .select({ status: processRuns.status })
-      .from(processRuns)
-      .where(eq(processRuns.id, run.id))
-      .for("no key update");
-    if (!liveRun || isTerminal(liveRun.status)) return;
-    const [done] = await tx
-      .update(processRunSteps)
-      .set({ status: "succeeded", output: persistedOutput, effectKey: key, finishedAt: at })
-      .where(and(eq(processRunSteps.id, row.id), eq(processRunSteps.status, "waiting")))
-      .returning({ id: processRunSteps.id });
-    if (!done) return;
-    await tx
-      .update(processRuns)
-      .set({ status: "running", wait: null, waitUntil: null, updatedAt: at })
-      .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
-    await recordStepArtifacts(tx, {
-      run,
-      step,
-      output: persistedOutput,
-      decisionItemId: row.decisionItemId,
-      untrusted: true,
-      at,
-    });
-  });
-}
 
 export async function executeApprovedBrowserStep(
   deps: AppDeps,
@@ -251,6 +172,7 @@ export async function executeApprovedBrowserStep(
         tool,
         runId: run.id,
         status: "pending",
+        createdAt: new Date(startedMs),
         output: keyOutput({
           phase: "approved_executing",
           ownerId,
@@ -343,6 +265,7 @@ export async function executeApprovedBrowserStep(
       signal: controller.signal,
     };
 
+    let policyBlockedError: string | null = null;
     const work = port.executeApprovedTask({
       ctx,
       ...resolved,
@@ -351,7 +274,83 @@ export async function executeApprovedBrowserStep(
       expectedFingerprint: resumed.lease.pageFingerprint,
       allowSensitive: resumed.payload.kind === "login",
       ...(resumed.payload.url ? { approvedUrl: resumed.payload.url } : {}),
+      approvedEffectClass: escalatedEffect,
       idempotencyKey: key,
+      onEscalatedEffect: async (effect, targetUrl) => {
+        const latestPolicies = await toolPoliciesFor(
+          deps.db,
+          { workspaceId: run.workspaceId, sectorId: run.sectorId },
+          [call.tool],
+          null,
+        );
+        if (latestPolicies.length === 0) return { ok: true };
+        const tracker =
+          risk ??
+          (await riskBefore(
+            deps,
+            { budget: {} as never, executors: {}, stepsPerSector: 1 },
+            run,
+            spec,
+            latest,
+          ));
+        const nextCall = {
+          ...buildBrowserGateCall(step.title, resolved, targetUrl),
+          effect: stricter(escalatedEffect, effect),
+        };
+        const res = evaluateBrowserToolPolicies(nextCall, ctxData, latestPolicies, tracker, { dry: false });
+        if (res.kind === "blocked") {
+          policyBlockedError = res.message;
+          return { ok: false, message: res.message };
+        }
+        return { ok: true };
+      },
+      onBeforeAct: async () => {
+        const [curRun] = await deps.db
+          .select({ status: processRuns.status })
+          .from(processRuns)
+          .where(eq(processRuns.id, run.id));
+        if (!curRun || isTerminal(curRun.status)) {
+          throw new StepError("process.run_ended", "The run ended before browser dispatch", false);
+        }
+        const [curStep] = await deps.db
+          .select({ status: processRunSteps.status })
+          .from(processRunSteps)
+          .where(eq(processRunSteps.id, stepRow.id));
+        if (curStep?.status !== "waiting") {
+          throw new StepError(
+            "process.run_ended",
+            "The step is no longer waiting for browser dispatch",
+            false,
+          );
+        }
+        const [curKey] = await deps.db.select().from(effectKeys).where(eq(effectKeys.key, key));
+        const curMeta = curKey?.output ? fromKey(curKey.output) : null;
+        if (curKey?.status !== "pending" || curMeta?.ownerId !== ownerId) {
+          throw new StepError(
+            "process.effect_unknown",
+            "Approved execution lost ownership before dispatch",
+            false,
+          );
+        }
+        const expMs = typeof curMeta.expiresAt === "string" ? Date.parse(curMeta.expiresAt) : Number.NaN;
+        if (Number.isFinite(expMs) && deps.now().getTime() >= expMs) {
+          throw new StepError(
+            "process.step_timeout",
+            "Approved execution claim expired before dispatch",
+            false,
+          );
+        }
+        if (cfg) {
+          const stop = await stopReason(deps, cfg, run, spec, step);
+          if (stop) {
+            throw new StepError(
+              `process.${stop}`,
+              `Cannot execute approved browser step while ${stop}`,
+              false,
+            );
+          }
+        }
+      },
     });
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -365,31 +364,43 @@ export async function executeApprovedBrowserStep(
       outcome = await Promise.race([work, timeout]);
     } catch (err) {
       const code = err instanceof StepError ? err.code : "process.effect_unknown";
-      await deps.db
-        .update(effectKeys)
-        .set({ status: "failed", output: failedKeyOutput(code, errorText(err)) })
-        .where(eq(effectKeys.key, key));
+      const owned = await transitionOwnedEffectKey(
+        deps,
+        key,
+        ownerId,
+        "failed",
+        failedKeyOutput(code, errorText(err)),
+        fromKey,
+      );
       await finalizeLease?.();
-      await failWaitingStep(deps, run, stepRow, new StepError(code, errorText(err), false));
+      if (owned) await failWaitingStep(deps, run, stepRow, new StepError(code, errorText(err), false));
       return;
     }
 
     if (outcome.kind === "completed") {
       const { persistedOutput } = buildCompletedOutput(step.id, resolved, outcome);
-      await completeWaitingStep(deps, run, step, stepRow, key, persistedOutput, finalizeLease);
+      await completeWaitingStep(deps, run, step, stepRow, key, persistedOutput, finalizeLease, ownerId);
       return;
     }
 
     const message =
-      outcome.kind === "refused" ? outcome.message : "Browser action still requires intervention";
-    const code =
-      outcome.kind === "refused" ? `process.browser_${outcome.code}` : "process.browser_not_executed";
-    await deps.db
-      .update(effectKeys)
-      .set({ status: "failed", output: failedKeyOutput(code, errorText(message)) })
-      .where(eq(effectKeys.key, key));
+      policyBlockedError ??
+      (outcome.kind === "refused" ? outcome.message : "Browser action still requires intervention");
+    const code = policyBlockedError
+      ? "process.policy_blocked"
+      : outcome.kind === "refused"
+        ? `process.browser_${outcome.code}`
+        : "process.browser_not_executed";
+    const owned = await transitionOwnedEffectKey(
+      deps,
+      key,
+      ownerId,
+      "failed",
+      failedKeyOutput(code, errorText(message)),
+      fromKey,
+    );
     await finalizeLease?.();
-    await failWaitingStep(deps, run, stepRow, new StepError(code, message, false));
+    if (owned) await failWaitingStep(deps, run, stepRow, new StepError(code, message, false));
   } finally {
     if (timer) clearTimeout(timer);
     if (cfg?.controllers) {
@@ -690,8 +701,24 @@ export async function settleBrowserWait(
 
   const key = effectKeyOf(run, step);
   const [prior] = await db.select().from(effectKeys).where(eq(effectKeys.key, key));
-  if (prior?.status === "done") {
+  const stepLimit = step.caps?.timeoutMs ?? spec.caps?.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
+  if (prior?.status === "done" || prior?.status === "failed") {
+    const liveLease = await readLeaseStatus(deps, run.workspaceId, run.sectorId, info.leaseId);
+    if (liveLease?.state === "active") {
+      const baseMs = Math.max(biRow.handledAt?.getTime() ?? 0, prior.createdAt?.getTime() ?? 0);
+      const finalizeCap = Math.min(
+        liveLease.expiresAt.getTime(),
+        baseMs + Math.min(stepLimit, DEFAULT_LEASE_TTL_MS) + APPROVED_EXECUTION_GRACE_MS,
+      );
+      if (now < finalizeCap) {
+        return { type: "wait", topic: "decision", ms: Math.min(250, finalizeCap - now) };
+      }
+    }
     await releaseAll();
+    if (prior.status === "failed") {
+      await callbacks.failStep(deps, run, row, failedEffectError(prior.output));
+      return null;
+    }
     const output = fromKey(prior.output);
     if (output.truncated === true) {
       await callbacks.failStep(
@@ -712,32 +739,13 @@ export async function settleBrowserWait(
     await callbacks.succeedWait(deps, run, row, persistedOutput, true);
     return null;
   }
-  if (prior?.status === "failed") {
-    await releaseAll();
-    await callbacks.failStep(deps, run, row, failedEffectError(prior.output));
-    return null;
-  }
   if (prior?.status === "pending") {
     const out = prior.output ? fromKey(prior.output) : null;
     const leaseId = typeof out?.leaseId === "string" ? out.leaseId : info.leaseId;
-    let leaseStillLive = true;
-    if (leaseId) {
-      const [leaseRow] = await db
-        .select({ state: browserSessions.state, expiresAt: browserSessions.expiresAt })
-        .from(browserSessions)
-        .where(
-          and(
-            eq(browserSessions.workspaceId, run.workspaceId),
-            eq(browserSessions.sectorId, run.sectorId),
-            eq(browserSessions.id, leaseId),
-          ),
-        );
-      if (!leaseRow || leaseRow.state === "released" || leaseRow.state === "expired") {
-        leaseStillLive = false;
-      }
-    }
+    const leaseRow = await readLeaseStatus(deps, run.workspaceId, run.sectorId, leaseId);
+    const leaseStillLive =
+      !leaseId || (!!leaseRow && leaseRow.state !== "released" && leaseRow.state !== "expired");
     const durableExp = typeof out?.expiresAt === "string" ? Date.parse(out.expiresAt) : Number.NaN;
-    const stepLimit = step.caps?.timeoutMs ?? spec.caps?.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS;
     const startedMs = prior.createdAt?.getTime() ?? biRow.handledAt?.getTime() ?? 0;
     const expiresAtMs = Number.isFinite(durableExp)
       ? durableExp

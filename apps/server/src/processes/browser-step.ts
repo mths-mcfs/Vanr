@@ -61,6 +61,12 @@ export interface ApprovedBrowserTaskInput extends BrowserTaskInput {
   expectedFingerprint: string | null;
   allowSensitive?: boolean;
   approvedUrl?: string;
+  approvedEffectClass?: EffectClass;
+  onEscalatedEffect?: (
+    effect: EffectClass,
+    targetUrl: string,
+    consequence: string,
+  ) => Promise<{ ok: true } | { ok: false; message: string }>;
 }
 
 export type BrowserTaskOutcome =
