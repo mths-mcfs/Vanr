@@ -1,4 +1,3 @@
-// Step executors act strictly for the run's sector; unknown targets/operations fail closed.
 import type {
   ActorRef,
   EffectClass,
@@ -68,6 +67,7 @@ import {
 import { mutationPort } from "./mutations";
 import { runnerPort } from "./runner-port";
 import { factsOf, inputSummary, policyVerdict, stricter } from "./simulate";
+import { baseRowUntrustedSources } from "./untrusted-trust";
 import { runSectorAgentTaskWorker, runSectorFanOut, type SectorConnectorReader } from "./worker-loop";
 
 const { connections, credentials, dbTables, dbViews, pluginInstallations, sectorGrants } = schema;
@@ -418,7 +418,6 @@ export function processEffectPolicy(getDeps: () => AppDeps): EffectPolicyPort {
   };
 }
 
-/** Strict read-only `connector_read`: requires effective K0 and raw gate `allow`; fails closed. */
 export function createSectorConnectorReader(getDeps: () => AppDeps): SectorConnectorReader {
   const policy = processEffectPolicy(getDeps);
   return async ({ stepCtx, service, action, input, risk, onDispatched }) => {
@@ -603,7 +602,6 @@ function queryBasePort(getDeps: () => AppDeps): QueryBasePort {
         if (!found) throw new StepError("process.view_not_found", "The Base has no such view");
         view = found;
       }
-      // Restrict to the Base's own tables (exclude linked views to other Bases).
       const [table] = await db
         .select()
         .from(dbTables)
@@ -617,7 +615,6 @@ function queryBasePort(getDeps: () => AppDeps): QueryBasePort {
         .orderBy(asc(dbTables.createdAt))
         .limit(1);
       if (!table) throw new StepError("process.base_not_found", "The Base has no table this step can read");
-      // Exclude relations, formulas, and rollups that read other Bases.
       const own = table.defs.filter((d) => !readsOtherBases(d));
       const filter = view ? effectiveFilter(view.config, table.defs) : null;
       const named = [...filterColumns(filter), ...(view?.config.sorts ?? []).map((s) => s.prop)];
@@ -641,7 +638,11 @@ function queryBasePort(getDeps: () => AppDeps): QueryBasePort {
         for (const d of own) values[d.name] = r.props[d.id] ?? r.computed[d.id] ?? null;
         return values;
       });
-      return { output: { total: page.total, rows } };
+      const sources = await baseRowUntrustedSources(db, ctx.workspaceId, ctx.baseId, page.rows);
+      return {
+        output: { total: page.total, rows },
+        ...(sources.length > 0 ? { risk: { readPrivate: true, readExternal: true, sources } } : {}),
+      };
     },
   };
 }
@@ -676,7 +677,6 @@ async function sectorProviderInfo(
   return { kind: provider.kind, defaultModel: (fallback) => utilityModelFor(provider, fallback) };
 }
 
-/** Uses step/profile model, else provider's fast model (avoids Claude names on other providers). */
 export async function sectorModel(
   deps: AppDeps,
   sector: SectorRow,
@@ -710,7 +710,6 @@ async function askSector(
 }
 
 function taskPrompt(ctx: StepContext & { instructions: string }) {
-  // Escape `</data` so untrusted data cannot close the data block.
   const data = JSON.stringify({ input: ctx.input, steps: ctx.steps }, null, 1).replace(
     /<\/(data)/gi,
     "<\\/$1",
@@ -745,14 +744,14 @@ function agentTaskPort(getDeps: () => AppDeps, connectorRead: SectorConnectorRea
           connectorRead,
         });
       }
-      const { model } = await sectorModel(deps, sector, ctx.model?.model, DEFAULT_MODEL);
+      const { model, providerKind } = await sectorModel(deps, sector, ctx.model?.model, DEFAULT_MODEL);
       const res = await askSector(deps, ctx, {
         system:
           "You do one step of a process for a sector of the workspace. Answer with the step's result only.",
         prompt: taskPrompt(ctx),
         what: `Process step ${ctx.stepId}`,
         source: "other",
-        model,
+        model: providerKind ? model : (ctx.model?.model ?? sector.executionProfile.model ?? null),
         ...(ctx.model?.maxTokens ? { maxTokens: ctx.model.maxTokens } : {}),
       });
       if (!res.ok)
@@ -807,7 +806,6 @@ function debatePort(getDeps: () => AppDeps, budget: SectorBudgetPort): DebateChe
     async check(ctx) {
       const deps = getDeps();
       const sectorIds = ctx.sectorIds.length ? ctx.sectorIds : [ctx.sectorId];
-      // Caller sector pays; verify consulted sectors are active and under cap before any seat speaks.
       const callerBudget: SectorBudgetPort = {
         status: (q) => budget.status(q),
         async check(q) {
@@ -861,7 +859,6 @@ const ciCache = new BusinessCIReviewCache();
 const record = (v: unknown): Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 
-/** Triggerless runs evaluate policies as NOBODY (workspace-public only; restricted stays shielded). */
 const NOBODY: ActorRef = { type: "person", id: "" };
 
 function businessCiPort(getDeps: () => AppDeps, budget: SectorBudgetPort): BusinessCiPort {
@@ -883,13 +880,11 @@ function businessCiPort(getDeps: () => AppDeps, budget: SectorBudgetPort): Busin
       const where = { workspaceId: ctx.workspaceId, sectorIds: [ctx.sectorId], actor, actingFor };
       const named = (await officialPolicies(deps.db)(where)).filter((p) => ctx.policyPageIds.includes(p.id));
       const missing = [...new Set(ctx.policyPageIds)].filter((id) => !named.some((p) => p.id === id));
-      // Shield restricted policy ids, rules, and text from sector-visible run outputs and decisions.
       const shielded = named.map((p) => (p.restricted ? { ...p, readable: false } : p));
       const sector = await sectorIn(deps.db, ctx.workspaceId, ctx.sectorId);
       const { model, providerKind } = sector
         ? await sectorModel(deps, sector, ctx.model?.model, REVIEWER_MODEL)
         : { model: REVIEWER_MODEL, providerKind: null };
-      // Scope cache key to exact provider:model so different models never share verdicts.
       const modelId = providerKind ? `${providerKind}:${model}` : null;
       const ports: BusinessCIPorts = {
         ...businessCIPorts(
@@ -935,7 +930,6 @@ function businessCiPort(getDeps: () => AppDeps, budget: SectorBudgetPort): Busin
         return evaluations;
       };
       if (missing.length > 0) {
-        // Missing policy skips semantic stage (deterministic blocks still apply).
         const unreviewed = {
           ...ports,
           model: async () => ({ ok: false as const, error: "A policy is missing" }),

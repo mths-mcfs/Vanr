@@ -678,10 +678,24 @@ describe("ACP feature gate, login semantics, routing, access reduction, assignme
         if (!savedPrincipal) throw new Error("missing principal");
         expect(savedPrincipal.isPrimary).toBe(true);
         expect(savedPrincipal.harnessKind).toBe("acp");
-        expect(await runHarnessFor(server.deps, savedPrincipal, ana.user.id)).toEqual({ kind: "model" });
+        expect(await runHarnessFor(server.deps, savedPrincipal, ana.user.id)).toMatchObject({
+          kind: "unavailable",
+          code: "personal_plan",
+        });
         expect(
-          await runHarnessFor(server.deps, { ...savedPrincipal, harnessKind: "antigravity" }, ana.user.id),
-        ).toEqual({ kind: "model" });
+          await runHarnessFor(server.deps, savedPrincipal, ana.user.id, { isPrivateDm: true }),
+        ).toMatchObject({
+          kind: "remote",
+          executor: "acp",
+        });
+        expect(
+          await runHarnessFor(server.deps, { ...savedPrincipal, harnessKind: "antigravity" }, ana.user.id, {
+            isPrivateDm: true,
+          }),
+        ).toMatchObject({
+          kind: "remote",
+          executor: "antigravity",
+        });
 
         const toCodexCustom = await api(
           ana.browser,

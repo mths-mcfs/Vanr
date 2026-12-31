@@ -1,4 +1,4 @@
-import type { HandledStatus, Message, MessageMeta } from "@vanr/contract";
+import type { AiLane, ExecutionPurpose, HandledStatus, Message, MessageMeta } from "@vanr/contract";
 import { storableText } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
 import { COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
@@ -12,13 +12,19 @@ import { admitIssueWork, releaseSessions, syncSessions } from "../issue-sessions
 import { runWithLogContext } from "../log-context";
 import { log } from "../logger";
 import { type MessageRow, postMessage, toMessage } from "../messages";
-import { canUsePlan, EXECUTOR_NAME, runHarnessFor } from "../runners/plans";
+import { canUsePlan, isPrivateOwnerDm } from "../runners/plans";
+import { sectorIn } from "../sectors";
 import { budgetNotices } from "./budget";
 import { compactMessages } from "./compaction";
 import { enqueueUnresolvedFinish, finishRun } from "./finish";
+import {
+  classifyInferenceError,
+  createInferenceService,
+  type RunInferenceSession,
+} from "./inference-service";
 import { saveDraft } from "./intake";
 import { buildSystemPrompt, loadHistory } from "./prompt";
-import { HarnessError, harnessNotice } from "./remote-harness";
+import { HarnessError, harnessNotice, isPrincipalBlockedRunnerTool } from "./remote-harness";
 import {
   ACTIVE_STATUSES,
   BudgetExhausted,
@@ -341,6 +347,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
     };
 
     let archived = false;
+    let inferenceSession: RunInferenceSession | null = null;
     try {
       if (!(await host.agentActive(live.agent.id))) {
         archived = true;
@@ -352,34 +359,75 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         live.controller.abort(expired);
         throw expired;
       }
-      const modelProvider = async (): Promise<ModelProvider> => {
-        const p = await host.opts.providerFor(live.agent);
+      const requester = personOf(live.trigger);
+      const isPrivateDm = isPrivateOwnerDm(live.channel, live.agent.id, requester);
+      const sectorRow = live.channel.sectorId
+        ? await sectorIn(db, live.workspaceId, live.channel.sectorId)
+        : null;
+      const sectorProfile = sectorRow?.executionProfile ?? null;
+      const modelProvider = async (lane?: AiLane): Promise<ModelProvider> => {
+        const effort = lane?.effort ?? sectorProfile?.effort ?? undefined;
+        const p = await host.opts.providerFor({
+          workspaceId: live.workspaceId,
+          credentialId: lane?.credentialId ?? live.agent.credentialId,
+          model: lane?.model ?? live.agent.model,
+          ...(effort ? { effort } : {}),
+        });
         if ("error" in p) throw new ModelError("auth", p.error);
         return p;
       };
-      let harness = await runHarnessFor(host.deps, live.agent, personOf(live.trigger));
-      if (harness.kind === "unavailable" && harness.code !== "personal_plan" && live.agent.harnessFallback)
-        harness = { kind: "model" };
-      if (harness.kind === "unavailable")
-        throw new HarnessError(
-          harness.code,
-          `${EXECUTOR_NAME[harness.executor]} is not available (${harness.code})`,
-          harness.executor,
-          harness.runner?.id ?? null,
-        );
-      const remote = harness.kind === "remote" ? harness : null;
-      const provider: ModelProvider | null = remote ? null : await modelProvider();
+      const purpose: ExecutionPurpose = live.agent.isPrimary
+        ? "principal"
+        : live.channel.sectorId
+          ? "sector"
+          : "utility";
+      const inference = createInferenceService(host);
+      const route = await inference.resolveRoute({
+        workspaceId: live.workspaceId,
+        purpose,
+        sectorId: live.channel.sectorId ?? null,
+        actorUserId: requester,
+        mode: "server_managed_loop",
+        isPrivateDm,
+        agent: live.agent,
+        sectorProfile,
+        allowPaidFallback: live.agent.harnessKind !== "model" ? live.agent.harnessFallback : false,
+      });
+      const loopMode = route.lanes[0]?.kind === "harness" ? "harness_managed_loop" : "server_managed_loop";
+      inferenceSession = await inference.openRunSession({
+        workspaceId: live.workspaceId,
+        route,
+        mode: loopMode,
+        actorUserId: requester,
+        agent: live.agent,
+        runId: live.runId,
+        isPrivateDm,
+        signal: live.controller.signal,
+      });
+      const remote = inferenceSession.current.remote;
+      const provider: ModelProvider | null = remote
+        ? null
+        : await modelProvider(inferenceSession.current.lane);
       testModel = provider?.kind === "fake";
       if (remote) {
-        const plan = remote.runner;
+        if (live.agent.isPrimary) live.runner = null;
+        const plan = remote.isSharedAccount ? null : remote.runner;
         live.plan = plan;
-        const others = live.inbox.filter((m) => !canUsePlan(personOf(m), plan));
-        if (others.length) {
-          const ids = new Set(others.map((m) => m.id));
-          live.inbox = live.inbox.filter((m) => !ids.has(m.id));
-          live.handles = live.handles.filter((id) => !ids.has(id));
-          live.after.push(...others);
-          await releaseSessions(host.deps, live.runId, [...ids]);
+        if (plan) {
+          const others = live.inbox.filter(
+            (m) =>
+              !canUsePlan(personOf(m), plan, {
+                isPrimary: live.agent.isPrimary,
+                isPrivateDm: isPrivateOwnerDm(live.channel, live.agent.id, personOf(m)),
+              }),
+          );
+          if (others.length) {
+            const ids = new Set(others.map((m) => m.id));
+            live.inbox = live.inbox.filter((m) => !ids.has(m.id));
+            live.handles = live.handles.filter((id) => !ids.has(id));
+            live.after.push(...others);
+            await releaseSessions(host.deps, live.runId, [...ids]);
+          }
         }
         usageModel = remote.model ? `${remote.executor}:${remote.model}` : remote.executor;
         await db.update(runs).set({ model: usageModel }).where(eq(runs.id, live.runId));
@@ -394,7 +442,8 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
       const tools = offered.filter(
         (t) =>
           (!t.builtin || claudeApi || (remote !== null && t.builtin !== COMPUTER_TOOLSET)) &&
-          !(draftFor && t.name === "ask_user"),
+          !(draftFor && t.name === "ask_user") &&
+          !(live.agent.isPrimary && remote !== null && isPrincipalBlockedRunnerTool(t.name, t.builtin)),
       );
       const baseSpecs = toolSpecs(tools);
       const pinned = await pinnedTools(db, live.agent.id, host.deps.now(), {
@@ -432,6 +481,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         remote,
         provider,
         modelProvider,
+        inferenceSession,
         initialBudget,
         historyEntries,
         persistCompactionArchive,
@@ -464,6 +514,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         },
       });
       finalText = turnResult.finalText;
+      await inferenceSession.closeCompleted();
       const deferred = deferUnheard(live);
       await releaseSessions(host.deps, live.runId, deferred);
       if (!turnResult.finished && live.limits) throw new StepLimit(maxTurns);
@@ -582,6 +633,17 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
       const err = reason instanceof TimeLimit ? reason : caught;
       const canceled =
         !(err instanceof TimeLimit) && (err instanceof RunCanceled || live.controller.signal.aborted);
+      if (inferenceSession) {
+        const classified = classifyInferenceError(err);
+        await inferenceSession
+          .closeIfOpen(
+            canceled || archived ? "canceled" : "failed",
+            canceled || archived ? null : classified.failureClass,
+            canceled || archived ? "canceled" : classified.errorCode,
+            canceled || archived ? "Canceled" : classified.errorMessage,
+          )
+          .catch(() => {});
+      }
       clearInterval(beat);
       if (deadline) clearTimeout(deadline);
       if ((canceled || err instanceof TimeLimit) && !archived)

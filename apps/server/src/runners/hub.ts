@@ -137,6 +137,8 @@ const REFUSED_BEFORE_START: ReadonlySet<RunnerErrorCode> = new Set([
   "sandbox_not_ready",
   "person_driving",
   "page_changed",
+  "plan_limit",
+  "not_logged_in",
 ]);
 
 export class RunnerCallError extends Error {
@@ -165,6 +167,7 @@ interface Pending {
   onOutput?: (stream: "stdout" | "stderr", chunk: string) => void;
   onHarnessEvent?: (event: HarnessEvent) => void;
   onHarnessTool?: HarnessToolHandler;
+  callState?: { started: boolean };
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -392,6 +395,7 @@ export class RunnerHub {
     const id = newId("rq");
     let onAbort = () => {};
     let delivered = false;
+    const state = { started: false };
     try {
       if (opts.signal?.aborted) throw canceled();
       if (!authorized()) throw new RunnerCallError("canceled", "Canceled: the access it ran under changed");
@@ -439,6 +443,7 @@ export class RunnerHub {
           onOutput: opts.onOutput,
           onHarnessEvent: opts.onHarnessEvent,
           onHarnessTool: opts.onHarnessTool,
+          callState: state,
           timer,
         });
         if (opts.terminal) {
@@ -484,8 +489,11 @@ export class RunnerHub {
         } else delivered = true;
       });
     } catch (err) {
-      // Only `REFUSED_BEFORE_START` guarantees the request did not execute.
-      if (delivered && err instanceof RunnerCallError && !REFUSED_BEFORE_START.has(err.code))
+      if (
+        delivered &&
+        err instanceof RunnerCallError &&
+        (state.started || !REFUSED_BEFORE_START.has(err.code))
+      )
         err.reached = true;
       throw err;
     } finally {
@@ -524,6 +532,7 @@ export class RunnerHub {
         log.warn("runner.foreign_output", { runnerId: from.data.runnerId, id: frame.id });
       return;
     }
+    if (p.callState) p.callState.started = true;
     const term = frame.terminal ? this.terminals.get(frame.id) : undefined;
     const ownedTerm = term && term.socket === from ? term : undefined;
     if (ownedTerm && frame.terminal?.state === "ready" && frame.terminal.interactive) {
@@ -921,11 +930,14 @@ export class RunnerHub {
     const p = this.pendingOf(from, frame.id);
     if (!p && this.pending.has(frame.id))
       log.warn("runner.foreign_harness_event", { runnerId: from.data.runnerId, id: frame.id });
+    if (p?.callState) p.callState.started = true;
     p?.onHarnessEvent?.(frame.event);
   }
 
   onHarnessTool(from: RunnerSocket, frame: { id: string; callId: string; name: string; input: unknown }) {
-    const handler = this.pendingOf(from, frame.id)?.onHarnessTool;
+    const p = this.pendingOf(from, frame.id);
+    if (p?.callState) p.callState.started = true;
+    const handler = p?.onHarnessTool;
     const runnerId = from.data.runnerId ?? "";
     const reply = (out: { content: string; isError: boolean }) =>
       this.send(runnerId, {
