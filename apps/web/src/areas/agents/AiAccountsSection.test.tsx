@@ -257,7 +257,7 @@ describe("AI execution accounts UI", () => {
     expect(personalList.textContent).toContain("Private to owner");
     expect(section.textContent).not.toContain("Jonas Private Codex");
 
-    const fleetList = within(section).getByRole("list", { name: "Runner fleet capacity" });
+    const fleetList = within(section).getByRole("list", { name: "Execution fleet capacity" });
     expect(fleetList.textContent).toContain("Iris Laptop");
     expect(fleetList.textContent).toContain("Personal scope");
     expect(fleetList.textContent).toContain("Up to 2 concurrent harnesses");
@@ -388,7 +388,7 @@ describe("AI execution accounts UI", () => {
       "Pessoal (só você)",
     );
     expect(
-      within(section).getByRole("list", { name: "Capacidade da frota de runners" }).textContent,
+      within(section).getByRole("list", { name: "Capacidade da frota de execução" }).textContent,
     ).toContain("Escopo pessoal");
     expect(within(section).getByRole("button", { name: "Oferecer ao espaço" })).toBeDefined();
   });

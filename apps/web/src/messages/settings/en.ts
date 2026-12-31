@@ -162,7 +162,7 @@ export default {
   "aiAccounts.workspaceHelp":
     "Shared execution requires two independent keys: owner consent and an active admin grant.",
   "aiAccounts.workspaceEmpty": "No workspace execution accounts yet.",
-  "aiAccounts.fleetGroup": "Runner fleet capacity",
+  "aiAccounts.fleetGroup": "Execution fleet capacity",
   "aiAccounts.fleetEmpty": "No runners are connected to this workspace yet.",
   "aiAccounts.scope.personal": "Personal (only you)",
   "aiAccounts.scope.workspace": "Workspace",

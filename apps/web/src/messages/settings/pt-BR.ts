@@ -165,7 +165,7 @@ export default {
   "aiAccounts.workspaceHelp":
     "O uso compartilhado exige duas chaves independentes: consentimento do dono e concessão ativa de um admin.",
   "aiAccounts.workspaceEmpty": "Nenhuma conta compartilhada no espaço ainda.",
-  "aiAccounts.fleetGroup": "Capacidade da frota de runners",
+  "aiAccounts.fleetGroup": "Capacidade da frota de execução",
   "aiAccounts.fleetEmpty": "Nenhum runner conectado a este espaço ainda.",
   "aiAccounts.scope.personal": "Pessoal (só você)",
   "aiAccounts.scope.workspace": "Espaço",
