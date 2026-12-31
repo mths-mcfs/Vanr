@@ -32,7 +32,7 @@ const listQuery = z.object({
   sectorId: id.optional(),
   kind: z.enum(KINDS).optional(),
   order: z.enum(["oldest", "newest"]).optional(),
-  urgent: z.enum(["0", "1", "false", "true"]).optional(),
+  urgent: z.enum(["1", "true"]).optional(),
   cursor: z.string().max(200).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
@@ -116,7 +116,7 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
     return c.json(
       (await listDecisions(db, me, {
         ...rest,
-        ...(urgent !== undefined ? { urgent: urgent === "1" || urgent === "true" } : {}),
+        ...(urgent !== undefined ? { urgent: true } : {}),
         now: now(),
       })) satisfies {
         decisions: DecisionItem[];

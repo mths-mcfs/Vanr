@@ -35,14 +35,13 @@ import { approvalStatus, type DecisionInput, type DecisionRow, toDecisionItem } 
 import {
   countOpenDecisionsBySector,
   type DecisionFilter,
-  type DecisionOrder,
   getDecision,
   itemFor,
   listDecisions,
   withoutUnreadPages,
 } from "./query";
 
-export { countOpenDecisionsBySector, type DecisionFilter, type DecisionOrder, getDecision, listDecisions };
+export { countOpenDecisionsBySector, type DecisionFilter, getDecision, listDecisions };
 
 const {
   agents,

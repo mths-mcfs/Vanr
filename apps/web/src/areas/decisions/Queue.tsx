@@ -1,7 +1,7 @@
 import { useApiQuery } from "@vanr/client/react";
 import type { DecisionItem, DecisionKind } from "@vanr/contract";
 import { Button, ErrorState, Group, GroupActions, Row, Screen, Select, SelectItem, Skeleton } from "@vanr/ui";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, type RefObject, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
@@ -82,17 +82,19 @@ function QueueView({ workspaceId, filter }: { workspaceId: string; filter: Filte
   useDocumentTitle(shell("route.decisions"));
   const sectors = useSectors(workspaceId);
   const processes = useProcesses(workspaceId);
+  const statusRef = useRef<HTMLButtonElement>(null);
   const listKey = `${workspaceId}|${filter.view}|${filter.kind ?? ""}|${filter.sectorId ?? ""}|${filter.urgent ? "1" : ""}|${filter.order}`;
   return (
     <Screen width="narrow" className="decisions">
       <h1 className="vr-visually-hidden">{shell("route.decisions")}</h1>
-      <QueueFilters workspaceId={workspaceId} filter={filter} sectors={sectors} />
+      <QueueFilters workspaceId={workspaceId} filter={filter} sectors={sectors} statusRef={statusRef} />
       <QueueList
         key={listKey}
         workspaceId={workspaceId}
         filter={filter}
         sectors={sectors}
         processes={processes}
+        onClearFocus={() => statusRef.current?.focus()}
       />
     </Screen>
   );
@@ -103,11 +105,13 @@ function QueueList({
   filter,
   sectors,
   processes,
+  onClearFocus,
 }: {
   workspaceId: string;
   filter: Filter;
   sectors: Sectors;
   processes: Processes;
+  onClearFocus: () => void;
 }) {
   const t = useMessages("decisions");
   const [count, setCount] = useState(1);
@@ -120,6 +124,7 @@ function QueueList({
       processes={processes}
       left={count - 1}
       onMore={() => setCount((current) => current + 1)}
+      onClearFocus={onClearFocus}
     />
   );
   return filter.view === "waiting" ? (
@@ -137,10 +142,12 @@ function QueueFilters({
   workspaceId,
   filter,
   sectors,
+  statusRef,
 }: {
   workspaceId: string;
   filter: Filter;
   sectors: Sectors;
+  statusRef: RefObject<HTMLButtonElement | null>;
 }) {
   const t = useMessages("decisions");
   const go = useGo();
@@ -154,6 +161,7 @@ function QueueFilters({
   return (
     <fieldset className="decisions-bar" aria-label={t("filter.bar")}>
       <Select
+        ref={statusRef}
         aria-label={t("filter.status")}
         value={filter.view === "decided" ? "closed" : "open"}
         onValueChange={(value) => {
@@ -175,7 +183,7 @@ function QueueFilters({
           </SelectItem>
         ))}
         {filter.sectorId !== null && sectors.byId(filter.sectorId) === undefined && (
-          <SelectItem value={filter.sectorId}>{filter.sectorId}</SelectItem>
+          <SelectItem value={filter.sectorId}>{t("filter.sector.unknown")}</SelectItem>
         )}
       </Select>
       <Select
@@ -228,6 +236,7 @@ function QueuePage({
   processes,
   left,
   onMore,
+  onClearFocus,
 }: {
   workspaceId: string;
   filter: Filter;
@@ -236,6 +245,7 @@ function QueuePage({
   processes: Processes;
   left: number;
   onMore: () => void;
+  onClearFocus: () => void;
 }) {
   const t = useMessages("decisions");
   const describe = useErrorMessage("decisions");
@@ -284,6 +294,7 @@ function QueuePage({
         processes={processes}
         left={left - 1}
         onMore={onMore}
+        onClearFocus={onClearFocus}
       />
     ) : waiting ? (
       <li className="decisions-more">
@@ -301,7 +312,7 @@ function QueuePage({
   return (
     <>
       {cursor === null && decisions.length === 0 && (
-        <Empty workspaceId={workspaceId} view={filter.view} narrowed={narrowed} />
+        <Empty workspaceId={workspaceId} view={filter.view} narrowed={narrowed} onClearFocus={onClearFocus} />
       )}
       {decisions.map((item) =>
         waiting ? (
@@ -345,16 +356,33 @@ function DecidedRow({
   );
 }
 
-function Empty({ workspaceId, view, narrowed }: { workspaceId: string; view: View; narrowed: boolean }) {
+function Empty({
+  workspaceId,
+  view,
+  narrowed,
+  onClearFocus,
+}: {
+  workspaceId: string;
+  view: View;
+  narrowed: boolean;
+  onClearFocus: () => void;
+}) {
   const t = useMessages("decisions");
   return (
     <li className="decisions-empty">
-      <p>{view === "waiting" ? t("list.empty.waiting") : t("list.empty.decided")}</p>
+      <p>
+        {narrowed
+          ? t("list.empty.narrowed")
+          : view === "waiting"
+            ? t("list.empty.waiting")
+            : t("list.empty.decided")}
+      </p>
       {narrowed ? (
         <AppLink
           route="decisions"
           params={{ workspaceId }}
           search={view === "decided" ? { status: "closed" } : {}}
+          onClick={onClearFocus}
         >
           {t("filter.clear")}
         </AppLink>

@@ -44,6 +44,7 @@ export default {
   "filter.status": "Status",
   "filter.sector": "Sector",
   "filter.sector.all": "All sectors",
+  "filter.sector.unknown": "Selected sector",
   "filter.kind": "Type",
   "filter.kind.all": "All types",
   "filter.urgency": "Urgency",
@@ -57,6 +58,7 @@ export default {
   "list.failed": "The decisions could not be loaded",
   "list.empty.waiting": "Nothing waits for you.",
   "list.empty.decided": "Nothing was decided yet.",
+  "list.empty.narrowed": "No decision matches these filters.",
   "list.empty.seeDecided": "See what was decided",
   "list.more": "Load more",
 

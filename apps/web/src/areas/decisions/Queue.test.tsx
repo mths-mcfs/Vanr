@@ -146,7 +146,7 @@ describe("what waits for the person", () => {
     await waitFor(() =>
       expect(listCalls(app.server).at(-1)).toMatchObject({ sectorId: "sec_sales", kind: "process_ask" }),
     );
-    expect(await screen.findByText("Nothing waits for you.")).toBeDefined();
+    expect(await screen.findByText("No decision matches these filters.")).toBeDefined();
   });
 });
 
@@ -275,11 +275,13 @@ describe("filters and oldest-first ordering", () => {
     );
   });
 
-  test("narrowed empty state offers Clear filters and restores the view", async () => {
+  test("narrowed empty state shows filter-specific text, offers Clear filters, and keeps keyboard focus in the filter bar", async () => {
     const { app } = await open(undefined, `${QUEUE}?sector=sec_sales&kind=process_ask&urgent=1`);
-    expect(await screen.findByText("Nothing waits for you.")).toBeDefined();
+    expect(await screen.findByText("No decision matches these filters.")).toBeDefined();
+    expect(screen.queryByText("Nothing waits for you.")).toBeNull();
     await app.user.click(screen.getByRole("link", { name: "Clear filters" }));
     await waitFor(() => expect(app.address()).toBe(QUEUE));
     expect(await screen.findByRole("article", { name: "Post in #print-queue" })).toBeDefined();
+    expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "Status" }));
   });
 });

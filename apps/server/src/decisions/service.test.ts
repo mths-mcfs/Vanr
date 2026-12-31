@@ -1574,6 +1574,8 @@ describe("ordering and urgency filters", () => {
     expect(badOrder.status).toBe(400);
     const badUrgent = await app.request(`/api/v1/workspaces/${ws}/decisions?urgent=yes`);
     expect(badUrgent.status).toBe(400);
+    const badUrgentZero = await app.request(`/api/v1/workspaces/${ws}/decisions?urgent=0`);
+    expect(badUrgentZero.status).toBe(400);
     const badCursor = await app.request(`/api/v1/workspaces/${ws}/decisions?order=oldest&cursor=bad`);
     expect(badCursor.status).toBe(400);
   });

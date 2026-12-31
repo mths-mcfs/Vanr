@@ -225,7 +225,6 @@ function DebatesColumn({ workspaceId, routeId }: { workspaceId: string; routeId:
   const go = useGo();
   const filter = useCurrentParam("filter");
   const view = useCurrentParam("view");
-  const mine = useCurrentParam("mine");
   const onList = routeId === "debates";
   return (
     <>
@@ -248,9 +247,7 @@ function DebatesColumn({ workspaceId, routeId }: { workspaceId: string; routeId:
           <Item
             route="debates"
             workspaceId={workspaceId}
-            current={
-              (onList || routeId === "debate") && view === undefined && filter === undefined && mine !== "1"
-            }
+            current={(onList || routeId === "debate") && view === undefined && filter === undefined}
           >
             {t("debates.all")}
           </Item>

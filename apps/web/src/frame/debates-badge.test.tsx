@@ -6,7 +6,7 @@ import { countWaitingDebates, isDebateAwaitingHuman } from "./debates-badge.ts";
 
 const WS = "workspace_birchwood";
 const HOME = `/workspace/${WS}`;
-const rail = () => screen.getByRole("navigation", { name: "Areas" });
+const findRail = () => screen.findByRole("navigation", { name: "Areas" });
 
 const makeDebate = (overrides: Partial<Debate> = {}): Debate => ({
   id: "deb_1",
@@ -171,7 +171,8 @@ describe("Debates rail badge", () => {
     const server = newServer();
     const app = await renderApp({ path: `${HOME}/wiki`, signedInAs: "usr_ana", server });
 
-    const initial = await within(rail()).findByRole("link", { name: "Debates, 1 waiting" });
+    const nav = await findRail();
+    const initial = await within(nav).findByRole("link", { name: "Debates, 1 waiting" });
     expect(initial.textContent).toBe("1");
 
     const ink = server.debates.debates.find((each) => each.id === "deb_ink");
@@ -181,7 +182,7 @@ describe("Debates rail badge", () => {
     await act(async () => {
       server.emit(WS, { type: "debate.turn_requested", debateId: "deb_ink", title: ink.title });
     });
-    const afterTurn = await within(rail()).findByRole("link", { name: "Debates, 2 waiting" });
+    const afterTurn = await within(nav).findByRole("link", { name: "Debates, 2 waiting" });
     expect(afterTurn.textContent).toBe("2");
 
     ink.waitingUserIds = [];
@@ -192,7 +193,7 @@ describe("Debates rail badge", () => {
       server.emit(WS, { type: "debate.updated", debateId: "deb_ink" });
     });
     await waitFor(() =>
-      expect(within(rail()).getByRole("link", { name: "Debates, 2 waiting" }).textContent).toBe("2"),
+      expect(within(nav).getByRole("link", { name: "Debates, 2 waiting" }).textContent).toBe("2"),
     );
 
     ink.verdictState = {
@@ -203,25 +204,26 @@ describe("Debates rail badge", () => {
     await act(async () => {
       server.emit(WS, { type: "debate.updated", debateId: "deb_ink" });
     });
-    await within(rail()).findByRole("link", { name: "Debates, 1 waiting" });
+    await within(nav).findByRole("link", { name: "Debates, 1 waiting" });
 
     server.force("listDebates", { kind: "error", status: 200, code: "malformed" });
     await act(async () => {
       server.emit(WS, { type: "debate.updated", debateId: "deb_paper" });
     });
-    await within(rail()).findByRole("link", { name: "Debates" });
+    await within(nav).findByRole("link", { name: "Debates" });
 
     server.unforce("listDebates");
     await act(async () => {
       server.emit(WS, { type: "debate.updated", debateId: "deb_paper" });
     });
-    await within(rail()).findByRole("link", { name: "Debates, 1 waiting" });
+    await within(nav).findByRole("link", { name: "Debates, 1 waiting" });
     app.unmount();
   });
 
   test("omits the badge when no debate waits on the member", async () => {
     await renderApp({ path: `${HOME}/wiki`, signedInAs: "usr_iris" });
-    const link = await within(rail()).findByRole("link", { name: "Debates" });
+    const nav = await findRail();
+    const link = await within(nav).findByRole("link", { name: "Debates" });
     expect(link.textContent).toBe("");
   });
 });

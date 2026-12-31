@@ -10,7 +10,7 @@ import { type DecisionRow, toDecisionItem } from "./projectors";
 
 const { agents, approvals, decisionItems, knowledgePages, members, sectorMembers } = schema;
 
-export const URGENT_WINDOW_MS = 24 * 60 * 60 * 1000;
+const URGENT_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 export type DecisionOrder = "newest" | "oldest";
 
@@ -30,7 +30,7 @@ export type Listed = { row: DecisionRow; approval: ApprovalRow | null; seesWork:
 const effectiveStatus = sql`(case when ${decisionItems.kind} = 'action_approval' then ${approvals.status} else ${decisionItems.status} end)`;
 const createdMs = sql`date_trunc('milliseconds', ${decisionItems.createdAt})`;
 
-export function visibleSql(me: WorkspaceMember): SQL {
+function visibleSql(me: WorkspaceMember): SQL {
   const admin = can(me.role, "configure");
   const mySectors = sql`(select ${sectorMembers.sectorId} from ${sectorMembers} where ${sectorMembers.workspaceId} = ${me.workspaceId} and ${sectorMembers.userId} = ${me.userId})`;
   const inSector = admin
