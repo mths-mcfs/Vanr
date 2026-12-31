@@ -152,6 +152,23 @@ describe("connection", () => {
     expect(refetches).toBe(1);
   });
 
+  test("manual stop and start refetches after an initial failure and after a stable connection", () => {
+    let refetches = 0;
+    const { rt, sockets, clock } = setup({ onReconnect: () => refetches++ });
+    rt.start();
+    sockets.last.drop();
+    rt.stop();
+    rt.start();
+    sockets.last.open();
+    expect(refetches).toBe(1);
+
+    clock.advance(STABLE_AFTER_MS);
+    rt.stop();
+    rt.start();
+    sockets.last.open();
+    expect(refetches).toBe(2);
+  });
+
   test("4401 ends it: no reconnect, and the app is told the session ended", () => {
     const ended: string[] = [];
     const { rt, sockets, clock, statuses } = setup({ onEnded: (s) => ended.push(s) });

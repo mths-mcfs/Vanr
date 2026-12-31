@@ -382,4 +382,56 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
     expect(t.realtime.status).toBe("stopped");
     t.queryClient.clear();
   });
+
+  test("switching client and realtime skips initial invalidation and invalidates only the new client key on reconnect", async () => {
+    const t = setup();
+    const invalidate = spyOn(t.queryClient, "invalidateQueries");
+    await act(() =>
+      t.root.render(
+        <VanrProvider client={t.client} realtime={t.realtime} queryClient={t.queryClient}>
+          <p>ok</p>
+        </VanrProvider>,
+      ),
+    );
+    await settle();
+    await act(() => t.sockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(0);
+
+    const oldSocket = t.sockets.last;
+    const nextClient = createClient({ fetch: t.server.fetch });
+    const nextSockets = fakeSockets();
+    const nextRealtime = new RealtimeClient({
+      workspaceId: "ws_2",
+      baseUrl: "http://localhost",
+      createSocket: nextSockets.create,
+      clock: t.clock,
+      random: () => 1,
+    });
+
+    await act(() =>
+      t.root.render(
+        <VanrProvider client={nextClient} realtime={nextRealtime} queryClient={t.queryClient}>
+          <p>ok</p>
+        </VanrProvider>,
+      ),
+    );
+    await settle();
+    expect(t.realtime.status).toBe("stopped");
+    expect(oldSocket.closedWith?.code).toBe(1000);
+    await act(() => nextSockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(0);
+
+    nextSockets.last.drop();
+    t.clock.advance(500);
+    await act(() => nextSockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenNthCalledWith(1, { queryKey: clientKey(nextClient) });
+
+    invalidate.mockRestore();
+    await act(() => t.root.unmount());
+    t.queryClient.clear();
+  });
 }
