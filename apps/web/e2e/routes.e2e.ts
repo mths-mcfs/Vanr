@@ -46,18 +46,24 @@ function signedWebhook(hookInput: string, id: string, phone: string, text: strin
 
 function createRequestTracker(page: Page) {
   const inFlight = new Set<Request>();
-  const waiters = new Set<() => void>();
+  const waiters = new Set<{ onActivity: () => void; cancel: () => void }>();
+  let awaitingInitialNav = true;
   const isTracked = (request: Request) => {
     const type = request.resourceType();
     return type !== "websocket" && type !== "eventsource" && /^https?:/.test(request.url());
   };
   const notify = () => {
-    if (inFlight.size !== 0) return;
-    for (const resolve of waiters) resolve();
-    waiters.clear();
+    for (const waiter of waiters) waiter.onActivity();
   };
   const onRequest = (request: Request) => {
-    if (isTracked(request)) inFlight.add(request);
+    if (awaitingInitialNav && request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      awaitingInitialNav = false;
+      inFlight.clear();
+    }
+    if (isTracked(request)) {
+      inFlight.add(request);
+      notify();
+    }
   };
   const onDone = (request: Request) => {
     if (inFlight.delete(request)) notify();
@@ -65,39 +71,57 @@ function createRequestTracker(page: Page) {
   page.on("request", onRequest);
   page.on("requestfinished", onDone);
   page.on("requestfailed", onDone);
-  const waitForZero = (timeoutMs: number) => {
-    if (inFlight.size === 0 || timeoutMs <= 0) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      const finish = () => {
-        clearTimeout(timer);
-        waiters.delete(finish);
-        resolve();
+  const waitForQuiet = (quietMs: number, deadline: number) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let quietTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearQuiet = () => {
+        if (quietTimer !== undefined) {
+          clearTimeout(quietTimer);
+          quietTimer = undefined;
+        }
       };
-      const timer = setTimeout(finish, timeoutMs);
-      waiters.add(finish);
+      const finish = (settled: boolean) => {
+        clearQuiet();
+        clearTimeout(maxTimer);
+        waiters.delete(waiter);
+        resolve(settled);
+      };
+      const arm = () => {
+        clearQuiet();
+        if (inFlight.size === 0) {
+          quietTimer = setTimeout(() => finish(true), quietMs);
+        }
+      };
+      const waiter = { onActivity: arm, cancel: () => finish(false) };
+      const maxTimer = setTimeout(() => finish(false), remaining);
+      waiters.add(waiter);
+      arm();
     });
   };
   return {
-    async waitForSettled(timeoutMs = 5_000) {
+    async waitForSettled(timeoutMs = 5_000, quietMs = 200) {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        await waitForZero(deadline - Date.now());
+        const quiet = await waitForQuiet(quietMs, deadline);
+        if (!quiet) return false;
         await page.evaluate(
           () =>
             new Promise<void>((resolve) =>
               requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
             ),
         );
-        if (inFlight.size === 0) return;
+        if (inFlight.size === 0) return true;
       }
+      return false;
     },
     dispose() {
       page.off("request", onRequest);
       page.off("requestfinished", onDone);
       page.off("requestfailed", onDone);
       inFlight.clear();
-      for (const resolve of waiters) resolve();
-      waiters.clear();
+      for (const waiter of [...waiters]) waiter.cancel();
     },
   };
 }
@@ -153,7 +177,10 @@ async function checkRoute(
         intervals: [25, 50, 50, 100],
       })
       .toBeGreaterThan(0);
-    await tracker.waitForSettled(5_000);
+    const settled = await tracker.waitForSettled(5_000, 200);
+    if (!settled) {
+      test.info().annotations.push({ type: "settle-timeout", description: path });
+    }
     await expect(page.locator('[aria-busy="true"]'), `post-idle loading settled on ${path}`).toHaveCount(0, {
       timeout: 15_000,
     });
@@ -215,7 +242,7 @@ async function setupPrincipal(
   return { workspaceId, base, general, agent, principalThread };
 }
 
-test("guest, onboarding, settings sections, and redirects open cleanly", async ({
+test("guest, onboarding, and redirects open cleanly", async ({
   browser,
   server,
   locale,
@@ -262,10 +289,6 @@ test("guest, onboarding, settings sections, and redirects open cleanly", async (
   }
 
   await signIn(owner);
-  for (const section of Object.keys(SETTINGS_SECTIONS)) {
-    await checkRoute(page, t, fillPath(ROUTES.settings.path, { workspaceId, section }));
-  }
-
   for (const redirect of REDIRECTS) {
     const from = fillPath(redirect.from, { workspaceId, agentId: agent.id });
     const to = fillPath(redirect.to, { workspaceId });
@@ -284,7 +307,15 @@ test("guest, onboarding, settings sections, and redirects open cleanly", async (
   });
 });
 
-test("every declared workspace route opens cleanly", async ({ server, t, seedUser, signIn, apiAs, page }) => {
+test("every declared workspace route and settings section opens cleanly", async ({
+  server,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+  invite,
+  page,
+}) => {
   test.setTimeout(120_000);
   const owner = await seedUser({ workspace: "All Routes Journey" });
   const colleague = await seedUser({ joins: { by: owner } });
@@ -458,6 +489,7 @@ test("every declared workspace route opens cleanly", async ({ server, t, seedUse
     await api.post(`${base}/plugins`, { data: { catalogSlug: "workspace-pulse" } }),
     "plugin",
   );
+  await invite(owner, { email: `visitor-${Date.now()}@people.example`, role: "member" });
 
   const paramsByRoute: Record<
     Exclude<RouteId, (typeof GUEST_ROUTE_IDS)[number] | "onboarding" | "settings">,
@@ -517,5 +549,9 @@ test("every declared workspace route opens cleanly", async ({ server, t, seedUse
       await frame.locator('#note-form button[type="submit"]').click();
       await expect(frame.locator("#notes-list")).toContainText("E2E sandbox note", { timeout: 15_000 });
     }
+  }
+
+  for (const section of Object.keys(SETTINGS_SECTIONS)) {
+    await checkRoute(page, t, fillPath(ROUTES.settings.path, { workspaceId, section }));
   }
 });

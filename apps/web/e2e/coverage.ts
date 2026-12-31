@@ -382,11 +382,11 @@ export const COVERAGE: readonly Journey[] = [
     by: [
       {
         file: "routes.e2e.ts",
-        test: "guest, onboarding, settings sections, and redirects open cleanly",
+        test: "guest, onboarding, and redirects open cleanly",
       },
       {
         file: "routes.e2e.ts",
-        test: "every declared workspace route opens cleanly",
+        test: "every declared workspace route and settings section opens cleanly",
       },
     ],
   },
