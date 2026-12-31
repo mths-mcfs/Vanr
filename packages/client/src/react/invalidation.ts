@@ -456,11 +456,11 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "process.run_updated": {
     keys: (p, ctx) => {
       const k = ws(ctx);
-      const { processId, runId } = p;
       return [
-        k("listProcessRuns", { processId }),
-        k("getProcessRun", { processId, runId }),
-        k("listProcessRunSteps", { processId, runId }),
+        k("listProcesses"),
+        k("listProcessRuns", { processId: p.processId }),
+        k("getProcessRun", { processId: p.processId, runId: p.runId }),
+        k("listProcessRunSteps", { processId: p.processId, runId: p.runId }),
         k("listDecisions"),
         k("listSectorSummaries"),
         k("getSectorBudget", { sectorId: p.sectorId }),

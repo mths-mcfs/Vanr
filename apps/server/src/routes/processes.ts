@@ -25,6 +25,7 @@ import {
   runSteps,
   sectorProcessAccess,
   toProcess,
+  toProcessListItem,
   toRun,
   toStep,
   toVersion,
@@ -111,11 +112,13 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
   app.get(`${WORKSPACE}/processes`, async (c) => {
     const me = requireMember(c);
     const q = readQuery(c, z.object({ sectorId: id.optional(), archived: z.enum(["0", "1"]).optional() }));
-    const rows = await listProcesses(c.get("deps").db, me, {
+    const { db, now } = c.get("deps");
+    const rows = await listProcesses(db, me, {
       ...(q.sectorId ? { sectorId: q.sectorId } : {}),
       archived: q.archived === "1",
+      at: now(),
     });
-    return c.json({ processes: rows.map((r) => toProcess(r.row, r.manage)) });
+    return c.json({ processes: rows.map(toProcessListItem) });
   });
 
   app.post(`${WORKSPACE}/processes`, async (c) => {
@@ -248,7 +251,6 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     const a = await access(c);
     const { db, now } = c.get("deps");
     const row = await resumeProcess(db, a, now());
-    // Post-commit wake failures only log; the next check picks up resumed runs.
     await ports.motor()?.resumePaused(a.workspaceId, a.process.id);
     return c.json({ process: toProcess(await changed(c, row), true) });
   });
@@ -295,7 +297,6 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
       processId: a.process.id,
       input: boundedInput(body.input),
       mode,
-      // Namespace client dedupe keys by mode to avoid colliding with routines or coordinator runs.
       dedupeKey: body.dedupeKey ? `http:${mode}:${body.dedupeKey}` : null,
       trigger: "manual",
       startedBy: { type: "person", id: me.userId },
@@ -356,7 +357,6 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
   });
 }
 
-/** Builds drafter context from sector Bases, readable official policies, and granted connections (no agents). */
 export async function builderContext(db: Db, me: WorkspaceMember, sectorId: string): Promise<BuilderContext> {
   const { dbDatabases, knowledgePages, sectorGrants, connections } = schema;
   const [bases, pages, grants] = await Promise.all([

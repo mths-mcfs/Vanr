@@ -1,4 +1,3 @@
-// Lock order: sector FOR SHARE -> process FOR UPDATE -> run insert. Used processes archive only.
 import {
   type ActorRef,
   can,
@@ -17,7 +16,7 @@ import {
 } from "@vanr/core/process-spec";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId, sha256Hex } from "@vanr/engine/ids";
-import { and, desc, eq, inArray, lt, max, or, type SQL, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, lt, max, or, type SQL, sql } from "drizzle-orm";
 import type { WorkspaceMember } from "../context";
 import { pgCode } from "../db-errors";
 import { badRequest, conflict, forbidden, HttpError, notFound } from "../http";
@@ -32,6 +31,32 @@ export type ProcessRunStepRow = typeof processRunSteps.$inferSelect;
 
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
+const SEVEN_DAYS_MS = 7 * 86_400_000;
+
+export interface ProcessLastRunSummary {
+  lastRun: {
+    id: string;
+    status: ProcessRun["status"];
+    createdAt: string;
+    finishedAt: string | null;
+  } | null;
+  failedCount7d: number;
+  waitingCount: number;
+  waitingDecisionCount: number;
+}
+
+export interface ProcessListEntry {
+  row: ProcessRow;
+  manage: boolean;
+  publishedTriggers: unknown[] | null;
+  lastRunSummary: ProcessLastRunSummary;
+}
+
+export interface ProcessListItem extends Process {
+  publishedTriggers: unknown[] | null;
+  lastRunSummary: ProcessLastRunSummary;
+}
+
 export function toProcess(row: ProcessRow, manage: boolean): Process {
   return {
     id: row.id,
@@ -45,6 +70,14 @@ export function toProcess(row: ProcessRow, manage: boolean): Process {
     status: row.status,
     updatedAt: row.updatedAt.toISOString(),
     version: row.version,
+  };
+}
+
+export function toProcessListItem(item: ProcessListEntry): ProcessListItem {
+  return {
+    ...toProcess(item.row, item.manage),
+    publishedTriggers: item.publishedTriggers,
+    lastRunSummary: item.lastRunSummary,
   };
 }
 
@@ -167,7 +200,6 @@ const requireManage = (access: SectorProcessAccess) => {
   if (!access.manage) throw forbidden("Only the sector's leads and workspace admins change its processes");
 };
 
-/** Re-reads member roles FOR SHARE after process row so removals either precede or wait. */
 export async function stillManages(
   tx: Tx,
   workspaceId: string,
@@ -199,33 +231,114 @@ export async function stillManages(
 export async function listProcesses(
   db: Db,
   me: WorkspaceMember,
-  filter: { sectorId?: string; archived?: boolean } = {},
-): Promise<{ row: ProcessRow; manage: boolean }[]> {
+  filter: { sectorId?: string; archived?: boolean; at?: Date } = {},
+): Promise<ProcessListEntry[]> {
   const admin = can(me.role, "configure");
-  const roles = admin
-    ? new Map<string, string>()
-    : new Map(
-        (
-          await db
-            .select({ sectorId: sectorMembers.sectorId, role: sectorMembers.role })
-            .from(sectorMembers)
-            .where(and(eq(sectorMembers.workspaceId, me.workspaceId), eq(sectorMembers.userId, me.userId)))
-        ).map((r) => [r.sectorId, r.role]),
-      );
-  if (!admin && roles.size === 0) return [];
+  const at = filter.at ?? new Date();
+  const since7d = new Date(at.getTime() - SEVEN_DAYS_MS).toISOString();
+  const lastRunSub = db
+    .select({
+      id: processRuns.id,
+      status: processRuns.status,
+      createdAt: processRuns.createdAt,
+      finishedAt: processRuns.finishedAt,
+    })
+    .from(processRuns)
+    .where(
+      and(
+        eq(processRuns.workspaceId, processes.workspaceId),
+        eq(processRuns.processId, processes.id),
+        eq(processRuns.mode, "live"),
+      ),
+    )
+    .orderBy(desc(processRuns.createdAt), desc(processRuns.id))
+    .limit(1)
+    .as("last_run");
+  const runAggSub = db
+    .select({
+      failedCount7d:
+        sql<number>`count(*) filter (where ${processRuns.status} = 'failed' and coalesce(${processRuns.finishedAt}, ${processRuns.createdAt}) >= ${since7d}::timestamptz)::int`.as(
+          "failed_count_7d",
+        ),
+      waitingCount: sql<number>`count(*) filter (where ${processRuns.status} = 'waiting')::int`.as(
+        "waiting_count",
+      ),
+      waitingDecisionCount:
+        sql<number>`count(*) filter (where ${processRuns.status} = 'waiting' and ${processRuns.wait} ->> 'kind' = 'decision')::int`.as(
+          "waiting_decision_count",
+        ),
+    })
+    .from(processRuns)
+    .where(
+      and(
+        eq(processRuns.workspaceId, processes.workspaceId),
+        eq(processRuns.processId, processes.id),
+        eq(processRuns.mode, "live"),
+      ),
+    )
+    .as("run_agg");
   const rows = await db
-    .select()
+    .select({
+      row: processes,
+      sectorRole: sectorMembers.role,
+      publishedTriggers: sql<
+        unknown[] | null
+      >`case when jsonb_typeof(${processVersions.spec} -> 'triggers') = 'array' then ${processVersions.spec} -> 'triggers' else null end`,
+      lastRunId: lastRunSub.id,
+      lastRunStatus: lastRunSub.status,
+      lastRunCreatedAt: lastRunSub.createdAt,
+      lastRunFinishedAt: lastRunSub.finishedAt,
+      failedCount7d: runAggSub.failedCount7d,
+      waitingCount: runAggSub.waitingCount,
+      waitingDecisionCount: runAggSub.waitingDecisionCount,
+    })
     .from(processes)
+    .leftJoin(
+      sectorMembers,
+      and(
+        admin ? sql`false` : eq(sectorMembers.userId, me.userId),
+        eq(sectorMembers.workspaceId, processes.workspaceId),
+        eq(sectorMembers.sectorId, processes.sectorId),
+      ),
+    )
+    .leftJoin(
+      processVersions,
+      and(
+        eq(processVersions.workspaceId, processes.workspaceId),
+        eq(processVersions.processId, processes.id),
+        eq(processVersions.n, processes.version),
+      ),
+    )
+    .leftJoinLateral(lastRunSub, sql`true`)
+    .leftJoinLateral(runAggSub, sql`true`)
     .where(
       and(
         eq(processes.workspaceId, me.workspaceId),
         filter.sectorId ? eq(processes.sectorId, filter.sectorId) : undefined,
-        admin ? undefined : inArray(processes.sectorId, [...roles.keys()]),
+        admin ? undefined : isNotNull(sectorMembers.userId),
         filter.archived ? undefined : sql`${processes.status} <> 'archived'`,
       ),
     )
     .orderBy(processes.name, processes.id);
-  return rows.map((row) => ({ row, manage: admin || roles.get(row.sectorId) === "lead" }));
+  return rows.map((r) => ({
+    row: r.row,
+    manage: admin || r.sectorRole === "lead",
+    publishedTriggers: Array.isArray(r.publishedTriggers) ? r.publishedTriggers : null,
+    lastRunSummary: {
+      lastRun:
+        r.lastRunId !== null && r.lastRunStatus !== null && r.lastRunCreatedAt !== null
+          ? {
+              id: r.lastRunId,
+              status: r.lastRunStatus,
+              createdAt: r.lastRunCreatedAt.toISOString(),
+              finishedAt: iso(r.lastRunFinishedAt),
+            }
+          : null,
+      failedCount7d: Number(r.failedCount7d ?? 0),
+      waitingCount: Number(r.waitingCount ?? 0),
+      waitingDecisionCount: Number(r.waitingDecisionCount ?? 0),
+    },
+  }));
 }
 
 export async function listVersions(db: Db, access: ProcessAccess): Promise<ProcessVersionRow[]> {
@@ -338,7 +451,6 @@ function draftOf(spec: unknown): { draft: ProcessSpecDocument; issues: ProcessSp
     : { draft: shape.data as ProcessSpecDocument, issues: result.issues };
 }
 
-/** Locks sector FOR SHARE then process FOR UPDATE (`live` rejects archived sectors). */
 export async function lockProcess(
   tx: Tx,
   workspaceId: string,
@@ -444,7 +556,6 @@ export async function updateProcess(
   return { row, issues: checked?.issues ?? [] };
 }
 
-/** Allocates next version `n` under the process row lock. */
 async function writeVersion(
   tx: Tx,
   locked: ProcessRow,
@@ -491,7 +602,6 @@ async function writeVersion(
 const invalidForPublish = (issues: ProcessSpecIssue[]) =>
   new HttpError(400, "process.invalid_spec", "The process can't be published yet", { issues });
 
-/** `expect` verifies draft hash and base version under row lock (409 `process.changed`). */
 export async function publishProcess(
   db: Db,
   access: ProcessAccess,
@@ -617,7 +727,6 @@ export async function archiveProcess(db: Db, access: ProcessAccess, at: Date): P
 
 const hasHistory = () => conflict("process.has_history", "This process has runs: archive it instead");
 
-/** Locks process row so concurrent launches either commit (409 here) or see it deleted. */
 export async function deleteProcess(db: Db, access: ProcessAccess): Promise<void> {
   requireManage(access);
   try {
@@ -634,7 +743,6 @@ export async function deleteProcess(db: Db, access: ProcessAccess): Promise<void
       await tx.delete(processes).where(eq(processes.id, locked.id));
     });
   } catch (err) {
-    // 23001 RESTRICT when a run slipped in; 23503 NO ACTION for future FKs.
     const code = pgCode(err);
     if (code === "23001" || code === "23503") throw hasHistory();
     throw err;

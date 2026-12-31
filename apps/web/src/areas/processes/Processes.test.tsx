@@ -33,7 +33,7 @@ async function pick(app: Awaited<ReturnType<typeof renderApp>>, box: string, opt
 
 describe("the processes", () => {
   test("one group per sector; each row says when the process runs and how it stands, a decision first", async () => {
-    await openList("usr_ana", (fake) => {
+    const { fake } = await openList("usr_ana", (fake) => {
       fake.runs = [
         run("run_wait", {
           status: "waiting",
@@ -55,6 +55,42 @@ describe("the processes", () => {
     expect(within(onboard).getByText("Started by hand")).toBeDefined();
     expect(within(onboard).queryByText("Not published yet") === null).toBe(true);
     expect(screen.queryByRole("searchbox", { name: "Find a process" }) === null).toBe(true);
+    expect(fake.callsOf("getProcessVersion")).toEqual([]);
+    expect(fake.callsOf("listProcessRuns")).toEqual([]);
+  });
+
+  test("falls back to version and runs endpoints when summary fields are absent", async () => {
+    const server = newServer();
+    const fake = withProcesses(server);
+    fake.runs = [run("run_live", { status: "failed", finishedAt: "2026-11-10T09:30:00.000Z" })];
+    const fetchOf = server.fetch.bind(server);
+    server.fetch = (jar) => {
+      const inner = fetchOf(jar);
+      return async (url, init) => {
+        const res = await inner(url, init);
+        const target = new URL(url, "http://vanr.test");
+        if ((init.method ?? "GET").toUpperCase() === "GET" && target.pathname.endsWith("/processes")) {
+          const data = (await res.json()) as { processes: Record<string, unknown>[] };
+          return new Response(
+            JSON.stringify({
+              processes: data.processes.map(
+                ({ lastRunSummary: _summary, publishedTriggers: _triggers, ...plain }) => plain,
+              ),
+            }),
+            { status: res.status, headers: { "content-type": "application/json" } },
+          );
+        }
+        return res;
+      };
+    };
+    await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+    const invoices = within(await screen.findByRole("list", { name: "Finance" })).getByRole("link", {
+      name: "Pay supplier invoices",
+    });
+    expect(await within(invoices).findByText(/^failed /)).toBeDefined();
+    expect(within(invoices).getByText("Started by hand")).toBeDefined();
+    expect(fake.callsOf("getProcessVersion")).toHaveLength(1);
+    expect(fake.callsOf("listProcessRuns")).toHaveLength(1);
   });
 
   test("a paused process says so once: the middle gives the reason when there is one, else when it runs", async () => {
@@ -65,7 +101,18 @@ describe("the processes", () => {
           pausedReason: "The bank changed its portal",
         }),
         process("prc_hand", "Held by hand", { status: "paused", pausedReason: null }),
+        process("prc_held_decision", "Held waiting decision", {
+          status: "paused",
+          pausedReason: "Maintenance",
+        }),
       );
+      fake.runs = [
+        run("run_held_wait", {
+          processId: "prc_held_decision",
+          status: "waiting",
+          wait: { kind: "decision", decisionItemId: "dec_2", stepId: "approve", until: null },
+        }),
+      ];
     });
     const finance = within(screen.getByRole("list", { name: "Finance" }));
     const held = finance.getByRole("link", { name: "Held with a reason" });
@@ -75,10 +122,13 @@ describe("the processes", () => {
     const hand = finance.getByRole("link", { name: "Held by hand" });
     expect(within(hand).getByText("paused")).toBeDefined();
     expect(within(hand).queryByText(/Paused/) === null).toBe(true);
+    const heldDecision = finance.getByRole("link", { name: "Held waiting decision" });
+    expect(within(heldDecision).getByText("Maintenance")).toBeDefined();
+    expect(within(heldDecision).getByText("waits for you")).toBeDefined();
   });
 
   test("the last live run says how it went; a dry run says nothing about the process", async () => {
-    await openList("usr_ana", (fake) => {
+    const { fake } = await openList("usr_ana", (fake) => {
       fake.runs = [
         run("run_dry", { mode: "dry_run", status: "succeeded", finishedAt: "2026-11-10T09:30:00.000Z" }),
         run("run_live", { status: "failed", finishedAt: "2026-11-10T09:30:00.000Z" }),
@@ -89,6 +139,8 @@ describe("the processes", () => {
     });
     expect(await within(invoices).findByText(/^failed /)).toBeDefined();
     expect(within(invoices).queryByText(/^ran /) === null).toBe(true);
+    expect(fake.callsOf("getProcessVersion")).toEqual([]);
+    expect(fake.callsOf("listProcessRuns")).toEqual([]);
   });
 
   test("the archived ones through the one control, at their own address", async () => {
