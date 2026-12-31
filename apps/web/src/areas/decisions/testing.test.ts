@@ -1,4 +1,4 @@
-import type { KnowledgeCoverage, SectorMember } from "@vanr/contract";
+import type { DecisionOutcomeRecord, KnowledgeCoverage, SectorMember } from "@vanr/contract";
 import { newServer } from "../../../test/app.tsx";
 import { sector, seedItems } from "./fixtures.ts";
 
@@ -22,6 +22,7 @@ export function decisionsServer() {
     items: seedItems(),
     sectors: [sector("sec_print", "Print room"), sector("sec_sales", "Sales")],
     members: [] as SectorMember[],
+    outcomes: new Map<string, DecisionOutcomeRecord[]>(),
     hashes: new Map<string, string>([["apr_post", "hash_post_1"]]),
     coverage: (query: URLSearchParams): Answer =>
       ok({
@@ -128,11 +129,12 @@ export function decisionsServer() {
       }
       return ok({ resolved, failed });
     }
-    const one = path.match(new RegExp(`^${W}/decisions/([^/]+)(/resolve|/dismiss)?$`));
+    const one = path.match(new RegExp(`^${W}/decisions/([^/]+)(/outcomes|/resolve|/dismiss)?$`));
     if (!one) return null;
     const row = state.items.find((each) => each.id === one[1]);
     if (row === undefined) return fail(404, "not_found", "Decision not found");
     if (verb === "GET" && one[2] === undefined) return ok(row);
+    if (verb === "GET" && one[2] === "/outcomes") return ok(state.outcomes.get(row.id) ?? []);
     if (verb !== "POST") return null;
     if (row.status !== "pending") return fail(409, "decision.already_resolved", "Already decided");
     if (one[2] === "/dismiss") {

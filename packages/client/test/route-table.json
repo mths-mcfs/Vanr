@@ -934,6 +934,11 @@
       "path": "/api/v1/workspaces/:workspaceId/decisions/coverage"
     },
     {
+      "name": "getDecisionOutcomes",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/decisions/:decisionId/outcomes"
+    },
+    {
       "name": "getDeskConversation",
       "verb": "GET",
       "path": "/api/v1/workspaces/:workspaceId/desk/conversations/:conversationId"

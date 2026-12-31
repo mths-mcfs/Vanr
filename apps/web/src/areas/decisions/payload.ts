@@ -1,5 +1,13 @@
 import type { ArgsOf } from "@vanr/client";
-import type { DecisionItem, DecisionKind, DeskDecisionActions, WikiDocKind } from "@vanr/contract";
+import type {
+  DecisionBrief,
+  DecisionBriefEvidence,
+  DecisionBriefOption,
+  DecisionItem,
+  DecisionKind,
+  DeskDecisionActions,
+  WikiDocKind,
+} from "@vanr/contract";
 
 export const DECISION_KINDS = [
   "action_approval",
@@ -338,6 +346,45 @@ export function captureProblem(
     if (length === 0 || length > TITLE_MAX) return "wikiTitle";
   }
   return null;
+}
+
+export function readBrief(item: Pick<DecisionItem, "payload" | "title">): DecisionBrief | null {
+  const raw = item.payload.brief;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const clean = (v: unknown) => text(v)?.trim() ?? null;
+  const options: DecisionBriefOption[] = (Array.isArray(r.options) ? r.options : []).flatMap((each) => {
+    if (typeof each !== "object" || each === null || Array.isArray(each)) return [];
+    const o = each as Record<string, unknown>;
+    const choice = clean(o.choice);
+    const label = clean(o.label);
+    if (!choice || !label) return [];
+    const consequence = clean(o.consequence);
+    return [
+      {
+        choice,
+        label,
+        ...(consequence && { consequence }),
+        ...(o.recommended === true && { recommended: true }),
+      },
+    ];
+  });
+  const evidence: DecisionBriefEvidence[] = (Array.isArray(r.evidence) ? r.evidence : []).flatMap((each) => {
+    if (typeof each !== "object" || each === null || Array.isArray(each)) return [];
+    const e = each as Record<string, unknown>;
+    const kind = clean(e.kind);
+    const label = clean(e.label);
+    if (!kind || !label) return [];
+    const excerpt = clean(e.excerpt);
+    const href = clean(e.href);
+    const refId = clean(e.refId);
+    return [{ kind, label, ...(excerpt && { excerpt }), ...(href && { href }), ...(refId && { refId }) }];
+  });
+  const whyNow = clean(r.whyNow) ?? "";
+  const ifIgnored = clean(r.ifIgnored) ?? "";
+  const recommendation = clean(r.recommendation);
+  if (!whyNow && !ifIgnored && !recommendation && options.length === 0 && evidence.length === 0) return null;
+  return { question: clean(r.question) ?? item.title, whyNow, ifIgnored, recommendation, options, evidence };
 }
 
 export function deskCaptureProblem(

@@ -1,6 +1,7 @@
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e } from "../endpoint.ts";
+import * as s from "../schema.ts";
 import { ActionableDecisionSummary, BatchDecisionResult, DecisionPage } from "./shapes.ts";
 
 const W = "/api/v1/workspaces/:workspaceId/decisions" as const;
@@ -55,6 +56,7 @@ export const decisions = {
     BatchDecisionResult,
   ).body<BatchResolveDecisionBody>(),
   getDecision: e("GET", D, C.DecisionItem),
+  getDecisionOutcomes: e("GET", `${D}/outcomes`, s.array(C.DecisionOutcomeRecord)),
   resolveDecision: e("POST", `${D}/resolve`, C.DecisionItem).body<ResolveDecisionBody>(),
   dismissDecision: e("POST", `${D}/dismiss`, C.DecisionItem).body<{ note?: string }>(),
 };

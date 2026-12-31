@@ -11,12 +11,14 @@ import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { useDirectory } from "../control/cards.ts";
 import { AnswerGroups } from "./Answer.tsx";
 import { ApprovalPage, ApprovalResult, useApproval } from "./Approval.tsx";
+import { DecisionBriefCard } from "./DecisionBriefCard.tsx";
 import { DecisionHead, StaleNote } from "./DecisionGroup.tsx";
+import { DecisionOutcomes } from "./DecisionOutcomes.tsx";
 import { useDecide } from "./decide.ts";
 import { LinkedProposal } from "./Evidence.tsx";
 import { KindEvidence } from "./kinds.tsx";
 import { isOpen, readPayload } from "./payload.ts";
-import { useProcesses, useSectors } from "./shared.tsx";
+import { type Processes, useProcesses, useSectors } from "./shared.tsx";
 
 export function DecisionScreen() {
   const { workspaceId, decisionId } = useRouteParams("decision");
@@ -31,7 +33,6 @@ function DecisionView({ workspaceId, decisionId }: { workspaceId: string; decisi
   const query = useApiQuery("getDecision", { workspaceId, decisionId });
   useDocumentTitle(query.data?.title ?? t("item.title"));
   if (query.data !== undefined) return <ItemPage workspaceId={workspaceId} item={query.data} />;
-  // Until the item arrives (or when it can't), the page still says what it is.
   return (
     <Screen width="narrow" className="decision-page" aria-busy={query.isPending || undefined}>
       <Group>
@@ -76,6 +77,7 @@ function ItemPage({ workspaceId, item }: { workspaceId: string; item: DecisionIt
         />
         {decide.conflict !== null && <StaleNote workspaceId={workspaceId} item={item} decide={decide} />}
       </Group>
+      <DecisionBriefCard workspaceId={workspaceId} item={item} />
       <KindEvidence view={view} sectors={sectors} />
       {proposalId !== null && <LinkedProposal workspaceId={workspaceId} proposalId={proposalId} />}
       {item.kind === "action_approval" ? (
@@ -87,6 +89,7 @@ function ItemPage({ workspaceId, item }: { workspaceId: string; item: DecisionIt
         <Outcome
           workspaceId={workspaceId}
           item={item}
+          processes={processes}
           result={approval.data?.status === "approved" ? <ApprovalResult approval={approval.data} /> : null}
         />
       )}
@@ -97,16 +100,24 @@ function ItemPage({ workspaceId, item }: { workspaceId: string; item: DecisionIt
 function Outcome({
   workspaceId,
   item,
+  processes,
   result,
 }: {
   workspaceId: string;
   item: DecisionItem;
+  processes: Processes;
   result: ReactNode;
 }) {
   const t = useMessages("decisions");
   const when = useRelativeTime();
   const directory = useDirectory(workspaceId);
   const choiceText = useChoiceText();
+  const outcomesQuery = useApiQuery(
+    "getDecisionOutcomes",
+    { workspaceId, decisionId: item.id },
+    { retry: false },
+  );
+  const outcomes = outcomesQuery.data ?? [];
   const resolution = item.resolution;
   const who = item.resolvedBy === null ? null : directory.personName(item.resolvedBy);
   const closed = item.status === "pending" ? null : item.status;
@@ -135,6 +146,7 @@ function Outcome({
       )}
       {resolution?.precedentId != null && <p className="decision-note">{t("outcome.precedent")}</p>}
       {resolution?.wikiPageId != null && <p className="decision-note">{t("outcome.wiki")}</p>}
+      <DecisionOutcomes workspaceId={workspaceId} item={item} processes={processes} outcomes={outcomes} />
       {resolution !== null && <DeskOutcome resolution={resolution} />}
       {result}
     </Group>
