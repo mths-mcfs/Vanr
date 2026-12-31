@@ -81,6 +81,100 @@ const count = (value: unknown): number | null =>
 const texts = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((each): each is string => typeof each === "string" && each !== "") : [];
 
+export type IncidentGroupView = {
+  errorCode: string;
+  resource: string;
+  occurrenceCount: number;
+  affectedRunIds: string[];
+  firstSeenAt: string | null;
+  lastSeenAt: string | null;
+  bulkRetryAllowed: boolean;
+};
+
+export const MAX_BATCH_SELECTION = 50;
+
+export type BatchIneligibleReason =
+  | "k3"
+  | "browser_intervention"
+  | "effect_unknown"
+  | "approval_hash_required"
+  | "heterogeneous"
+  | "limit_reached";
+
+export function readIncidentGroup(item: Pick<DecisionItem, "payload">): IncidentGroupView | null {
+  const raw = item.payload.incidentGroup;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  const errorCode = text(row.errorCode);
+  const resource = text(row.resource);
+  const occurrenceCount = count(row.occurrenceCount);
+  if (errorCode === null || resource === null || occurrenceCount === null) return null;
+  return {
+    errorCode,
+    resource,
+    occurrenceCount,
+    affectedRunIds: texts(row.affectedRunIds),
+    firstSeenAt: text(row.firstSeenAt),
+    lastSeenAt: text(row.lastSeenAt),
+    bulkRetryAllowed: row.bulkRetryAllowed !== false && errorCode !== "process.effect_unknown",
+  };
+}
+
+export function batchIneligibleReason(
+  item: Pick<DecisionItem, "effect" | "kind" | "subjectKind" | "payload">,
+): Exclude<BatchIneligibleReason, "heterogeneous" | "limit_reached"> | null {
+  if (item.effect === "K3") return "k3";
+  const tool = text(item.payload.tool);
+  if (
+    item.subjectKind === "browser_intervention" ||
+    item.payload.browserIntervention ||
+    text(item.payload.profileId) !== null ||
+    tool?.startsWith("browser_")
+  )
+    return "browser_intervention";
+  const incident = readIncidentGroup(item);
+  if (
+    item.payload.errorCode === "process.effect_unknown" ||
+    item.payload.bulkRetryAllowed === false ||
+    (incident !== null && (!incident.bulkRetryAllowed || incident.errorCode === "process.effect_unknown"))
+  )
+    return "effect_unknown";
+  if (
+    item.kind === "action_approval" ||
+    isDeskEffectApprovalItem(item) ||
+    text(item.payload.payloadHash) !== null
+  )
+    return "approval_hash_required";
+  return null;
+}
+
+const isStepCheckItem = (item: Pick<DecisionItem, "kind" | "subjectKind">) =>
+  item.subjectKind === "process_step" &&
+  (item.kind === "knowledge_gap" || item.kind === "cross_sector_debate");
+
+export function batchCompatibilityKey(
+  item: Pick<DecisionItem, "kind" | "sectorId" | "subjectKind" | "payload">,
+  isAdmin: boolean,
+): string {
+  const view = item.kind === "process_ask" ? readPayload(item) : null;
+  const stepCheck = isStepCheckItem(item);
+  const deskEffect = isDeskEffectApprovalItem(item);
+  const opts =
+    stepCheck || deskEffect
+      ? ["approve", "reject"]
+      : view?.kind === "process_ask" && view.options.length > 0 && !view.allowFreeText
+        ? [...new Set(view.options.map((each) => each.trim()))].sort()
+        : null;
+  return JSON.stringify([
+    item.kind,
+    isAdmin ? null : item.sectorId,
+    item.subjectKind === "process_failure_group",
+    stepCheck,
+    deskEffect,
+    opts,
+  ]);
+}
+
 export function readPayload(item: Pick<DecisionItem, "kind" | "payload">): KindView {
   const p = item.payload;
   switch (item.kind) {

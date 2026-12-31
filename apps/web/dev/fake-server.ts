@@ -27,6 +27,7 @@ const NONE_YET: Partial<Record<FakeMethod, unknown>> = {
   listSectorSummaries: { summaries: [] },
   listSectorMembers: { members: [] },
   listDecisions: { decisions: [], nextCursor: null },
+  batchResolveDecisions: { resolved: [], failed: [] },
 };
 
 type Account = { password: string; emailVerified: boolean };

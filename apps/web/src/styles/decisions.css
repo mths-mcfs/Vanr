@@ -19,6 +19,82 @@
     margin-inline-start: auto;
   }
 
+  .decisions-batch {
+    display: flex;
+    flex-direction: column;
+    gap: var(--vr-space-3);
+    margin: 0 0 var(--vr-space-4);
+    padding: var(--vr-space-3) var(--vr-space-4);
+    border: 1px solid var(--vr-line);
+    border-radius: var(--vr-radius-2);
+    background: var(--vr-bg-raised);
+  }
+
+  .decisions-batch__head,
+  .decisions-batch__controls,
+  .decision-batch-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--vr-space-2);
+  }
+
+  .decisions-batch__head,
+  .decision-batch-row {
+    justify-content: space-between;
+  }
+
+  .decisions-batch__count,
+  .decision-fact__count {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .decisions-batch__count {
+    color: var(--vr-fg);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .decisions-batch__controls > .vr-input {
+    flex: 1 1 14rem;
+    min-width: 0;
+  }
+
+  .decisions-batch__feedback {
+    margin: 0;
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-md);
+    line-height: var(--vr-text-md-lh);
+  }
+
+  .decisions-batch__feedback[data-tone="success"] {
+    color: var(--vr-success-fg);
+  }
+
+  .decisions-batch__feedback[data-tone="decision"] {
+    color: var(--vr-decision);
+  }
+
+  .decisions-batch__feedback[data-tone="danger"] {
+    color: var(--vr-danger-fg);
+  }
+
+  .decision-group[data-selected="true"] {
+    box-shadow: inset 3px 0 0 var(--vr-accent);
+  }
+
+  .decision-batch-row {
+    padding: var(--vr-space-2) 1.125rem;
+    border-bottom: 1px solid var(--vr-line);
+  }
+
+  .decision-batch-reason {
+    color: var(--vr-fg-muted);
+    font-size: var(--vr-text-sm);
+    line-height: var(--vr-text-sm-lh);
+  }
+
   .decisions-list {
     display: flex;
     flex-direction: column;
@@ -292,6 +368,19 @@
     .decision-inline {
       flex-direction: column;
       align-items: stretch;
+      padding-inline: var(--vr-space-4);
+    }
+
+    .decisions-batch__controls {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .decisions-batch__controls > .vr-input {
+      flex: 0 0 auto;
+    }
+
+    .decision-batch-row {
       padding-inline: var(--vr-space-4);
     }
 

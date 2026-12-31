@@ -1,15 +1,21 @@
 import { useApiQuery } from "@vanr/client/react";
-import type { DecisionItem, DecisionKind } from "@vanr/contract";
+import { can, type DecisionItem, type DecisionKind } from "@vanr/contract";
 import { Button, ErrorState, Group, GroupActions, Row, Screen, Select, SelectItem, Skeleton } from "@vanr/ui";
-import { type ReactNode, type RefObject, useMemo, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
-import { QueueItem } from "./DecisionGroup.tsx";
-import { DECISION_KINDS } from "./payload.ts";
-import { ItemTile, type Processes, type Sectors, useProcesses, useSectors } from "./shared.tsx";
+import { BatchBar, type BatchFeedback } from "./BatchBar.tsx";
+import { type QueueBatchSelection, QueueItem } from "./DecisionGroup.tsx";
+import {
+  batchCompatibilityKey,
+  batchIneligibleReason,
+  DECISION_KINDS,
+  MAX_BATCH_SELECTION,
+} from "./payload.ts";
+import { ItemTile, type Processes, type Sectors, useMe, useProcesses, useSectors } from "./shared.tsx";
 
 export const PAGE_SIZE = 50;
 
@@ -114,7 +120,92 @@ function QueueList({
   onClearFocus: () => void;
 }) {
   const t = useMessages("decisions");
+  const me = useMe(workspaceId);
+  const isAdmin = can(me.role, "configure");
   const [count, setCount] = useState(1);
+  const countRef = useRef(count);
+  countRef.current = count;
+  const snapshotsRef = useRef<
+    Map<number, { items: readonly DecisionItem[]; isLast: boolean; fetching: boolean }>
+  >(new Map());
+  const [selectedMap, setSelectedMap] = useState<Map<string, DecisionItem>>(() => new Map());
+  const [feedback, setFeedback] = useState<BatchFeedback | null>(null);
+  const selected = useMemo(() => [...selectedMap.values()], [selectedMap]);
+  const activeKey = useMemo(
+    () => (selected[0] === undefined ? null : batchCompatibilityKey(selected[0], isAdmin)),
+    [selected, isAdmin],
+  );
+
+  const onSnapshot = useCallback(
+    (
+      depth: number,
+      snapshot: { items: readonly DecisionItem[]; isLast: boolean; fetching: boolean } | null,
+    ) => {
+      const snaps = snapshotsRef.current;
+      if (snapshot === null) {
+        snaps.delete(depth);
+        return;
+      }
+      snaps.set(depth, snapshot);
+      const visible = new Map<string, DecisionItem>();
+      let complete = false;
+      for (let d = 0; d < countRef.current; d++) {
+        const snap = snaps.get(d);
+        if (snap === undefined || snap.fetching) break;
+        for (const row of snap.items) visible.set(row.id, row);
+        if (snap.isLast || d === countRef.current - 1) {
+          complete = true;
+          break;
+        }
+      }
+      setSelectedMap((prev) => {
+        if (prev.size === 0) return prev;
+        let next: Map<string, DecisionItem> | null = null;
+        for (const [id, picked] of prev) {
+          const fresh = visible.get(id);
+          const drop =
+            fresh !== undefined
+              ? fresh.status !== "pending" || fresh.updatedAt !== picked.updatedAt
+              : complete;
+          if (!drop) continue;
+          if (next === null) next = new Map(prev);
+          next.delete(id);
+        }
+        return next ?? prev;
+      });
+    },
+    [],
+  );
+
+  const toggleBatch = (target: DecisionItem) => {
+    setFeedback(null);
+    setSelectedMap((prev) => {
+      const next = new Map(prev);
+      if (next.delete(target.id)) return next;
+      if (next.size >= MAX_BATCH_SELECTION) return prev;
+      const first = next.values().next().value as DecisionItem | undefined;
+      if (
+        batchIneligibleReason(target) !== null ||
+        (first !== undefined &&
+          batchCompatibilityKey(target, isAdmin) !== batchCompatibilityKey(first, isAdmin))
+      )
+        return prev;
+      return next.set(target.id, target);
+    });
+  };
+
+  const batchFor = (item: DecisionItem): QueueBatchSelection => {
+    const isSelected = selectedMap.has(item.id);
+    const disabledReason =
+      batchIneligibleReason(item) ??
+      (!isSelected && activeKey !== null && batchCompatibilityKey(item, isAdmin) !== activeKey
+        ? "heterogeneous"
+        : !isSelected && selected.length >= MAX_BATCH_SELECTION
+          ? "limit_reached"
+          : null);
+    return { active: selected.length > 0, selected: isSelected, disabledReason, onToggle: toggleBatch };
+  };
+
   const pages = (
     <QueuePage
       workspaceId={workspaceId}
@@ -123,14 +214,36 @@ function QueueList({
       sectors={sectors}
       processes={processes}
       left={count - 1}
+      depth={0}
       onMore={() => setCount((current) => current + 1)}
       onClearFocus={onClearFocus}
+      onSnapshot={filter.view === "waiting" ? onSnapshot : undefined}
+      batchFor={filter.view === "waiting" ? batchFor : undefined}
     />
   );
   return filter.view === "waiting" ? (
-    <ul className="decisions-list" aria-label={t("view.waiting")}>
-      {pages}
-    </ul>
+    <>
+      <BatchBar
+        workspaceId={workspaceId}
+        selected={selected}
+        feedback={feedback}
+        onClear={() => {
+          setSelectedMap(new Map());
+          setFeedback(null);
+        }}
+        onDone={(resolvedIds, nextFeedback) => {
+          setFeedback(nextFeedback);
+          setSelectedMap((prev) => {
+            const next = new Map(prev);
+            for (const id of resolvedIds) next.delete(id);
+            return next;
+          });
+        }}
+      />
+      <ul className="decisions-list" aria-label={t("view.waiting")}>
+        {pages}
+      </ul>
+    </>
   ) : (
     <Group list aria-label={t("view.decided")}>
       {pages}
@@ -235,8 +348,11 @@ function QueuePage({
   sectors,
   processes,
   left,
+  depth,
   onMore,
   onClearFocus,
+  onSnapshot,
+  batchFor,
 }: {
   workspaceId: string;
   filter: Filter;
@@ -244,8 +360,14 @@ function QueuePage({
   sectors: Sectors;
   processes: Processes;
   left: number;
+  depth: number;
   onMore: () => void;
   onClearFocus: () => void;
+  onSnapshot?: (
+    depth: number,
+    snapshot: { items: readonly DecisionItem[]; isLast: boolean; fetching: boolean } | null,
+  ) => void;
+  batchFor?: (item: DecisionItem) => QueueBatchSelection;
 }) {
   const t = useMessages("decisions");
   const describe = useErrorMessage("decisions");
@@ -262,6 +384,15 @@ function QueuePage({
       ...(cursor !== null && { cursor }),
     },
   });
+  useEffect(() => {
+    if (onSnapshot === undefined || page.data === undefined) return;
+    onSnapshot(depth, {
+      items: page.data.decisions,
+      isLast: page.data.nextCursor === null,
+      fetching: page.isFetching,
+    });
+    return () => onSnapshot(depth, null);
+  }, [depth, onSnapshot, page.data, page.isFetching]);
   if (page.isPending)
     return (
       <li className="decisions-state" aria-busy="true">
@@ -293,8 +424,11 @@ function QueuePage({
         sectors={sectors}
         processes={processes}
         left={left - 1}
+        depth={depth + 1}
         onMore={onMore}
         onClearFocus={onClearFocus}
+        onSnapshot={onSnapshot}
+        batchFor={batchFor}
       />
     ) : waiting ? (
       <li className="decisions-more">
@@ -317,7 +451,13 @@ function QueuePage({
       {decisions.map((item) =>
         waiting ? (
           <li key={item.id}>
-            <QueueItem workspaceId={workspaceId} item={item} sectors={sectors} processes={processes} />
+            <QueueItem
+              workspaceId={workspaceId}
+              item={item}
+              sectors={sectors}
+              processes={processes}
+              batch={batchFor?.(item)}
+            />
           </li>
         ) : (
           <DecidedRow key={item.id} workspaceId={workspaceId} item={item} sectors={sectors} />

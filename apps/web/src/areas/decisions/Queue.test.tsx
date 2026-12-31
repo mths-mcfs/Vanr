@@ -285,3 +285,264 @@ describe("filters and oldest-first ordering", () => {
     expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "Status" }));
   });
 });
+
+describe("grouped failure incidents and homogeneous batch resolution", () => {
+  test("displays grouped failure occurrence count and blocks K3, browser intervention, and effect_unknown from batch selection", async () => {
+    await open(({ state }) => {
+      state.items = [
+        item("dec_inc_ok", "process_ask", {
+          title: "Connector timeout on stripe",
+          summary: "40 occurrences on stripe (connector.timeout)",
+          subjectKind: "process_failure_group",
+          subjectId: "connector.timeout:stripe",
+          payload: {
+            errorCode: "connector.timeout",
+            resource: "stripe",
+            bulkRetryAllowed: true,
+            options: ["retry_all", "dismiss"],
+            allowFreeText: false,
+            incidentGroup: {
+              errorCode: "connector.timeout",
+              resource: "stripe",
+              occurrenceCount: 40,
+              affectedRunIds: ["prun_1", "prun_2"],
+              firstSeenAt: "2026-11-14T08:00:00.000Z",
+              lastSeenAt: "2026-11-14T09:50:00.000Z",
+              bulkRetryAllowed: true,
+            },
+          },
+        }),
+        item("dec_inc_unknown", "process_ask", {
+          title: "Unknown effect on payments",
+          summary: "3 occurrences on payments (process.effect_unknown)",
+          subjectKind: "process_failure_group",
+          subjectId: "process.effect_unknown:payments",
+          payload: {
+            errorCode: "process.effect_unknown",
+            resource: "payments",
+            bulkRetryAllowed: false,
+            options: ["inspect_manually", "dismiss"],
+            allowFreeText: false,
+            incidentGroup: {
+              errorCode: "process.effect_unknown",
+              resource: "payments",
+              occurrenceCount: 3,
+              affectedRunIds: ["prun_3"],
+              firstSeenAt: "2026-11-14T08:00:00.000Z",
+              lastSeenAt: "2026-11-14T09:55:00.000Z",
+              bulkRetryAllowed: false,
+            },
+          },
+        }),
+        item("dec_k3", "knowledge_gap", {
+          title: "Delete production ledger",
+          effect: "K3",
+          payload: { gap: "gap_criterion" },
+        }),
+        item("dec_browser", "knowledge_gap", {
+          title: "Complete bank captcha",
+          subjectKind: "browser_intervention",
+          payload: { profileId: "prof_1" },
+        }),
+        item("dec_step_hash", "process_ask", {
+          title: "Approve outgoing step",
+          subjectKind: "process_step",
+          effect: "K2",
+          payload: {
+            options: ["approve", "reject"],
+            allowFreeText: false,
+            effect: "K2",
+            payloadHash: "hash_step_1",
+            tool: "mail.send",
+          },
+        }),
+      ];
+    });
+
+    const okCard = await group("Connector timeout on stripe");
+    expect(okCard.getByText("40 occurrences")).toBeDefined();
+    const okBox = okCard.getByRole("checkbox", { name: "Select Connector timeout on stripe for batch" });
+    expect((okBox as HTMLButtonElement).disabled).toBe(false);
+
+    const unknownCard = await group("Unknown effect on payments");
+    expect(unknownCard.getByText("3 occurrences")).toBeDefined();
+    expect(
+      unknownCard.getByText("External effect is unknown. Inspect individually instead of retrying in bulk."),
+    ).toBeDefined();
+    expect(unknownCard.getByText("External effect is unknown. Bulk resolution is blocked.")).toBeDefined();
+    const unknownBox = unknownCard.getByRole("checkbox", {
+      name: "Select Unknown effect on payments for batch",
+    });
+    expect((unknownBox as HTMLButtonElement).disabled).toBe(true);
+
+    const k3Card = await group("Delete production ledger");
+    expect(k3Card.getByText("Irreversible K3 decisions must be decided individually.")).toBeDefined();
+    expect(
+      (
+        k3Card.getByRole("checkbox", {
+          name: "Select Delete production ledger for batch",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+
+    const browserCard = await group("Complete bank captcha");
+    expect(
+      browserCard.getByText("Personal browser interventions must be handled individually."),
+    ).toBeDefined();
+    expect(
+      (
+        browserCard.getByRole("checkbox", {
+          name: "Select Complete bank captcha for batch",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+
+    const stepHashCard = await group("Approve outgoing step");
+    expect(
+      (
+        stepHashCard.getByRole("checkbox", {
+          name: "Select Approve outgoing step for batch",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+  });
+
+  test("homogeneous batch selection restricts other kinds, sends explicit updatedAt, and reports stale conflicts", async () => {
+    const { app, state } = await open(({ state }) => {
+      state.items = [
+        item("dec_gap_1", "knowledge_gap", {
+          title: "Refund policy A",
+          updatedAt: "2026-11-14T10:00:00.000Z",
+          payload: { gap: "gap_criterion" },
+        }),
+        item("dec_gap_2", "knowledge_gap", {
+          title: "Refund policy B",
+          updatedAt: "2026-11-14T10:01:00.000Z",
+          payload: { gap: "gap_criterion" },
+        }),
+        item("dec_other_kind", "premise_challenged", {
+          title: "Supplier changed price",
+          updatedAt: "2026-11-14T10:02:00.000Z",
+          payload: { watcherId: "kw_1", eventId: "evt_1" },
+        }),
+      ];
+    });
+
+    const gap1 = await group("Refund policy A");
+    const gap2 = await group("Refund policy B");
+    const other = await group("Supplier changed price");
+
+    await app.user.click(gap1.getByRole("checkbox", { name: "Select Refund policy A for batch" }));
+    expect(
+      (other.getByRole("checkbox", { name: "Select Supplier changed price for batch" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(other.getByText("Different type from the current batch selection.")).toBeDefined();
+
+    await app.user.click(gap2.getByRole("checkbox", { name: "Select Refund policy B for batch" }));
+    const bar = within(await screen.findByRole("region", { name: "Batch resolution" }));
+    expect(bar.getByText(/2 items selected/)).toBeDefined();
+
+    const row2 = state.items.find((each) => each.id === "dec_gap_2");
+    if (row2) row2.updatedAt = "2026-11-14T10:05:00.000Z";
+
+    await app.user.type(bar.getByRole("textbox", { name: "Batch action" }), "Apply standard refund");
+    await app.user.click(bar.getByRole("button", { name: "Apply to selected" }));
+
+    await waitFor(() =>
+      expect(state.batched.at(-1)).toEqual({
+        items: [
+          { id: "dec_gap_1", updatedAt: "2026-11-14T10:00:00.000Z" },
+          { id: "dec_gap_2", updatedAt: "2026-11-14T10:01:00.000Z" },
+        ],
+        outcome: "resolved",
+        choice: "Apply standard refund",
+      }),
+    );
+
+    expect(
+      await screen.findByText(/1 updated, 1 could not be updated\..*1 changed since you loaded the queue/),
+    ).toBeDefined();
+
+    await waitFor(() => {
+      const box = within(screen.getByRole("article", { name: "Refund policy B" })).getByRole("checkbox", {
+        name: "Select Refund policy B for batch",
+      });
+      expect(box.getAttribute("aria-checked")).toBe("false");
+    });
+
+    const refreshedGap2 = await group("Refund policy B");
+    await app.user.click(refreshedGap2.getByRole("checkbox", { name: "Select Refund policy B for batch" }));
+    const retryBar = within(await screen.findByRole("region", { name: "Batch resolution" }));
+    const retryInput = retryBar.getByRole("textbox", { name: "Batch action" }) as HTMLInputElement;
+    expect(retryInput.value).toBe("");
+    await app.user.type(retryInput, "Apply standard refund");
+    await app.user.click(retryBar.getByRole("button", { name: "Apply to selected" }));
+    await waitFor(() =>
+      expect(state.batched.at(-1)).toEqual({
+        items: [{ id: "dec_gap_2", updatedAt: "2026-11-14T10:05:00.000Z" }],
+        outcome: "resolved",
+        choice: "Apply standard refund",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("region", { name: "Batch resolution" })).getByText("1 decided."),
+      ).toBeDefined(),
+    );
+  });
+
+  test("caps batch selection at 50 items across pages and re-enables the 51st when one is cleared", async () => {
+    const { app } = await open(({ state }) => {
+      state.items = Array.from({ length: 51 }, (_, n) =>
+        item(`dec_cap_${String(n).padStart(2, "0")}`, "knowledge_gap", {
+          title: `Cap question ${n}`,
+          payload: { gap: "gap_criterion" },
+        }),
+      );
+    });
+    await screen.findByRole("article", { name: "Cap question 49" });
+    await app.user.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByRole("article", { name: "Cap question 50" });
+
+    for (let n = 0; n < 50; n++) {
+      const card = within(screen.getByRole("article", { name: `Cap question ${n}` }));
+      await app.user.click(card.getByRole("checkbox", { name: `Select Cap question ${n} for batch` }));
+    }
+    const bar = within(await screen.findByRole("region", { name: "Batch resolution" }));
+    expect(bar.getByText(/Maximum of 50 items selected/)).toBeDefined();
+
+    const extra = within(screen.getByRole("article", { name: "Cap question 50" }));
+    const extraBox = extra.getByRole("checkbox", {
+      name: "Select Cap question 50 for batch",
+    }) as HTMLButtonElement;
+    expect(extraBox.disabled).toBe(true);
+    expect(extra.getByText("Maximum of 50 items selected for this batch.")).toBeDefined();
+
+    const first = within(screen.getByRole("article", { name: "Cap question 0" }));
+    await app.user.click(first.getByRole("checkbox", { name: "Select Cap question 0 for batch" }));
+    await waitFor(() => expect(extraBox.disabled).toBe(false));
+  });
+
+  test("clears batch free-text draft and validation error when selection is cleared", async () => {
+    const { app } = await open(({ state }) => {
+      state.items = [
+        item("dec_d1", "knowledge_gap", { title: "Draft gap A", payload: { gap: "gap_criterion" } }),
+        item("dec_d2", "knowledge_gap", { title: "Draft gap B", payload: { gap: "gap_criterion" } }),
+      ];
+    });
+    const gapA = await group("Draft gap A");
+    await app.user.click(gapA.getByRole("checkbox", { name: "Select Draft gap A for batch" }));
+    const bar = within(await screen.findByRole("region", { name: "Batch resolution" }));
+    await app.user.click(bar.getByRole("button", { name: "Apply to selected" }));
+    expect(await bar.findByText("Pick or write an answer first.")).toBeDefined();
+    await app.user.type(bar.getByRole("textbox", { name: "Batch action" }), "Temporary draft");
+    await app.user.click(bar.getByRole("button", { name: "Clear selection" }));
+
+    const gapB = await group("Draft gap B");
+    await app.user.click(gapB.getByRole("checkbox", { name: "Select Draft gap B for batch" }));
+    const nextBar = within(await screen.findByRole("region", { name: "Batch resolution" }));
+    expect((nextBar.getByRole("textbox", { name: "Batch action" }) as HTMLInputElement).value).toBe("");
+    expect(nextBar.queryByText("Pick or write an answer first.")).toBeNull();
+  });
+});

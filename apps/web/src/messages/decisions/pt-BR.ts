@@ -83,6 +83,37 @@ export default {
   "act.promote": "Promover",
   "act.revise": "Revisar antes",
   "act.taken": "Deixa comigo",
+  "act.retry_all": "Tentar execuções afetadas de novo",
+  "act.inspect_manually": "Inspecionar manualmente",
+
+  "incident.occurrences.label": "Ocorrências",
+  "incident.occurrences.one": "1 ocorrência",
+  "incident.occurrences.many": "{count} ocorrências",
+  "incident.effectUnknown":
+    "Efeito externo desconhecido. Inspecione individualmente em vez de retentar em massa.",
+
+  "batch.region": "Resolução em lote",
+  "batch.selected.one": "1 item selecionado",
+  "batch.selected.many": "{count} itens selecionados",
+  "batch.selectLabel": "Selecionar para lote",
+  "batch.selectItem": "Selecionar {title} para lote",
+  "batch.choice": "Ação em lote",
+  "batch.apply": "Aplicar aos selecionados",
+  "batch.dismiss": "Dispensar selecionados",
+  "batch.clear": "Limpar seleção",
+  "batch.ineligible.k3": "Decisões irreversíveis K3 precisam ser decididas uma a uma.",
+  "batch.ineligible.browser_intervention":
+    "Intervenções pessoais de navegador precisam ser tratadas individualmente.",
+  "batch.ineligible.effect_unknown": "Efeito externo desconhecido. Resolução em lote bloqueada.",
+  "batch.ineligible.approval_hash_required": "Aprovações precisam ser revisadas individualmente.",
+  "batch.ineligible.heterogeneous": "Tipo diferente dos itens já selecionados no lote.",
+  "batch.ineligible.limit_reached": "Limite de 50 itens selecionados para este lote.",
+  "batch.limitReached": "Limite de {max} itens selecionados. Desmarque um item para escolher outro.",
+  "batch.result.resolved": "{count} decididos.",
+  "batch.result.dismissed": "{count} dispensados.",
+  "batch.result.partial": "{resolved} atualizados, {failed} não puderam ser atualizados.",
+  "batch.result.stale": "{count} mudaram desde que você abriu a fila. Recarregue e revise.",
+  "batch.result.failed": "{count} não puderam ser atualizados.",
   "evidence.run": "O que a execução achou",
   "evidence.receipt": "O que mudou",
   "evidence.proposal": "A mudança nas instruções",
@@ -253,4 +284,13 @@ export default {
   "error.approval.changed": "O que rodaria não é o que você viu. Recarregue e olhe de novo antes de decidir.",
   "error.approval.gone": "O trabalho que pediu parou, então não há nada a decidir.",
   "error.agent.archived": "Este agente foi arquivado, então a ação dele não pode rodar.",
+  "error.batch.heterogeneous": "Selecione itens do mesmo tipo para resolver juntos.",
+  "error.batch.k3_forbidden": "Decisões irreversíveis K3 não podem ser resolvidas em lote.",
+  "error.batch.browser_intervention_forbidden":
+    "Intervenções pessoais de navegador não podem ser resolvidas em lote.",
+  "error.batch.effect_unknown_forbidden":
+    "Itens com efeito externo desconhecido não podem ser retentados ou aprovados em lote.",
+  "error.batch.approval_hash_required":
+    "Aprovações exigem revisão individual do payload e não podem ser aprovadas em lote.",
+  "error.batch.duplicate_items": "Cada item só pode aparecer uma vez no lote.",
 } satisfies TranslationOf<typeof en>;
