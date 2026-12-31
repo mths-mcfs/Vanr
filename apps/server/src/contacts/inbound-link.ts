@@ -19,6 +19,21 @@ const MAX_MERGE_HOPS = 10;
 const MAX_LINK_ATTEMPTS = 3;
 
 class RetryInboundLinkError extends Error {}
+class AbortInboundLinkError extends Error {}
+
+type ProvisionalWrite =
+  | { kind: "created_contact"; contactId: string }
+  | { kind: "reassigned_identity"; contactId: string; identityId: string; previousContactId: string };
+
+const eligibleConversationCond = (input: InboundContactLinkInput) =>
+  and(
+    eq(convsTbl.workspaceId, input.workspaceId),
+    eq(convsTbl.id, input.conversationId),
+    or(
+      isNull(convsTbl.contactId),
+      sql`exists (select 1 from ${contactsTbl} "merged_src" where "merged_src"."workspace_id" = ${input.workspaceId} and "merged_src"."id" = ${convsTbl.contactId} and "merged_src"."merged_into_contact_id" is not null)`,
+    ),
+  );
 
 export interface InboundContactLinkInput {
   workspaceId: string;
@@ -84,13 +99,22 @@ async function resolveExistingIdentity(
   input: InboundContactLinkInput,
   existing: Pick<IdentityRow, "id" | "contactId">,
   allowRetry: boolean,
-): Promise<{ contactId: string; identityId: string }> {
+): Promise<{ contactId: string; identityId: string; provisional: ProvisionalWrite | null }> {
   const chain = await followContactChain(tx, input.workspaceId, existing.contactId);
   if (chain.stale) {
     if (allowRetry) throw new RetryInboundLinkError("Contact merge chain changed");
     throw conflict("contact.merge_state_changed", "Contact merge chain changed concurrently");
   }
-  if (!chain.erased) return { contactId: chain.contactId, identityId: existing.id };
+  const [rechecked] = await tx
+    .select({ contactId: identitiesTbl.contactId })
+    .from(identitiesTbl)
+    .where(and(eq(identitiesTbl.workspaceId, input.workspaceId), eq(identitiesTbl.id, existing.id)))
+    .for("share");
+  if (!rechecked || rechecked.contactId !== existing.contactId) {
+    if (allowRetry) throw new RetryInboundLinkError("Contact identity changed");
+    throw conflict("contact.merge_state_changed", "Contact identity changed concurrently");
+  }
+  if (!chain.erased) return { contactId: chain.contactId, identityId: existing.id, provisional: null };
   const freshId = newId("dct");
   await tx.insert(contactsTbl).values({
     id: freshId,
@@ -117,7 +141,16 @@ async function resolveExistingIdentity(
     if (allowRetry) throw new RetryInboundLinkError("Contact identity changed");
     throw conflict("contact.merge_state_changed", "Contact identity changed concurrently");
   }
-  return { contactId: freshId, identityId: existing.id };
+  return {
+    contactId: freshId,
+    identityId: existing.id,
+    provisional: {
+      kind: "reassigned_identity",
+      contactId: freshId,
+      identityId: existing.id,
+      previousContactId: existing.contactId,
+    },
+  };
 }
 
 async function resolveOrLinkInboundAttempt(
@@ -127,6 +160,12 @@ async function resolveOrLinkInboundAttempt(
 ): Promise<{ contactId: string; identityId: string } | null> {
   const derived = deriveInboundIdentity(input);
   if (!derived) return null;
+  const [eligible] = await tx
+    .select({ id: convsTbl.id })
+    .from(convsTbl)
+    .where(eligibleConversationCond(input))
+    .limit(1);
+  if (!eligible) return null;
   const findIdentity = async () =>
     (
       await tx
@@ -144,7 +183,7 @@ async function resolveOrLinkInboundAttempt(
     )[0] ?? null;
 
   const existing = await findIdentity();
-  let resolved: { contactId: string; identityId: string };
+  let resolved: { contactId: string; identityId: string; provisional: ProvisionalWrite | null };
   if (existing) {
     resolved = await resolveExistingIdentity(tx, input, existing, allowRetry);
   } else {
@@ -181,7 +220,11 @@ async function resolveOrLinkInboundAttempt(
       })
       .returning({ id: identitiesTbl.id });
     if (inserted) {
-      resolved = { contactId: candidateId, identityId: inserted.id };
+      resolved = {
+        contactId: candidateId,
+        identityId: inserted.id,
+        provisional: { kind: "created_contact", contactId: candidateId },
+      };
     } else {
       await tx
         .delete(contactsTbl)
@@ -195,20 +238,36 @@ async function resolveOrLinkInboundAttempt(
     }
   }
 
-  await tx
+  const updated = await tx
     .update(convsTbl)
     .set({ contactId: resolved.contactId })
-    .where(
-      and(
-        eq(convsTbl.workspaceId, input.workspaceId),
-        eq(convsTbl.id, input.conversationId),
-        or(
-          isNull(convsTbl.contactId),
-          sql`exists (select 1 from ${contactsTbl} "merged_src" where "merged_src"."workspace_id" = ${input.workspaceId} and "merged_src"."id" = ${convsTbl.contactId} and "merged_src"."merged_into_contact_id" is not null)`,
-        ),
-      ),
-    );
-  return resolved;
+    .where(eligibleConversationCond(input))
+    .returning({ id: convsTbl.id });
+  if (updated.length === 0) {
+    const provisional = resolved.provisional;
+    if (provisional) {
+      if (allowRetry) throw new AbortInboundLinkError("Conversation no longer eligible");
+      if (provisional.kind === "reassigned_identity") {
+        await tx
+          .update(identitiesTbl)
+          .set({ contactId: provisional.previousContactId, updatedAt: input.now })
+          .where(
+            and(
+              eq(identitiesTbl.workspaceId, input.workspaceId),
+              eq(identitiesTbl.id, provisional.identityId),
+              eq(identitiesTbl.contactId, provisional.contactId),
+            ),
+          );
+      }
+      await tx
+        .delete(contactsTbl)
+        .where(
+          and(eq(contactsTbl.workspaceId, input.workspaceId), eq(contactsTbl.id, provisional.contactId)),
+        );
+    }
+    return null;
+  }
+  return { contactId: resolved.contactId, identityId: resolved.identityId };
 }
 
 export function resolveOrLinkInboundContactInTx(tx: Db, input: InboundContactLinkInput) {
@@ -225,6 +284,7 @@ export async function linkInboundDeskContact(db: Db, input: InboundContactLinkIn
         return resolveOrLinkInboundAttempt(tx, input, attempt < MAX_LINK_ATTEMPTS);
       });
     } catch (err) {
+      if (err instanceof AbortInboundLinkError) return null;
       if (err instanceof RetryInboundLinkError && attempt < MAX_LINK_ATTEMPTS) continue;
       throw err;
     }

@@ -522,9 +522,10 @@ export async function updateDeskContact(
     const { contact, canConfigure } = await lockEditableContact(tx, me, contactId);
     if (!canConfigure && input.notes !== undefined)
       throw forbidden("Only workspace admins can edit contact notes");
-    if (typeof input.baseRowId === "string") await assertReadableBaseRow(tx, me, input.baseRowId);
-    else if (input.baseRowId === null && contact.baseRowId !== null && !canConfigure)
-      await assertReadableBaseRow(tx, me, contact.baseRowId);
+    if (input.baseRowId !== undefined) {
+      if (!canConfigure && contact.baseRowId !== null) await assertReadableBaseRow(tx, me, contact.baseRowId);
+      if (typeof input.baseRowId === "string") await assertReadableBaseRow(tx, me, input.baseRowId);
+    }
     const patch: Partial<typeof contactsTbl.$inferInsert> = { updatedAt: now };
     if (input.displayName !== undefined) patch.displayName = input.displayName?.trim() || null;
     if (input.notes !== undefined) patch.notes = input.notes;

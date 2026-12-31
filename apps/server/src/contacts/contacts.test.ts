@@ -9,9 +9,15 @@ import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { call, ws } from "../../test/route-calls";
 import { memberOf, type Person, seedWorkspace } from "../../test/seed";
 import type { WorkspaceMember } from "../context";
+import {
+  DESK_DECISION_RELAY_APPLIED,
+  DESK_DECISION_RELAY_EFFECT_KIND,
+  deskDecisionRelayDedupeKey,
+  listDeskDecisionRelayOutcomes,
+} from "../desk/decision-relay-outcomes";
 import { deskAttachmentBlobKey } from "../integrations/desk-inbound-media-helpers";
 import type { RunningServer } from "../server";
-import type { DeskLgpdErasureReport } from "./erasure";
+import { type DeskLgpdErasureReport, retryPendingLgpdBlobCleanups } from "./erasure";
 import { confirmContactMerge } from "./merge";
 import { type DeskContactListPage, linkInboundDeskContact, resolveOrLinkInboundContactInTx } from "./service";
 import type { DeskContactDetail, DeskContactMergeDto, DeskContactMergeSuggestion } from "./types";
@@ -1007,6 +1013,14 @@ describe("desk contacts optional N:1 Base row link under unified guard", () => {
         baseRowId: null,
       });
       expect(unlinkDenied.status).toBe(404);
+      const replaceDenied = await call(t.memberA, "PATCH", `${t.w}/desk/contacts/${c1.id}`, {
+        baseRowId: baseA.rowId,
+      });
+      expect(replaceDenied.status).toBe(404);
+      const probeDenied = await call(t.memberA, "PATCH", `${t.w}/desk/contacts/${c1.id}`, {
+        baseRowId: baseB.rowId,
+      });
+      expect(probeDenied.status).toBe(404);
       const [afterUnlinkTry] = await server.deps.db
         .select({ baseRowId: deskContacts.baseRowId })
         .from(deskContacts)
@@ -1736,6 +1750,431 @@ describe("desk LGPD erasure", () => {
       expect((await call(t.admin, "DELETE", `${t.w}/desk/conversations/${targetConv.convId}`)).status).toBe(
         404,
       );
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("desk contacts Round 1 regression fixes", () => {
+  test(
+    "enforces reverse-order and ownership checks on merge reversal (A -> B -> C, D -> B, stolen record)",
+    async () => {
+      const t = await setupTeam("revord");
+      const bridge = await createBridge(t.admin, t.w, {
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "WA Rev",
+        sectorId: t.sectorA,
+      });
+      const cA = await seedContact(t.workspaceId, { displayName: "A" });
+      const cB = await seedContact(t.workspaceId, { displayName: "B" });
+      const cC = await seedContact(t.workspaceId, { displayName: "C" });
+      const cD = await seedContact(t.workspaceId, { displayName: "D" });
+      const cX = await seedContact(t.workspaceId, { displayName: "X" });
+      const idA = await seedIdentity(t.workspaceId, cA, {
+        platform: "whatsapp",
+        identityKind: "phone",
+        identityValue: "5511911110001",
+      });
+      const convA = await seedConv(t.workspaceId, bridge, { contactId: cA });
+      const adminMe = asMember(t.workspaceId, t.admin, "owner");
+
+      const mAB = await confirmContactMerge(
+        { db: server.deps.db, now: () => new Date("2026-06-02T10:00:00.000Z") },
+        adminMe,
+        { sourceContactId: cA, targetContactId: cB },
+      );
+      const mBC = await confirmContactMerge(
+        { db: server.deps.db, now: () => new Date("2026-06-02T10:00:00.000Z") },
+        adminMe,
+        { sourceContactId: cB, targetContactId: cC },
+      );
+
+      const abWhileMerged = await call(t.admin, "POST", `${t.w}/desk/contacts/merges/${mAB.id}/revert`);
+      expect(abWhileMerged.status).toBe(409);
+      expect((abWhileMerged.body as { error?: { code?: string } }).error?.code).toBe(
+        "contact.merge_not_revertible",
+      );
+
+      const revBC = await call(t.admin, "POST", `${t.w}/desk/contacts/merges/${mBC.id}/revert`);
+      expect(revBC.status).toBe(200);
+
+      const mDB = await confirmContactMerge(
+        { db: server.deps.db, now: () => new Date("2026-06-02T10:05:00.000Z") },
+        adminMe,
+        { sourceContactId: cD, targetContactId: cB },
+      );
+      const abOutOfOrder = await call(t.admin, "POST", `${t.w}/desk/contacts/merges/${mAB.id}/revert`);
+      expect(abOutOfOrder.status).toBe(409);
+      expect((abOutOfOrder.body as { error?: { code?: string } }).error?.code).toBe(
+        "contact.merge_out_of_order",
+      );
+      expect((await call(t.admin, "POST", `${t.w}/desk/contacts/merges/${mDB.id}/revert`)).status).toBe(200);
+
+      await server.deps.db
+        .update(deskContactIdentities)
+        .set({ contactId: cX })
+        .where(eq(deskContactIdentities.id, idA));
+      const abStolen = await call(t.admin, "POST", `${t.w}/desk/contacts/merges/${mAB.id}/revert`);
+      expect(abStolen.status).toBe(409);
+      expect((abStolen.body as { error?: { code?: string } }).error?.code).toBe(
+        "contact.merge_state_changed",
+      );
+      await server.deps.db
+        .update(deskContactIdentities)
+        .set({ contactId: cB })
+        .where(eq(deskContactIdentities.id, idA));
+
+      expect((await call(t.admin, "POST", `${t.w}/desk/contacts/merges/${mAB.id}/revert`)).status).toBe(200);
+      const [idAAfter] = await server.deps.db
+        .select({ contactId: deskContactIdentities.contactId })
+        .from(deskContactIdentities)
+        .where(eq(deskContactIdentities.id, idA));
+      const [convAAfter] = await server.deps.db
+        .select({ contactId: externalConversations.contactId })
+        .from(externalConversations)
+        .where(eq(externalConversations.id, convA));
+      expect(idAAfter?.contactId).toBe(cA);
+      expect(convAAfter?.contactId).toBe(cA);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "erases transitive merge chains (A -> B -> C), flags resolution.wikiPageId, and ignores non-PII status keys",
+    async () => {
+      const t = await setupTeam("trans");
+      const bridge = await createBridge(t.admin, t.w, {
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "WA Trans",
+        sectorId: t.sectorA,
+      });
+      const cA = await seedContact(t.workspaceId, { displayName: "Trans A", notes: "Note A" });
+      const cB = await seedContact(t.workspaceId, { displayName: "Trans B", notes: "Note B" });
+      const cC = await seedContact(t.workspaceId, { displayName: "Trans C", notes: "Note C" });
+      await seedIdentity(t.workspaceId, cA, {
+        platform: "plugin",
+        identityKind: "handle",
+        identityValue: "none",
+        rawValue: "none",
+      });
+      const adminMe = asMember(t.workspaceId, t.admin, "owner");
+      await confirmContactMerge(
+        { db: server.deps.db, now: () => new Date("2026-06-03T10:00:00.000Z") },
+        adminMe,
+        { sourceContactId: cA, targetContactId: cB },
+      );
+      await confirmContactMerge(
+        { db: server.deps.db, now: () => new Date("2026-06-03T10:01:00.000Z") },
+        adminMe,
+        { sourceContactId: cB, targetContactId: cC },
+      );
+
+      const convC = await seedConv(t.workspaceId, bridge, { contactId: cC });
+      const wikiFromResolution = await seedWikiPage(t.workspaceId, t.admin.user.id, {
+        slug: `res-wiki-${t.tag}`,
+        title: "Decision Wiki",
+        body: "Keep clean body",
+      });
+      await server.deps.db.insert(decisionItems).values({
+        id: newId("dec"),
+        workspaceId: t.workspaceId,
+        sectorId: t.sectorA,
+        kind: "knowledge_gap",
+        status: "resolved",
+        title: "Gap for Trans C",
+        summary: "Summary",
+        subjectKind: "desk_conversation",
+        subjectId: convC,
+        payload: { bridgeId: bridge.id, sectorId: t.sectorA },
+        resolution: { choice: "approve", note: "Created page", wikiPageId: wikiFromResolution },
+      });
+
+      const unrelatedRelayId = newId("evt");
+      const unrelatedDecId = newId("dec");
+      await server.deps.db.insert(domainEvents).values({
+        id: unrelatedRelayId,
+        workspaceId: t.workspaceId,
+        sectorId: t.sectorA,
+        type: DESK_DECISION_RELAY_APPLIED,
+        subjectKind: "decision_item",
+        subjectId: unrelatedDecId,
+        source: DESK_DECISION_RELAY_EFFECT_KIND,
+        dedupeKey: deskDecisionRelayDedupeKey(unrelatedDecId),
+        actor: { type: "person", id: t.admin.user.id },
+        payload: {
+          decisionId: unrelatedDecId,
+          conversationId: "ecv_unrelated_other",
+          bridgeId: bridge.id,
+          replyStatus: "none",
+          resumeStatus: "none",
+        },
+      });
+
+      const res = await call(t.admin, "DELETE", `${t.w}/desk/contacts/${cC}`);
+      expect(res.status).toBe(200);
+      const report = res.body as DeskLgpdErasureReport;
+      expect(report.flaggedWikiPageIds).toContain(wikiFromResolution);
+      expect(report.eventsRedacted).toBe(0);
+
+      const erased = await server.deps.db
+        .select()
+        .from(deskContacts)
+        .where(inArray(deskContacts.id, [cA, cB, cC]));
+      expect(erased).toHaveLength(3);
+      for (const row of erased) {
+        expect(row.displayName).toBeNull();
+        expect(row.notes).toBeNull();
+        expect(row.erasedAt).not.toBeNull();
+      }
+      const [unrelatedAfter] = await server.deps.db
+        .select({ payload: domainEvents.payload })
+        .from(domainEvents)
+        .where(eq(domainEvents.id, unrelatedRelayId));
+      expect(unrelatedAfter?.payload.redacted).toBeUndefined();
+      expect(unrelatedAfter?.payload.replyStatus).toBe("none");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "returns null without creating orphan contacts or identities when linking an erased conversation",
+    async () => {
+      const t = await setupTeam("latein");
+      const bridge = await createBridge(t.admin, t.w, {
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "WA Late",
+        sectorId: t.sectorA,
+      });
+      const erasedConvId = newId("ecv");
+      const input = {
+        workspaceId: t.workspaceId,
+        bridgeId: bridge.id,
+        platform: "whatsapp" as const,
+        conversationId: erasedConvId,
+        externalKey: "chat:5511999998888",
+        contactHandle: "5511999998888",
+        contactName: "Erased Caller",
+        senderAuthenticated: true,
+        now: new Date(),
+      };
+      expect(await linkInboundDeskContact(server.deps.db, input)).toBeNull();
+      expect(
+        await server.deps.db.transaction((rawTx) =>
+          resolveOrLinkInboundContactInTx(rawTx as unknown as Db, input),
+        ),
+      ).toBeNull();
+      expect(
+        await server.deps.db
+          .select({ id: deskContacts.id })
+          .from(deskContacts)
+          .where(eq(deskContacts.workspaceId, t.workspaceId)),
+      ).toHaveLength(0);
+      expect(
+        await server.deps.db
+          .select({ id: deskContactIdentities.id })
+          .from(deskContactIdentities)
+          .where(eq(deskContactIdentities.workspaceId, t.workspaceId)),
+      ).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "records pending_retry on blob delete failure, retries cleanup, and preserves relay outcomes after redaction",
+    async () => {
+      const t = await setupTeam("blobrel");
+      const bridge = await createBridge(t.admin, t.w, {
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "WA Blob",
+        sectorId: t.sectorA,
+      });
+      const contactId = await seedContact(t.workspaceId, { displayName: "Relay Victim" });
+      const seeded = await seedConversationArtifacts(t.workspaceId, bridge, contactId, {
+        actorId: t.admin.user.id,
+        sectorId: t.sectorA,
+        piiText: "Relay Victim",
+        email: "relay-victim@example.com",
+        phone: "+5511988881111",
+      });
+
+      const deliveredMsgId = newId("ems");
+      const failedMsgId = newId("ems");
+      await server.deps.db.insert(externalMessages).values([
+        {
+          id: deliveredMsgId,
+          workspaceId: t.workspaceId,
+          conversationId: seeded.convId,
+          bridgeId: bridge.id,
+          destinationEpoch: bridge.destinationEpoch,
+          direction: "outbound",
+          senderType: "person",
+          senderId: t.admin.user.id,
+          body: "Delivered reply",
+          attachmentsJson: [],
+          deliveryStatus: "delivered",
+        },
+        {
+          id: failedMsgId,
+          workspaceId: t.workspaceId,
+          conversationId: seeded.convId,
+          bridgeId: bridge.id,
+          destinationEpoch: bridge.destinationEpoch,
+          direction: "outbound",
+          senderType: "person",
+          senderId: t.admin.user.id,
+          body: "Failed reply",
+          attachmentsJson: [],
+          deliveryStatus: "failed",
+          deliveryError: "smtp failed for relay-victim@example.com",
+        },
+      ]);
+
+      const decSkipped = newId("dec");
+      const decBlocked = newId("dec");
+      const decDelivered = newId("dec");
+      const decFailed = newId("dec");
+      const relayRows = [
+        {
+          id: newId("evt"),
+          decId: decSkipped,
+          payload: {
+            decisionId: decSkipped,
+            conversationId: seeded.convId,
+            bridgeId: bridge.id,
+            destinationEpoch: bridge.destinationEpoch,
+            replyStatus: "skipped",
+            replySkipReason: "bridge_sector_changed",
+            resumeStatus: "none",
+            contactEmail: "relay-victim@example.com",
+          },
+        },
+        {
+          id: newId("evt"),
+          decId: decBlocked,
+          payload: {
+            decisionId: decBlocked,
+            conversationId: seeded.convId,
+            bridgeId: bridge.id,
+            destinationEpoch: bridge.destinationEpoch,
+            replyStatus: "none",
+            resumeStatus: "blocked",
+            resumeBlockReason: "access_denied",
+            contactEmail: "relay-victim@example.com",
+          },
+        },
+        {
+          id: newId("evt"),
+          decId: decDelivered,
+          payload: {
+            decisionId: decDelivered,
+            conversationId: seeded.convId,
+            bridgeId: bridge.id,
+            destinationEpoch: bridge.destinationEpoch,
+            replyStatus: "enqueued",
+            messageId: deliveredMsgId,
+            resumeStatus: "none",
+          },
+        },
+        {
+          id: newId("evt"),
+          decId: decFailed,
+          payload: {
+            decisionId: decFailed,
+            conversationId: seeded.convId,
+            bridgeId: bridge.id,
+            destinationEpoch: bridge.destinationEpoch,
+            replyStatus: "enqueued",
+            messageId: failedMsgId,
+            resumeStatus: "none",
+          },
+        },
+      ];
+      await server.deps.db.insert(domainEvents).values(
+        relayRows.map((row) => ({
+          id: row.id,
+          workspaceId: t.workspaceId,
+          sectorId: t.sectorA,
+          type: DESK_DECISION_RELAY_APPLIED,
+          subjectKind: "decision_item" as const,
+          subjectId: row.decId,
+          source: DESK_DECISION_RELAY_EFFECT_KIND,
+          dedupeKey: deskDecisionRelayDedupeKey(row.decId),
+          actor: { type: "person" as const, id: t.admin.user.id },
+          payload: row.payload,
+        })),
+      );
+
+      let failDelete = true;
+      const origDelete = server.deps.blobs.delete.bind(server.deps.blobs);
+      server.deps.blobs.delete = async (key: string) => {
+        if (failDelete && key === seeded.blobKey) throw new Error("blob storage unavailable");
+        await origDelete(key);
+      };
+      let report: DeskLgpdErasureReport;
+      try {
+        const res = await call(t.admin, "DELETE", `${t.w}/desk/contacts/${contactId}`);
+        expect(res.status).toBe(200);
+        report = res.body as DeskLgpdErasureReport;
+      } finally {
+        server.deps.blobs.delete = origDelete;
+      }
+      expect(report.attachmentsRemoved).toBe(0);
+      expect(await server.deps.blobs.get(seeded.blobKey)).not.toBeNull();
+
+      const [pendingAudit] = await server.deps.db
+        .select({ payload: domainEvents.payload })
+        .from(domainEvents)
+        .where(eq(domainEvents.id, report.auditEventId));
+      expect(pendingAudit?.payload.blobCleanupStatus).toBe("pending_retry");
+      expect(pendingAudit?.payload.pendingBlobKeys).toEqual([seeded.blobKey]);
+
+      failDelete = false;
+      const retry = await retryPendingLgpdBlobCleanups(server.deps, t.workspaceId);
+      expect(retry).toEqual({ processedEvents: 1, removedBlobs: 1, remainingBlobs: 0 });
+      expect(await server.deps.blobs.get(seeded.blobKey)).toBeNull();
+
+      const [doneAudit] = await server.deps.db
+        .select({ payload: domainEvents.payload })
+        .from(domainEvents)
+        .where(eq(domainEvents.id, report.auditEventId));
+      expect(doneAudit?.payload.blobCleanupStatus).toBe("completed");
+      expect(doneAudit?.payload.pendingBlobKeys).toEqual([]);
+      expect(doneAudit?.payload.attachmentsRemoved).toBe(1);
+
+      const redactedRelayEvents = await server.deps.db
+        .select({ id: domainEvents.id, payload: domainEvents.payload })
+        .from(domainEvents)
+        .where(
+          inArray(
+            domainEvents.id,
+            relayRows.map((row) => row.id),
+          ),
+        );
+      for (const ev of redactedRelayEvents) {
+        expect(ev.payload.redacted).toBe(true);
+        expect(JSON.stringify(ev.payload)).not.toContain("relay-victim@example.com");
+      }
+
+      const outcomes = await listDeskDecisionRelayOutcomes(server.deps.db, t.workspaceId, [
+        decSkipped,
+        decBlocked,
+        decDelivered,
+        decFailed,
+      ]);
+      expect(outcomes.get(decSkipped)?.record.status).toBe("failed");
+      expect(outcomes.get(decSkipped)?.record.detail).toBe("bridge_sector_changed");
+      expect(outcomes.get(decBlocked)?.record.status).toBe("failed");
+      expect(outcomes.get(decBlocked)?.record.detail).toBe("access_denied");
+      expect(outcomes.get(decDelivered)?.record.status).toBe("succeeded");
+      expect(outcomes.get(decDelivered)?.record.detail).toBeNull();
+      expect(outcomes.get(decDelivered)?.deliveryStatus).toBe("delivered");
+      expect(outcomes.get(decFailed)?.record.status).toBe("failed");
+      expect(outcomes.get(decFailed)?.record.detail).toBe("erased_lgpd");
+      expect(outcomes.get(decFailed)?.deliveryError).toBe("erased_lgpd");
     },
     SERVER_TEST_MS,
   );

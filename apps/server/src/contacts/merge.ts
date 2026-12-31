@@ -1,6 +1,6 @@
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { lockWorkspaceKeyShare, visibleDeskConversationsSql } from "../desk/access";
 import { badRequest, conflict, forbidden, notFound } from "../http";
@@ -447,10 +447,55 @@ export async function revertContactMerge(
     if (source.erasedAt !== null || target.erasedAt !== null) {
       throw conflict("contact.erased", "Cannot revert a merge involving an erased contact");
     }
+    if (target.mergedIntoContactId !== null) {
+      throw conflict("contact.merge_not_revertible", "Cannot revert merge while target contact is merged");
+    }
     if (source.mergedIntoContactId !== merge.targetContactId) {
       throw conflict("contact.merge_state_changed", "Contact merge state has changed");
     }
+    if (merge.confirmedAt !== null) {
+      const pairIds = [source.id, target.id];
+      const [newerMerge] = await tx
+        .select({ id: mergesTbl.id })
+        .from(mergesTbl)
+        .where(
+          and(
+            eq(mergesTbl.workspaceId, me.workspaceId),
+            eq(mergesTbl.status, "merged"),
+            ne(mergesTbl.id, merge.id),
+            or(inArray(mergesTbl.sourceContactId, pairIds), inArray(mergesTbl.targetContactId, pairIds)),
+            or(
+              gt(mergesTbl.confirmedAt, merge.confirmedAt),
+              and(
+                eq(mergesTbl.confirmedAt, merge.confirmedAt),
+                eq(mergesTbl.targetContactId, merge.targetContactId),
+                gt(mergesTbl.id, merge.id),
+              ),
+            ),
+          ),
+        )
+        .limit(1);
+      if (newerMerge) {
+        throw conflict("contact.merge_out_of_order", "Revert newer merges on these contacts first");
+      }
+    }
     if (merge.movedIdentityIds.length > 0) {
+      const existingIdentities = await tx
+        .select({ id: identitiesTbl.id, contactId: identitiesTbl.contactId })
+        .from(identitiesTbl)
+        .where(
+          and(
+            eq(identitiesTbl.workspaceId, me.workspaceId),
+            inArray(identitiesTbl.id, merge.movedIdentityIds),
+          ),
+        );
+      if (
+        existingIdentities.some(
+          (item) => item.contactId !== merge.targetContactId && item.contactId !== merge.sourceContactId,
+        )
+      ) {
+        throw conflict("contact.merge_state_changed", "Moved records are no longer owned by target contact");
+      }
       await tx
         .update(identitiesTbl)
         .set({ contactId: merge.sourceContactId, updatedAt: now })
@@ -463,6 +508,19 @@ export async function revertContactMerge(
         );
     }
     if (merge.movedConversationIds.length > 0) {
+      const existingConvs = await tx
+        .select({ id: convsTbl.id, contactId: convsTbl.contactId })
+        .from(convsTbl)
+        .where(
+          and(eq(convsTbl.workspaceId, me.workspaceId), inArray(convsTbl.id, merge.movedConversationIds)),
+        );
+      if (
+        existingConvs.some(
+          (item) => item.contactId !== merge.targetContactId && item.contactId !== merge.sourceContactId,
+        )
+      ) {
+        throw conflict("contact.merge_state_changed", "Moved records are no longer owned by target contact");
+      }
       await tx
         .update(convsTbl)
         .set({ contactId: merge.sourceContactId })
