@@ -12,10 +12,13 @@ export const SLOT_POOL_LIMITS: Readonly<Record<SlotPool, number>> = {
 
 const OP_SLOT_POOL: Readonly<Record<RunnerOp, SlotPool>> = {
   "harness.turn": "inference",
+  "inference.start": "inference",
   "access.reduce": "control",
   "browser.policy": "control",
   "live_view.stop": "control",
   "job.cancel": "control",
+  "inference.cancel": "control",
+  "inference.status": "short",
   exec: "short",
   "code.eval": "short",
   "code.mode": "short",

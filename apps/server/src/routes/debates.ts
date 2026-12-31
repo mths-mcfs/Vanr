@@ -24,12 +24,10 @@ import type {
   DebateSuggestion,
   DebateSuggestionOverrides,
   DebateTakeRoleBody,
-  DebateVerdict,
   DebateVerdictBody,
   DebateVetoBody,
   DebateVoteBody,
 } from "@vanr/contract";
-import { can } from "@vanr/contract";
 import {
   ANSWER_MAX,
   answerKey,
@@ -54,12 +52,14 @@ import {
   destinationHash,
   freezePseudonyms,
   isAnonymous,
+  isDebateHost,
   isPrivateDebate,
   leaveRound,
   MAX_ROUNDS,
   modelSeat,
   newDestination,
   openDebate,
+  ratifyDebateVerdict,
   recastPseudonyms,
   roleOf,
   saveDebate,
@@ -70,6 +70,7 @@ import {
   toDetail,
   toPost,
   turnKey,
+  vetoDebate,
   visibleDebateById,
   visibleDebates,
 } from "../debates";
@@ -146,21 +147,11 @@ async function checkPeople(deps: AppDeps, workspaceId: string, userIds: string[]
       throw badRequest("That person can't read this debate's channel", { field: "userIds" });
 }
 
-function isHost(row: DebateRow, me: WorkspaceMember) {
-  const createdByMe = row.createdBy.type === "person" && row.createdBy.id === me.userId;
-  return (
-    createdByMe ||
-    row.requesterUserId === me.userId ||
-    row.leadUserId === me.userId ||
-    can(me.role, "configure")
-  );
-}
-
 function requireHost(row: DebateRow, me: WorkspaceMember) {
-  if (!isHost(row, me)) throw forbidden("Only who opened the debate or an admin can do that");
+  if (!isDebateHost(row, me)) throw forbidden("Only who opened the debate or an admin can do that");
 }
 
-const seatsPeople = (row: DebateRow, me: WorkspaceMember) => isHost(row, me);
+const seatsPeople = (row: DebateRow, me: WorkspaceMember) => isDebateHost(row, me);
 
 const isClosed = (row: Pick<DebateRow, "status">) => row.status === "done" || row.status === "canceled";
 const closedError = () => conflict("debate.closed", "This debate is closed");
@@ -265,8 +256,8 @@ function checkRoles(input: z.infer<typeof createBody>) {
   for (const { speaker, role } of input.roles ?? []) {
     if (!speakers.some((s) => s.type === speaker.type && s.id === speaker.id))
       throw new HttpError(400, "debate.role_not_speaking", "Give roles only to speakers at the table");
-    if (role === "checker" && speaker.type !== "agent")
-      throw new HttpError(400, "debate.checker_agent", "Only an agent can be the checker");
+    if (role === "checker" && !modelSeat(speaker))
+      throw new HttpError(400, "debate.checker_agent", "Only an agent or sector can be the checker");
     if (speakerKey(speaker) in roles)
       throw new HttpError(400, "debate.role_repeated", "Give each speaker one role");
     roles[speakerKey(speaker)] = role;
@@ -335,9 +326,6 @@ async function requireDestinationAllowed(deps: AppDeps, row: DebateRow) {
 
 const replaced = (list: readonly DebateDestination[], next: DebateDestination) =>
   list.map((d) => (d.id === next.id ? next : d));
-
-const canVeto = (row: DebateRow, me: WorkspaceMember) =>
-  row.speakers.some((s) => s.type === "person" && s.id === me.userId) || isHost(row, me);
 
 const postBody = z
   .object({
@@ -907,20 +895,7 @@ export function registerDebates(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await debateOf(c, me);
     const { reason } = await readJson(c, vetoBody);
-    const saved = await changeLocked(deps, row, (fresh) => {
-      if (!canVeto(fresh, me)) throw forbidden("Only who sits at the table or runs the debate can veto");
-      if (fresh.status !== "done") throw conflict("debate.not_done", "The debate has no verdict yet");
-      if (fresh.veto) throw conflict("debate.already_vetoed", "The verdict was already vetoed");
-      const at = deps.now().toISOString();
-      return {
-        veto: { by: me.userId, reason, at },
-        destinations: fresh.destinations.map((d) =>
-          d.status === "proposed"
-            ? { ...d, status: "refused" as const, decidedBy: me.userId, decidedAt: at }
-            : d,
-        ),
-      };
-    });
+    const saved = await vetoDebate(deps, me, row.id, reason);
     return c.json<DebateDetail>(await toDetail(deps, saved, me));
   });
 
@@ -1029,24 +1004,13 @@ export function registerDebates(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const row = await debateOf(c, me);
-    requireHost(row, me);
     const { action } = await readJson(c, verdictBody);
-    const at = deps.now().toISOString();
-    const saved = await changeLocked(deps, row, (fresh) => {
-      if (fresh.status !== "done") throw conflict("debate.not_done", "The debate has no verdict yet");
-      if (action === "accept" && fresh.veto) throw conflict("debate.vetoed", "The verdict was vetoed");
-      const current = fresh.verdictState ?? null;
-      let verdict: DebateVerdict | null = current;
-      if (action === "accept" && current?.state !== "accepted")
-        verdict = { state: "accepted", acceptedAt: at, endorsedBy: me.userId };
-      if (action === "revert") {
-        if (!current) throw conflict("debate.verdict_not_accepted", "Accept the verdict before reverting it");
-        if (current.state === "accepted")
-          verdict = { ...current, state: "reverted", revertedAt: at, revertedBy: me.userId };
-      }
-      return verdict === current ? null : { verdictState: verdict };
+    const { debate } = await ratifyDebateVerdict(deps, me, {
+      source: "debate",
+      debateId: row.id,
+      action,
     });
-    return c.json<DebateDetail>(await toDetail(deps, saved, me));
+    return c.json<DebateDetail>(await toDetail(deps, debate, me));
   });
 
   app.get(`${WORKSPACE}/debates/:debateId/review`, async (c) => {

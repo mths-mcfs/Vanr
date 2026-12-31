@@ -257,8 +257,10 @@ export async function effectContextFor(
   cfg: MotorConfig,
   run: RunRow,
   step: EffectStep,
+  resolvedInput?: Record<string, unknown>,
 ): Promise<EffectContext> {
   const port = cfg.effects;
+  const resolved = resolvedInput !== undefined ? { resolvedInput } : {};
   const where = { workspaceId: run.workspaceId, sectorId: run.sectorId };
   if (step.kind === "connector_action" && step.config.service.startsWith("plugin:")) {
     const snap = port?.pluginSnapshot
@@ -269,7 +271,7 @@ export async function effectContextFor(
         })
       : null;
     if (!snap) {
-      return { serverEffect: null, destinationAllowed: false, policy: null };
+      return { serverEffect: null, destinationAllowed: false, policy: null, ...resolved };
     }
     return {
       serverEffect: snap.effect,
@@ -278,6 +280,7 @@ export async function effectContextFor(
       pluginManifestHash: snap.manifestHash,
       pluginAccess: snap.access,
       pluginEffect: snap.effect,
+      ...resolved,
     };
   }
   const tool =
@@ -285,14 +288,14 @@ export async function effectContextFor(
       ? `${step.config.service}.${step.config.action}`
       : `workspace.${step.config.target}.${step.config.operation}`;
   const policy = (await port?.approval?.({ ...where, tool })) ?? null;
-  if (step.kind !== "connector_action") return { destinationAllowed: true, policy };
+  if (step.kind !== "connector_action") return { destinationAllowed: true, policy, ...resolved };
   const { service } = step.config;
   const serverEffect = await serverClassOf(cfg, run, step);
   const granted = (await allowedServicesFor(deps.db, where)).includes(service);
   const destinationAllowed =
     granted &&
     (port?.destinationAllowed
-      ? await port.destinationAllowed({ ...where, service, input: step.config.input ?? {} })
+      ? await port.destinationAllowed({ ...where, service, input: resolvedInput ?? step.config.input ?? {} })
       : true);
-  return { serverEffect, destinationAllowed, policy };
+  return { serverEffect, destinationAllowed, policy, ...resolved };
 }

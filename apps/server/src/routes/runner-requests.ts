@@ -90,7 +90,7 @@ async function interventionIn(
     .select()
     .from(browserInterventions)
     .where(and(eq(browserInterventions.id, id), eq(browserInterventions.workspaceId, me.workspaceId)));
-  if (!row) throw notFound("Browser request not found");
+  if (!row?.agentId) throw notFound("Browser request not found");
   // A sector's request belongs to the sector: who isn't its member doesn't see it.
   if (row.sectorId !== null && !(await sectorOfMember(deps, me, row.sectorId)))
     throw notFound("Browser request not found");
@@ -99,7 +99,7 @@ async function interventionIn(
   if ((row.status === "pending" || row.status === "active") && row.expiresAt <= deps.now()) {
     await expireRunnerRequests(deps, agent.id);
     [row] = await deps.db.select().from(browserInterventions).where(eq(browserInterventions.id, id));
-    if (!row) throw notFound("Browser request not found");
+    if (!row?.agentId) throw notFound("Browser request not found");
   }
   if (act) {
     const [runner] = await deps.db.select().from(runners).where(eq(runners.id, row.runnerId));

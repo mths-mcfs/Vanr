@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { prefixKey, useVanrClient } from "@vanr/client/react";
 import type { Approval, DecisionItem } from "@vanr/contract";
-import { Button, Group, IdentityRow } from "@vanr/ui";
+import { Button, Checkbox, Group, IdentityRow } from "@vanr/ui";
 import { AppLink } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
@@ -9,8 +9,8 @@ import { QuickAnswer } from "./Answer.tsx";
 import { ApprovalQuick, useApproval } from "./Approval.tsx";
 import { type Decide, reloadAfterConflict, useDecide } from "./decide.ts";
 import { KindFacts } from "./kinds.tsx";
-import { isDeskEffectApprovalItem, isOpen, readPayload } from "./payload.ts";
-import { ItemTile, type Processes, type Sectors, useDue, useOrigin } from "./shared.tsx";
+import { type BatchIneligibleReason, isDeskEffectApprovalItem, isOpen, readPayload } from "./payload.ts";
+import { ItemTile, type Processes, type Sectors, useDue, useMayResolve, useOrigin } from "./shared.tsx";
 
 export function DecisionHead({
   workspaceId,
@@ -59,21 +59,67 @@ export function DecisionHead({
   );
 }
 
+export type QueueBatchSelection = {
+  active: boolean;
+  selected: boolean;
+  disabledReason: BatchIneligibleReason | null;
+  onToggle: (item: DecisionItem) => void;
+};
+
+const ALWAYS_SHOWN_INELIGIBLE = new Set<BatchIneligibleReason>([
+  "k3",
+  "browser_intervention",
+  "effect_unknown",
+]);
+
 export function QueueItem({
   workspaceId,
   item,
   sectors,
   processes,
+  batch,
 }: {
   workspaceId: string;
   item: DecisionItem;
   sectors: Sectors;
   processes: Processes;
+  batch?: QueueBatchSelection;
 }) {
+  const t = useMessages("decisions");
   const decide = useDecide(workspaceId, item);
   const approval = useApproval(workspaceId, item);
+  const may = useMayResolve(workspaceId, item);
+  const showBatch =
+    batch !== undefined &&
+    isOpen(item) &&
+    (item.kind === "action_approval"
+      ? batch.disabledReason === "k3" || batch.disabledReason === "browser_intervention"
+      : may.state === "yes");
+  const showReason =
+    showBatch &&
+    batch.disabledReason !== null &&
+    (ALWAYS_SHOWN_INELIGIBLE.has(batch.disabledReason) || batch.active);
   return (
-    <Group className="decision-group" role="article" aria-label={item.title}>
+    <Group
+      className="decision-group"
+      role="article"
+      aria-label={item.title}
+      data-selected={batch?.selected ? "true" : undefined}
+    >
+      {showBatch && (
+        <div className="decision-batch-row">
+          <Checkbox
+            label={t("batch.selectLabel")}
+            aria-label={t("batch.selectItem", { title: item.title })}
+            checked={batch.selected}
+            disabled={batch.disabledReason !== null}
+            onCheckedChange={() => batch.onToggle(item)}
+          />
+          {showReason && batch.disabledReason !== null && (
+            <span className="decision-batch-reason">{t(`batch.ineligible.${batch.disabledReason}`)}</span>
+          )}
+        </div>
+      )}
       <DecisionHead
         workspaceId={workspaceId}
         item={item}

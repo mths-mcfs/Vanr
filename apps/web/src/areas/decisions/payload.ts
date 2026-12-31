@@ -1,5 +1,13 @@
 import type { ArgsOf } from "@vanr/client";
-import type { DecisionItem, DecisionKind, DeskDecisionActions, WikiDocKind } from "@vanr/contract";
+import type {
+  DecisionBrief,
+  DecisionBriefEvidence,
+  DecisionBriefOption,
+  DecisionItem,
+  DecisionKind,
+  DeskDecisionActions,
+  WikiDocKind,
+} from "@vanr/contract";
 
 export const DECISION_KINDS = [
   "action_approval",
@@ -80,6 +88,100 @@ const count = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) ? value : null;
 const texts = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((each): each is string => typeof each === "string" && each !== "") : [];
+
+export type IncidentGroupView = {
+  errorCode: string;
+  resource: string;
+  occurrenceCount: number;
+  affectedRunIds: string[];
+  firstSeenAt: string | null;
+  lastSeenAt: string | null;
+  bulkRetryAllowed: boolean;
+};
+
+export const MAX_BATCH_SELECTION = 50;
+
+export type BatchIneligibleReason =
+  | "k3"
+  | "browser_intervention"
+  | "effect_unknown"
+  | "approval_hash_required"
+  | "heterogeneous"
+  | "limit_reached";
+
+export function readIncidentGroup(item: Pick<DecisionItem, "payload">): IncidentGroupView | null {
+  const raw = item.payload.incidentGroup;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  const errorCode = text(row.errorCode);
+  const resource = text(row.resource);
+  const occurrenceCount = count(row.occurrenceCount);
+  if (errorCode === null || resource === null || occurrenceCount === null) return null;
+  return {
+    errorCode,
+    resource,
+    occurrenceCount,
+    affectedRunIds: texts(row.affectedRunIds),
+    firstSeenAt: text(row.firstSeenAt),
+    lastSeenAt: text(row.lastSeenAt),
+    bulkRetryAllowed: row.bulkRetryAllowed !== false && errorCode !== "process.effect_unknown",
+  };
+}
+
+export function batchIneligibleReason(
+  item: Pick<DecisionItem, "effect" | "kind" | "subjectKind" | "payload">,
+): Exclude<BatchIneligibleReason, "heterogeneous" | "limit_reached"> | null {
+  if (item.effect === "K3") return "k3";
+  const tool = text(item.payload.tool);
+  if (
+    item.subjectKind === "browser_intervention" ||
+    item.payload.browserIntervention ||
+    text(item.payload.profileId) !== null ||
+    tool?.startsWith("browser_")
+  )
+    return "browser_intervention";
+  const incident = readIncidentGroup(item);
+  if (
+    item.payload.errorCode === "process.effect_unknown" ||
+    item.payload.bulkRetryAllowed === false ||
+    (incident !== null && (!incident.bulkRetryAllowed || incident.errorCode === "process.effect_unknown"))
+  )
+    return "effect_unknown";
+  if (
+    item.kind === "action_approval" ||
+    isDeskEffectApprovalItem(item) ||
+    text(item.payload.payloadHash) !== null
+  )
+    return "approval_hash_required";
+  return null;
+}
+
+const isStepCheckItem = (item: Pick<DecisionItem, "kind" | "subjectKind">) =>
+  item.subjectKind === "process_step" &&
+  (item.kind === "knowledge_gap" || item.kind === "cross_sector_debate");
+
+export function batchCompatibilityKey(
+  item: Pick<DecisionItem, "kind" | "sectorId" | "subjectKind" | "payload">,
+  isAdmin: boolean,
+): string {
+  const view = item.kind === "process_ask" ? readPayload(item) : null;
+  const stepCheck = isStepCheckItem(item);
+  const deskEffect = isDeskEffectApprovalItem(item);
+  const opts =
+    stepCheck || deskEffect
+      ? ["approve", "reject"]
+      : view?.kind === "process_ask" && view.options.length > 0 && !view.allowFreeText
+        ? [...new Set(view.options.map((each) => each.trim()))].sort()
+        : null;
+  return JSON.stringify([
+    item.kind,
+    isAdmin ? null : item.sectorId,
+    item.subjectKind === "process_failure_group",
+    stepCheck,
+    deskEffect,
+    opts,
+  ]);
+}
 
 export function readPayload(item: Pick<DecisionItem, "kind" | "payload">): KindView {
   const p = item.payload;
@@ -244,6 +346,45 @@ export function captureProblem(
     if (length === 0 || length > TITLE_MAX) return "wikiTitle";
   }
   return null;
+}
+
+export function readBrief(item: Pick<DecisionItem, "payload" | "title">): DecisionBrief | null {
+  const raw = item.payload.brief;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const clean = (v: unknown) => text(v)?.trim() ?? null;
+  const options: DecisionBriefOption[] = (Array.isArray(r.options) ? r.options : []).flatMap((each) => {
+    if (typeof each !== "object" || each === null || Array.isArray(each)) return [];
+    const o = each as Record<string, unknown>;
+    const choice = clean(o.choice);
+    const label = clean(o.label);
+    if (!choice || !label) return [];
+    const consequence = clean(o.consequence);
+    return [
+      {
+        choice,
+        label,
+        ...(consequence && { consequence }),
+        ...(o.recommended === true && { recommended: true }),
+      },
+    ];
+  });
+  const evidence: DecisionBriefEvidence[] = (Array.isArray(r.evidence) ? r.evidence : []).flatMap((each) => {
+    if (typeof each !== "object" || each === null || Array.isArray(each)) return [];
+    const e = each as Record<string, unknown>;
+    const kind = clean(e.kind);
+    const label = clean(e.label);
+    if (!kind || !label) return [];
+    const excerpt = clean(e.excerpt);
+    const href = clean(e.href);
+    const refId = clean(e.refId);
+    return [{ kind, label, ...(excerpt && { excerpt }), ...(href && { href }), ...(refId && { refId }) }];
+  });
+  const whyNow = clean(r.whyNow) ?? "";
+  const ifIgnored = clean(r.ifIgnored) ?? "";
+  const recommendation = clean(r.recommendation);
+  if (!whyNow && !ifIgnored && !recommendation && options.length === 0 && evidence.length === 0) return null;
+  return { question: clean(r.question) ?? item.title, whyNow, ifIgnored, recommendation, options, evidence };
 }
 
 export function deskCaptureProblem(

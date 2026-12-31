@@ -1,4 +1,4 @@
-import type { ActorRef } from "@vanr/contract";
+import type { DebateSpeaker } from "@vanr/contract";
 import { CHECKS_FORMAT, parseChecks } from "@vanr/core/debate-protocol";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -8,6 +8,7 @@ import type { AgentRow } from "../agents";
 import { claim, forget } from "../claims";
 import type { AppDeps } from "../context";
 import { reindex } from "../search-index";
+import { sectorIn } from "../sectors";
 import { readablePagesSql } from "../wiki/access";
 import { callClaimed, recordedSources, recordedTurn, TURN_LEASE_MS } from "./claimed";
 import { changeDebate, liveAgents, lockDebate, publishRevealed, revealHidden } from "./crud";
@@ -24,10 +25,10 @@ import {
   type PromptDebate,
   promptNames,
 } from "./prompts";
-import { checkerIds, type DebatePostRow, type DebateRow, same } from "./types";
+import { checkerSpeakers, type DebatePostRow, type DebateRow, modelSeat, same } from "./types";
 import { postsOf, publishPost } from "./visibility";
 
-const { agents, debatePosts, knowledgePages } = schema;
+const { agents, debatePosts, knowledgePages, sectors } = schema;
 
 export const CHECKER_SOURCES = 5;
 export const CHECKER_SOURCE_CHARS = 1500;
@@ -52,8 +53,14 @@ export function evidenceTerms(positions: readonly Pick<DebatePostRow, "claimData
     .map(([w]) => w);
 }
 
-async function checkerSources(deps: AppDeps, row: DebateRow, terms: readonly string[]) {
+async function checkerSources(deps: AppDeps, row: DebateRow, terms: readonly string[], sectorId?: string) {
   if (!terms.length) return [];
+  const scope = sectorId
+    ? or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, sectorId))
+    : undefined;
+  const order = sectorId
+    ? [sql`case when ${knowledgePages.sectorId} = ${sectorId} then 0 else 1 end`, asc(knowledgePages.title)]
+    : [asc(knowledgePages.title)];
   const rows = await deps.db
     .select({ title: knowledgePages.title, body: knowledgePages.body })
     .from(knowledgePages)
@@ -62,6 +69,7 @@ async function checkerSources(deps: AppDeps, row: DebateRow, terms: readonly str
         eq(knowledgePages.workspaceId, row.workspaceId),
         isNull(knowledgePages.deletedAt),
         checkerPagesSql(row),
+        scope,
         or(
           ...terms.flatMap((t) => [
             sql`${knowledgePages.title} ilike ${`%${escapeLike(t)}%`}`,
@@ -70,7 +78,7 @@ async function checkerSources(deps: AppDeps, row: DebateRow, terms: readonly str
         ),
       ),
     )
-    .orderBy(asc(knowledgePages.title))
+    .orderBy(...order)
     .limit(CHECKER_SOURCES);
   return rows.map((r) => ({ title: r.title, excerpt: excerptAround(r.body, terms) }));
 }
@@ -125,7 +133,7 @@ export async function checkRound(deps: AppDeps, seen: DebateRow): Promise<boolea
   const posts = await postsOf(deps.db, seen.id);
   const names = await promptNames(deps, seen, posts);
   const moved = await Promise.allSettled(
-    checkerIds(seen).map((id) => checkerTurn(deps, seen, id, posts, names)),
+    checkerSpeakers(seen).map((speaker) => checkerTurn(deps, seen, speaker, posts, names)),
   );
   const failed = moved.find((m) => m.status === "rejected");
   if (failed) throw failed.reason;
@@ -138,20 +146,34 @@ export async function checkRound(deps: AppDeps, seen: DebateRow): Promise<boolea
 async function checkerTurn(
   deps: AppDeps,
   row: DebateRow,
-  agentId: string,
+  speaker: DebateSpeaker,
   posts: readonly DebatePostRow[],
   names: Map<string, string>,
 ): Promise<boolean> {
+  if (!modelSeat(speaker)) return true;
   const { db } = deps;
-  const who: ActorRef = { type: "agent", id: agentId };
+  const who: DebateSpeaker = speaker;
   if (posts.some((p) => p.kind === "check" && p.round === row.round && same(p.author, who))) return true;
-  const [agent] = await liveAgents(db, [agentId]);
-  if (!agent) return true;
+  let authorName: string;
+  let agent: AgentRow | null = null;
+  if (speaker.type === "sector") {
+    const sector = await sectorIn(db, row.workspaceId, speaker.id);
+    if (!sector || sector.archivedAt) return true;
+    authorName = sector.name;
+  } else {
+    const [found] = await liveAgents(db, [speaker.id]);
+    if (!found) return true;
+    agent = found;
+    authorName = found.name;
+  }
   const positions = posts.filter(
     (p) => p.round === row.round && (p.kind === "turn" || p.kind === "speaker") && p.claimData,
   );
   if (!positions.length) return true;
-  const key = `debate-check:${row.id}:${row.round}:${agentId}`;
+  const key =
+    speaker.type === "sector"
+      ? `debate-check:${row.id}:${row.round}:sector:${speaker.id}`
+      : `debate-check:${row.id}:${row.round}:${speaker.id}`;
   const got = await claim(db, {
     key,
     workspaceId: row.workspaceId,
@@ -165,10 +187,15 @@ async function checkerTurn(
     "done" in got
       ? recordedTurn(got.done)
       : await callClaimed(deps, row, key, got.token, async () => {
-          const sources = await checkerSources(deps, row, evidenceTerms(positions));
+          const sources = await checkerSources(
+            deps,
+            row,
+            evidenceTerms(positions),
+            speaker.type === "sector" ? speaker.id : undefined,
+          );
           sourceTitles = sources.map((x) => x.title);
-          const prompt = checkerPrompt(agent, row, {
-            pseudonym: row.pseudonyms[agentId] ?? "?",
+          const prompt = checkerPrompt({ name: authorName }, row, {
+            pseudonym: row.pseudonyms[speaker.id] ?? "?",
             positions: fitLines(
               positions.map(
                 (p) =>
@@ -182,19 +209,31 @@ async function checkerTurn(
             sources,
           });
           return {
-            seatId: agent.id,
+            seatId: speaker.id,
             record: { sources: sourceTitles },
             complete: (scopes) =>
-              deps.runtime.complete({
-                agent,
-                what: "Debate check",
-                ...prompt,
-                initiatedBy: row.requesterUserId,
-                source: "debate",
-                debateId: row.id,
-                sourceChannelId: row.channelId,
-                scopes,
-              }),
+              agent
+                ? deps.runtime.complete({
+                    agent,
+                    what: "Debate check",
+                    ...prompt,
+                    initiatedBy: row.requesterUserId,
+                    source: "debate",
+                    debateId: row.id,
+                    sourceChannelId: row.channelId,
+                    scopes,
+                  })
+                : deps.runtime.completeForSector({
+                    workspaceId: row.workspaceId,
+                    sectorId: speaker.id,
+                    initiatedBy: row.requesterUserId,
+                    ...prompt,
+                    what: "Debate check",
+                    source: "debate",
+                    debateId: row.id,
+                    sourceChannelId: row.channelId,
+                    scopes,
+                  }),
           };
         });
   if (!result.ok) return true;
@@ -202,11 +241,18 @@ async function checkerTurn(
   const done = await deps.db.transaction(async (tx) => {
     const locked = await lockDebate(tx, row.id);
     if (!closingUnchecked(locked, row.round)) return null;
-    const [author] = await tx
-      .select({ archivedAt: agents.archivedAt })
-      .from(agents)
-      .where(eq(agents.id, agentId))
-      .for("share");
+    const [author] =
+      speaker.type === "sector"
+        ? await tx
+            .select({ archivedAt: sectors.archivedAt })
+            .from(sectors)
+            .where(and(eq(sectors.id, speaker.id), eq(sectors.workspaceId, row.workspaceId)))
+            .for("share")
+        : await tx
+            .select({ archivedAt: agents.archivedAt })
+            .from(agents)
+            .where(eq(agents.id, speaker.id))
+            .for("share");
     if (!author || author.archivedAt) return null;
     const [already] = await tx
       .select({ id: debatePosts.id })
@@ -216,7 +262,8 @@ async function checkerTurn(
           eq(debatePosts.debateId, row.id),
           eq(debatePosts.round, row.round),
           eq(debatePosts.kind, "check"),
-          sql`${debatePosts.author}->>'id' = ${agentId}`,
+          sql`${debatePosts.author}->>'type' = ${who.type}`,
+          sql`${debatePosts.author}->>'id' = ${who.id}`,
         ),
       )
       .limit(1);

@@ -13,6 +13,7 @@ import expected from "./fixtures/catalog.json";
 import aiExecutionAccountsAndInference from "./fixtures/catalog-ai-execution-accounts-and-inference.json";
 import atendimentoBridges from "./fixtures/catalog-atendimento-bridges.json";
 import basesRelations from "./fixtures/catalog-bases-relations.json";
+import browserProfilesAndSessions from "./fixtures/catalog-browser-profiles-and-sessions.json";
 import calendarAgents from "./fixtures/catalog-calendar-agents-feeds-and-google.json";
 import confinedLessons from "./fixtures/catalog-confined-lessons-and-free-channel-names.json";
 import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
@@ -1958,6 +1959,7 @@ const additions: MigrationDelta[] = [
   deskFacts,
   untrustedProvenanceAndArtifacts,
   aiExecutionAccountsAndInference,
+  browserProfilesAndSessions,
 ];
 
 const sections = [

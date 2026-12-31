@@ -108,6 +108,7 @@ const SPEECH: Readonly<Record<string, readonly [doing: string, done: string, det
   start_job: ["start the job in the environment", "Started the job in the environment", "title"],
   complete_assignment: ["submit the assignment", "Submitted the assignment"],
   propose_assignment: ["propose the assignment", "Proposed the assignment", "title"],
+  coordinate_sector_processes: ["coordinate sector processes", "Coordinated sector processes", "batchKey"],
 };
 
 /** The tool name comes from the model: only the table's own entries count (`toString` is not one). */

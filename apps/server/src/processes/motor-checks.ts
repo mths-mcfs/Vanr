@@ -6,6 +6,7 @@ import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { fromCrossSectorDebate, fromKnowledgeGap } from "../decisions/projectors";
 import { officialRev, officialRevisionJoinOn } from "../wiki/wiki";
+import { mergeUnresolvedFindings, prepareGatedPreviews } from "./effect-input";
 import { effectContextFor, officialPolicyIn, policiesById } from "./motor-policies";
 import {
   type CiVerdict,
@@ -44,27 +45,34 @@ async function ciVerdict(
   risk: RiskTracker,
   evidence: EvidenceLookup | null,
 ): Promise<CiVerdict> {
+  const gated = gatedEffects(spec, step.id);
+  const { inputs, unresolved } = prepareGatedPreviews(spec, gated, ctx);
   const calls = await Promise.all(
-    gatedEffects(spec, step.id).map(async (s) => effectCall(s, await effectContextFor(deps, cfg, run, s))),
+    gated.map(async (s) => effectCall(s, await effectContextFor(deps, cfg, run, s, inputs.get(s.id)))),
   );
   const port = cfg.executors.businessCi;
-  if (port)
-    return port.evaluate({
-      ...ctx,
-      action: step.config.action,
-      policyPageIds: step.config.policyPageIds,
-      calls,
-      model: step.model ?? null,
-      ...(evidence ? { evidence } : {}),
-    });
-  const scope = { workspaceId: run.workspaceId, sectorId: run.sectorId };
-  return businessCiVerdict(
-    step,
-    ctx,
-    await policiesById(deps.db, scope, step.config.policyPageIds, null),
-    risk,
-    calls,
-  );
+  const verdict = port
+    ? await port.evaluate({
+        ...ctx,
+        action: step.config.action,
+        policyPageIds: step.config.policyPageIds,
+        calls,
+        model: step.model ?? null,
+        ...(evidence ? { evidence } : {}),
+      })
+    : businessCiVerdict(
+        step,
+        ctx,
+        await policiesById(
+          deps.db,
+          { workspaceId: run.workspaceId, sectorId: run.sectorId },
+          step.config.policyPageIds,
+          null,
+        ),
+        risk,
+        calls,
+      );
+  return mergeUnresolvedFindings(verdict, unresolved);
 }
 
 async function approvedGap(deps: AppDeps, run: RunRow, row: StepRow): Promise<string[] | null> {

@@ -25,6 +25,7 @@ import {
   recordDecision,
   trailEntry,
 } from "../control";
+import { ratifyDebateVerdict } from "../debates/ratify";
 import { lockWorkspaceWikiPromotions } from "../desk/faq-budget";
 import { badRequest, conflict, forbidden, notFound } from "../http";
 import { log } from "../logger";
@@ -38,6 +39,7 @@ import {
   getDecision,
   itemFor,
   listDecisions,
+  visibleSql,
   withoutUnreadPages,
 } from "./query";
 
@@ -70,8 +72,9 @@ export const isDeskDecision = (row: Pick<DecisionRow, "kind" | "subjectKind" | "
   row.subjectKind === "desk_conversation" &&
   row.subjectId !== null;
 
-const isDeskEffectApproval = (r: Pick<DecisionRow, "kind" | "subjectKind" | "subjectId" | "payload">) =>
-  isDeskDecision(r) && r.payload.tool === "desk.send_message" && typeof r.payload.payloadHash === "string";
+export const isDeskEffectApproval = (
+  r: Pick<DecisionRow, "kind" | "subjectKind" | "subjectId" | "payload">,
+) => isDeskDecision(r) && r.payload.tool === "desk.send_message" && typeof r.payload.payloadHash === "string";
 
 const alreadyResolved = () => conflict("decision.already_resolved", "Already decided");
 
@@ -117,7 +120,7 @@ export async function enqueueDecision(
   return { row: open, queued: false };
 }
 
-async function sectorRoles(db: Db, me: WorkspaceMember): Promise<Map<string, SectorMemberRole>> {
+async function sectorRoles(db: Db | Tx, me: WorkspaceMember): Promise<Map<string, SectorMemberRole>> {
   const rows = await db
     .select({ sectorId: sectorMembers.sectorId, role: sectorMembers.role })
     .from(sectorMembers)
@@ -304,6 +307,109 @@ export interface ResolveInput {
     scope: "process" | "sector";
   };
   desk?: DeskDecisionActions;
+  expectedUpdatedAt?: string;
+  assertLocked?: (locked: DecisionRow, approval: ApprovalRow | null) => void;
+}
+
+async function lockPendingItem(
+  tx: Tx,
+  row: DecisionRow,
+  approval: ApprovalRow | null,
+  input: ResolveInput,
+): Promise<DecisionRow> {
+  const [locked] = await tx
+    .select()
+    .from(decisionItems)
+    .where(and(eq(decisionItems.id, row.id), eq(decisionItems.workspaceId, row.workspaceId)))
+    .for("update");
+  if (!locked) throw notFound("Decision not found");
+  if (locked.status !== "pending") throw alreadyResolved();
+  if (input.expectedUpdatedAt !== undefined && locked.updatedAt.toISOString() !== input.expectedUpdatedAt)
+    throw conflict("decision.stale", "The item changed since you loaded it");
+  input.assertLocked?.(locked, approval);
+  return locked;
+}
+
+async function runAfterCommit(decisionId: string, after: readonly (() => Promise<void>)[]) {
+  for (const run of after) {
+    try {
+      await run();
+    } catch (err) {
+      log.error("decision.after_commit_failed", { decisionId, err });
+    }
+  }
+}
+
+async function writeDecisionExtras(
+  tx: Tx,
+  ports: DecisionPorts,
+  me: WorkspaceMember,
+  locked: DecisionRow,
+  input: ResolveInput,
+  resolution: DecisionResolution,
+  at: Date,
+  shouldPromoteFaqExternal = false,
+): Promise<(() => Promise<void>)[]> {
+  const actor: ActorRef = { type: "person", id: me.userId };
+  const after: (() => Promise<void>)[] = [];
+  if (input.wiki) {
+    let keepOfficial = false;
+    if (input.wiki.pageId !== null && resolution.choice === "approve" && !shouldPromoteFaqExternal) {
+      const [existing] = await tx
+        .select({ docStatus: knowledgePages.docStatus, sectorId: knowledgePages.sectorId })
+        .from(knowledgePages)
+        .where(
+          and(
+            eq(knowledgePages.id, input.wiki.pageId),
+            eq(knowledgePages.workspaceId, me.workspaceId),
+            isNull(knowledgePages.deletedAt),
+          ),
+        )
+        .for("update");
+      keepOfficial =
+        existing?.docStatus === "official" && (await governs(tx, me.workspaceId, actor, existing.sectorId));
+    }
+    const makeOfficial =
+      keepOfficial ||
+      (stepCheck(locked) &&
+        locked.kind === "knowledge_gap" &&
+        resolution.choice === "approve" &&
+        input.wiki.docKind === "policy" &&
+        input.wiki.pageId === null);
+    const page = await ports.wiki.writePage(tx, {
+      actor,
+      workspaceId: me.workspaceId,
+      ...(input.wiki.pageId === null ? { sectorId: locked.sectorId } : {}),
+      pageId: input.wiki.pageId,
+      title: input.wiki.title,
+      body: input.wiki.body,
+      ...(input.wiki.docKind ? { docKind: input.wiki.docKind } : {}),
+      ...(makeOfficial ? { docStatus: "official" as const } : {}),
+      ...(input.wiki.version !== undefined ? { version: input.wiki.version } : {}),
+    });
+    after.push(page.afterCommit);
+    resolution.wikiPageId = page.value.pageId;
+  }
+  if (input.precedent && locked.sectorId) {
+    const processId =
+      input.precedent.scope === "process" && locked.processRunId
+        ? await runProcess(tx, me.workspaceId, locked.processRunId)
+        : null;
+    const memory = await ports.memory.writePrecedent(tx, {
+      actor,
+      workspaceId: me.workspaceId,
+      sectorId: locked.sectorId,
+      processId,
+      kind: input.precedent.kind,
+      path: input.precedent.path ?? null,
+      text: input.precedent.text,
+      supersedes: input.precedent.supersedes ?? null,
+      validFrom: at,
+    });
+    after.push(memory.afterCommit);
+    resolution.precedentId = memory.value.memoryId;
+  }
+  return after;
 }
 
 export async function resolveDecision(
@@ -330,6 +436,36 @@ export async function resolveDecision(
     throw badRequest("A precedent needs the item's sector", { field: "precedent" });
   if (input.precedent?.scope === "process" && !row.processRunId)
     throw badRequest("Only an item of a process run keeps a process precedent", { field: "precedent" });
+  if (row.kind === "cross_sector_debate" && row.subjectKind === "debate" && row.subjectId) {
+    const hasExtras = Boolean(input.wiki || input.precedent);
+    const out = await ratifyDebateVerdict(deps, me, {
+      source: "decision",
+      debateId: row.subjectId,
+      decisionId: row.id,
+      outcome: input.outcome,
+      choice: input.choice.trim(),
+      note: input.note,
+      ...(input.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: input.expectedUpdatedAt } : {}),
+      ...(input.assertLocked ? { assertLocked: input.assertLocked } : {}),
+      ...(hasExtras
+        ? {
+            lockWorkspace: async (tx) => {
+              await tx
+                .select({ id: workspaces.id })
+                .from(workspaces)
+                .where(eq(workspaces.id, me.workspaceId))
+                .for("no key update");
+              if (input.wiki) await lockWorkspaceWikiPromotions(tx, me.workspaceId);
+            },
+            writeExtras: (tx, locked, resolution, at) =>
+              writeDecisionExtras(tx, ports, me, locked, input, resolution, at),
+          }
+        : {}),
+    });
+    if (!out.decision) throw notFound("Decision not found");
+    await runAfterCommit(out.decision.id, out.after);
+    return out.decision;
+  }
   if (input.desk?.knowledgeAction === "none" && input.wiki)
     throw badRequest("Wiki draft is not allowed when knowledgeAction is none", { field: "wiki" });
   if (input.desk?.knowledgeAction === "base_record" && input.wiki)
@@ -377,76 +513,46 @@ export async function resolveDecision(
         .where(eq(workspaces.id, me.workspaceId))
         .for("no key update");
     if (input.wiki) await lockWorkspaceWikiPromotions(tx, me.workspaceId);
-    const [locked] = await tx
-      .select()
+    const locked = await lockPendingItem(tx, row, null, input);
+    const [currentMember] = await tx
+      .select({ role: members.role })
+      .from(members)
+      .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, me.userId)));
+    if (!currentMember) throw forbidden();
+    const currentMe: WorkspaceMember = { ...me, role: currentMember.role };
+    const [stillVisible] = await tx
+      .select({ id: decisionItems.id })
       .from(decisionItems)
-      .where(and(eq(decisionItems.id, row.id), eq(decisionItems.workspaceId, me.workspaceId)))
-      .for("update");
-    if (!locked) throw notFound("Decision not found");
-    if (locked.status !== "pending") throw alreadyResolved();
-    const after: (() => Promise<void>)[] = [];
+      .leftJoin(
+        approvals,
+        and(eq(approvals.id, decisionItems.approvalId), eq(approvals.workspaceId, decisionItems.workspaceId)),
+      )
+      .leftJoin(agents, eq(agents.id, approvals.agentId))
+      .where(
+        and(
+          eq(decisionItems.id, locked.id),
+          eq(decisionItems.workspaceId, currentMe.workspaceId),
+          visibleSql(currentMe),
+        ),
+      );
+    if (!stillVisible) throw notFound("Decision not found");
+    if (!mayResolve(currentMe, await sectorRoles(tx, currentMe), locked))
+      throw forbidden("Only the sector's leads and workspace admins decide this");
     const resolution: DecisionResolution = {
       choice,
       note: input.note,
       ...(deskActions ? { deskActions } : {}),
     };
-    if (input.wiki) {
-      let keepOfficial = false;
-      if (input.wiki.pageId !== null && choice === "approve" && !shouldPromoteFaqExternal) {
-        const [existing] = await tx
-          .select({ docStatus: knowledgePages.docStatus, sectorId: knowledgePages.sectorId })
-          .from(knowledgePages)
-          .where(
-            and(
-              eq(knowledgePages.id, input.wiki.pageId),
-              eq(knowledgePages.workspaceId, me.workspaceId),
-              isNull(knowledgePages.deletedAt),
-            ),
-          )
-          .for("update");
-        keepOfficial =
-          existing?.docStatus === "official" && (await governs(tx, me.workspaceId, actor, existing.sectorId));
-      }
-      const makeOfficial =
-        keepOfficial ||
-        (stepCheck(locked) &&
-          locked.kind === "knowledge_gap" &&
-          choice === "approve" &&
-          input.wiki.docKind === "policy" &&
-          input.wiki.pageId === null);
-      const page = await ports.wiki.writePage(tx, {
-        actor,
-        workspaceId: me.workspaceId,
-        ...(input.wiki.pageId === null ? { sectorId: locked.sectorId } : {}),
-        pageId: input.wiki.pageId,
-        title: input.wiki.title,
-        body: input.wiki.body,
-        ...(input.wiki.docKind ? { docKind: input.wiki.docKind } : {}),
-        ...(makeOfficial ? { docStatus: "official" as const } : {}),
-        ...(input.wiki.version !== undefined ? { version: input.wiki.version } : {}),
-      });
-      after.push(page.afterCommit);
-      resolution.wikiPageId = page.value.pageId;
-    }
-    if (input.precedent && locked.sectorId) {
-      const processId =
-        input.precedent.scope === "process" && locked.processRunId
-          ? await runProcess(tx, me.workspaceId, locked.processRunId)
-          : null;
-      const memory = await ports.memory.writePrecedent(tx, {
-        actor,
-        workspaceId: me.workspaceId,
-        sectorId: locked.sectorId,
-        processId,
-        kind: input.precedent.kind,
-        path: input.precedent.path ?? null,
-        text: input.precedent.text,
-        supersedes: input.precedent.supersedes ?? null,
-        validFrom: at,
-      });
-      after.push(memory.afterCommit);
-      resolution.precedentId = memory.value.memoryId;
-    }
+    const after = await writeDecisionExtras(
+      tx,
+      ports,
+      me,
+      locked,
+      input,
+      resolution,
+      at,
+      shouldPromoteFaqExternal,
+    );
     const [next] = await tx
       .update(decisionItems)
       .set({ status: input.outcome, resolution, resolvedBy: me.userId, resolvedAt: at, updatedAt: at })
@@ -456,13 +562,7 @@ export async function resolveDecision(
     await wakeIntent(tx, next, actor);
     return { next, after };
   });
-  for (const run of after) {
-    try {
-      await run();
-    } catch (err) {
-      log.error("decision.after_commit_failed", { decisionId: next.id, err });
-    }
-  }
+  await runAfterCommit(next.id, after);
   let finalRow = next;
   if (shouldPromoteFaqExternal && next.resolution?.wikiPageId) {
     const [written] = await db
@@ -524,6 +624,16 @@ async function runProcess(tx: Tx, workspaceId: string, runId: string): Promise<s
   return run.processId;
 }
 
+async function lockApprovalForUpdate(tx: Tx, workspaceId: string, approvalId: string): Promise<ApprovalRow> {
+  const [lockedApproval] = await tx
+    .select()
+    .from(approvals)
+    .where(and(eq(approvals.id, approvalId), eq(approvals.workspaceId, workspaceId)))
+    .for("update");
+  if (!lockedApproval) throw notFound("Approval not found");
+  return lockedApproval;
+}
+
 async function resolveApprovalItem(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -539,8 +649,13 @@ async function resolveApprovalItem(
   const owner = (await ownersOf(db, me.workspaceId, [approval.agentId])).get(approval.agentId);
   if (!canDecideFor(me, owner, approval)) throw forbidden(notDecider(owner));
   const at = deps.now();
+  const guardLocked = input.expectedUpdatedAt !== undefined || input.assertLocked !== undefined;
   if (approval.status !== "pending") {
-    await db.transaction((tx) => settleApprovalItem(tx, approval, at));
+    await db.transaction(async (tx) => {
+      const lockedApproval = await lockApprovalForUpdate(tx, me.workspaceId, approval.id);
+      if (guardLocked) await lockPendingItem(tx, row, lockedApproval, input);
+      await settleApprovalItem(tx, lockedApproval, at);
+    });
     throw alreadyResolved();
   }
   const decision = input.choice === "approve" ? "approved" : "rejected";
@@ -549,6 +664,8 @@ async function resolveApprovalItem(
   if (!runtime.awaitsApproval(approval.id)) {
     const entry = trailEntry(at, "canceled", "The work stopped before a decision");
     const ended = await db.transaction(async (tx) => {
+      const lockedApproval = await lockApprovalForUpdate(tx, me.workspaceId, approval.id);
+      if (guardLocked) await lockPendingItem(tx, row, lockedApproval, input);
       const [ended] = await tx
         .update(approvals)
         .set({
@@ -596,6 +713,8 @@ async function resolveApprovalItem(
       isPrimary: agent.isPrimary,
     };
     if (!role || !canDecideFor({ ...me, role }, owner, approval)) throw forbidden(notDecider(owner));
+    const lockedApproval = await lockApprovalForUpdate(tx, me.workspaceId, approval.id);
+    await lockPendingItem(tx, row, lockedApproval, input);
     const next = await recordDecision(tx, approval, {
       status: decision,
       deciderUserId: me.userId,

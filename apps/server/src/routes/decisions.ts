@@ -1,4 +1,4 @@
-import { can, type DecisionItem, type KnowledgeCoverage } from "@vanr/contract";
+import { can, type DecisionItem, type DecisionOutcomeRecord, type KnowledgeCoverage } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
@@ -6,7 +6,9 @@ import {
   type ActionableDecisionSummary,
   getActionableDecisionSummary,
 } from "../decisions/actionable-summary";
+import { type BatchResolveResult, batchResolveDecisions } from "../decisions/batch";
 import { coverageFor } from "../decisions/coverage";
+import { listDecisionOutcomes } from "../decisions/outcomes";
 import {
   type DecisionPorts,
   getDecision,
@@ -100,6 +102,15 @@ const resolveBody = z
 
 const dismissBody = z.object({ note: z.string().trim().max(2000).optional() }).strict();
 
+const batchResolveBody = z
+  .object({
+    items: z.array(z.object({ id, updatedAt: z.iso.datetime() }).strict()),
+    outcome: z.enum(["resolved", "dismissed"]),
+    choice: z.string().trim().min(1).max(200),
+    note: z.string().trim().max(2000).nullable().optional(),
+  })
+  .strict();
+
 async function notifyDecision(
   c: Ctx,
   workspaceId: string,
@@ -149,9 +160,26 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
     return c.json(out satisfies KnowledgeCoverage);
   });
 
+  app.post(`${WORKSPACE}/decisions/batch-resolve`, async (c) => {
+    const me = requireMember(c);
+    const body = await readJson(c, batchResolveBody);
+    return c.json((await batchResolveDecisions(c.get("deps"), ports, me, body)) satisfies BatchResolveResult);
+  });
+
   app.get(`${WORKSPACE}/decisions/:decisionId`, async (c) => {
     const me = requireMember(c);
     return c.json((await getDecision(c.get("deps").db, me, param(c, "decisionId"))) satisfies DecisionItem);
+  });
+
+  app.get(`${WORKSPACE}/decisions/:decisionId/outcomes`, async (c) => {
+    const me = requireMember(c);
+    return c.json(
+      (await listDecisionOutcomes(
+        c.get("deps").db,
+        me,
+        param(c, "decisionId"),
+      )) satisfies DecisionOutcomeRecord[],
+    );
   });
 
   app.post(`${WORKSPACE}/decisions/:decisionId/resolve`, async (c) => {

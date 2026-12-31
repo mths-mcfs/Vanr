@@ -107,6 +107,11 @@
       "path": "/api/v1/workspaces/:workspaceId/issues/:issueId/ask-agent"
     },
     { "name": "askSearch", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/search/ask" },
+    {
+      "name": "batchResolveDecisions",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/decisions/batch-resolve"
+    },
     { "name": "bulkUpdateIssues", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/issues/bulk" },
     {
       "name": "cancelBrowserIntervention",
@@ -927,6 +932,11 @@
       "name": "getDecisionCoverage",
       "verb": "GET",
       "path": "/api/v1/workspaces/:workspaceId/decisions/coverage"
+    },
+    {
+      "name": "getDecisionOutcomes",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/decisions/:decisionId/outcomes"
     },
     {
       "name": "getDeskConversation",

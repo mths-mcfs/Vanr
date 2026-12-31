@@ -279,7 +279,7 @@ describe("agent_task (A9)", () => {
             id: "t",
             title: "t",
             kind: "agent_task",
-            config: { instructions: "Summarize", agentId: "agt_gone" },
+            config: { instructions: "Summarize" },
           },
         ],
         edges: [],

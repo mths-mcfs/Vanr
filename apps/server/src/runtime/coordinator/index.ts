@@ -2,6 +2,7 @@
 import type { CoveragePort, ProcessLaunchInput, ProcessLaunchResult, SectorBudgetPort } from "@vanr/contract";
 import type { BuilderCompleter } from "../../processes/builder";
 import type { ToolDef } from "../tools";
+import { coordinateSectorProcesses } from "./batch";
 import {
   configureDeskBridgeTool,
   getDecisionTool,
@@ -35,6 +36,7 @@ export function coordinatorTools(ports: CoordinatorPorts): ToolDef<unknown>[] {
     listSectorsStatus(ports),
     listSectorProcesses(),
     triggerSectorProcess(ports),
+    coordinateSectorProcesses(ports),
     inspectKnowledgeCoverage(ports),
     ...sectorCoordinatorTools(ports),
     ...processTools({ completer: ports.completer ?? null }),

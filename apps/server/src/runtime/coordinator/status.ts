@@ -6,7 +6,7 @@ import { and, count, eq, inArray, ne } from "drizzle-orm";
 import { z } from "zod";
 import { HttpError } from "../../http";
 import { log } from "../../logger";
-import { type ToolContext, ToolInputError } from "../tools";
+import { TOOL_OUTPUT_MAX, type ToolContext, ToolInputError } from "../tools";
 import type { CoordinatorPorts } from "./index";
 import {
   coordinatorRequester,
@@ -29,23 +29,65 @@ export const PROCESS_INPUT_MAX_CHARS = 16_000;
 
 const RUNS_IN_FLIGHT = ["queued", "running", "waiting"] as const;
 
+function pageFooter(label: string, offset: number, shown: number, total: number): string {
+  if (offset === 0 && total <= shown) return "";
+  const end = offset + shown;
+  const more = total > end ? ` (${total - end} more; pass offset: ${end} to continue)` : "";
+  return `\nShowing ${offset + 1}-${end} of ${total} ${label}${more}.`;
+}
+
+function fitPagedLines(
+  head: string,
+  lines: readonly string[],
+  label: string,
+  offset: number,
+  total: number,
+): string {
+  const kept: string[] = [];
+  let bodyLen = 0;
+  for (const line of lines) {
+    const nextBodyLen = kept.length === 0 ? line.length : bodyLen + 1 + line.length;
+    const nextFooter = pageFooter(label, offset, kept.length + 1, total);
+    if (head.length + nextBodyLen + nextFooter.length > TOOL_OUTPUT_MAX) break;
+    kept.push(line);
+    bodyLen = nextBodyLen;
+  }
+  if (kept.length === 0 && lines[0] !== undefined) {
+    const footer = pageFooter(label, offset, 1, total);
+    const room = Math.max(0, TOOL_OUTPUT_MAX - head.length - footer.length);
+    const first = room > 0 ? short(lines[0], room) : "";
+    return head + first + footer;
+  }
+  return head + kept.join("\n") + pageFooter(label, offset, kept.length, total);
+}
+
 export const listSectorsStatus = (ports: CoordinatorPorts) =>
   scoped({
     name: "list_sectors_status",
     description:
-      "List the workspace's sectors the person asking may see, each with its state (active or paused), its active processes and its runs in progress. The month's budget shows only to whoever may see spend.",
+      "List the workspace's sectors the person asking may see, each with its state (active or paused), its active processes and its runs in progress. The month's budget shows only to whoever may see spend. Supports limit and offset pagination.",
     effect: "K0",
-    input: z.object({}).strict(),
-    async run(ctx) {
+    input: z
+      .object({
+        limit: z.number().int().min(1).max(200).default(100),
+        offset: z.number().int().min(0).default(0),
+      })
+      .strict(),
+    async run(ctx, input) {
       const r = await coordinatorRequester(ctx);
       const { db } = ctx.deps;
+      const where = visibleSectorsWhere(ctx, r);
+      const [counted] = await db.select({ n: count() }).from(sectors).where(where);
+      const total = counted?.n ?? 0;
+      if (total === 0) return "No sectors you can see.";
       const rows = await db
         .select()
         .from(sectors)
-        .where(visibleSectorsWhere(ctx, r))
-        .orderBy(sectors.name)
-        .limit(100);
-      if (rows.length === 0) return "No sectors you can see.";
+        .where(where)
+        .orderBy(sectors.name, sectors.id)
+        .offset(input.offset)
+        .limit(input.limit);
+      if (rows.length === 0) return `No more sectors at offset ${input.offset} (${total} total).`;
       const ids = rows.map((s) => s.id);
       const active = new Map(
         (
@@ -100,7 +142,7 @@ export const listSectorsStatus = (ports: CoordinatorPorts) =>
         }
         lines.push(parts.join(" · "));
       }
-      return lines.join("\n");
+      return fitPagedLines("", lines, "sectors", input.offset, total);
     },
   });
 
@@ -108,41 +150,47 @@ export const listSectorProcesses = () =>
   scoped({
     name: "list_sector_processes",
     description:
-      "List a sector's processes (by the sector's id or slug), with each one's state and published version. Only an active, published process can be started with trigger_sector_process.",
+      "List a sector's processes (by the sector's id or slug), with each one's state and published version. Only an active, published process can be started with trigger_sector_process. Supports limit and offset pagination.",
     effect: "K0",
-    input: z.object({ sector: sectorRef }).strict(),
+    input: z
+      .object({
+        sector: sectorRef,
+        limit: z.number().int().min(1).max(500).default(200),
+        offset: z.number().int().min(0).default(0),
+      })
+      .strict(),
     async run(ctx, input) {
       const r = await coordinatorRequester(ctx);
       const sector = await findSector(ctx, r, input.sector);
+      const where = and(
+        eq(processes.workspaceId, ctx.workspaceId),
+        eq(processes.sectorId, sector.id),
+        ne(processes.status, "archived"),
+      );
+      const [counted] = await ctx.deps.db.select({ n: count() }).from(processes).where(where);
+      const total = counted?.n ?? 0;
+      if (total === 0) return `${sector.name} has no processes.`;
       const rows = await ctx.deps.db
         .select()
         .from(processes)
-        .where(
-          and(
-            eq(processes.workspaceId, ctx.workspaceId),
-            eq(processes.sectorId, sector.id),
-            ne(processes.status, "archived"),
-          ),
-        )
-        .orderBy(processes.name)
-        .limit(200);
-      if (rows.length === 0) return `${sector.name} has no processes.`;
+        .where(where)
+        .orderBy(processes.name, processes.id)
+        .offset(input.offset)
+        .limit(input.limit);
+      if (rows.length === 0)
+        return `No more processes in ${sector.name} at offset ${input.offset} (${total} total).`;
       const head = sector.status === "paused" ? `${sector.name} is paused: nothing in it starts now.\n` : "";
-      return (
-        head +
-        rows
-          .map((p) => {
-            const version = p.version === null ? "never published" : `v${p.version}`;
-            const startable = p.status === "active" && p.version !== null && sector.status === "active";
-            const about = p.description ? ` — ${short(p.description, 160)}` : "";
-            return `${p.id} · "${p.name}" · ${p.status} · ${version}${startable ? " · can start" : ""}${about}`;
-          })
-          .join("\n")
-      );
+      const lines = rows.map((p) => {
+        const version = p.version === null ? "never published" : `v${p.version}`;
+        const startable = p.status === "active" && p.version !== null && sector.status === "active";
+        const about = p.description ? ` — ${short(p.description, 160)}` : "";
+        return `${p.id} · "${p.name}" · ${p.status} · ${version}${startable ? " · can start" : ""}${about}`;
+      });
+      return fitPagedLines(head, lines, "processes", input.offset, total);
     },
   });
 
-const processInput = z
+export const processInput = z
   .record(z.string().min(1).max(64), z.unknown())
   .refine((v) => Object.keys(v).length <= 50, "At most 50 fields")
   .refine((v) => JSON.stringify(v).length <= PROCESS_INPUT_MAX_CHARS, {
@@ -176,7 +224,7 @@ type PlannedStart =
     }
   | { refused: string };
 
-async function startsIn(ctx: ToolContext, r: Requester, sector: SectorRow): Promise<boolean> {
+export async function startsIn(ctx: ToolContext, r: Requester, sector: SectorRow): Promise<boolean> {
   if (can(r.role, "configure")) return true;
   const [m] = await ctx.deps.db
     .select({ role: sectorMembers.role })
@@ -194,7 +242,7 @@ async function startsIn(ctx: ToolContext, r: Requester, sector: SectorRow): Prom
 const notStarter = (sector: SectorRow) =>
   `Only ${sector.name}'s leads and workspace admins start its processes; ask one of them.`;
 
-const startable = (sector: SectorRow, process: ProcessRow): string | null => {
+export const startable = (sector: SectorRow, process: ProcessRow): string | null => {
   if (sector.status !== "active")
     return `${sector.name} is paused: its processes don't start until it resumes.`;
   if (process.status !== "active" || process.version === null)

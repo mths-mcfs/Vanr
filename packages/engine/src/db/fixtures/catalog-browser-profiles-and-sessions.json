@@ -1,0 +1,673 @@
+{
+  "tables": ["browser_profiles", "browser_sessions"],
+  "columns": [
+    {
+      "table": "browser_interventions",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_interventions",
+      "name": "lease_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_interventions",
+      "name": "process_run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_interventions",
+      "name": "profile_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_interventions",
+      "name": "step_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_log_entries",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_log_entries",
+      "name": "process_run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_log_entries",
+      "name": "profile_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_log_entries",
+      "name": "step_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "created_by",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "headed",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "label",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "last_used_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "portal_domains",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "profile_key",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "runner_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'active'::text",
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "browser_profiles",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "acquired_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "expires_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "generation",
+      "type": "integer",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "headed",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "holder_run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "human_wait_until",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "page_fingerprint",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "profile_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "released_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "runner_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "state",
+      "type": "text",
+      "notNull": true,
+      "default": "'active'::text",
+      "collation": null
+    },
+    {
+      "table": "browser_sessions",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "browser_interventions",
+      "name": "browser_interventions_lease_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, lease_id) REFERENCES browser_sessions(workspace_id, id) ON DELETE SET NULL (lease_id)"
+    },
+    {
+      "table": "browser_interventions",
+      "name": "browser_interventions_owner_chk",
+      "type": "c",
+      "definition": "CHECK (((agent_id IS NOT NULL) OR (sector_id IS NOT NULL)))"
+    },
+    {
+      "table": "browser_interventions",
+      "name": "browser_interventions_profile_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, profile_id) REFERENCES browser_profiles(workspace_id, id) ON DELETE SET NULL (profile_id)"
+    },
+    {
+      "table": "browser_log_entries",
+      "name": "browser_log_entries_owner_chk",
+      "type": "c",
+      "definition": "CHECK (((agent_id IS NOT NULL) OR (sector_id IS NOT NULL)))"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_created_by_users_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_headed_not_null",
+      "type": "n",
+      "definition": "NOT NULL headed"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_label_nonempty_chk",
+      "type": "c",
+      "definition": "CHECK ((length(btrim(label)) > 0))"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_label_not_null",
+      "type": "n",
+      "definition": "NOT NULL label"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_portal_domains_chk",
+      "type": "c",
+      "definition": "CHECK ((jsonb_typeof(portal_domains) = 'array'::text))"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_portal_domains_not_null",
+      "type": "n",
+      "definition": "NOT NULL portal_domains"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_profile_key_chk",
+      "type": "c",
+      "definition": "CHECK ((profile_key ~ '^[a-zA-Z0-9_-]{1,64}$'::text))"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_profile_key_not_null",
+      "type": "n",
+      "definition": "NOT NULL profile_key"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_runner_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL runner_id"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_runner_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, runner_id) REFERENCES runners(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_sector_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL sector_id"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['active'::text, 'archived'::text, 'disabled'::text])))"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_sector_key_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, sector_id, profile_key)"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_sector_runner_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, sector_id, runner_id, id)"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_acquired_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL acquired_at"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_expires_after_acquired_chk",
+      "type": "c",
+      "definition": "CHECK ((expires_at > acquired_at))"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_expires_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL expires_at"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_generation_chk",
+      "type": "c",
+      "definition": "CHECK ((generation >= 1))"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_generation_not_null",
+      "type": "n",
+      "definition": "NOT NULL generation"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_headed_not_null",
+      "type": "n",
+      "definition": "NOT NULL headed"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_human_wait_until_chk",
+      "type": "c",
+      "definition": "CHECK (((state <> 'waiting_human'::text) OR (human_wait_until IS NOT NULL)))"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_profile_generation_uq",
+      "type": "u",
+      "definition": "UNIQUE (profile_id, generation)"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_profile_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL profile_id"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_profile_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id, runner_id, profile_id) REFERENCES browser_profiles(workspace_id, sector_id, runner_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_released_at_chk",
+      "type": "c",
+      "definition": "CHECK ((((state = ANY (ARRAY['active'::text, 'waiting_human'::text])) AND (released_at IS NULL)) OR ((state = ANY (ARRAY['released'::text, 'expired'::text])) AND (released_at IS NOT NULL))))"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_runner_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL runner_id"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_runner_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, runner_id) REFERENCES runners(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_sector_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL sector_id"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_state_chk",
+      "type": "c",
+      "definition": "CHECK ((state = ANY (ARRAY['active'::text, 'waiting_human'::text, 'released'::text, 'expired'::text])))"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_state_not_null",
+      "type": "n",
+      "definition": "NOT NULL state"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "browser_interventions",
+      "name": "browser_interventions_process_run_idx",
+      "definition": "CREATE INDEX browser_interventions_process_run_idx ON public.browser_interventions USING btree (workspace_id, process_run_id) WHERE (process_run_id IS NOT NULL)"
+    },
+    {
+      "table": "browser_log_entries",
+      "name": "browser_log_entries_process_run_idx",
+      "definition": "CREATE INDEX browser_log_entries_process_run_idx ON public.browser_log_entries USING btree (workspace_id, process_run_id, at) WHERE (process_run_id IS NOT NULL)"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_pkey",
+      "definition": "CREATE UNIQUE INDEX browser_profiles_pkey ON public.browser_profiles USING btree (id)"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX browser_profiles_workspace_id_id_uq ON public.browser_profiles USING btree (workspace_id, id)"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_runner_idx",
+      "definition": "CREATE INDEX browser_profiles_workspace_runner_idx ON public.browser_profiles USING btree (workspace_id, runner_id)"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_sector_idx",
+      "definition": "CREATE INDEX browser_profiles_workspace_sector_idx ON public.browser_profiles USING btree (workspace_id, sector_id, status)"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_sector_key_uq",
+      "definition": "CREATE UNIQUE INDEX browser_profiles_workspace_sector_key_uq ON public.browser_profiles USING btree (workspace_id, sector_id, profile_key)"
+    },
+    {
+      "table": "browser_profiles",
+      "name": "browser_profiles_workspace_sector_runner_id_uq",
+      "definition": "CREATE UNIQUE INDEX browser_profiles_workspace_sector_runner_id_uq ON public.browser_profiles USING btree (workspace_id, sector_id, runner_id, id)"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_one_open_per_profile_uq",
+      "definition": "CREATE UNIQUE INDEX browser_sessions_one_open_per_profile_uq ON public.browser_sessions USING btree (profile_id) WHERE (state = ANY (ARRAY['active'::text, 'waiting_human'::text]))"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_open_runner_idx",
+      "definition": "CREATE INDEX browser_sessions_open_runner_idx ON public.browser_sessions USING btree (workspace_id, runner_id) WHERE (state = ANY (ARRAY['active'::text, 'waiting_human'::text]))"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_pkey",
+      "definition": "CREATE UNIQUE INDEX browser_sessions_pkey ON public.browser_sessions USING btree (id)"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_profile_generation_uq",
+      "definition": "CREATE UNIQUE INDEX browser_sessions_profile_generation_uq ON public.browser_sessions USING btree (profile_id, generation)"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX browser_sessions_workspace_id_id_uq ON public.browser_sessions USING btree (workspace_id, id)"
+    },
+    {
+      "table": "browser_sessions",
+      "name": "browser_sessions_workspace_sector_acquired_idx",
+      "definition": "CREATE INDEX browser_sessions_workspace_sector_acquired_idx ON public.browser_sessions USING btree (workspace_id, sector_id, acquired_at)"
+    }
+  ],
+  "removed": {
+    "constraints": [
+      {
+        "table": "browser_interventions",
+        "name": "browser_interventions_agent_id_not_null"
+      },
+      {
+        "table": "browser_log_entries",
+        "name": "browser_log_entries_agent_id_not_null"
+      }
+    ]
+  }
+}

@@ -1,7 +1,8 @@
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e } from "../endpoint.ts";
-import { ActionableDecisionSummary, DecisionPage } from "./shapes.ts";
+import * as s from "../schema.ts";
+import { ActionableDecisionSummary, BatchDecisionResult, DecisionPage } from "./shapes.ts";
 
 const W = "/api/v1/workspaces/:workspaceId/decisions" as const;
 const D = `${W}/:decisionId` as const;
@@ -27,6 +28,13 @@ export interface ResolveDecisionBody {
   desk?: T.DeskDecisionActions;
 }
 
+export interface BatchResolveDecisionBody {
+  items: { id: string; updatedAt: string }[];
+  outcome: "resolved" | "dismissed";
+  choice: string;
+  note?: string | null;
+}
+
 export const decisions = {
   listDecisions: e("GET", W, DecisionPage).query<{
     status?: "open" | "closed";
@@ -42,7 +50,13 @@ export const decisions = {
     window?: T.CoverageWindow;
     sectorId?: string;
   }>(),
+  batchResolveDecisions: e(
+    "POST",
+    `${W}/batch-resolve`,
+    BatchDecisionResult,
+  ).body<BatchResolveDecisionBody>(),
   getDecision: e("GET", D, C.DecisionItem),
+  getDecisionOutcomes: e("GET", `${D}/outcomes`, s.array(C.DecisionOutcomeRecord)),
   resolveDecision: e("POST", `${D}/resolve`, C.DecisionItem).body<ResolveDecisionBody>(),
   dismissDecision: e("POST", `${D}/dismiss`, C.DecisionItem).body<{ note?: string }>(),
 };

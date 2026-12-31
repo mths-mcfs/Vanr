@@ -106,7 +106,7 @@ describe("the draft against the sector (A14, G8)", () => {
     let caller: unknown = null;
     const out = await draftProcess({
       description: "pay the supplier",
-      context: { bases: [{ id: "db_ok", name: "Ok" }], policies: [], agents: [], connectors: ["slack"] },
+      context: { bases: [{ id: "db_ok", name: "Ok" }], policies: [], connectors: ["slack"] },
       caller: { workspaceId: "ws_1", sectorId: "sec_1", actor: { type: "person", id: "u_1" } },
       completer: async (input) => {
         caller = input.caller;
@@ -121,7 +121,7 @@ describe("the draft against the sector (A14, G8)", () => {
               id: "think",
               title: "Think",
               kind: "agent_task",
-              config: { instructions: "x", agentId: "agt_x" },
+              config: { instructions: "x" },
             },
             {
               id: "pay",
@@ -139,7 +139,7 @@ describe("the draft against the sector (A14, G8)", () => {
     });
     expect(caller).toEqual({ workspaceId: "ws_1", sectorId: "sec_1", actor: { type: "person", id: "u_1" } });
     expect(out.source).toBe("model");
-    expect(out.issues.map((i) => i.stepIds[0])).toEqual(["read", "think", "pay"]);
+    expect(out.issues.map((i) => i.stepIds[0])).toEqual(["read", "pay"]);
     const pay = out.spec.steps.find((s) => s.id === "pay");
     expect(pay?.kind === "connector_action" && pay.config.effect).toBe("K3");
   });
@@ -346,4 +346,101 @@ describe("builder fallback diagnostics", () => {
       }
     },
   );
+});
+
+describe("ProcessSpec v2 drafts", () => {
+  test("a model draft that names an agentId falls back as invalid_spec", async () => {
+    const warn = spyOn(log, "warn").mockImplementation(() => {});
+    try {
+      const out = await draftProcess({
+        description: "send the report",
+        completer: async () =>
+          JSON.stringify({
+            version: 2,
+            name: "Agent",
+            triggers: [{ kind: "manual" }],
+            entry: "a",
+            steps: [
+              { id: "a", title: "A", kind: "agent_task", config: { instructions: "Go", agentId: "agt_x" } },
+            ],
+            edges: [],
+          }),
+      });
+      expect(out.source).toBe("rules");
+      expect(out.fallback?.reason).toBe("invalid_spec");
+      expect(out.fallback?.error).toContain("agentId");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("the model is told about bindings, deliverables, customerReturn and desk, never agentId", async () => {
+    let told = "";
+    await draftProcess({
+      description: "x",
+      completer: async (input) => {
+        told = input.instructions;
+        return "no";
+      },
+    });
+    for (const taught of [
+      '"version":2',
+      "fromInput",
+      "fromStep",
+      "context.steps",
+      "deliverables",
+      "customerReturn",
+      '{"kind":"desk"}',
+    ])
+      expect(told).toContain(taught);
+    expect(told).not.toContain("agentId");
+  });
+
+  test("a full v2 model draft has no issues", async () => {
+    const draft = {
+      version: 2,
+      name: "Answer a request",
+      triggers: [{ kind: "desk" }],
+      entry: "think",
+      steps: [
+        { id: "think", title: "Think", kind: "agent_task", config: { instructions: "Write an answer" } },
+        {
+          id: "track",
+          title: "Track",
+          kind: "mutate_workspace",
+          config: {
+            target: "issue",
+            operation: "create",
+            input: { title: { fromInput: "subject", default: "Request" } },
+          },
+        },
+        {
+          id: "notify",
+          title: "Notify",
+          kind: "connector_action",
+          config: {
+            service: "slack",
+            action: "post",
+            effect: "K2",
+            input: { blocks: [{ text: { fromStep: "think", path: "summary" } }] },
+          },
+          context: { steps: ["think"] },
+        },
+      ],
+      edges: [
+        { from: "think", to: "track" },
+        { from: "track", to: "notify" },
+      ],
+      deliverables: [{ key: "ticket", kind: "issue", title: "Tracking issue", required: true }],
+      customerReturn: { kind: "reply", text: { fromStep: "think", path: "summary" } },
+    };
+    const out = await draftProcess({
+      description: "answer the customer",
+      context: { connectors: ["slack"] },
+      completer: async () => JSON.stringify(draft),
+    });
+    expect(out.source).toBe("model");
+    expect(out.issues).toEqual([]);
+    expect(out.spec).toMatchObject(draft);
+  });
 });

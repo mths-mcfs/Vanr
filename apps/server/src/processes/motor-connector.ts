@@ -3,7 +3,15 @@ import type { ProcessSpec, ProcessStep } from "@vanr/core/process-spec";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
-import { effectKeyOf, effectUnknown, fromKey, gateEffect, keyOutput, writeSuccess } from "./motor-effects";
+import {
+  effectKeyOf,
+  effectUnknown,
+  fromKey,
+  gateEffect,
+  keyOutput,
+  resolveAndPersistStepInput,
+  writeSuccess,
+} from "./motor-effects";
 import { effectContextFor } from "./motor-policies";
 import {
   type EffectProgress,
@@ -32,7 +40,7 @@ export async function connectorEffect(
   deps: AppDeps,
   cfg: MotorConfig,
   run: RunRow,
-  _spec: ProcessSpec,
+  spec: ProcessSpec,
   step: Extract<ProcessStep, { kind: "connector_action" }>,
   row: StepRow,
   ctx: StepContext,
@@ -44,7 +52,8 @@ export async function connectorEffect(
   if (staged) return stagedEffect(deps, cfg, run, step, row, ctx, risk, effect, staged.write);
   const port = cfg.executors.connector;
   if (!port) throw missing("connector runner");
-  const ec = await effectContextFor(deps, cfg, run, step);
+  const resolvedInput = await resolveAndPersistStepInput(deps, spec, step, row, ctx);
+  const ec = await effectContextFor(deps, cfg, run, step, resolvedInput);
   const call = await gateEffect(deps, cfg, run, step, row, ctx, risk, undefined, ec);
   if (!call) return "waiting";
   const { db } = deps;
@@ -95,7 +104,7 @@ export async function connectorEffect(
       service: step.config.service,
       action: step.config.action,
       effect: call.effect,
-      input: step.config.input ?? {},
+      input: resolvedInput,
       idempotencyKey: key,
       ...(ec.pluginManifestHash ? { expectedManifestHash: ec.pluginManifestHash } : {}),
       ...(ec.pluginAccess ? { expectedAccess: ec.pluginAccess } : {}),

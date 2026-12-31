@@ -182,7 +182,7 @@ test("schema-driven, in the three states: what the runner does not know as safe 
     console.log(
       `[schema:${knowing}] ${frames} frames, ${wire} on the wire, ${held} held; positions by type ${JSON.stringify(counts)}; kept: ${[...leaked].sort().join(", ")}`,
     );
-    expect(Object.keys(counts).length).toBe(15);
+    expect(Object.keys(counts).length).toBe(16);
     const ids = [...Object.keys(EXEMPT_IDS), ...[...PROTOCOL_KEYS].map((k) => `${k}{key}`)];
     if (knowing === "known") {
       expect([...leaked].sort()).toEqual(ids.sort());
@@ -254,6 +254,8 @@ test("every frame type, invalid, becomes its minimal valid form or is dropped, a
       },
       "minimal",
     ],
+    ["inference.done", { type: "inference.done", requestId: "inf_req_1", status: "bogus" }, "minimal"],
+    ["inference.done", { type: "inference.done", requestId: "", status: "bogus" }, "dropped"],
     ["runner.state", { type: "runner.state", paused: "yes" }, "dropped"],
     [
       "cli.changed",
@@ -616,13 +618,19 @@ function leavesOf(
       const child = d.shape?.[k];
       if (!child) continue;
       const inJob = type === "hello" && path[0] === "jobs";
+      const completedResult =
+        type === "inference.done" &&
+        (path[0] === "result" ||
+          (path.length === 0 && k === "result" && (value as Record<string, unknown>).status === "completed"));
       const own = inJob
         ? unit
-        : removable(child)
-          ? [...path, k]
-          : type === "hello" && path.length === 0
-            ? [k]
-            : unit;
+        : completedResult
+          ? null
+          : removable(child)
+            ? [...path, k]
+            : type === "hello" && path.length === 0
+              ? [k]
+              : unit;
       leavesOf(child, v, [...path, k], own, type, out);
     }
   } else if (d.type === "array" && Array.isArray(value) && d.element) {
@@ -778,7 +786,14 @@ function nodesOf(
     .replace(/\.\[\]/g, "[]");
   const id = `${type}:${at}` in EXEMPT_IDS || NO_NEUTRAL.has(`${type}:${at}`);
   const neutral = hasNeutral(schema) && !id;
-  const unit = own ?? (neutral ? path : type === "hello" && path.length ? [path[0] as Key] : null);
+  const completedResult =
+    type === "inference.done" &&
+    (path[0] === "result" ||
+      (path.length === 0 && (value as Record<string, unknown>).status === "completed"));
+  const unit =
+    completedResult && path.length > 0
+      ? null
+      : (own ?? (neutral ? path : type === "hello" && path.length ? [path[0] as Key] : null));
   if (path.length) out.push({ path, kind: d.type, unit });
   if (d.type === "object" && value !== null && typeof value === "object" && !Array.isArray(value))
     for (const [k, v] of Object.entries(value)) {
@@ -1187,4 +1202,96 @@ test("post-fit too_large result suppresses onSent hook without re-parsing serial
     data: { text: "[secret:S]" },
   });
   expect(fired).toEqual(["ok_known", "ok_caller"]);
+});
+
+test("assemble downgrades completed inference.done with invalid result.usage to failed while preserving attemptId", () => {
+  const invalidCompleted = {
+    type: "inference.done",
+    requestId: "inf_req_00001",
+    attemptId: "inf_att_00001",
+    status: "completed",
+    result: {
+      text: "done",
+      usage: { inputTokens: -1, outputTokens: 2, cachedTokens: 0 },
+      model: "claude-sonnet-4",
+    },
+    error: null,
+    startedAt: "2026-01-01T00:00:00.000Z",
+    endedAt: "2026-01-01T00:00:01.000Z",
+  } as unknown as RunnerFrame;
+
+  const out = assemble(invalidCompleted, []);
+  expect(out).toMatchObject({
+    type: "inference.done",
+    requestId: "inf_req_00001",
+    attemptId: "inf_att_00001",
+    status: "failed",
+    result: null,
+    error: { code: "internal", failureClass: "unknown" },
+  });
+  expect(runnerFrame.safeParse(out).success).toBe(true);
+});
+
+test("completed inference.done refuses to truncate oversized text, model, or UTF-8 frame and preserves attemptId", () => {
+  const cases = [
+    {
+      name: "text over 400000 chars",
+      result: {
+        text: "x".repeat(400_001),
+        usage: { inputTokens: 1, outputTokens: 2, cachedTokens: 0 },
+        model: "claude-sonnet-4",
+      },
+    },
+    {
+      name: "model over 200 chars",
+      result: {
+        text: "ok",
+        usage: { inputTokens: 1, outputTokens: 2, cachedTokens: 0 },
+        model: "m".repeat(201),
+      },
+    },
+    {
+      name: "frame over 4 MiB UTF-8",
+      result: {
+        text: "é".repeat(2_200_000),
+        usage: { inputTokens: 1, outputTokens: 2, cachedTokens: 0 },
+        model: "claude-sonnet-4",
+      },
+    },
+  ];
+  for (const item of cases) {
+    const frame: RunnerFrame = {
+      type: "inference.done",
+      requestId: "inf_req_oversize",
+      attemptId: "inf_att_oversize",
+      status: "completed",
+      result: item.result,
+      error: null,
+      startedAt: "2026-01-01T00:00:00.000Z",
+      endedAt: "2026-01-01T00:00:01.000Z",
+    };
+    const assembled = assemble(frame, []);
+    expect([item.name, assembled?.type]).toEqual([item.name, "inference.done"]);
+    expect(assembled).toMatchObject({
+      type: "inference.done",
+      requestId: "inf_req_oversize",
+      attemptId: "inf_att_oversize",
+      status: "failed",
+      result: null,
+      error: { failureClass: "unknown" },
+    });
+    expect(runnerFrame.safeParse(assembled).success).toBe(true);
+    const prepared = prepare(frame, []);
+    expect(prepared).not.toBeNull();
+    expect(prepared?.frame).toMatchObject({
+      type: "inference.done",
+      requestId: "inf_req_oversize",
+      attemptId: "inf_att_oversize",
+      status: "failed",
+      result: null,
+      error: { failureClass: "unknown" },
+    });
+    expect(Buffer.byteLength(prepared?.json ?? "") <= FRAME_BYTES_MAX).toBe(true);
+    expect(runnerFrame.safeParse(JSON.parse(prepared?.json ?? "null")).success).toBe(true);
+  }
 });

@@ -26,6 +26,7 @@ export function reloadAfterConflict(workspaceId: string, item: StaleItem): KeyPr
 export function staleAfter(workspaceId: string, item: StaleItem): KeyPrefix[] {
   return [
     { method: "getDecision", args: { workspaceId, decisionId: item.id } },
+    { method: "getDecisionOutcomes", args: { workspaceId, decisionId: item.id } },
     { method: "listDecisions", args: { workspaceId } },
     { method: "getDecisionCoverage", args: { workspaceId } },
     { method: "getActionableDecisionSummary", args: { workspaceId } },

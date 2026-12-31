@@ -3,18 +3,15 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import type { HarnessExecutor, RunnerAccess } from "@vanr/contract";
 import {
-  ACP_HARNESS_FEATURE,
   type AgentRef,
   BROWSER_FILL_EXPECT_FEATURE,
   BROWSER_GUARD_FEATURE,
   type CliStates,
-  CODE_EVAL_FEATURE,
   CODE_MODE_FEATURE,
   connectUrl,
   HEARTBEAT_MS,
   IDEMPOTENT_OPS,
   INTERACTIVE_TERMINAL_FEATURE,
-  JOB_DENY_FEATURE,
   opArgs,
   type RejectReason,
   RUNNER_PROTOCOL,
@@ -22,13 +19,9 @@ import {
   type RunnerFrame,
   type RunnerOp,
   type RunnerTool,
-  SECTOR_PRINCIPAL_FEATURE,
   SECTOR_PRINCIPAL_OPS,
-  SECTOR_SCOPE_FEATURE,
   type ServerFrame,
-  STAGING_OVERLAY_FEATURE,
   serverFrame,
-  VALIDATE_RUN_FEATURE,
 } from "@vanr/core/runner-protocol";
 import { compareVersions } from "@vanr/engine/runner-update";
 import { z } from "zod";
@@ -47,6 +40,7 @@ import {
   writePrivate,
 } from "./config";
 import { Harnesses } from "./harness";
+import { InferenceQueue, pairingKeyOf } from "./inference-queue";
 import { Jobs, which } from "./jobs";
 import { McpBridge, type ToolOutcome } from "./mcp";
 import { type LedgerRun, OpLedger } from "./op-ledger";
@@ -79,7 +73,7 @@ import {
 } from "./outbound";
 import { type CommandSandbox, defaultPolicyContext, openSandbox, type PolicyContext } from "./sandbox";
 import { maskSecrets, SecretStore } from "./secrets";
-import { claimSlot, hasSlotFor } from "./slot-pools";
+import { claimSlot, hasSlotFor, heldFrameKey, RUNNER_BASE_FEATURES, RUNNER_SECTOR_OPS } from "./slot-pools";
 import { runningBundle, UpdateError, update } from "./update";
 import { openValidator, type Validator } from "./validate-run";
 
@@ -87,7 +81,6 @@ export type ExitReason = "stopped" | "updated" | RejectReason;
 
 type Sent = { ws: WebSocket; run: () => void };
 
-/** Hook fires only if sent frame matches (not replaced by too_large). */
 function carried(frame: RunnerFrame, out: RunnerFrame): boolean {
   if (frame.type !== "result") return true;
   return out.type === "result" && out.ok === frame.ok;
@@ -116,66 +109,22 @@ export interface RunnerClientOptions {
   validator?: Validator;
 }
 
-const FEATURES = [
-  JOB_DENY_FEATURE,
-  CODE_EVAL_FEATURE,
-  SECTOR_SCOPE_FEATURE,
-  SECTOR_PRINCIPAL_FEATURE,
-  VALIDATE_RUN_FEATURE,
-  STAGING_OVERLAY_FEATURE,
-  ACP_HARNESS_FEATURE,
-];
-
-/** Harness lacks sector state; access.reduce is env-wide; both refuse sectors. */
-const SECTOR_OPS: ReadonlySet<string> = new Set<RunnerOp>([
-  "exec",
-  "code.eval",
-  "code.mode",
-  "read",
-  "write",
-  "list",
-  "job.start",
-  "job.status",
-  "job.cancel",
-  "job.output",
-  "secret.prepare",
-  "secret.store",
-  "secret.list",
-  "secret.remove",
-  "browser.open",
-  "browser.act",
-  "browser.inspect",
-  "browser.close",
-  "browser.policy",
-  "live_view.start",
-  "live_view.stop",
-  "live_view.input",
-  "validate.run",
-  "staging.create",
-  "staging.write",
-  "staging.diff",
-  "staging.promote",
-  "staging.discard",
-]);
+const SECTOR_OPS = RUNNER_SECTOR_OPS;
 const SECTOR_SELF_OPS: ReadonlySet<string> = new Set(SECTOR_PRINCIPAL_OPS);
 const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
 export const featuresOf = (hasBrowser: boolean, codeMode = true) => [
   ...(hasBrowser ? [BROWSER_GUARD_FEATURE, BROWSER_FILL_EXPECT_FEATURE] : []),
-  ...FEATURES,
+  ...RUNNER_BASE_FEATURES,
   ...(codeMode ? [CODE_MODE_FEATURE] : []),
   ...(ptyAvailable() ? [INTERACTIVE_TERMINAL_FEATURE] : []),
 ];
 
 const UPDATE_RETRY_MS = 30 * 60_000;
 
-/** unknown blocks outside text; masks only grow across reconnections. */
 type MaskState =
   | { kind: "unknown" }
   | { kind: "empty" }
   | { kind: "known"; byAgent: ReadonlyMap<string, Masks>; all: Masks };
-
-const heldKey = (frame: RunnerFrame) =>
-  frame.type === "job.done" ? `job:${frame.job.jobId}` : frame.type === "cli.changed" ? "cli" : null;
 
 const SECRETS_UNREAD = "The runner could not read its secrets yet; try again in a moment";
 
@@ -209,6 +158,7 @@ export class RunnerClient {
   readonly access: Access;
   readonly secrets: SecretStore;
   readonly jobs: Jobs;
+  inference: InferenceQueue;
   readonly cli: CliWatch;
   private readonly bridge: McpBridge;
   private readonly harnesses: Harnesses;
@@ -323,6 +273,21 @@ export class RunnerClient {
       policy: this.policy,
       acp: () => this.config.acp,
     });
+    this.inference = this.makeInferenceQueue();
+  }
+
+  private makeInferenceQueue(): InferenceQueue {
+    return new InferenceQueue({
+      home: this.opts.home,
+      pairingKey: pairingKeyOf(this.config),
+      send: (frame, masks) => this.send(frame, masks),
+      isConnected: () => this.connected,
+      knownMasks: (agentId) => this.masksOf(agentId),
+      allMasks: () => this.allMasks() ?? [],
+      onError: (err) =>
+        this.log(`inference journal error: ${err instanceof Error ? err.message : String(err)}`),
+      runTurn: (agent, turnArgs, io) => this.harnesses.turn(agent, turnArgs, io),
+    });
   }
 
   private currentExecutors(): HarnessExecutor[] {
@@ -392,6 +357,7 @@ export class RunnerClient {
     for (const c of this.inflight.values()) c.abort();
     this.terminals?.clear();
     this.jobs.stopAll();
+    this.inference?.stopAll();
     this.harnesses.close();
     this.bridge.close();
     await this.browser?.close().catch(() => {});
@@ -422,10 +388,9 @@ export class RunnerClient {
     return written;
   }
 
-  /** Keep latest frame per job/CLI while held, preserving first-arrival order. */
   private hold(frame: RunnerFrame, masks: Masks, sent?: Sent) {
-    const key = heldKey(frame);
-    const at = key === null ? -1 : this.heldFrames.findIndex((h) => heldKey(h.frame) === key);
+    const key = heldFrameKey(frame);
+    const at = key === null ? -1 : this.heldFrames.findIndex((h) => heldFrameKey(h.frame) === key);
     if (at >= 0) this.heldFrames[at] = { frame, masks, sent };
     else this.heldFrames.push({ frame, masks, sent });
   }
@@ -467,7 +432,6 @@ export class RunnerClient {
     void this.stop(reason);
   }
 
-  /** Persist rotated credential before using session so write failure keeps old token. */
   private async openSession(): Promise<{ session: string } | { reject: RejectReason; message: string }> {
     const res = await fetch(`${this.config.server}/api/v1/runners/session`, {
       method: "POST",
@@ -536,7 +500,6 @@ export class RunnerClient {
         features: featuresOf(!!this.browser, this.codeModeEnabled),
       });
     };
-    // Only welcome, ping, and rejected are accepted before THIS connection is welcomed.
     let welcomed = false;
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
@@ -559,20 +522,25 @@ export class RunnerClient {
         return;
       }
       if (frame.type === "welcome") welcomed = true;
-      void this.onFrame(frame).catch((err) => this.log(`frame failed: ${String(err)}`));
+      void this.onFrame(frame, ws).catch((err) => this.log(`frame failed: ${String(err)}`));
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
-      this.ws = null;
-      this.secrets.lock();
-      for (const c of this.inflight.values()) c.abort();
-      this.terminals?.clear();
-      this.failToolCalls();
-      if (this.watchdog) clearTimeout(this.watchdog);
-      if (this.stopped) return;
-      this.retryLater();
+      this.resetSocketState();
+      this.inference?.onDisconnect();
+      if (!this.stopped) this.retryLater();
     };
     ws.onerror = () => {};
+  }
+
+  private resetSocketState() {
+    this.ws = null;
+    this.hadWelcome = false;
+    this.secrets?.lock?.();
+    for (const c of this.inflight.values()) c.abort();
+    this.terminals?.clear();
+    if (this.toolCalls) this.failToolCalls();
+    if (this.watchdog) clearTimeout(this.watchdog);
   }
 
   private armWatchdog() {
@@ -583,17 +551,23 @@ export class RunnerClient {
     }, this.heartbeatMs * 2);
   }
 
-  private async onFrame(frame: ServerFrame) {
+  private async onFrame(frame: ServerFrame, ws?: WsLike) {
+    if (ws && this.ws !== ws) return;
     switch (frame.type) {
-      case "welcome":
+      case "welcome": {
+        const socket = ws ?? this.ws;
         this.heartbeatMs = frame.heartbeatMs;
         this.saveAgents(frame.agents);
         await this.secrets.unlock(frame.storeKey, frame.runnerId);
+        if (!socket || this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         this.hadWelcome = true;
+        this.attempt = 0;
         await this.refreshMasks();
+        if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         if (frame.name !== this.config.name) this.saveConfig({ name: frame.name });
         this.log(`connected as ${frame.name}`);
         this.jobs.redeliver();
+        this.inference?.onReconnect();
         if (this.cliSent === "") this.recheckCli();
         if (this.settled) for (const w of this.welcomeWaiters.splice(0)) w();
         if (frame.update && this.config.autoUpdate && newer(frame.update.version, this.version)) {
@@ -601,6 +575,7 @@ export class RunnerClient {
           void this.tryUpdate();
         }
         return;
+      }
       case "agents":
         this.saveAgents(frame.agents);
         await this.refreshMasks();
@@ -629,7 +604,17 @@ export class RunnerClient {
       case "job.ack":
         this.jobs.ack(frame.jobId);
         return;
+      case "inference.ack":
+        this.inference?.ack(frame.requestId);
+        return;
       case "harness.tool_result": {
+        if (
+          this.inference?.onToolResult(frame.id, frame.callId, {
+            content: frame.content,
+            isError: frame.isError,
+          })
+        )
+          return;
         const done = this.toolCalls.get(frame.callId);
         this.toolCalls.delete(frame.callId);
         done?.({ content: frame.content, isError: frame.isError });
@@ -669,7 +654,6 @@ export class RunnerClient {
       if (scope.workspaceId !== this.config.workspaceId)
         return this.fail(id, { code: "not_allowed", message: "This environment is not in that workspace" });
     }
-    // Agent IDs stay plain names so they never collide with sector: ledger keys.
     if (frame.agent && !/^[a-zA-Z0-9_-]+$/.test(frame.agent.id))
       return this.fail(id, { code: "bad_request", message: "Invalid agent identity" });
     const principal: Principal | null = scope
@@ -678,7 +662,6 @@ export class RunnerClient {
         : sectorPrincipal(scope)
       : frame.agent;
     const controller = claimSlot(this.inflight, id, runnerOp);
-    // Wait for initial mask read before running so outside text never leaves unmasked.
     if (this.maskState.kind === "unknown") await this.reading;
     if (controller.signal.aborted) {
       this.inflight.delete(id);
@@ -696,7 +679,6 @@ export class RunnerClient {
     }
     const agentRef = frame.agent;
     const masks = agentRef ? await this.secrets.masks(agentRef).catch(() => this.masksOf(agentRef.id)) : [];
-    // Aborted requests must have no effect and send no reply; recheck before effects.
     if (controller.signal.aborted) {
       this.inflight.delete(id);
       return;
@@ -743,7 +725,6 @@ export class RunnerClient {
                 this.terminals?.set(id, handle);
               } else {
                 this.terminals?.delete(id);
-                // Flush StreamMasker tail before closing terminal so SSE gets final bytes before EOF.
                 flushOutputStream("stdout");
                 flushOutputStream("stderr");
               }
@@ -866,6 +847,12 @@ export class RunnerClient {
         return { access: this.reduceAccess(args) };
       case "harness.turn":
         throw new RunnerError("bad_request", "harness.turn is handled before run()");
+      case "inference.start":
+        return this.inference.start(this.needAgent(ctx.agent), args, masks);
+      case "inference.status":
+        return this.inference.status(this.needAgent(ctx.agent), args.requestId);
+      case "inference.cancel":
+        return this.inference.cancel(this.needAgent(ctx.agent), args.requestId);
       case "validate.run":
         return validateRunOp(ctx, args, {
           home: this.opts.home,
@@ -907,7 +894,6 @@ export class RunnerClient {
     }
   }
 
-  /** Running jobs first; overflow ended jobs arrive as job.done after welcome. */
   private helloJobs() {
     const pending = this.jobs.pending();
     const ordered = [
@@ -948,7 +934,6 @@ export class RunnerClient {
     return reading;
   }
 
-  /** Union masks in place (never pre-await snapshot) so out-of-order reads only grow. */
   private learn(read: ReadonlyMap<string, Masks>) {
     const before = this.maskState;
     const next = new Map(before.kind === "known" ? before.byAgent : []);
@@ -1026,6 +1011,16 @@ export class RunnerClient {
     if (!next) return;
     const prev = this.config;
     this.config = next;
+    if (pairingKeyOf(prev) !== pairingKeyOf(next)) {
+      const oldWs = this.ws;
+      this.resetSocketState();
+      this.heldFrames = [];
+      this.inference?.stopAll();
+      this.inference = this.makeInferenceQueue();
+      oldWs?.close(4007, "re-paired");
+      if (oldWs && !this.stopped) this.retryLater();
+      return;
+    }
     if (JSON.stringify(prev.access) !== JSON.stringify(next.access))
       this.send({ type: "access.changed", access: next.access });
     if (JSON.stringify(prev.acp ?? null) !== JSON.stringify(next.acp ?? null)) {
@@ -1041,10 +1036,10 @@ export class RunnerClient {
   }
 
   private idle(): boolean {
-    return this.inflight.size === 0 && this.jobs.runningCount() === 0;
+    const busy = this.inflight.size + this.jobs.runningCount() + (this.inference?.runningCount() ?? 0);
+    return busy === 0;
   }
 
-  /** now=true skips idle wait when the server rejected this runner version. */
   private async tryUpdate(now = false): Promise<boolean> {
     if (this.updating || (!now && !this.idle())) return false;
     if (!now && Date.now() - this.lastUpdateTry < UPDATE_RETRY_MS) return false;

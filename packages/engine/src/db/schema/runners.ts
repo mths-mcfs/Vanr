@@ -26,6 +26,7 @@ import {
   uniqueIndex,
 } from "drizzle-orm/pg-core";
 import { agents } from "./agents";
+import { browserProfiles, browserSessions } from "./browser-profiles";
 import { createdAt, ts, updatedAt } from "./columns";
 import type { BlockedLoad } from "./json";
 import { sectors } from "./sectors";
@@ -383,9 +384,7 @@ export const browserInterventions = pgTable(
   {
     id: text("id").primaryKey(),
     workspaceId: workspace(),
-    agentId: text("agent_id")
-      .notNull()
-      .references(() => agents.id, { onDelete: "cascade" }),
+    agentId: text("agent_id").references(() => agents.id, { onDelete: "cascade" }),
     runnerId: text("runner_id").notNull(),
     kind: text("kind", { enum: ["login", "captcha", "confirm", "other", "intervention"] }).notNull(),
     status: text("status", { enum: ["pending", "active", "done", "failed", "canceled", "expired"] })
@@ -402,6 +401,10 @@ export const browserInterventions = pgTable(
     messageId: text("message_id"),
     runId: text("run_id"),
     sectorId: text("sector_id"),
+    processRunId: text("process_run_id"),
+    stepId: text("step_id"),
+    profileId: text("profile_id"),
+    leaseId: text("lease_id"),
     createdAt: createdAt(),
     /** When a person took control; restarts the intervention deadline (`expiresAt`). */
     takenAt: ts("taken_at"),
@@ -413,11 +416,25 @@ export const browserInterventions = pgTable(
     index("browser_interventions_open_expires_idx")
       .on(t.expiresAt)
       .where(sql`status in ('active', 'pending')`),
+    index("browser_interventions_process_run_idx")
+      .on(t.workspaceId, t.processRunId)
+      .where(sql`process_run_id is not null`),
     foreignKey({
       name: "browser_interventions_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
       foreignColumns: [sectors.workspaceId, sectors.id],
     }).onDelete("cascade"),
+    foreignKey({
+      name: "browser_interventions_profile_tenant_fk",
+      columns: [t.workspaceId, t.profileId],
+      foreignColumns: [browserProfiles.workspaceId, browserProfiles.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "browser_interventions_lease_tenant_fk",
+      columns: [t.workspaceId, t.leaseId],
+      foreignColumns: [browserSessions.workspaceId, browserSessions.id],
+    }).onDelete("set null"),
+    check("browser_interventions_owner_chk", sql`${t.agentId} is not null or ${t.sectorId} is not null`),
   ],
 );
 
@@ -441,11 +458,14 @@ export const browserLogEntries = pgTable(
   {
     id: text("id").primaryKey(),
     workspaceId: text("workspace_id").notNull(),
-    agentId: text("agent_id").notNull(),
+    agentId: text("agent_id"),
     runnerId: text("runner_id").notNull(),
     runId: text("run_id"),
     channelId: text("channel_id"),
     sectorId: text("sector_id"),
+    processRunId: text("process_run_id"),
+    stepId: text("step_id"),
+    profileId: text("profile_id"),
     tool: text("tool").notNull(),
     action: jsonb("action").$type<Record<string, unknown>>().notNull(),
     url: text("url"),
@@ -460,5 +480,9 @@ export const browserLogEntries = pgTable(
     index("browser_log_entries_agent_idx").on(t.agentId, t.at),
     index("browser_log_entries_run_idx").on(t.runId),
     index("browser_log_entries_sector_idx").on(t.sectorId, t.at).where(sql`sector_id is not null`),
+    index("browser_log_entries_process_run_idx")
+      .on(t.workspaceId, t.processRunId, t.at)
+      .where(sql`process_run_id is not null`),
+    check("browser_log_entries_owner_chk", sql`${t.agentId} is not null or ${t.sectorId} is not null`),
   ],
 );

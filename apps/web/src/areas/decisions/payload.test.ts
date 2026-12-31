@@ -3,9 +3,12 @@ import { diffLines, diffStats } from "./diff.ts";
 import { seedItems } from "./fixtures.ts";
 import {
   answerFits,
+  batchCompatibilityKey,
+  batchIneligibleReason,
   captureProblem,
   DECISION_KINDS,
   isDeskEffectApprovalItem,
+  readBrief,
   readPayload,
   resolveBody,
 } from "./payload.ts";
@@ -225,5 +228,74 @@ describe("the wiki diff", () => {
     const before = Array.from({ length: 2100 }, (_, i) => `a${i}`).join("\n");
     const after = Array.from({ length: 2100 }, (_, i) => `b${i}`).join("\n");
     expect(diffStats(diffLines(before, after))).toEqual({ added: 2100, removed: 2100 });
+  });
+});
+
+describe("batch eligibility and compatibility", () => {
+  test("blocks process_ask with payloadHash and distinguishes step checks from free-text items", () => {
+    expect(
+      batchIneligibleReason({
+        kind: "process_ask",
+        subjectKind: "process_step",
+        effect: "K2",
+        payload: { options: ["approve", "reject"], allowFreeText: false, payloadHash: "hash_1" },
+      }),
+    ).toBe("approval_hash_required");
+
+    const gapKey = batchCompatibilityKey(
+      { kind: "knowledge_gap", sectorId: "sec_1", subjectKind: null, payload: {} },
+      false,
+    );
+    const gapStepKey = batchCompatibilityKey(
+      { kind: "knowledge_gap", sectorId: "sec_1", subjectKind: "process_step", payload: {} },
+      false,
+    );
+    const debateKey = batchCompatibilityKey(
+      { kind: "cross_sector_debate", sectorId: "sec_1", subjectKind: "debate", payload: {} },
+      false,
+    );
+    const debateStepKey = batchCompatibilityKey(
+      { kind: "cross_sector_debate", sectorId: "sec_1", subjectKind: "process_step", payload: {} },
+      false,
+    );
+    expect(gapKey).not.toBe(gapStepKey);
+    expect(debateKey).not.toBe(debateStepKey);
+  });
+});
+
+describe("decision brief parsing and legacy fallback", () => {
+  test("reads structured brief from payload and ignores empty or malformed entries", () => {
+    const brief = readBrief({
+      title: "Approve discount",
+      payload: {
+        brief: {
+          question: "Approve 25% discount?",
+          whyNow: "Deal closes today.",
+          ifIgnored: "Quote expires.",
+          recommendation: "approve",
+          options: [
+            { choice: "approve", label: "Approve", consequence: "Books revenue.", recommended: true },
+            { choice: "", label: "Invalid" },
+          ],
+          evidence: [
+            { kind: "wiki_page", label: "Pricing", refId: "pg_1", excerpt: "Max 20%" },
+            { kind: "broken" },
+          ],
+        },
+      },
+    });
+    expect(brief).toEqual({
+      question: "Approve 25% discount?",
+      whyNow: "Deal closes today.",
+      ifIgnored: "Quote expires.",
+      recommendation: "approve",
+      options: [{ choice: "approve", label: "Approve", consequence: "Books revenue.", recommended: true }],
+      evidence: [{ kind: "wiki_page", label: "Pricing", refId: "pg_1", excerpt: "Max 20%" }],
+    });
+  });
+
+  test("returns null cleanly for legacy items without payload.brief or with empty brief", () => {
+    expect(readBrief({ title: "Pick finish", payload: { options: ["Matte", "Gloss"] } })).toBeNull();
+    expect(readBrief({ title: "Empty", payload: { brief: { question: "Q" } } })).toBeNull();
   });
 });

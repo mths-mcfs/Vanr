@@ -5,6 +5,7 @@ import { readableDecisionBasesSql, viewerOfMember } from "../bases/access";
 import { readableChannelsSql } from "../channels";
 import type { WorkspaceMember } from "../context";
 import type { ApprovalRow } from "../control";
+import { canAccessDeskConversationById } from "../desk/access";
 import { badRequest, notFound } from "../http";
 import { readablePagesSql } from "../wiki/access";
 import { type DecisionRow, toDecisionItem } from "./projectors";
@@ -82,29 +83,82 @@ export async function withoutUnreadPages(
     l.row.kind === "wiki_promote_conflict" && Array.isArray(l.row.payload.conflicts)
       ? (l.row.payload.conflicts as { pageId?: unknown }[])
       : [];
-  const ids = [...new Set(items.flatMap((l) => conflictsOf(l).map((c) => String(c.pageId))))];
-  const readable = new Set(
+  const briefOf = (l: Listed): { brief: Record<string, unknown>; evidence: unknown[] } | null => {
+    const raw = l.row.payload.brief;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+    const brief = raw as Record<string, unknown>;
+    if (!Array.isArray(brief.evidence)) return null;
+    return { brief, evidence: brief.evidence };
+  };
+  const briefRefIds = (evidence: unknown[], kind: string) =>
+    evidence.flatMap((entry) => {
+      if (typeof entry !== "object" || entry === null) return [];
+      const rec = entry as { kind?: unknown; refId?: unknown };
+      if (rec.kind !== kind || typeof rec.refId !== "string") return [];
+      const refId = rec.refId.trim();
+      return refId.length > 0 ? [refId] : [];
+    });
+  const ids = [
+    ...new Set(
+      items.flatMap((l) => [
+        ...conflictsOf(l).map((c) => String(c.pageId)),
+        ...briefRefIds(briefOf(l)?.evidence ?? [], "wiki_page"),
+      ]),
+    ),
+  ];
+  const deskConvIds = [
+    ...new Set(items.flatMap((l) => briefRefIds(briefOf(l)?.evidence ?? [], "desk_conversation"))),
+  ];
+  const [readableRows, deskChecks] = await Promise.all([
     ids.length === 0
-      ? []
-      : (
-          await db
-            .select({ id: knowledgePages.id })
-            .from(knowledgePages)
-            .where(
-              and(
-                eq(knowledgePages.workspaceId, me.workspaceId),
-                inArray(knowledgePages.id, ids),
-                isNull(knowledgePages.deletedAt),
-                readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId }),
-              ),
-            )
-        ).map((r) => r.id),
-  );
+      ? Promise.resolve([])
+      : db
+          .select({ id: knowledgePages.id })
+          .from(knowledgePages)
+          .where(
+            and(
+              eq(knowledgePages.workspaceId, me.workspaceId),
+              inArray(knowledgePages.id, ids),
+              isNull(knowledgePages.deletedAt),
+              readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId }),
+            ),
+          ),
+    Promise.all(
+      deskConvIds.map(async (convId) =>
+        (await canAccessDeskConversationById(db, me.workspaceId, me.userId, convId)) ? convId : null,
+      ),
+    ),
+  ]);
+  const readable = new Set(readableRows.map((r) => r.id));
+  const readableDeskConvs = new Set(deskChecks.filter((convId): convId is string => convId !== null));
   return items.map((l) => {
     const item = toDecisionItem(l.row, l.approval, l.seesWork);
-    if (l.row.kind !== "wiki_promote_conflict") return item;
-    const conflicts = conflictsOf(l).filter((c) => readable.has(String(c.pageId)));
-    return { ...item, payload: { ...item.payload, conflicts } };
+    let payload = item.payload;
+    if (l.row.kind === "wiki_promote_conflict") {
+      const conflicts = conflictsOf(l).filter((c) => readable.has(String(c.pageId)));
+      payload = { ...payload, conflicts };
+    }
+    const briefInfo = briefOf(l);
+    if (briefInfo) {
+      const evidence = briefInfo.evidence.filter((entry) => {
+        if (typeof entry !== "object" || entry === null) return false;
+        const rec = entry as { kind?: unknown; refId?: unknown };
+        if (rec.kind === "wiki_page") {
+          const refId = typeof rec.refId === "string" ? rec.refId.trim() : "";
+          return refId.length > 0 && readable.has(refId);
+        }
+        if (rec.kind === "desk_conversation") {
+          const refId = typeof rec.refId === "string" ? rec.refId.trim() : "";
+          return refId.length > 0 && readableDeskConvs.has(refId);
+        }
+        if (rec.kind === "process_run" && !l.seesWork) return false;
+        return true;
+      });
+      if (evidence.length !== briefInfo.evidence.length) {
+        payload = { ...payload, brief: { ...briefInfo.brief, evidence } };
+      }
+    }
+    return payload === item.payload ? item : { ...item, payload };
   });
 }
 

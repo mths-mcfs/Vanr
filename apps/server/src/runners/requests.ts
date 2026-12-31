@@ -82,7 +82,7 @@ export async function publishSecret(
 export function toIntervention(row: InterventionRow): BrowserIntervention {
   return {
     id: row.id,
-    agentId: row.agentId,
+    agentId: row.agentId ?? "",
     status: row.status,
     kind: row.kind,
     instructions: row.instructions,
@@ -118,6 +118,7 @@ export async function revalidateInterventions(deps: AppDeps, endedSessionId?: st
   const { browserInterventions: h, sessions, members, agents } = schema;
   const active = await deps.db.select().from(h).where(eq(h.status, "active"));
   for (const row of active) {
+    if (!row.agentId) continue;
     const sessionId = interventionSession(deps, row.id);
     if (endedSessionId && sessionId !== endedSessionId) continue;
     const [right] =
@@ -241,14 +242,14 @@ export async function publishIntervention(deps: AppDeps, row: InterventionRow) {
       deps.hub.toUser(row.workspaceId, u, { type: "browser_intervention.updated", intervention });
   const groupKey = `intervention:${row.id}`;
   const open = isOpen(row.status);
-  await pushPolicy(deps, row.agentId, row.sectorId);
+  if (row.agentId) await pushPolicy(deps, row.agentId, row.sectorId);
   if (!open) {
     controlSessions.get(deps)?.delete(row.id);
     for (const finish of [...(interventionWaiters.get(row.id) ?? [])]) finish(row);
     await closeNotifications(deps, row.workspaceId, groupKey);
   } else if (row.status === "active") {
     await closeNotifications(deps, row.workspaceId, groupKey);
-  } else if (row.status === "pending" && row.targetUserId && row.kind !== "intervention") {
+  } else if (row.status === "pending" && row.targetUserId && row.kind !== "intervention" && row.agentId) {
     await notify(deps, {
       workspaceId: row.workspaceId,
       userId: row.targetUserId,
@@ -266,7 +267,7 @@ export async function publishIntervention(deps: AppDeps, row: InterventionRow) {
       latest: { text: row.instructions.slice(0, 280), expiresAt: row.expiresAt.toISOString() },
     });
   }
-  await refreshStream(deps, row.agentId);
+  if (row.agentId) await refreshStream(deps, row.agentId);
 }
 
 export async function moveIntervention(
