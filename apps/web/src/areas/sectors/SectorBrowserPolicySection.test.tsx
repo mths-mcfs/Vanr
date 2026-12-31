@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { BrowserProfile, Sector, SectorBrowserPolicy } from "@vanr/contract";
 import { SITES_MAX } from "@vanr/core/browser-policy";
@@ -158,6 +158,7 @@ describe("SectorBrowserPolicySection", () => {
         policy: { browser: { level: "balanced", sites: [{ pattern: "erp.example.com", access: "read" }] } },
       }),
     });
+    expect(screen.getByText("Only a workspace admin can change this policy.")).toBeDefined();
     expect(screen.getByRole("radio", { name: /Balanced/ }).getAttribute("data-disabled")).toBe("");
     expect(screen.queryByRole("textbox", { name: "Site" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Save browser policy" })).toBeNull();
@@ -202,11 +203,11 @@ describe("SectorBrowserPolicySection", () => {
     expect(list.getByText("Tax portal")).toBeDefined();
     expect(list.getByText("receita.fazenda.gov.br")).toBeDefined();
     expect(list.getByText("Active")).toBeDefined();
-    expect(list.getByText("Headed")).toBeDefined();
+    expect(list.getByText("Visible window")).toBeDefined();
     expect(list.getByText("Billing export")).toBeDefined();
     expect(list.getByText("No portal domains")).toBeDefined();
     expect(list.getByText("Disabled")).toBeDefined();
-    expect(list.getByText("Headless")).toBeDefined();
+    expect(list.getByText("No window")).toBeDefined();
   });
 
   test("persists via updateSector preserving other sector policy fields and supports pt-BR locale", async () => {
@@ -287,6 +288,138 @@ describe("SectorBrowserPolicySection", () => {
     expect(saved[0]).toEqual({
       level: "strict",
       sites: [{ pattern: "retry.example.com", access: "read" }],
+    });
+  });
+
+  test("resets unsaved edits when switching sectors at rest", async () => {
+    const user = userEvent.setup();
+    const sectorA = makeSector({ id: "sec_a", policy: {} });
+    const sectorB = makeSector({ id: "sec_b", policy: {} });
+    const view = render(
+      <SectorBrowserPolicySection workspaceId={WORKSPACE} sector={sectorA} canEdit onSave={() => {}} />,
+    );
+
+    await user.click(screen.getByRole("radio", { name: /Free/ }));
+    await user.type(screen.getByRole("textbox", { name: "Site" }), "draft.example.com");
+    expect(screen.getByRole("radio", { name: /Free/ }).getAttribute("aria-checked")).toBe("true");
+
+    view.rerender(
+      <SectorBrowserPolicySection workspaceId={WORKSPACE} sector={sectorB} canEdit onSave={() => {}} />,
+    );
+
+    expect(screen.getByRole("radio", { name: /Strict/ }).getAttribute("aria-checked")).toBe("true");
+    expect((screen.getByRole("textbox", { name: "Site" }) as HTMLInputElement).value).toBe("");
+    expect(screen.getByRole("button", { name: "Save browser policy" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  test("ignores stale save completion and error after props switch to another sector", async () => {
+    const user = userEvent.setup();
+    const sectorA = makeSector({ id: "sec_a", policy: {} });
+    const sectorB = makeSector({ id: "sec_b", policy: {} });
+
+    let resolveA!: () => void;
+    const saved: SectorBrowserPolicy[] = [];
+    const view = render(
+      <SectorBrowserPolicySection
+        workspaceId={WORKSPACE}
+        sector={sectorA}
+        canEdit
+        onSave={(policy) => {
+          saved.push(policy);
+          if (saved.length === 1) {
+            return new Promise<void>((resolve) => {
+              resolveA = resolve;
+            });
+          }
+          return Promise.resolve();
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole("radio", { name: /Free/ }));
+    await user.click(screen.getByRole("button", { name: "Save browser policy" }));
+    expect(saved.length).toBe(1);
+
+    view.rerender(
+      <SectorBrowserPolicySection
+        workspaceId={WORKSPACE}
+        sector={sectorB}
+        canEdit
+        onSave={(policy) => {
+          saved.push(policy);
+          return Promise.resolve();
+        }}
+      />,
+    );
+
+    await act(async () => {
+      resolveA();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("button", { name: "Save browser policy" }).hasAttribute("disabled")).toBe(true);
+    await user.click(screen.getByRole("radio", { name: /Free/ }));
+    expect(screen.getByRole("button", { name: "Save browser policy" }).hasAttribute("disabled")).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Save browser policy" }));
+    await waitFor(() => expect(saved.length).toBe(2));
+    view.unmount();
+
+    let rejectA!: (err: Error) => void;
+    const failView = render(
+      <SectorBrowserPolicySection
+        workspaceId={WORKSPACE}
+        sector={sectorA}
+        canEdit
+        onSave={() =>
+          new Promise<void>((_resolve, reject) => {
+            rejectA = reject;
+          })
+        }
+      />,
+    );
+
+    await user.click(screen.getByRole("radio", { name: /Balanced/ }));
+    await user.click(screen.getByRole("button", { name: "Save browser policy" }));
+
+    failView.rerender(
+      <SectorBrowserPolicySection workspaceId={WORKSPACE} sector={sectorB} canEdit onSave={() => {}} />,
+    );
+
+    await act(async () => {
+      rejectA(new Error("A failed"));
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("A failed")).toBeNull();
+  });
+
+  test("ignores a synchronous double submit while a save is already in flight", async () => {
+    const user = userEvent.setup();
+    let calls = 0;
+    let release!: () => void;
+    render(
+      <SectorBrowserPolicySection
+        workspaceId={WORKSPACE}
+        sector={makeSector()}
+        canEdit
+        onSave={() => {
+          calls += 1;
+          return new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole("radio", { name: /Balanced/ }));
+    const form = screen.getByRole("form", { name: "Browser policy" });
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    expect(calls).toBe(1);
+
+    await act(async () => {
+      release();
+      await Promise.resolve();
     });
   });
 });

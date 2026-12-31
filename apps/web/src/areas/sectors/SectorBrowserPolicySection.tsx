@@ -74,7 +74,7 @@ const COPY: Record<Locale, CopyCatalog> = {
     intro:
       "Choose where this sector's processes can read and act in the browser. Without a saved policy, sites outside the list stay blocked.",
     archivedNote: "This sector is archived. Its browser policy is read only.",
-    readOnlyNote: "Only a sector lead or workspace admin can change this policy.",
+    readOnlyNote: "Only a workspace admin can change this policy.",
     levelLabel: "Outside the list",
     levels: {
       strict: { label: "Strict", hint: "Sites outside the list are blocked." },
@@ -108,8 +108,8 @@ const COPY: Record<Locale, CopyCatalog> = {
       archived: "Archived",
     },
     profileMode: {
-      headed: "Headed",
-      headless: "Headless",
+      headed: "Visible window",
+      headless: "No window",
     },
     save: "Save browser policy",
     saved: "Browser policy saved",
@@ -120,7 +120,7 @@ const COPY: Record<Locale, CopyCatalog> = {
     intro:
       "Escolha onde os processos deste setor podem ler e agir no navegador. Sem política salva, sites fora da lista ficam bloqueados.",
     archivedNote: "Este setor está arquivado. A política do navegador é somente leitura.",
-    readOnlyNote: "Apenas líderes do setor ou admins do workspace podem alterar esta política.",
+    readOnlyNote: "Apenas admins do workspace podem alterar esta política.",
     levelLabel: "Fora da lista",
     levels: {
       strict: { label: "Restrito", hint: "Sites fora da lista ficam bloqueados." },
@@ -241,6 +241,7 @@ function SectorBrowserPolicyForm({
   const propSignature = `${sector.id}:${policyKey(propPolicy)}`;
 
   const [syncedSignature, setSyncedSignature] = useState(propSignature);
+  const [syncedSectorId, setSyncedSectorId] = useState(sector.id);
   const [baseline, setBaseline] = useState<SectorBrowserPolicy>(propPolicy);
   const [level, setLevel] = useState<BrowserLevel>(propPolicy.level);
   const [sites, setSites] = useState<SiteRule[]>(propPolicy.sites);
@@ -248,7 +249,12 @@ function SectorBrowserPolicyForm({
   const [access, setAccess] = useState<SiteAccess>("read");
   const [pending, setPending] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const submittingRef = useRef(false);
+  const latestSignatureRef = useRef(propSignature);
+  latestSignatureRef.current = propSignature;
+  const latestSectorIdRef = useRef(sector.id);
+  latestSectorIdRef.current = sector.id;
+  const submitCounterRef = useRef(0);
+  const inFlightIdRef = useRef<number | null>(null);
 
   if (syncedSignature !== propSignature) {
     setSyncedSignature(propSignature);
@@ -258,6 +264,11 @@ function SectorBrowserPolicyForm({
     setTyped("");
     setAccess("read");
     setSaveError(null);
+    if (syncedSectorId !== sector.id) {
+      setSyncedSectorId(sector.id);
+      inFlightIdRef.current = null;
+      setPending(false);
+    }
   }
 
   const canModify = canEdit && !archived;
@@ -286,8 +297,12 @@ function SectorBrowserPolicyForm({
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!ready || submittingRef.current) return;
-    submittingRef.current = true;
+    if (!ready || inFlightIdRef.current !== null) return;
+    const submitId = submitCounterRef.current + 1;
+    submitCounterRef.current = submitId;
+    inFlightIdRef.current = submitId;
+    const submitSignature = propSignature;
+    const submitSectorId = sector.id;
     setPending(true);
     setSaveError(null);
     const next: SectorBrowserPolicy = {
@@ -296,13 +311,21 @@ function SectorBrowserPolicyForm({
     };
     try {
       await persist(next);
-      setBaseline(next);
-      toast?.push({ tone: "success", title: copy.saved });
+      if (latestSignatureRef.current === submitSignature) {
+        setBaseline(next);
+      }
+      if (latestSectorIdRef.current === submitSectorId) {
+        toast?.push({ tone: "success", title: copy.saved });
+      }
     } catch (error) {
-      setSaveError(formatSaveError(error, copy.saveFailed));
+      if (latestSignatureRef.current === submitSignature) {
+        setSaveError(formatSaveError(error, copy.saveFailed));
+      }
     } finally {
-      submittingRef.current = false;
-      setPending(false);
+      if (inFlightIdRef.current === submitId) {
+        inFlightIdRef.current = null;
+        setPending(false);
+      }
     }
   };
 

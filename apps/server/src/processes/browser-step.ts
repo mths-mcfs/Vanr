@@ -189,7 +189,7 @@ export function resolveSectorProcessBrowserPolicy(
   return {
     driver,
     level: configured.level,
-    sites: [...configured.sites],
+    sites: configured.sites.map((rule) => ({ pattern: rule.pattern, access: rule.access })),
     privateRanges: [],
   };
 }

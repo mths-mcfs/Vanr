@@ -141,7 +141,7 @@ describe("resolveSectorProcessBrowserPolicy", () => {
     });
   });
 
-  it("preserves configured level and copies sites while keeping privateRanges empty", () => {
+  it("preserves configured level and deep-copies sites while keeping privateRanges empty", () => {
     const sites = [{ pattern: "portal.example.com", access: "write" as const }];
     const policy = resolveSectorProcessBrowserPolicy(makePolicy({ level: "free", sites }), "agent");
     expect(policy).toEqual({
@@ -150,8 +150,11 @@ describe("resolveSectorProcessBrowserPolicy", () => {
       sites: [{ pattern: "portal.example.com", access: "write" }],
       privateRanges: [],
     });
+    const first = policy.sites[0];
+    if (!first) throw new Error("Expected cloned site rule");
+    first.access = "read";
     policy.sites.push({ pattern: "other.example.com", access: "read" });
-    expect(sites).toHaveLength(1);
+    expect(sites).toEqual([{ pattern: "portal.example.com", access: "write" }]);
   });
 });
 
