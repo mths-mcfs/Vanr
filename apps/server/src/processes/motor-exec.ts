@@ -300,7 +300,7 @@ async function runKind(
       const res = await ex.agentTask.run({
         ...ctx,
         instructions: step.config.instructions,
-        agentId: step.config.agentId ?? null,
+        agentId: null,
         ...(step.config.tools ? { tools: step.config.tools } : {}),
         ...(step.config.skills ? { skills: step.config.skills } : {}),
         ...(step.config.maxTurns !== undefined ? { maxTurns: step.config.maxTurns } : {}),

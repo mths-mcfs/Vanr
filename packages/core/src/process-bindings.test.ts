@@ -626,6 +626,14 @@ describe("deterministic binding resolver", () => {
     expectCode(() => resolveInputBindings({ x: { fromInput: "list.length" } }, scope), "missing_value");
     expectCode(
       () => resolveInputBindings({ x: { fromStep: "constructor", path: "val" } }, scope),
+      "invalid_binding",
+    );
+    expectCode(
+      () => resolveInputBindings({ x: { fromStep: "prototype", path: "val" } }, scope),
+      "invalid_binding",
+    );
+    expectCode(
+      () => resolveInputBindings({ x: { fromStep: "absent_step", path: "val" } }, scope),
       "missing_value",
     );
     expectCode(() => resolveInputBindings({ x: { fromInput: "a", path: "b" } }, scope), "invalid_binding");

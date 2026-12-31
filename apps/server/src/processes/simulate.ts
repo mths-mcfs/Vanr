@@ -15,8 +15,9 @@ import {
   RiskTracker,
   type RunRisk,
 } from "@vanr/core/effects";
-import { type ProcessSpec, type ProcessStep, runnerOfService } from "@vanr/core/process-spec";
+import { type ProcessSpec, type ProcessStep, resolveInputBindings } from "@vanr/core/process-spec";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
+import { isStagedWrite, previewInputOf } from "./effect-input";
 
 export interface StepState {
   status: "failed" | "pending" | "running" | "skipped" | "succeeded" | "waiting";
@@ -240,7 +241,7 @@ const OPERATORS = new Set([
   "$coalesce",
 ]);
 
-const isPlain = (v: unknown): v is Record<string, unknown> =>
+export const isPlain = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
 
 function read(scope: unknown, path: string): unknown {
@@ -375,6 +376,7 @@ export interface EffectContext {
   pluginManifestHash?: string;
   pluginAccess?: string;
   pluginEffect?: EffectClass;
+  resolvedInput?: Record<string, unknown>;
 }
 
 const SECRET_KEY = /(pass(word)?|secret|token|api[_-]?key|auth|credential|cookie|session|private[_-]?key)/i;
@@ -430,10 +432,8 @@ type EffectStep = Extract<ProcessStep, { kind: "connector_action" | "mutate_work
 const isEffect = (s: ProcessStep): s is EffectStep =>
   s.kind === "connector_action" || s.kind === "mutate_workspace";
 
-export function effectCall(
-  step: Extract<ProcessStep, { kind: "connector_action" | "mutate_workspace" }>,
-  ec: EffectContext = {},
-): GateCall {
+export function effectCall(step: EffectStep, ec: EffectContext = {}): GateCall {
+  const input = ec.resolvedInput ?? step.config.input ?? {};
   const policy = ec.policy === "ask" ? { policy: "ask" as const } : {};
   const preview = (tool: string, destination: string, input: Record<string, unknown>) => {
     const recipients = recipientsOf(input);
@@ -445,7 +445,6 @@ export function effectCall(
   };
   if (step.kind === "connector_action") {
     const { service, action, effect: declared } = step.config;
-    const input = step.config.input ?? {};
     const tool = `${service}.${action}`;
     // Server class may lower reads to K0, never below spec class or sensitive K3.
     const server = ec.serverEffect ?? classifyConnectorAction(service, action);
@@ -482,7 +481,6 @@ export function effectCall(
     };
   }
   const { target, operation } = step.config;
-  const input = step.config.input ?? {};
   const tool = `workspace.${target}.${operation}`;
   const effect: EffectClass = operation === "delete" ? "K3" : "K1";
   return {
@@ -812,7 +810,10 @@ function simulateStep(
       };
     }
     case "business_ci": {
-      const calls = gatedEffects(sim.spec, step.id).map((s) => effectCall(s, contextFor(s)));
+      const calls = gatedEffects(sim.spec, step.id).map((s) => {
+        const resolvedInput = previewInputOf(s, ctx);
+        return effectCall(s, { ...contextFor(s), ...(resolvedInput ? { resolvedInput } : {}) });
+      });
       const verdict = businessCiVerdict(step, ctx, sim.policies ?? [], risk, calls, { dry: true });
       const checks = (step.config.checks ?? []).map((c) => ({
         name: c.name,
@@ -853,20 +854,16 @@ function simulateStep(
           `The sector holds no active authorization for ${step.config.service}.${step.config.action}`,
         );
       }
-      let call = effectCall(step, ec);
+      const resolvedInput = isStagedWrite(step)
+        ? (step.config.input ?? {})
+        : resolveInputBindings(step.config.input, ctx);
+      let call = effectCall(step, { ...ec, resolvedInput });
       const scoped = (sim.toolPolicies ?? []).filter((p) => appliesToTool(p, call.tool));
       // Dry runs always ask on restricted tool policies and staged runner writes.
-      let ask =
-        scoped.some((p) => p.restricted) ||
-        (step.kind === "connector_action" && runnerOfService(step.config.service) !== null);
+      let ask = scoped.some((p) => p.restricted) || isStagedWrite(step);
       const visible = scoped.filter((p) => !p.restricted);
       if (visible.length > 0) {
-        const v = policyVerdict({
-          calls: [call],
-          ctx,
-          policies: visible,
-          risk,
-        });
+        const v = policyVerdict({ calls: [call], ctx, policies: visible, risk });
         if (v.outcome === "blocked")
           throw new Error(`A policy blocks ${call.tool}: ${v.findings.map((f) => f.message).join("; ")}`);
         if (v.outcome !== "approved") ask = true;
@@ -877,7 +874,7 @@ function simulateStep(
       if (decision.kind === "deny")
         throw new Error(`The effect gate denies ${call.tool}: ${decision.reason}`);
       raiseAfter(risk, step, call);
-      return { simulated: true, decision: decision.kind, outcome: "done" };
+      return { simulated: true, decision: decision.kind, outcome: "done", preview: call.preview };
     }
   }
 }

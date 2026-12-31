@@ -6,6 +6,7 @@ import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { fromCrossSectorDebate, fromKnowledgeGap } from "../decisions/projectors";
 import { officialRev, officialRevisionJoinOn } from "../wiki/wiki";
+import { previewInputOf } from "./effect-input";
 import { effectContextFor, officialPolicyIn, policiesById } from "./motor-policies";
 import {
   type CiVerdict,
@@ -45,7 +46,9 @@ async function ciVerdict(
   evidence: EvidenceLookup | null,
 ): Promise<CiVerdict> {
   const calls = await Promise.all(
-    gatedEffects(spec, step.id).map(async (s) => effectCall(s, await effectContextFor(deps, cfg, run, s))),
+    gatedEffects(spec, step.id).map(async (s) =>
+      effectCall(s, await effectContextFor(deps, cfg, run, s, previewInputOf(s, ctx))),
+    ),
   );
   const port = cfg.executors.businessCi;
   if (port)

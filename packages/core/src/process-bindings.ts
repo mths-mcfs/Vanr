@@ -168,7 +168,7 @@ function parseBindingObject(
     segments = parsed;
   } else {
     const rawStep = value.fromStep;
-    if (typeof rawStep !== "string" || !STEP_ID_PATTERN.test(rawStep)) {
+    if (typeof rawStep !== "string" || !STEP_ID_PATTERN.test(rawStep) || FORBIDDEN_SEGMENTS.has(rawStep)) {
       return report(onFail, "invalid_binding", [...path, "fromStep"], "Invalid step id in value binding");
     }
     if (!Object.hasOwn(value, "path")) {
