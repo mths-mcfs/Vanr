@@ -21,12 +21,14 @@ import type { Tx } from "./service";
 
 const {
   agents,
+  channels,
   dbDatabases,
   files,
   knowledgePages,
   members,
   processes,
   processVersions,
+  projects,
   sectorGrants,
   sectorMembers,
   sectors,
@@ -194,6 +196,18 @@ export async function baseWritable(
   where: { workspaceId: string; sectorId: string },
   databaseId: string,
 ): Promise<boolean> {
+  const [peek] = await tx
+    .select({ sectorId: dbDatabases.sectorId })
+    .from(dbDatabases)
+    .where(and(eq(dbDatabases.workspaceId, where.workspaceId), eq(dbDatabases.id, databaseId)));
+  if (!peek) return false;
+  if (peek.sectorId !== null) {
+    await tx
+      .select({ id: sectors.id })
+      .from(sectors)
+      .where(and(eq(sectors.workspaceId, where.workspaceId), eq(sectors.id, peek.sectorId)))
+      .for("share");
+  }
   const [base] = await tx
     .select({
       id: dbDatabases.id,
@@ -205,7 +219,7 @@ export async function baseWritable(
     .from(dbDatabases)
     .where(and(eq(dbDatabases.workspaceId, where.workspaceId), eq(dbDatabases.id, databaseId)))
     .for("share");
-  if (!base) return false;
+  if (!base || base.sectorId !== peek.sectorId) return false;
   if (base.pageId) {
     await tx
       .select({ id: knowledgePages.id })
@@ -214,11 +228,25 @@ export async function baseWritable(
       .for("share");
   }
   if (base.sourceFileId) {
-    await tx
-      .select({ id: files.id })
+    const [file] = await tx
+      .select({ channelId: files.channelId, projectId: files.projectId })
       .from(files)
       .where(and(eq(files.workspaceId, where.workspaceId), eq(files.id, base.sourceFileId)))
       .for("share");
+    if (file?.channelId) {
+      await tx
+        .select({ id: channels.id })
+        .from(channels)
+        .where(and(eq(channels.workspaceId, where.workspaceId), eq(channels.id, file.channelId)))
+        .for("share");
+    }
+    if (file?.projectId) {
+      await tx
+        .select({ id: projects.id })
+        .from(projects)
+        .where(and(eq(projects.workspaceId, where.workspaceId), eq(projects.id, file.projectId)))
+        .for("share");
+    }
   }
   const readable = await canReadDatabase(
     tx,

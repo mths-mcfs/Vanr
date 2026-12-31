@@ -141,6 +141,8 @@ function parse<T>(schemaOf: z.ZodType<T>, input: unknown): T {
 }
 async function deleteWikiPage(tx: Tx, deps: AppDeps, ctx: StepContext, actor: ActorRef) {
   const input = parse(wikiDeleteInput, ctx.input);
+  if (ctx.untrusted)
+    throw new StepError("process.untrusted_delete_denied", "An untrusted run cannot delete a wiki page");
   if (actor.type !== "person")
     throw new StepError("process.mutation_actor", "Only a person can send a page to the trash");
   const at = deps.now();

@@ -28,6 +28,7 @@ const {
   processRuns,
   processRunSteps,
   processVersions,
+  projects,
   sectorGrants,
   sectorMembers,
   sectors,
@@ -709,6 +710,26 @@ describe("SectorServiceActor & strict untrusted propagation (G3-4)", () => {
       });
       const privateFileBase = await seedBase({ owner: sectorA, sourceFileId: privateFileId });
 
+      const privateProjectId = newId("prj");
+      await db.insert(projects).values({
+        id: privateProjectId,
+        workspaceId,
+        name: `PrivProj ${++seq}`,
+        visibility: "private",
+        createdBy: admin.user.id,
+      });
+      const privateProjFileId = newId("fil");
+      await db.insert(files).values({
+        id: privateProjFileId,
+        workspaceId,
+        title: "Secret Project CSV",
+        kind: "file",
+        projectId: privateProjectId,
+        createdBy: by(),
+        updatedBy: by(),
+      });
+      const privateProjFileBase = await seedBase({ owner: sectorA, sourceFileId: privateProjFileId });
+
       const archivedOwnerSector = newId("sec");
       await db.insert(sectors).values({
         id: archivedOwnerSector,
@@ -758,6 +779,7 @@ describe("SectorServiceActor & strict untrusted propagation (G3-4)", () => {
         privatePageBase,
         deletedPageBase,
         privateFileBase,
+        privateProjFileBase,
         archivedOwnerBase,
       ];
 
@@ -811,6 +833,13 @@ describe("SectorServiceActor & strict untrusted propagation (G3-4)", () => {
         sectorId: sectorA,
         status: "archived",
       });
+      const { processId: draftProc } = await seedPublishedProcess({ sectorId: sectorA, status: "draft" });
+      const { processId: nullVerProc } = await seedPublishedProcess({
+        sectorId: sectorA,
+        status: "active",
+        version: null,
+        versionRowN: 1,
+      });
       const { processId: missingVerProc } = await seedPublishedProcess({
         sectorId: sectorA,
         version: 1,
@@ -855,8 +884,11 @@ describe("SectorServiceActor & strict untrusted propagation (G3-4)", () => {
       });
 
       const failCases: { label: string; sectorId: string; processId: string }[] = [
+        { label: "missing sector", sectorId: newId("sec"), processId: pausedProc },
         { label: "paused sector", sectorId: pausedSector, processId: pausedSecProc },
         { label: "archived sector", sectorId: archivedSector, processId: archivedSecProc },
+        { label: "draft process", sectorId: sectorA, processId: draftProc },
+        { label: "null published version", sectorId: sectorA, processId: nullVerProc },
         { label: "paused process", sectorId: sectorA, processId: pausedProc },
         { label: "archived process", sectorId: sectorA, processId: archivedProc },
         { label: "missing pinned version", sectorId: sectorA, processId: missingVerProc },
@@ -911,6 +943,70 @@ describe("SectorServiceActor & strict untrusted propagation (G3-4)", () => {
         untrusted: true,
         updatedBy: by(activeLead),
       });
+
+      await db.insert(processVersions).values({
+        id: newId("pver"),
+        workspaceId,
+        processId: leadProc,
+        n: 2,
+        spec: {
+          version: 2,
+          name: "Republished",
+          triggers: [{ kind: "desk" }],
+          entry: "s1",
+          steps: [
+            {
+              id: "s1",
+              title: "s1",
+              kind: "mutate_workspace",
+              config: { target: "wiki_page", operation: "create", input: { title: "T", body: "B" } },
+            },
+          ],
+          edges: [],
+          deliverables: "none",
+          customerReturn: { kind: "none", reason: "internal" },
+        },
+        specHash: "1",
+        author: by(admin),
+      });
+      await db.update(processes).set({ version: 2 }).where(eq(processes.id, leadProc));
+
+      const pinnedV1Ok = await applyDirect({
+        sectorId: sectorA,
+        processId: leadProc,
+        version: 1,
+        actor: null,
+        target: "wiki_page",
+        operation: "create",
+        input: { title: `Pinned V1 ${++seq}`, body: "Uses v1 publisher" },
+      });
+      const [pinnedV1Page] = await db
+        .select()
+        .from(knowledgePages)
+        .where(eq(knowledgePages.id, String(pinnedV1Ok.output.pageId)));
+      expect(pinnedV1Page?.updatedBy).toEqual(by(activeLead));
+
+      await db
+        .update(sectorMembers)
+        .set({ role: "member" })
+        .where(
+          and(
+            eq(sectorMembers.workspaceId, workspaceId),
+            eq(sectorMembers.sectorId, sectorA),
+            eq(sectorMembers.userId, activeLead.user.id),
+          ),
+        );
+      await expect(
+        applyDirect({
+          sectorId: sectorA,
+          processId: leadProc,
+          version: 1,
+          actor: null,
+          target: "wiki_page",
+          operation: "create",
+          input: { title: "Pinned V1 After Demotion", body: "Should fail" },
+        }),
+      ).rejects.toMatchObject({ code: "process.sector_actor_denied" });
     },
     SERVER_TEST_MS,
   );
@@ -922,12 +1018,19 @@ describe("SectorServiceActor & strict untrusted propagation (G3-4)", () => {
       const { processId } = await seedPublishedProcess({ sectorId: sectorA });
       const ownBase = await seedBase({ owner: sectorA });
 
+      const longSource = `email:${"x".repeat(600)}`;
       const createdWiki = await applyDirect({
         processId,
         actor: by(),
         trigger: "desk",
         untrusted: true,
-        risk: { flags: ["A"], reasons: [{ flag: "A", source: "email:inbox/42" }] },
+        risk: {
+          flags: ["A"],
+          reasons: [
+            { flag: "A", source: "email:inbox/42" },
+            { flag: "A", source: longSource },
+          ],
+        },
         target: "wiki_page",
         operation: "create",
         input: { title: `Human Untrusted ${++seq}`, body: "From external email" },
@@ -936,11 +1039,42 @@ describe("SectorServiceActor & strict untrusted propagation (G3-4)", () => {
       const [wikiRow] = await db.select().from(knowledgePages).where(eq(knowledgePages.id, wikiId));
       expect(wikiRow?.untrusted).toBe(true);
       expect(wikiRow?.untrustedReason).toContain("email:inbox/42");
+      expect((wikiRow?.untrustedReason ?? "").length).toBeLessThanOrEqual(500);
       const [wikiEv] = await db
         .select()
         .from(domainEvents)
         .where(and(eq(domainEvents.subjectId, wikiId), eq(domainEvents.type, "wiki.page_updated")));
       expect(wikiEv?.untrusted).toBe(true);
+
+      const trustedWikiToDeleteId = newId("wiki");
+      await db.insert(knowledgePages).values({
+        id: trustedWikiToDeleteId,
+        workspaceId,
+        slug: `trusted-del-wiki-${++seq}`,
+        title: "Keep From Untrusted Delete",
+        body: "Trusted body",
+        sectorId: sectorA,
+        docStatus: "draft",
+        untrusted: false,
+        updatedBy: by(),
+      });
+      await expect(
+        applyDirect({
+          processId,
+          actor: by(),
+          trigger: "desk",
+          untrusted: true,
+          target: "wiki_page",
+          operation: "delete",
+          input: { pageId: trustedWikiToDeleteId },
+        }),
+      ).rejects.toMatchObject({ code: "process.untrusted_delete_denied" });
+      const [keptWiki] = await db
+        .select()
+        .from(knowledgePages)
+        .where(eq(knowledgePages.id, trustedWikiToDeleteId));
+      expect(keptWiki?.deletedAt).toBeNull();
+      expect(keptWiki?.untrusted).toBe(false);
 
       const trustedWikiId = newId("wiki");
       await db.insert(knowledgePages).values({
@@ -1006,6 +1140,7 @@ describe("SectorServiceActor & strict untrusted propagation (G3-4)", () => {
         .where(and(eq(domainEvents.subjectId, trustedRowId), eq(domainEvents.type, "base.row_updated")));
       expect(rowUpdateEv?.untrusted).toBe(true);
 
+      const trustedDeleteRowId = await seedRow(ownBase.tableId, { p_name: "Trusted To Delete" }, false);
       await applyDirect({
         processId,
         actor: by(),
@@ -1013,13 +1148,52 @@ describe("SectorServiceActor & strict untrusted propagation (G3-4)", () => {
         untrusted: true,
         target: "base_row",
         operation: "delete",
-        input: { baseId: ownBase.id, rowId: newRowId },
+        input: { baseId: ownBase.id, rowId: trustedDeleteRowId },
       });
       const [rowDeleteEv] = await db
         .select()
         .from(domainEvents)
-        .where(and(eq(domainEvents.subjectId, newRowId), eq(domainEvents.type, "base.row_deleted")));
+        .where(
+          and(eq(domainEvents.subjectId, trustedDeleteRowId), eq(domainEvents.type, "base.row_deleted")),
+        );
       expect(rowDeleteEv?.untrusted).toBe(true);
+
+      const agentActor = { type: "agent" as const, id: readerAgent.id };
+      const agentCreatedRow = await applyDirect({
+        processId,
+        actor: agentActor,
+        trigger: "desk",
+        untrusted: true,
+        target: "base_row",
+        operation: "create",
+        input: { baseId: ownBase.id, props: { Name: "Agent Untrusted Row" } },
+      });
+      const agentRowId = String(agentCreatedRow.output.id);
+      const [agentRow1] = await db.select().from(dbRows).where(eq(dbRows.id, agentRowId));
+      expect(agentRow1?.untrusted).toBe(true);
+      const [agentCreateEv] = await db
+        .select()
+        .from(domainEvents)
+        .where(and(eq(domainEvents.subjectId, agentRowId), eq(domainEvents.type, "base.row_created")));
+      expect(agentCreateEv?.untrusted).toBe(true);
+
+      const agentTrustedRowId = await seedRow(ownBase.tableId, { p_name: "Agent Initially Trusted" }, false);
+      await applyDirect({
+        processId,
+        actor: agentActor,
+        trigger: "desk",
+        untrusted: true,
+        target: "base_row",
+        operation: "update",
+        input: { baseId: ownBase.id, rowId: agentTrustedRowId, props: { Note: "Agent tainted edit" } },
+      });
+      const [agentRow2] = await db.select().from(dbRows).where(eq(dbRows.id, agentTrustedRowId));
+      expect(agentRow2?.untrusted).toBe(true);
+      const [agentUpdateEv] = await db
+        .select()
+        .from(domainEvents)
+        .where(and(eq(domainEvents.subjectId, agentTrustedRowId), eq(domainEvents.type, "base.row_updated")));
+      expect(agentUpdateEv?.untrusted).toBe(true);
 
       const generalRun = await toolRun(server, {
         workspaceId,
