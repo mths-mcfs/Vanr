@@ -103,6 +103,11 @@ export interface LiveInspectScope {
   inspectSelector?: string;
 }
 
+const isLeaseOwnerSuperseded = (err: unknown): boolean =>
+  err instanceof RunnerCallError &&
+  err.code === "no_slot" &&
+  /exclusively locked by another owner/i.test(err.message);
+
 export type CloseRunnerLeaseOutcome = "closed" | "superseded" | "failed";
 
 export async function closeRunnerLeaseSession(
@@ -130,7 +135,7 @@ export async function closeRunnerLeaseSession(
     pendingCloseMap(deps.db).delete(target.leaseId);
     return "closed";
   } catch (err) {
-    if (err instanceof RunnerCallError && err.code === "no_slot") {
+    if (isLeaseOwnerSuperseded(err)) {
       pendingCloseMap(deps.db).delete(target.leaseId);
       return "superseded";
     }
@@ -200,15 +205,28 @@ export async function recoverStrandedRunnerLeases(
       ),
     )
     .orderBy(desc(bs.generation), desc(bs.acquiredAt))
-    .limit(3);
+    .limit(10);
+  const candidateIds = new Set<string>();
+  for (const entry of pendingCloseMap(deps.db).values()) {
+    if (
+      entry.workspaceId === input.workspaceId &&
+      entry.sectorId === input.sectorId &&
+      entry.runnerId === input.runnerId &&
+      entry.profileKey === input.profileKey &&
+      entry.leaseId !== input.currentLeaseId
+    ) {
+      candidateIds.add(entry.leaseId);
+    }
+  }
+  for (const row of prior) candidateIds.add(row.id);
   let recovered = false;
-  for (const row of prior) {
+  for (const leaseId of candidateIds) {
     const outcome = await closeRunnerLeaseSession(deps, {
       workspaceId: input.workspaceId,
       sectorId: input.sectorId,
       runnerId: input.runnerId,
       profileKey: input.profileKey,
-      leaseId: row.id,
+      leaseId,
     });
     if (outcome === "closed") recovered = true;
   }
@@ -293,7 +311,7 @@ export async function closeRunnerProfileIfIdle(
     pendingCloseMap(deps.db).delete(lId);
     return { attempted: true, closed: true };
   } catch (err) {
-    if (err instanceof RunnerCallError && err.code === "no_slot") {
+    if (isLeaseOwnerSuperseded(err)) {
       pendingCloseMap(deps.db).delete(lId);
       return { attempted, closed: false };
     }

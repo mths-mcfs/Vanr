@@ -188,7 +188,21 @@ describe("Wave 3 end-to-end integration", () => {
         workspaceId,
         processId,
         n: 1,
-        spec: {},
+        spec: {
+          version: 1,
+          name: "Portal Flow",
+          entry: "wait_portal",
+          triggers: [{ kind: "manual" }],
+          steps: [
+            {
+              id: "wait_portal",
+              title: "Wait for portal",
+              kind: "wait_event",
+              config: { event: "portal.done", timeoutMs: 86_400_000 },
+            },
+          ],
+          edges: [],
+        },
         specHash: "wave3_hash",
         author: { type: "person", id: owner.user.id },
       });
@@ -243,17 +257,19 @@ describe("Wave 3 end-to-end integration", () => {
       let inspectFingerprint = "fp_confirm_1";
       let onInspect: (() => void) | null = null;
       let failNextClose = false;
+      let busyNoSlot = false;
       const profileOwners = new Map<string, string>();
       const keyOf = (req: CapturedRequest) =>
         `${req.scope?.workspaceId}/${req.scope?.sectorId}:${String(req.args.profileId)}`;
       const assertOwner = (key: string, ownerId: string | undefined) => {
         const current = profileOwners.get(key);
         if (current && ownerId && current !== ownerId) {
-          throw new Error(`no_slot: profile ${key} locked by ${current}`);
+          throw new Error(`no_slot: Browser profile "${key}" is exclusively locked by another owner`);
         }
       };
 
       const fakeRunner = attachFakeRunner(runnerId, workspaceId, headlessFeatures, (req) => {
+        if (busyNoSlot) throw new Error("no_slot: busy");
         const key = keyOf(req);
         const ownerId = typeof req.args.leaseOwner === "string" ? req.args.leaseOwner : undefined;
         if (req.op === "browser.open") {
@@ -402,6 +418,43 @@ describe("Wave 3 end-to-end integration", () => {
         expect(recoveredNav).toMatchObject({
           kind: "completed",
           url: "https://portal.example.com/recovered",
+        });
+        expect(profileOwners.has(`${workspaceId}/${sectorId}:portal_crm`)).toBe(false);
+
+        failNextClose = true;
+        const satStranded = await port.executeTask({
+          ctx: taskCtx("step_sat_stranded"),
+          profileId: profile.id,
+          action: "navigate",
+          url: "https://portal.example.com/sat-stranded",
+          idempotencyKey: "process:wave3:step_sat_stranded",
+        });
+        expect(satStranded).toMatchObject({ kind: "completed" });
+        expect(profileOwners.has(`${workspaceId}/${sectorId}:portal_crm`)).toBe(true);
+
+        busyNoSlot = true;
+        for (let i = 0; i < 4; i++) {
+          const busyRes = await port.executeTask({
+            ctx: taskCtx(`step_sat_busy_${i}`),
+            profileId: profile.id,
+            action: "navigate",
+            url: `https://portal.example.com/sat-busy-${i}`,
+            idempotencyKey: `process:wave3:step_sat_busy_${i}`,
+          });
+          expect(busyRes).toMatchObject({ kind: "refused", code: "no_slot" });
+        }
+        busyNoSlot = false;
+
+        const satRecovered = await port.executeTask({
+          ctx: taskCtx("step_sat_recovered"),
+          profileId: profile.id,
+          action: "navigate",
+          url: "https://portal.example.com/sat-recovered",
+          idempotencyKey: "process:wave3:step_sat_recovered",
+        });
+        expect(satRecovered).toMatchObject({
+          kind: "completed",
+          url: "https://portal.example.com/sat-recovered",
         });
         expect(profileOwners.has(`${workspaceId}/${sectorId}:portal_crm`)).toBe(false);
 
