@@ -25,7 +25,7 @@ const SELECTOR_ACTIONS = new Set<BrowserTaskAction>([
   "scroll",
   "upload",
 ]);
-const TEXT_ACTIONS = new Set<BrowserTaskAction>(["fill", "select"]);
+const TEXT_ACTIONS = new Set<BrowserTaskAction>(["fill", "select", "upload"]);
 
 function withOptional<C extends object, K extends string, V>(config: C, key: K, value: V | undefined | "") {
   const { [key]: _drop, ...rest } = config as Record<string, unknown>;
@@ -122,8 +122,11 @@ export function BrowserTaskConfig({
       )}
       {showText && (
         <TextOrBindingField
-          label={t("field.browserText")}
-          hint={t("field.browserText.hint")}
+          label={step.config.action === "upload" ? t("field.browserUploadPath") : t("field.browserText")}
+          hint={
+            step.config.action === "upload" ? t("field.browserUploadPath.hint") : t("field.browserText.hint")
+          }
+          mono={step.config.action === "upload"}
           optional
           allowBindings={allowBindings}
           emptyStepsHint={t("binding.step.noneUpstream")}

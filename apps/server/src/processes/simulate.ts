@@ -19,6 +19,7 @@ import type { ProcessSpec, ProcessStep } from "@vanr/core/process-spec";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
 import { raiseBrowserTaskRisk, simulateBrowserTask } from "./browser-simulate";
 import * as effectInput from "./effect-input";
+import type { EffectStep, GatedStep } from "./motor-ports";
 
 export interface StepState {
   status: "failed" | "pending" | "running" | "skipped" | "succeeded" | "waiting";
@@ -429,7 +430,6 @@ function recipientsOf(input: Record<string, unknown>): string[] {
   return out.length > 20 ? [...out.slice(0, 20), more(out.length - 20)] : out;
 }
 
-type EffectStep = Extract<ProcessStep, { kind: "connector_action" | "mutate_workspace" }>;
 const isEffect = (s: ProcessStep): s is EffectStep =>
   s.kind === "connector_action" || s.kind === "mutate_workspace";
 
@@ -553,19 +553,19 @@ export function factsOf(
   return facts;
 }
 
-export function gatedEffects(spec: ProcessSpec, stepId: string): EffectStep[] {
+export function gatedEffects(spec: ProcessSpec, stepId: string): GatedStep[] {
   const byId = new Map(spec.steps.map((s) => [s.id, s]));
   const seen = new Set<string>();
   const queue = spec.edges
     .filter((e) => e.from === stepId && (e.when === undefined || isAffirmative(e.when)))
     .map((e) => e.to);
-  const out: EffectStep[] = [];
+  const out: GatedStep[] = [];
   while (queue.length > 0) {
     const id = queue.shift() as string;
     if (seen.has(id) || id === stepId) continue;
     seen.add(id);
     const step = byId.get(id);
-    if (step && isEffect(step)) out.push(step);
+    if (step && (isEffect(step) || step.kind === "browser_task")) out.push(step);
     for (const e of spec.edges) if (e.from === id) queue.push(e.to);
   }
   return out;

@@ -3,6 +3,7 @@ import {
   BindingResolutionError,
   BROWSER_TASK_ACTIONS,
   BROWSER_TASK_MAX_TIMEOUT_MS,
+  type BrowserTaskAction,
   collectBindings,
   PROCESS_SPEC_V2_VERSION,
   PROCESS_SPEC_VERSION,
@@ -10,6 +11,28 @@ import {
   STEP_KINDS,
   validateProcessSpec,
 } from "./process-spec.ts";
+
+function validConfigFor(action: BrowserTaskAction): Record<string, unknown> {
+  const base = {
+    profileId: "bprof_1",
+    action,
+    url: "https://portal.example.com/orders",
+  };
+  switch (action) {
+    case "click":
+    case "check":
+      return { ...base, selector: "#target" };
+    case "fill":
+    case "select":
+      return { ...base, selector: "#field", text: "value" };
+    case "upload":
+      return { ...base, selector: "input[type=file]", text: "reports/q4.pdf" };
+    case "press":
+      return { ...base, key: "Enter" };
+    default:
+      return base;
+  }
+}
 
 function specWithBrowser(
   browserConfig: Record<string, unknown>,
@@ -49,16 +72,10 @@ function specWithBrowser(
 }
 
 describe("browser_task ProcessSpec schema and bindings", () => {
-  test("STEP_KINDS includes browser_task and validates all browser actions", () => {
+  test("STEP_KINDS includes browser_task and validates all browser actions with required fields", () => {
     expect(STEP_KINDS).toContain("browser_task");
     for (const action of BROWSER_TASK_ACTIONS) {
-      const res = validateProcessSpec(
-        specWithBrowser({
-          profileId: "bprof_1",
-          action,
-          url: "https://portal.example.com/orders",
-        }),
-      );
+      const res = validateProcessSpec(specWithBrowser(validConfigFor(action)));
       expect(res.ok).toBe(true);
     }
   });
@@ -99,7 +116,7 @@ describe("browser_task ProcessSpec schema and bindings", () => {
     }
   });
 
-  test("rejects invalid URLs, schemes, bounds, and unknown fields", () => {
+  test("rejects invalid URLs, schemes, bounds, runner-incompatible action configs, and unknown fields", () => {
     const badConfigs: Record<string, unknown>[] = [
       { profileId: "", action: "read", url: "https://portal.example.com" },
       { profileId: "bprof_1", action: "read", url: "javascript:alert(1)" },
@@ -120,10 +137,24 @@ describe("browser_task ProcessSpec schema and bindings", () => {
         action: "read",
         url: { fromInput: "url", default: "javascript:alert(1)" },
       },
+      { profileId: "bprof_1", action: "click", url: "https://portal.example.com" },
+      { profileId: "bprof_1", action: "check", url: "https://portal.example.com" },
+      { profileId: "bprof_1", action: "fill", url: "https://portal.example.com", selector: "#a" },
+      { profileId: "bprof_1", action: "select", url: "https://portal.example.com", selector: "#a" },
+      { profileId: "bprof_1", action: "upload", url: "https://portal.example.com", selector: "#file" },
+      { profileId: "bprof_1", action: "upload", url: "https://portal.example.com", text: "doc.pdf" },
+      { profileId: "bprof_1", action: "press", url: "https://portal.example.com" },
+      {
+        profileId: "bprof_1",
+        action: "press",
+        url: "https://portal.example.com",
+        key: "k".repeat(41),
+      },
       {
         profileId: "bprof_1",
         action: "fill",
         url: "https://portal.example.com",
+        selector: "#a",
         text: "   ",
       },
     ];
@@ -207,7 +238,7 @@ describe("browser_task ProcessSpec schema and bindings", () => {
     }
   });
 
-  test("resolveBrowserTaskConfig resolves input and step bindings and fails closed on invalid values", () => {
+  test("resolveBrowserTaskConfig resolves input and step bindings and fails closed on invalid URLs or values", () => {
     const resolved = resolveBrowserTaskConfig(
       {
         profileId: "bprof_1",
@@ -238,26 +269,28 @@ describe("browser_task ProcessSpec schema and bindings", () => {
       submits: true,
     });
 
-    expect(() =>
-      resolveBrowserTaskConfig(
-        { profileId: "bprof_1", action: "read", url: { fromInput: "missing" } },
-        { input: {}, steps: {} },
-        true,
-      ),
-    ).toThrow(BindingResolutionError);
+    for (const badInput of [
+      {},
+      { url: "https://portal.example.com/\0bad" },
+      { url: "file:///etc/passwd" },
+      { url: "javascript:alert(1)" },
+      { url: " https://portal.example.com " },
+      { url: "not-a-url" },
+      { url: 123 },
+    ]) {
+      expect(() =>
+        resolveBrowserTaskConfig(
+          { profileId: "bprof_1", action: "read", url: { fromInput: "url" } },
+          { input: badInput, steps: {} },
+          true,
+        ),
+      ).toThrow(BindingResolutionError);
+    }
 
     expect(() =>
       resolveBrowserTaskConfig(
-        { profileId: "bprof_1", action: "read", url: { fromInput: "url" } },
-        { input: { url: "https://portal.example.com/\0bad" }, steps: {} },
-        true,
-      ),
-    ).toThrow(BindingResolutionError);
-
-    expect(() =>
-      resolveBrowserTaskConfig(
-        { profileId: "bprof_1", action: "read", url: { fromInput: "url" } },
-        { input: { url: 123 }, steps: {} },
+        { profileId: "bprof_1", action: "press", url: "https://portal.example.com", key: { fromInput: "k" } },
+        { input: { k: "x".repeat(41) }, steps: {} },
         true,
       ),
     ).toThrow(BindingResolutionError);

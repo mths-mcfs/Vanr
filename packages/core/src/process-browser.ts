@@ -28,14 +28,17 @@ export type BrowserTaskAction = (typeof BROWSER_TASK_ACTIONS)[number];
 export const BROWSER_URL_MAX = 4000;
 export const BROWSER_SELECTOR_MAX = 2000;
 export const BROWSER_TEXT_MAX = 20_000;
-export const BROWSER_KEY_MAX = 100;
+export const BROWSER_KEY_MAX = 40;
 export const BROWSER_INSTRUCTIONS_MAX = 4000;
 export const BROWSER_TASK_MAX_TIMEOUT_MS = 600_000;
+
+const SELECTOR_REQUIRED_ACTIONS = new Set<BrowserTaskAction>(["click", "fill", "select", "check", "upload"]);
+const TEXT_REQUIRED_ACTIONS = new Set<BrowserTaskAction>(["fill", "select", "upload"]);
 
 const refId = z.string().min(1).max(64);
 const browserTimeoutMs = z.number().int().min(1).max(BROWSER_TASK_MAX_TIMEOUT_MS);
 
-function isHttpUrl(raw: string): boolean {
+export function isHttpUrl(raw: string): boolean {
   if (raw.includes("\0") || raw.trim() !== raw) return false;
   try {
     const parsed = new URL(raw);
@@ -74,25 +77,59 @@ const browserTaskBase = {
   irreversible: z.boolean().optional(),
 };
 
-export const browserTaskConfigV2Schema = z.strictObject({
-  ...browserTaskBase,
-  url: httpUrlOrBinding,
-  selector: textOrBinding(BROWSER_SELECTOR_MAX).optional(),
-  text: textOrBinding(BROWSER_TEXT_MAX).optional(),
-  key: textOrBinding(BROWSER_KEY_MAX).optional(),
-  instructions: textOrBinding(BROWSER_INSTRUCTIONS_MAX).optional(),
-});
+function refineBrowserActionFields(
+  config: { action: BrowserTaskAction; selector?: unknown; text?: unknown; key?: unknown },
+  ctx: z.RefinementCtx,
+) {
+  if (SELECTOR_REQUIRED_ACTIONS.has(config.action) && config.selector === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      message: `Browser action "${config.action}" requires selector`,
+      path: ["selector"],
+    });
+  }
+  if (TEXT_REQUIRED_ACTIONS.has(config.action) && config.text === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      message:
+        config.action === "upload"
+          ? 'Browser action "upload" requires a file path in text'
+          : `Browser action "${config.action}" requires text`,
+      path: ["text"],
+    });
+  }
+  if (config.action === "press" && config.key === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      message: 'Browser action "press" requires key',
+      path: ["key"],
+    });
+  }
+}
+
+export const browserTaskConfigV2Schema = z
+  .strictObject({
+    ...browserTaskBase,
+    url: httpUrlOrBinding,
+    selector: textOrBinding(BROWSER_SELECTOR_MAX).optional(),
+    text: textOrBinding(BROWSER_TEXT_MAX).optional(),
+    key: textOrBinding(BROWSER_KEY_MAX).optional(),
+    instructions: textOrBinding(BROWSER_INSTRUCTIONS_MAX).optional(),
+  })
+  .superRefine(refineBrowserActionFields);
 
 export type BrowserTaskConfig = z.infer<typeof browserTaskConfigV2Schema>;
 
-export const browserTaskConfigV1Schema: z.ZodType<BrowserTaskConfig> = z.strictObject({
-  ...browserTaskBase,
-  url: httpUrlText,
-  selector: nonEmptyText(BROWSER_SELECTOR_MAX).optional(),
-  text: nonEmptyText(BROWSER_TEXT_MAX).optional(),
-  key: nonEmptyText(BROWSER_KEY_MAX).optional(),
-  instructions: nonEmptyText(BROWSER_INSTRUCTIONS_MAX).optional(),
-});
+export const browserTaskConfigV1Schema: z.ZodType<BrowserTaskConfig> = z
+  .strictObject({
+    ...browserTaskBase,
+    url: httpUrlText,
+    selector: nonEmptyText(BROWSER_SELECTOR_MAX).optional(),
+    text: nonEmptyText(BROWSER_TEXT_MAX).optional(),
+    key: nonEmptyText(BROWSER_KEY_MAX).optional(),
+    instructions: nonEmptyText(BROWSER_INSTRUCTIONS_MAX).optional(),
+  })
+  .superRefine(refineBrowserActionFields);
 
 export interface ResolvedBrowserTaskConfig {
   profileId: string;
@@ -141,6 +178,13 @@ export function resolveBrowserTaskConfig(
   };
 
   const url = resolveField("url", config.url, BROWSER_URL_MAX);
+  if (!isHttpUrl(url)) {
+    throw new BindingResolutionError(
+      "invalid_binding",
+      "browser_task.url must resolve to an http or https URL",
+      ["config", "url"],
+    );
+  }
   const selector =
     config.selector === undefined
       ? undefined

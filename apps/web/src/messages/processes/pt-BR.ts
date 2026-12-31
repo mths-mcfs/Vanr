@@ -364,6 +364,8 @@ export default {
   "field.browserSelector.hint": "Seletor CSS opcional do elemento alvo.",
   "field.browserText": "Texto",
   "field.browserText.hint": "Texto opcional para digitar ou opção para selecionar.",
+  "field.browserUploadPath": "Caminho do arquivo",
+  "field.browserUploadPath.hint": "Caminho do arquivo dentro de uma pasta de runner concedida ao setor.",
   "field.browserKey": "Tecla",
   "field.browserKey.hint": "Nome opcional da tecla a pressionar, como Enter ou Tab.",
   "field.browserInstructions": "Instruções de intervenção",

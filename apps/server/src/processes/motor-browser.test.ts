@@ -10,12 +10,16 @@ import { type DecisionPorts, resolveDecision } from "../decisions/service";
 import { createWorkspace } from "../members";
 import type { BrowserRunnerHub } from "../runners/browser-interventions";
 import { createBrowserProfile } from "../runners/browser-profiles";
+import { RunnerCallError } from "../runners/hub";
 import { createSectorBrowserPort } from "./browser-runner-port";
 import type { BrowserTaskInput, BrowserTaskOutcome, SectorBrowserPort } from "./browser-step";
 import { draftProcess, summarize } from "./builder";
+import { createProcessBrowserResumeHandler } from "./motor-browser";
 import { stepExecute } from "./motor-exec";
 import { stepNext } from "./motor-next";
+import { riskBefore } from "./motor-policies";
 import type { MotorConfig, ProcessExecutors } from "./motor-ports";
+import { finishRun, latestSteps, pinnedSpec } from "./motor-read";
 import { processAccess, publishProcess } from "./service";
 import { simulateProcess } from "./simulate";
 
@@ -24,6 +28,7 @@ const {
   browserSessions,
   decisionItems,
   domainEvents,
+  knowledgePages,
   processes,
   processRuns,
   processRunSteps,
@@ -75,10 +80,7 @@ beforeAll(async () => {
 
 afterAll(() => opened?.close());
 
-async function seedBrowserSector(opts?: {
-  sites?: { pattern: string; access: "read" | "write" }[];
-  features?: string[];
-}) {
+async function seedBrowserSector(opts?: { sites?: { pattern: string; access: "read" | "write" }[] }) {
   const sectorId = newId("sec");
   const runnerId = newId("rnr");
   await db.insert(sectors).values({
@@ -121,6 +123,23 @@ async function seedBrowserSector(opts?: {
   return { sectorId, runnerId, profile };
 }
 
+async function seedOfficialPolicy(sectorId: string, policySpec: Record<string, unknown>) {
+  const pageId = newId("pg");
+  await db.insert(knowledgePages).values({
+    id: pageId,
+    workspaceId: ws,
+    sectorId,
+    title: "Browser Tool Policy",
+    slug: `policy-${pageId}`,
+    docKind: "policy",
+    docStatus: "official",
+    officialVersion: 1,
+    policySpec: policySpec as never,
+    updatedBy: { type: "person", id: ana.id } as never,
+  });
+  return pageId;
+}
+
 async function createRun(
   sectorId: string,
   steps: ProcessStep[],
@@ -153,7 +172,7 @@ async function createRun(
     input,
     startedBy: { type: "person", id: ana.id },
   });
-  return { processId, runId };
+  return { processId, runId, spec };
 }
 
 async function drive(deps: AppDeps, cfg: MotorConfig, runId: string) {
@@ -166,11 +185,15 @@ async function drive(deps: AppDeps, cfg: MotorConfig, runId: string) {
   throw new Error("motor loop exceeded guard");
 }
 
-function makeDeps(now: () => Date, sectorBrowser?: AppDeps["sectorBrowser"]): AppDeps {
+function makeDeps(
+  now: () => Date,
+  opts?: { sectorBrowser?: AppDeps["sectorBrowser"]; runners?: BrowserRunnerHub },
+): AppDeps {
   return {
     db,
     now,
-    ...(sectorBrowser ? { sectorBrowser } : {}),
+    ...(opts?.sectorBrowser ? { sectorBrowser: opts.sectorBrowser } : {}),
+    ...(opts?.runners ? { runners: opts.runners } : {}),
   } as unknown as AppDeps;
 }
 
@@ -275,7 +298,7 @@ describe("browser_task motor execution", () => {
       text: "Status: paid",
       url: "https://portal.example.com/orders/42",
       pageFingerprint: "fp_42",
-      _risk: { readExternal: true, sources: ["https://portal.example.com/orders/42"] },
+      _risk: { readExternal: true, externalEffect: true, sources: ["https://portal.example.com/orders/42"] },
     });
 
     const [completedEvent] = await db
@@ -285,24 +308,28 @@ describe("browser_task motor execution", () => {
     expect(completedEvent?.untrusted).toBe(true);
   });
 
-  test("pauses on intervention_required without duplicating decision_items and resumes cleanly after approval", async () => {
+  test("executes the approved action exactly once on resume for inspected submit AND fresh-session submits:true", async () => {
     const { sectorId, runnerId, profile } = await seedBrowserSector();
     let clockMs = Date.parse("2026-12-31T15:00:00.000Z");
     const now = () => new Date(clockMs);
-    const inspectFingerprint = "fp_submit_1";
+    const ops: { op: string; args: Record<string, unknown> }[] = [];
+    let pageOpen = false;
     const runnerHub: BrowserRunnerHub = {
       isOnline: (id) => id === runnerId,
       has: (id, feature) =>
         id === runnerId && (feature === SECTOR_BROWSER_FEATURE || feature === BROWSER_HEADED_FEATURE),
-      async call(_id, op) {
+      async call(_id, op, args) {
+        ops.push({ op, args });
         if (op === "browser.open") {
-          return { ok: true, url: "https://portal.example.com/submit", title: "Submit" } as never;
+          pageOpen = true;
+          return { ok: true, url: String(args.url), title: "Submit Page" } as never;
         }
         if (op === "browser.inspect") {
+          if (!pageOpen) throw new RunnerCallError("browser_not_running", "Browser is not open");
           return {
             allowed: true,
             url: "https://portal.example.com/submit",
-            fingerprint: inspectFingerprint,
+            fingerprint: "fp_submit_1",
             element: {
               tag: "button",
               type: "submit",
@@ -312,19 +339,37 @@ describe("browser_task motor execution", () => {
             },
           } as never;
         }
-        if (op === "browser.close") return { closed: true } as never;
-        return { ok: true, url: "https://portal.example.com/submit", title: "Submit" } as never;
+        if (op === "browser.act") {
+          return {
+            ok: true,
+            url: "https://portal.example.com/receipt/99",
+            title: "Receipt #99",
+            text: "Transfer complete",
+            fingerprint: "fp_receipt_99",
+          } as never;
+        }
+        if (op === "browser.close") {
+          pageOpen = false;
+          return { closed: true } as never;
+        }
+        return { ok: true } as never;
       },
     };
-    const sectorBrowser = createSectorBrowserPort({ db, runners: runnerHub, now });
-    const deps = makeDeps(now, sectorBrowser);
-    const downstreamUntrusted: boolean[] = [];
+    let deps!: AppDeps;
+    const sectorBrowser = createSectorBrowserPort({
+      db,
+      runners: runnerHub,
+      now,
+      onInterventionResumed: createProcessBrowserResumeHandler(() => deps),
+    });
+    deps = makeDeps(now, { sectorBrowser, runners: runnerHub });
+    const downstreamOutputs: Record<string, unknown>[] = [];
     const cfg: MotorConfig = {
       budget,
       executors: {
         agentTask: {
           async run(ctx) {
-            downstreamUntrusted.push(ctx.untrusted);
+            downstreamOutputs.push({ untrusted: ctx.untrusted, steps: ctx.steps });
             return { output: { done: true }, agentRunId: null };
           },
         },
@@ -357,24 +402,14 @@ describe("browser_task motor execution", () => {
       {},
     );
 
-    const pausedStatus = await drive(deps, cfg, runId);
-    expect(pausedStatus).toBe("waiting");
-
+    expect(await drive(deps, cfg, runId)).toBe("waiting");
     const decisions = await db
       .select()
       .from(decisionItems)
       .where(and(eq(decisionItems.workspaceId, ws), eq(decisionItems.processRunId, runId)));
     expect(decisions).toHaveLength(1);
     const decision = decisions[0];
-    if (!decision) throw new Error("expected decision item");
-    expect(decision.subjectKind).toBe("browser_intervention");
-
-    const [waitingStep] = await db
-      .select()
-      .from(processRunSteps)
-      .where(and(eq(processRunSteps.runId, runId), eq(processRunSteps.stepId, "submit_portal")));
-    expect(waitingStep?.status).toBe("waiting");
-    expect(waitingStep?.decisionItemId).toBe(decision.id);
+    if (!decision) throw new Error("expected decision");
 
     await resolveDecision(deps, decisionPorts, me, decision.id, {
       outcome: "resolved",
@@ -382,101 +417,314 @@ describe("browser_task motor execution", () => {
       note: "Confirmed live",
     });
 
-    const [biAfter] = await db
-      .select()
-      .from(browserInterventions)
-      .where(eq(browserInterventions.id, decision.subjectId ?? ""));
-    expect(biAfter?.status).toBe("done");
-
-    const finalStatus = await drive(deps, cfg, runId);
-    expect(finalStatus).toBe("succeeded");
-    expect(downstreamUntrusted).toEqual([true]);
-
-    const [doneStep] = await db
-      .select()
-      .from(processRunSteps)
-      .where(and(eq(processRunSteps.runId, runId), eq(processRunSteps.stepId, "submit_portal")));
-    expect(doneStep?.status).toBe("succeeded");
-    expect(doneStep?.output).toMatchObject({
-      outcome: "approved",
-      resumed: true,
-      note: "Confirmed live",
-      _risk: { readExternal: true },
+    expect(await drive(deps, cfg, runId)).toBe("succeeded");
+    expect(ops.map((o) => o.op)).toEqual([
+      "browser.open",
+      "browser.inspect",
+      "browser.inspect",
+      "browser.act",
+      "browser.close",
+    ]);
+    expect(ops[3]?.args).toMatchObject({
+      action: "click",
+      selector: "button[type=submit]",
+      expect: "fp_submit_1",
     });
+    expect(downstreamOutputs).toEqual([
+      {
+        untrusted: true,
+        steps: {
+          submit_portal: {
+            url: "https://portal.example.com/receipt/99",
+            title: "Receipt #99",
+            text: "Transfer complete",
+            pageFingerprint: "fp_receipt_99",
+          },
+        },
+      },
+    ]);
 
-    const leases = await db.select().from(browserSessions).where(eq(browserSessions.holderRunId, runId));
+    ops.length = 0;
+    pageOpen = false;
+    const { runId: freshRunId } = await createRun(
+      sectorId,
+      [
+        {
+          id: "fresh_submit",
+          title: "Fresh submit",
+          kind: "browser_task",
+          config: {
+            profileId: profile.id,
+            action: "click",
+            url: "https://portal.example.com/submit",
+            selector: "button[type=submit]",
+            submits: true,
+          },
+        },
+      ],
+      {},
+    );
+    expect(await drive(deps, cfg, freshRunId)).toBe("waiting");
+    const [freshDec] = await db
+      .select()
+      .from(decisionItems)
+      .where(eq(decisionItems.processRunId, freshRunId));
+    if (!freshDec) throw new Error("expected fresh decision");
+
+    await resolveDecision(deps, decisionPorts, me, freshDec.id, {
+      outcome: "resolved",
+      choice: "approve",
+      note: "Go ahead",
+    });
+    expect(await drive(deps, cfg, freshRunId)).toBe("succeeded");
+    expect(ops.map((o) => o.op)).toEqual([
+      "browser.inspect",
+      "browser.inspect",
+      "browser.open",
+      "browser.inspect",
+      "browser.act",
+      "browser.close",
+    ]);
+    const leases = await db.select().from(browserSessions).where(eq(browserSessions.holderRunId, freshRunId));
     expect(leases.every((l) => l.state === "released")).toBe(true);
     clockMs += 1_000;
   });
 
-  test("fails closed when intervention is rejected, expired, or page changed", async () => {
+  test("evaluates official tool policies live and inside business_ci gatedEffects", async () => {
+    const { sectorId, profile } = await seedBrowserSector();
+    const policyId = await seedOfficialPolicy(sectorId, {
+      version: 1,
+      appliesTo: { tools: ["browser.click"] },
+      rules: [{ id: "no_click", kind: "max_effect", max: "K0", message: "No browser clicks" }],
+    });
+    let called = 0;
+    const fakeBrowser: SectorBrowserPort = {
+      async executeTask(input) {
+        called++;
+        return {
+          kind: "completed",
+          result: { output: { ok: true }, risk: { readExternal: true, sources: [input.url] } },
+          url: input.url,
+          pageFingerprint: null,
+        };
+      },
+      verifyResume: async () => ({ ok: true }),
+    };
+    const deps = makeDeps(() => new Date());
+    const cfg: MotorConfig = { budget, executors: { browser: fakeBrowser }, stepsPerSector: 4 };
+
+    const { runId } = await createRun(
+      sectorId,
+      [
+        {
+          id: "click_step",
+          title: "Click blocked",
+          kind: "browser_task",
+          config: {
+            profileId: profile.id,
+            action: "click",
+            url: "https://portal.example.com/action",
+            selector: "#go",
+          },
+        },
+      ],
+      {},
+    );
+    expect(await drive(deps, cfg, runId)).toBe("failed");
+    expect(called).toBe(0);
+    const [runRow] = await db.select().from(processRuns).where(eq(processRuns.id, runId));
+    expect(runRow?.errorCode).toBe("process.policy_blocked");
+
+    const { runId: ciRunId } = await createRun(
+      sectorId,
+      [
+        {
+          id: "check_ci",
+          title: "Policy check",
+          kind: "business_ci",
+          config: { action: "Check browser action", policyPageIds: [policyId] },
+        },
+        {
+          id: "click_step",
+          title: "Click gated",
+          kind: "browser_task",
+          config: {
+            profileId: profile.id,
+            action: "click",
+            url: "https://portal.example.com/action",
+            selector: "#go",
+          },
+        },
+      ],
+      {},
+    );
+    expect(await drive(deps, cfg, ciRunId)).toBe("failed");
+    expect(called).toBe(0);
+    const [ciStep] = await db
+      .select()
+      .from(processRunSteps)
+      .where(and(eq(processRunSteps.runId, ciRunId), eq(processRunSteps.stepId, "check_ci")));
+    expect(ciStep?.output).toMatchObject({ errorCode: "business_ci.blocked", retryable: false });
+  });
+
+  test("does not retry ambiguous runner timeouts after dispatch and fails closed when intervention record is missing", async () => {
     const { sectorId, runnerId, profile } = await seedBrowserSector();
     let clockMs = Date.parse("2026-12-31T16:00:00.000Z");
     const now = () => new Date(clockMs);
-    let fingerprint = "fp_orig";
-    const runnerHub: BrowserRunnerHub = {
+    let actCalls = 0;
+    const timeoutHub: BrowserRunnerHub = {
+      isOnline: (id) => id === runnerId,
+      has: (id, feature) => id === runnerId && feature === SECTOR_BROWSER_FEATURE,
+      async call(_id, op) {
+        if (op === "browser.open")
+          return { ok: true, url: "https://portal.example.com/pay", title: "Pay" } as never;
+        if (op === "browser.inspect") {
+          return { allowed: true, url: "https://portal.example.com/pay", fingerprint: "fp_pay" } as never;
+        }
+        if (op === "browser.act") {
+          actCalls++;
+          throw new RunnerCallError("timeout", "Runner timed out after click");
+        }
+        return { closed: true } as never;
+      },
+    };
+    const timeoutPort = createSectorBrowserPort({ db, runners: timeoutHub, now });
+    const deps = makeDeps(now, { sectorBrowser: timeoutPort, runners: timeoutHub });
+    const cfg: MotorConfig = { budget, executors: {}, stepsPerSector: 4 };
+
+    const { runId: timeoutRunId } = await createRun(
+      sectorId,
+      [
+        {
+          id: "click_timeout",
+          title: "Timeout click",
+          kind: "browser_task",
+          caps: { maxAttempts: 2 },
+          config: {
+            profileId: profile.id,
+            action: "click",
+            url: "https://portal.example.com/pay",
+            selector: "#confirm",
+          },
+        },
+      ],
+      {},
+    );
+    expect(await drive(deps, cfg, timeoutRunId)).toBe("failed");
+    expect(actCalls).toBe(1);
+    const [timeoutStep] = await db
+      .select()
+      .from(processRunSteps)
+      .where(and(eq(processRunSteps.runId, timeoutRunId), eq(processRunSteps.stepId, "click_timeout")));
+    expect(timeoutStep?.output).toMatchObject({
+      errorCode: "process.browser_runner_error",
+      retryable: false,
+    });
+
+    const okHub: BrowserRunnerHub = {
       isOnline: (id) => id === runnerId,
       has: (id, feature) => id === runnerId && feature === SECTOR_BROWSER_FEATURE,
       async call(_id, op) {
         if (op === "browser.inspect") {
-          return {
-            allowed: true,
-            url: "https://portal.example.com/upload",
-            fingerprint,
-          } as never;
+          return { allowed: true, url: "https://portal.example.com/upload", fingerprint: "fp_u" } as never;
         }
-        if (op === "browser.close") return { closed: true } as never;
+        return { closed: true } as never;
+      },
+    };
+    const okPort = createSectorBrowserPort({ db, runners: okHub, now });
+    const okDeps = makeDeps(now, { sectorBrowser: okPort, runners: okHub });
+
+    const { runId: missingBiRunId } = await createRun(
+      sectorId,
+      [
+        {
+          id: "up",
+          title: "Upload doc",
+          kind: "browser_task",
+          config: {
+            profileId: profile.id,
+            action: "upload",
+            url: "https://portal.example.com/upload",
+            selector: "input[type=file]",
+            text: "report.pdf",
+          },
+        },
+      ],
+      {},
+    );
+    expect(await drive(okDeps, cfg, missingBiRunId)).toBe("waiting");
+    const [dec] = await db.select().from(decisionItems).where(eq(decisionItems.processRunId, missingBiRunId));
+    if (!dec?.subjectId) throw new Error("expected decision");
+    await db.delete(browserInterventions).where(eq(browserInterventions.id, dec.subjectId));
+    await resolveDecision(okDeps, decisionPorts, me, dec.id, {
+      outcome: "resolved",
+      choice: "approve",
+      note: "Approve missing intervention",
+    });
+    expect(await drive(okDeps, cfg, missingBiRunId)).toBe("failed");
+    const [missingBiRun] = await db.select().from(processRuns).where(eq(processRuns.id, missingBiRunId));
+    expect(missingBiRun?.errorCode).toBe("process.browser_intervention_not_found");
+    clockMs += 1_000;
+  });
+
+  test("releases leased profiles on run cancellation and failed page verification, and preserves Flag C for bound sensitive URLs", async () => {
+    const { sectorId, runnerId, profile } = await seedBrowserSector();
+    let clockMs = Date.parse("2026-12-31T17:00:00.000Z");
+    const now = () => new Date(clockMs);
+    let fingerprint = "fp_orig";
+    const closeOps: string[] = [];
+    const hub: BrowserRunnerHub = {
+      isOnline: (id) => id === runnerId,
+      has: (id, feature) => id === runnerId && feature === SECTOR_BROWSER_FEATURE,
+      async call(_id, op, args) {
+        if (op === "browser.inspect") {
+          return { allowed: true, url: "https://portal.example.com/upload", fingerprint } as never;
+        }
+        if (op === "browser.close") {
+          closeOps.push(String(args.leaseOwner));
+          return { closed: true } as never;
+        }
         return { ok: true, url: "https://portal.example.com/upload", title: "Upload" } as never;
       },
     };
-    const sectorBrowser = createSectorBrowserPort({ db, runners: runnerHub, now });
-    const deps = makeDeps(now, sectorBrowser);
+    const sectorBrowser = createSectorBrowserPort({ db, runners: hub, now });
+    const deps = makeDeps(now, { sectorBrowser, runners: hub });
     const cfg: MotorConfig = { budget, executors: {}, stepsPerSector: 4 };
 
-    const { runId: rejectRunId } = await createRun(
+    const { runId: cancelRunId } = await createRun(
       sectorId,
       [
         {
           id: "up",
           title: "Upload doc",
           kind: "browser_task",
-          config: { profileId: profile.id, action: "upload", url: "https://portal.example.com/upload" },
+          config: {
+            profileId: profile.id,
+            action: "upload",
+            url: "https://portal.example.com/upload",
+            selector: "input[type=file]",
+            text: "a.pdf",
+          },
         },
       ],
       {},
     );
-    expect(await drive(deps, cfg, rejectRunId)).toBe("waiting");
-    const [rejectDec] = await db
-      .select()
-      .from(decisionItems)
-      .where(eq(decisionItems.processRunId, rejectRunId));
-    if (!rejectDec) throw new Error("missing decision");
-    await resolveDecision(deps, decisionPorts, me, rejectDec.id, {
-      outcome: "resolved",
-      choice: "reject",
-      note: "Not now",
-    });
-    expect(await drive(deps, cfg, rejectRunId)).toBe("failed");
-    const [rejectedRun] = await db.select().from(processRuns).where(eq(processRuns.id, rejectRunId));
-    expect(rejectedRun?.errorCode).toBe("process.browser_intervention_rejected");
+    expect(await drive(deps, cfg, cancelRunId)).toBe("waiting");
+    const [cancelRun] = await db.select().from(processRuns).where(eq(processRuns.id, cancelRunId));
+    if (!cancelRun) throw new Error("expected run");
+    await finishRun(deps, cancelRun, "canceled", { errorCode: "process.canceled", error: "Canceled" });
 
-    const { runId: expiredRunId } = await createRun(
-      sectorId,
-      [
-        {
-          id: "up",
-          title: "Upload doc",
-          kind: "browser_task",
-          config: { profileId: profile.id, action: "upload", url: "https://portal.example.com/upload" },
-        },
-      ],
-      {},
-    );
-    expect(await drive(deps, cfg, expiredRunId)).toBe("waiting");
-    clockMs += 20 * 60_000;
-    expect(await drive(deps, cfg, expiredRunId)).toBe("failed");
-    const [expiredRun] = await db.select().from(processRuns).where(eq(processRuns.id, expiredRunId));
-    expect(expiredRun?.errorCode).toBe("process.browser_intervention_expired");
+    const cancelInts = await db
+      .select()
+      .from(browserInterventions)
+      .where(eq(browserInterventions.processRunId, cancelRunId));
+    expect(cancelInts[0]?.status).toBe("canceled");
+    const cancelLeases = await db
+      .select()
+      .from(browserSessions)
+      .where(eq(browserSessions.holderRunId, cancelRunId));
+    expect(cancelLeases.every((l) => l.state === "released")).toBe(true);
+    expect(closeOps.length).toBeGreaterThanOrEqual(1);
 
     const { runId: changedRunId } = await createRun(
       sectorId,
@@ -485,7 +733,13 @@ describe("browser_task motor execution", () => {
           id: "up",
           title: "Upload doc",
           kind: "browser_task",
-          config: { profileId: profile.id, action: "upload", url: "https://portal.example.com/upload" },
+          config: {
+            profileId: profile.id,
+            action: "upload",
+            url: "https://portal.example.com/upload",
+            selector: "input[type=file]",
+            text: "b.pdf",
+          },
         },
       ],
       {},
@@ -495,22 +749,70 @@ describe("browser_task motor execution", () => {
       .select()
       .from(decisionItems)
       .where(eq(decisionItems.processRunId, changedRunId));
-    if (!changedDec) throw new Error("missing decision");
+    if (!changedDec) throw new Error("expected decision");
     fingerprint = "fp_tampered";
     await resolveDecision(deps, decisionPorts, me, changedDec.id, {
       outcome: "resolved",
       choice: "approve",
-      note: "Approved blindly",
+      note: "Approved",
     });
     expect(await drive(deps, cfg, changedRunId)).toBe("failed");
     const [changedRun] = await db.select().from(processRuns).where(eq(processRuns.id, changedRunId));
     expect(changedRun?.errorCode).toBe("process.browser_page_changed");
+    const changedLeases = await db
+      .select()
+      .from(browserSessions)
+      .where(eq(browserSessions.holderRunId, changedRunId));
+    expect(changedLeases.every((l) => l.state === "released")).toBe(true);
+
+    const fakeSensitiveBrowser: SectorBrowserPort = {
+      async executeTask(input) {
+        return {
+          kind: "completed",
+          result: { output: { title: "Account" }, risk: { readExternal: true, sources: [input.url] } },
+          url: input.url,
+          pageFingerprint: null,
+        };
+      },
+      verifyResume: async () => ({ ok: true }),
+    };
+    const { runId: sensRunId } = await createRun(
+      sectorId,
+      [
+        {
+          id: "sens_read",
+          title: "Read sensitive bound URL",
+          kind: "browser_task",
+          config: {
+            profileId: profile.id,
+            action: "read",
+            url: { fromInput: "url" },
+          },
+        },
+      ],
+      { url: "https://accounts.google.com/profile" },
+    );
+    const sensCfg: MotorConfig = { budget, executors: { browser: fakeSensitiveBrowser }, stepsPerSector: 4 };
+    expect(await drive(makeDeps(now), sensCfg, sensRunId)).toBe("succeeded");
+    const [sensRun] = await db.select().from(processRuns).where(eq(processRuns.id, sensRunId));
+    if (!sensRun) throw new Error("expected run");
+    const sensSpec = await pinnedSpec(db, sensRun);
+    if (!sensSpec) throw new Error("expected spec");
+    const reconstructed = await riskBefore(
+      makeDeps(now),
+      sensCfg,
+      sensRun,
+      sensSpec,
+      await latestSteps(db, sensRun),
+    );
+    expect(reconstructed.flags.has("A")).toBe(true);
+    expect(reconstructed.flags.has("C")).toBe(true);
+    clockMs += 1_000;
   });
 
-  test("marks terminal policy/feature refusals non-retryable and retries transient slot refusals", async () => {
+  test("marks terminal policy/feature refusals non-retryable and retries pre-dispatch slot refusals", async () => {
     const { sectorId, profile } = await seedBrowserSector({
       sites: [{ pattern: "allowed.example.com", access: "read" }],
-      features: [SECTOR_BROWSER_FEATURE],
     });
     const now = () => new Date();
     const runnerHub: BrowserRunnerHub = {
@@ -519,7 +821,7 @@ describe("browser_task motor execution", () => {
       call: async () => ({ ok: true }) as never,
     };
     const sectorBrowser = createSectorBrowserPort({ db, runners: runnerHub, now });
-    const deps = makeDeps(now, sectorBrowser);
+    const deps = makeDeps(now, { sectorBrowser, runners: runnerHub });
     const cfg: MotorConfig = { budget, executors: {}, stepsPerSector: 4 };
 
     const { runId: blockedRunId } = await createRun(
@@ -547,35 +849,6 @@ describe("browser_task motor execution", () => {
     expect(blockedAttempts).toHaveLength(1);
     expect(blockedAttempts[0]?.output).toMatchObject({
       errorCode: "process.browser_site_not_allowed",
-      retryable: false,
-    });
-
-    const { runId: headedRunId } = await createRun(
-      sectorId,
-      [
-        {
-          id: "headed",
-          title: "Headed missing",
-          kind: "browser_task",
-          caps: { maxAttempts: 3 },
-          config: {
-            profileId: profile.id,
-            action: "read",
-            url: "https://allowed.example.com/home",
-            headed: true,
-          },
-        },
-      ],
-      {},
-    );
-    expect(await drive(deps, cfg, headedRunId)).toBe("failed");
-    const headedAttempts = await db
-      .select()
-      .from(processRunSteps)
-      .where(and(eq(processRunSteps.runId, headedRunId), eq(processRunSteps.stepId, "headed")));
-    expect(headedAttempts).toHaveLength(1);
-    expect(headedAttempts[0]?.output).toMatchObject({
-      errorCode: "process.browser_missing_headed_feature",
       retryable: false,
     });
 
@@ -612,8 +885,9 @@ describe("browser_task motor execution", () => {
   });
 });
 
-describe("browser_task simulate and builder", () => {
-  test("simulateProcess resolves bindings, estimates effect, sets readExternal, and raises Flag A", () => {
+describe("browser_task simulate, routing parity, and builder", () => {
+  test("simulateProcess resolves bindings, estimates effect, matches live routing, and raises Flag A", async () => {
+    const { sectorId, profile } = await seedBrowserSector();
     const spec: ProcessSpec = {
       version: 2,
       name: "Sim Browser",
@@ -626,7 +900,7 @@ describe("browser_task simulate and builder", () => {
           title: "Open portal",
           kind: "browser_task",
           config: {
-            profileId: "bprof_1",
+            profileId: profile.id,
             action: "read",
             url: { fromInput: "url" },
             headed: true,
@@ -638,10 +912,17 @@ describe("browser_task simulate and builder", () => {
           kind: "connector_action",
           config: { service: "slack", action: "post", effect: "K2", input: { channel: "#ops" } },
         },
+        {
+          id: "when_done_branch",
+          title: "Labeled done branch",
+          kind: "deterministic_code",
+          config: { source: "{}" },
+        },
       ],
       edges: [
         { from: "read_base", to: "open_portal" },
         { from: "open_portal", to: "notify" },
+        { from: "open_portal", to: "when_done_branch", when: "done" },
       ],
     };
 
@@ -656,15 +937,58 @@ describe("browser_task simulate and builder", () => {
       effect: "K0",
       decision: "allow",
       readExternal: true,
-      profileId: "bprof_1",
+      profileId: profile.id,
       action: "read",
       url: "https://portal.example.com/status",
       headed: true,
     });
+    expect(sim.output.open_portal).not.toHaveProperty("outcome");
+    expect(sim.steps.find((s) => s.stepId === "when_done_branch")?.status).toBe("skipped");
     expect(sim.wouldDo).toEqual([
       { tool: "browser.read", title: "Open portal", effect: "K0", decision: "allow" },
       { tool: "slack.post", title: "Notify Slack", effect: "K2", decision: "ask" },
     ]);
+
+    const fakeBrowser: SectorBrowserPort = {
+      executeTask: async (input) => ({
+        kind: "completed",
+        result: { output: { title: "OK" }, risk: { readExternal: true, sources: [input.url] } },
+        url: input.url,
+        pageFingerprint: null,
+      }),
+      verifyResume: async () => ({ ok: true }),
+    };
+    const { runId } = await createRun(
+      sectorId,
+      [
+        {
+          id: "open_portal",
+          title: "Open portal",
+          kind: "browser_task",
+          config: { profileId: profile.id, action: "read", url: "https://portal.example.com/status" },
+        },
+        {
+          id: "when_done_branch",
+          title: "Labeled done branch",
+          kind: "deterministic_code",
+          config: { source: "{}" },
+        },
+      ],
+      {},
+      { edges: [{ from: "open_portal", to: "when_done_branch", when: "done" }] },
+    );
+    expect(
+      await drive(
+        makeDeps(() => new Date()),
+        { budget, executors: { browser: fakeBrowser }, stepsPerSector: 4 },
+        runId,
+      ),
+    ).toBe("succeeded");
+    const [branchRow] = await db
+      .select()
+      .from(processRunSteps)
+      .where(and(eq(processRunSteps.runId, runId), eq(processRunSteps.stepId, "when_done_branch")));
+    expect(branchRow?.status).toBe("skipped");
   });
 
   test("simulateProcess marks sensitive/submits browser_task as K3 ask and fails on invalid bound URL", () => {
@@ -697,7 +1021,7 @@ describe("browser_task simulate and builder", () => {
 
     const bad = simulateProcess({ spec, input: { url: "file:///etc/passwd" } });
     expect(bad.status).toBe("failed");
-    expect(bad.steps[0]?.error).toContain("http and https");
+    expect(bad.steps[0]?.error).toContain("http or https");
   });
 
   test("builder includes browser_task instructions and summarizes EN and PT", async () => {

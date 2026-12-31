@@ -3,13 +3,14 @@ import {
   type BindingScope,
   type ProcessSpec,
   type ProcessStep,
+  type ResolvedBrowserTaskConfig,
   resolveBrowserTaskConfig,
   specUsesBindings,
 } from "@vanr/core/process-spec";
 import { classifyBrowserTaskEffect } from "./browser-step";
 import { appliesToTool, inputSummary, policyVerdict, type ScopedPolicy, type WouldDo } from "./simulate";
 
-function parseHttpUrl(rawUrl: string): URL {
+export function parseHttpUrl(rawUrl: string): URL {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -20,6 +21,86 @@ function parseHttpUrl(rawUrl: string): URL {
     throw new Error("Only http and https URLs are allowed for process browser steps");
   }
   return parsed;
+}
+
+export function buildBrowserGateCall(
+  stepTitle: string,
+  resolved: ResolvedBrowserTaskConfig,
+  normalizedUrl: string,
+): GateCall {
+  const parsed = parseHttpUrl(normalizedUrl);
+  const effect = classifyBrowserTaskEffect({
+    action: resolved.action,
+    url: parsed.toString(),
+    submits: resolved.submits,
+    irreversible: resolved.irreversible,
+  });
+  const tool = `browser.${resolved.action}`;
+  const callInput: Record<string, unknown> = {
+    profileId: resolved.profileId,
+    action: resolved.action,
+    url: parsed.toString(),
+    ...(resolved.headed !== undefined ? { headed: resolved.headed } : {}),
+    ...(resolved.selector !== undefined ? { selector: resolved.selector } : {}),
+    ...(resolved.text !== undefined ? { text: resolved.text } : {}),
+    ...(resolved.key !== undefined ? { key: resolved.key } : {}),
+    ...(resolved.timeoutMs !== undefined ? { timeoutMs: resolved.timeoutMs } : {}),
+    ...(resolved.instructions !== undefined ? { instructions: resolved.instructions } : {}),
+    ...(resolved.submits ? { submits: true } : {}),
+    ...(resolved.irreversible ? { irreversible: true } : {}),
+  };
+  return {
+    tool,
+    effect,
+    destination: { kind: "external", allowed: true, target: parsed.origin },
+    input: callInput,
+    preview: {
+      title: stepTitle,
+      body: `Tool: ${tool}\nDestination: ${parsed.origin}\nInput: ${inputSummary(callInput)}`,
+    },
+  };
+}
+
+export type BrowserToolPolicyOutcome =
+  | { kind: "allow" }
+  | { kind: "ask" }
+  | { kind: "blocked"; message: string };
+
+export function evaluateBrowserToolPolicies(
+  call: GateCall,
+  ctx: { input: Record<string, unknown>; steps: Record<string, Record<string, unknown>> },
+  toolPolicies: readonly ScopedPolicy[],
+  risk: RiskTracker,
+  opts: { dry?: boolean } = {},
+): BrowserToolPolicyOutcome {
+  const scoped = toolPolicies.filter((p) => appliesToTool(p, call.tool));
+  if (scoped.length === 0) return { kind: "allow" };
+  if (opts.dry) {
+    let ask = scoped.some((p) => p.restricted);
+    const visible = scoped.filter((p) => !p.restricted);
+    if (visible.length > 0) {
+      const verdict = policyVerdict({ calls: [call], ctx, policies: visible, risk });
+      if (verdict.outcome === "blocked") {
+        return {
+          kind: "blocked",
+          message: `A policy blocks ${call.tool}: ${verdict.findings.map((f) => f.message).join("; ")}`,
+        };
+      }
+      if (verdict.outcome !== "approved") ask = true;
+    }
+    return ask ? { kind: "ask" } : { kind: "allow" };
+  }
+  const verdict = policyVerdict({ calls: [call], ctx, policies: scoped, risk });
+  if (verdict.outcome === "blocked") {
+    return {
+      kind: "blocked",
+      message: `A policy blocks ${call.tool}: ${verdict.findings.map((f) => f.message).join("; ")}`.slice(
+        0,
+        1_000,
+      ),
+    };
+  }
+  return verdict.outcome === "approved" ? { kind: "allow" } : { kind: "ask" };
 }
 
 export function raiseBrowserTaskRisk(
@@ -50,47 +131,10 @@ export function simulateBrowserTask(
   const resolved = resolveBrowserTaskConfig(step.config, ctx, specUsesBindings(spec));
   const parsed = parseHttpUrl(resolved.url);
   const normalizedUrl = parsed.toString();
-  const effect = classifyBrowserTaskEffect({
-    action: resolved.action,
-    url: normalizedUrl,
-    submits: resolved.submits,
-    irreversible: resolved.irreversible,
-  });
-  const tool = `browser.${resolved.action}`;
-  const callInput: Record<string, unknown> = {
-    profileId: resolved.profileId,
-    action: resolved.action,
-    url: normalizedUrl,
-    ...(resolved.headed !== undefined ? { headed: resolved.headed } : {}),
-    ...(resolved.selector !== undefined ? { selector: resolved.selector } : {}),
-    ...(resolved.text !== undefined ? { text: resolved.text } : {}),
-    ...(resolved.key !== undefined ? { key: resolved.key } : {}),
-    ...(resolved.timeoutMs !== undefined ? { timeoutMs: resolved.timeoutMs } : {}),
-    ...(resolved.instructions !== undefined ? { instructions: resolved.instructions } : {}),
-    ...(resolved.submits ? { submits: true } : {}),
-    ...(resolved.irreversible ? { irreversible: true } : {}),
-  };
-  let call: GateCall = {
-    tool,
-    effect,
-    destination: { kind: "external", allowed: true, target: parsed.origin },
-    input: callInput,
-    preview: {
-      title: step.title,
-      body: `Tool: ${tool}\nDestination: ${parsed.origin}\nInput: ${inputSummary(callInput)}`,
-    },
-  };
-  const scoped = toolPolicies.filter((p) => appliesToTool(p, call.tool));
-  let ask = scoped.some((p) => p.restricted);
-  const visible = scoped.filter((p) => !p.restricted);
-  if (visible.length > 0) {
-    const verdict = policyVerdict({ calls: [call], ctx, policies: visible, risk });
-    if (verdict.outcome === "blocked") {
-      throw new Error(`A policy blocks ${call.tool}: ${verdict.findings.map((f) => f.message).join("; ")}`);
-    }
-    if (verdict.outcome !== "approved") ask = true;
-  }
-  if (ask) call = { ...call, policy: "ask" };
+  let call = buildBrowserGateCall(step.title, resolved, normalizedUrl);
+  const policyRes = evaluateBrowserToolPolicies(call, ctx, toolPolicies, risk, { dry: true });
+  if (policyRes.kind === "blocked") throw new Error(policyRes.message);
+  if (policyRes.kind === "ask") call = { ...call, policy: "ask" };
   const decision: GateDecision = gate(risk, call);
   wouldDo.push({ tool: call.tool, title: step.title, effect: call.effect, decision: decision.kind });
   if (decision.kind === "deny") {
@@ -102,7 +146,6 @@ export function simulateBrowserTask(
     simulated: true,
     decision: decision.kind,
     effect: call.effect,
-    outcome: "done",
     profileId: resolved.profileId,
     action: resolved.action,
     url: normalizedUrl,

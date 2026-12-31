@@ -350,7 +350,7 @@ async function runKind(
     case "mutate_workspace":
       return workspaceEffect(deps, cfg, run, spec, step, row, ctx, risk);
     case "browser_task":
-      return browserTaskStep(deps, cfg, run, spec, step, row, ctx);
+      return browserTaskStep(deps, cfg, run, spec, step, row, ctx, risk);
     case "wait_decision":
     case "wait_duration":
     case "wait_event":

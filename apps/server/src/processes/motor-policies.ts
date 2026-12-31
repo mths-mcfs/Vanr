@@ -235,6 +235,9 @@ export async function riskBefore(
     if (meta.readPrivate) {
       risk.raise({ flag: "B", source: `${r.kind} ${r.stepId}` });
     }
+    if (meta.externalEffect) {
+      risk.raise({ flag: "C", source: `${r.kind} ${r.stepId}` });
+    }
   }
   return risk;
 }

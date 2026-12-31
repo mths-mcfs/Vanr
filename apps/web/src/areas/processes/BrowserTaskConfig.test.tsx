@@ -106,6 +106,49 @@ describe("browser_task visual editor and views", () => {
     expect(validateProcessSpec(saved).ok).toBe(true);
   });
 
+  test("upload action reveals file path input and saves a valid upload step", async () => {
+    const { app, fake } = await openEditor((state) => {
+      const target = state.processes[0];
+      if (!target) throw new Error("expected fixture process");
+      const spec: ProcessSpec = {
+        version: 2,
+        name: "Pay supplier invoices",
+        triggers: [{ kind: "manual" }],
+        entry: "up",
+        steps: [
+          {
+            id: "up",
+            title: "Upload receipt",
+            kind: "browser_task",
+            config: {
+              profileId: "bprof_crm",
+              action: "upload",
+              url: "https://portal.example.com/upload",
+              selector: "input[type=file]",
+              text: "receipts/inv.pdf",
+            },
+          },
+        ],
+        edges: [],
+      };
+      target.draftSpec = spec;
+      const latest = state.versions.at(-1);
+      if (latest) latest.spec = spec;
+    });
+
+    await app.user.click(screen.getByRole("link", { name: /Upload receipt/ }));
+    const region = within(await screen.findByRole("region", { name: "Upload receipt" }));
+    const fileInput = region.getByLabelText("File path") as HTMLInputElement;
+    expect(fileInput.value).toBe("receipts/inv.pdf");
+    await app.user.clear(fileInput);
+    await app.user.type(fileInput, "receipts/inv-2.pdf");
+
+    await app.user.click(screen.getByRole("link", { name: "Back to Pay supplier invoices" }));
+    const saved = await saveDraft(app, fake);
+    expect(validateProcessSpec(saved).ok).toBe(true);
+    expect(saved.steps[0]?.kind === "browser_task" && saved.steps[0].config.text).toBe("receipts/inv-2.pdf");
+  });
+
   test("CodeMode autocomplete, graph round-trip, and freshStepId support browser_task", () => {
     expect(freshStepId("browser_task", ["browser_task-1"])).toBe("browser_task-2");
     const step = newStep("browser_task", "browser_task-1", "Browser task", "prompt");
@@ -207,7 +250,7 @@ describe("browser_task visual editor and views", () => {
           stepId: "browse",
           kind: "browser_task",
           status: "succeeded",
-          outcome: "done",
+          outcome: null,
           output: { simulated: true, readExternal: true },
           error: null,
         },
@@ -222,7 +265,7 @@ describe("browser_task visual editor and views", () => {
       server,
     });
     await app.user.click(await screen.findByRole("button", { name: "Run the dry run" }));
-    expect(await screen.findByText(/Browser task · outcome: done/)).toBeTruthy();
+    expect(await screen.findByText("Browser task")).toBeTruthy();
     expect(screen.getByText("browser.read")).toBeTruthy();
   });
 });

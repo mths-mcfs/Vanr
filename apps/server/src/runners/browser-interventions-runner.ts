@@ -427,6 +427,14 @@ export async function inspectLiveInterventionPage(
       currentPageFingerprint: typeof res?.fingerprint === "string" ? res.fingerprint : null,
     };
   } catch (err) {
+    if (
+      p.pageFingerprint === null &&
+      p.url !== null &&
+      err instanceof RunnerCallError &&
+      err.code === "browser_not_running"
+    ) {
+      return { currentUrl: p.url, currentPageFingerprint: null };
+    }
     log.warn("browser_intervention.resume_inspect_failed", {
       interventionId: sc.interventionId,
       runnerId: p.runnerId,

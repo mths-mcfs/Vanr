@@ -358,6 +358,8 @@ export default {
   "field.browserSelector.hint": "Optional CSS selector for the element to interact with.",
   "field.browserText": "Text value",
   "field.browserText.hint": "Optional text to type or option to select.",
+  "field.browserUploadPath": "File path",
+  "field.browserUploadPath.hint": "Path to the file inside a runner folder granted to this sector.",
   "field.browserKey": "Key",
   "field.browserKey.hint": "Optional key name to press, such as Enter or Tab.",
   "field.browserInstructions": "Intervention instructions",

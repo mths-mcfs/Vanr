@@ -37,6 +37,7 @@ import { loadVapid, webPushSender } from "./notify/push";
 import { createSectorBrowserPort } from "./processes/browser-runner-port";
 import { processExecutors } from "./processes/executors";
 import { ProcessMotor, type ProcessMotorOptions } from "./processes/motor";
+import { createProcessBrowserResumeHandler } from "./processes/motor-browser";
 import { type AsyncRateLimitStore, createPostgresRateLimitStore } from "./rate-limit";
 import { createPostgresNotifyBroker, type RealtimeBroker } from "./realtime/broker";
 import {
@@ -449,11 +450,10 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     runners: runnersHub,
     now,
     blobs,
-    onInterventionResumed: async (resumed) => {
-      if (resumed.payload.processRunId) {
-        await motor.wake(resumed.payload.processRunId, "decision");
-      }
-    },
+    onInterventionResumed: createProcessBrowserResumeHandler(
+      () => deps,
+      (runId) => motor.wake(runId, "decision"),
+    ),
   });
   const { executors, effects } = processExecutors(() => deps, budget);
   const motor = new ProcessMotor(() => deps, {

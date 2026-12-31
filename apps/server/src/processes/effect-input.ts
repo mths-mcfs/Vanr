@@ -1,4 +1,5 @@
 import { type BusinessCIOutcome, worstOutcome } from "@vanr/core/business-ci";
+import type { GateCall } from "@vanr/core/effects";
 import {
   BindingResolutionError,
   type BindingScope,
@@ -6,12 +7,16 @@ import {
   isBindingCandidate,
   MAX_PAYLOAD_JSON_CHARS,
   type ProcessSpec,
+  type ProcessStep,
   plainPayload,
+  resolveBrowserTaskConfig,
   resolveInputBindings,
   runnerOfService,
   specUsesBindings,
 } from "@vanr/core/process-spec";
-import type { EffectStep } from "./motor-ports";
+import { buildBrowserGateCall, parseHttpUrl } from "./browser-simulate";
+import { classifyBrowserTaskEffect } from "./browser-step";
+import type { EffectStep, GatedStep } from "./motor-ports";
 
 export interface UnresolvedBindingFinding {
   outcome: "gap_evidence";
@@ -122,32 +127,86 @@ function resolvePreviewForStep(
   return { input: partial, findings };
 }
 
+export function previewBrowserStepCall(
+  spec: Pick<ProcessSpec, "version">,
+  step: Extract<ProcessStep, { kind: "browser_task" }>,
+  scope: BindingScope,
+): { call: GateCall; findings: UnresolvedBindingFinding[] } {
+  const fallbackCall = (): GateCall => ({
+    tool: `browser.${step.config.action}`,
+    effect: classifyBrowserTaskEffect({
+      action: step.config.action,
+      url: typeof step.config.url === "string" ? step.config.url : "https://placeholder.invalid",
+      submits: step.config.submits,
+      irreversible: step.config.irreversible,
+    }),
+    destination: { kind: "external", allowed: true, target: step.config.profileId },
+    input: { profileId: step.config.profileId, action: step.config.action },
+    preview: { title: step.title },
+  });
+  if (specUsesBindings(spec)) {
+    const pending = pendingStepOf(step.config, scope);
+    if (pending !== undefined) {
+      return {
+        call: fallbackCall(),
+        findings: [gapFinding(`Step "${step.id}" binds to "${pending}", which has not run yet`)],
+      };
+    }
+  }
+  try {
+    const resolved = resolveBrowserTaskConfig(step.config, scope, specUsesBindings(spec));
+    const parsed = parseHttpUrl(resolved.url);
+    return { call: buildBrowserGateCall(step.title, resolved, parsed.toString()), findings: [] };
+  } catch (err) {
+    if (err instanceof BindingResolutionError) {
+      return {
+        call: fallbackCall(),
+        findings: [gapFinding(`Step "${step.id}" binding could not be resolved: ${err.message}`)],
+      };
+    }
+    throw err;
+  }
+}
+
 export function prepareGatedPreviews(
   spec: Pick<ProcessSpec, "version">,
-  steps: readonly EffectStep[],
+  steps: readonly GatedStep[],
   scope: BindingScope,
 ): {
   inputs: Map<string, Record<string, unknown> | undefined>;
+  browserCalls: Map<string, GateCall>;
   unresolved: UnresolvedBindingFinding[];
 } {
   const inputs = new Map<string, Record<string, unknown> | undefined>();
+  const browserCalls = new Map<string, GateCall>();
   const unresolved: UnresolvedBindingFinding[] = [];
   for (const step of steps) {
+    if (step.kind === "browser_task") {
+      const preview = previewBrowserStepCall(spec, step, scope);
+      browserCalls.set(step.id, preview.call);
+      unresolved.push(...preview.findings);
+      continue;
+    }
     const preview = resolvePreviewForStep(spec, step, scope);
     if (preview.input !== undefined) inputs.set(step.id, preview.input);
     unresolved.push(...preview.findings);
   }
-  return { inputs, unresolved };
+  return { inputs, browserCalls, unresolved };
 }
 
-export function buildGatedCalls<T>(
+export function buildGatedCalls(
   spec: Pick<ProcessSpec, "version">,
-  steps: readonly EffectStep[],
+  steps: readonly GatedStep[],
   scope: BindingScope,
-  build: (step: EffectStep, resolvedInput: Record<string, unknown> | undefined) => T,
-): { calls: T[]; unresolved: UnresolvedBindingFinding[] } {
-  const { inputs, unresolved } = prepareGatedPreviews(spec, steps, scope);
-  return { calls: steps.map((s) => build(s, inputs.get(s.id))), unresolved };
+  build: (step: EffectStep, resolvedInput: Record<string, unknown> | undefined) => GateCall,
+): { calls: GateCall[]; unresolved: UnresolvedBindingFinding[] } {
+  const { inputs, browserCalls, unresolved } = prepareGatedPreviews(spec, steps, scope);
+  return {
+    calls: steps.map((s) =>
+      s.kind === "browser_task" ? (browserCalls.get(s.id) as GateCall) : build(s, inputs.get(s.id)),
+    ),
+    unresolved,
+  };
 }
 
 export function mergeUnresolvedFindings<T extends { outcome: BusinessCIOutcome; findings: unknown[] }>(
