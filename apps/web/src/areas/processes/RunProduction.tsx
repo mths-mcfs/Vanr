@@ -212,7 +212,9 @@ export function RunProduction({
               deliverables.complete
                 ? t("run.deliverables.complete")
                 : t("run.deliverables.missingRequired", {
-                    keys: deliverables.missingRequired.join(", "),
+                    keys: deliverables.missingRequired
+                      .map((key) => deliverables.items.find((item) => item.key === key)?.title ?? key)
+                      .join(", "),
                   })
             }
             value={t("run.deliverables.counts", {

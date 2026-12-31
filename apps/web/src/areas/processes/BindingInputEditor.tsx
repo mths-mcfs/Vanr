@@ -12,39 +12,51 @@ import {
 } from "./spec.ts";
 
 export type BindingMode = "literal" | "fromInput" | "fromStep";
+type LiteralFormat = "text" | "json";
 
 const BINDING_MODES: readonly BindingMode[] = ["literal", "fromInput", "fromStep"];
-const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const NUMBER_TEXT = /^-?(0|[1-9]\d*)(\.\d+)?$/;
+const LITERAL_FORMATS: readonly LiteralFormat[] = ["text", "json"];
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype", "fromInput", "fromStep"]);
+const JSON_TOKENS = /"(?:\\.|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+const INT_TOKEN = /^-?(?:0|[1-9]\d*)$/;
 
 export function bindingModeOf(value: unknown): BindingMode {
   if (!isBindingCandidate(value)) return "literal";
   return Object.hasOwn(value, "fromStep") ? "fromStep" : "fromInput";
 }
 
-function formatLiteral(value: unknown): string {
-  if (value === undefined) return "";
-  return typeof value === "string" ? value : JSON.stringify(value);
+function hasUnsafeIntegerToken(raw: string): boolean {
+  for (const match of raw.matchAll(JSON_TOKENS)) {
+    const token = match[0];
+    if (token.startsWith('"') || !INT_TOKEN.test(token) || token === "-0") continue;
+    const num = Number(token);
+    if (!Number.isSafeInteger(num) || String(num) !== token) return true;
+  }
+  return false;
 }
 
-function parseLiteral(raw: string, allowEmpty: boolean): { ok: true; value: unknown } | { ok: false } {
-  const trimmed = raw.trim();
-  if (raw === "") return { ok: true, value: allowEmpty ? undefined : "" };
-  if (trimmed === "true") return { ok: true, value: true };
-  if (trimmed === "false") return { ok: true, value: false };
-  if (trimmed === "null") return { ok: true, value: null };
-  if (NUMBER_TEXT.test(trimmed)) {
-    const num = Number(trimmed);
-    if (Number.isFinite(num)) return { ok: true, value: num };
+function hasNonFinite(value: unknown): boolean {
+  if (typeof value === "number") return !Number.isFinite(value);
+  if (Array.isArray(value)) return value.some(hasNonFinite);
+  if (typeof value === "object" && value !== null) return Object.values(value).some(hasNonFinite);
+  return false;
+}
+
+function parseJsonStrict(raw: string): { ok: true; value: unknown } | { ok: false } {
+  if (hasUnsafeIntegerToken(raw)) return { ok: false };
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (hasNonFinite(value)) return { ok: false };
+    return { ok: true, value };
+  } catch {
+    return { ok: false };
   }
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      return { ok: true, value: JSON.parse(trimmed) };
-    } catch {
-      return { ok: false };
-    }
-  }
-  return { ok: true, value: raw };
+}
+
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === undefined || b === undefined) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 function withBindingDefault(binding: ValueBinding, defaultValue: unknown): ValueBinding {
@@ -52,6 +64,15 @@ function withBindingDefault(binding: ValueBinding, defaultValue: unknown): Value
   return defaultValue === undefined
     ? (rest as ValueBinding)
     : ({ ...rest, default: defaultValue } as ValueBinding);
+}
+
+function initialFormat(value: unknown): LiteralFormat {
+  return value === undefined || typeof value === "string" ? "text" : "json";
+}
+
+function initialText(value: unknown): string {
+  if (value === undefined) return "";
+  return typeof value === "string" ? value : JSON.stringify(value);
 }
 
 function LiteralValueField({
@@ -66,37 +87,94 @@ function LiteralValueField({
   onChange: (next: unknown) => void;
 }) {
   const t = useMessages("processes");
-  const [text, setText] = useState(() => formatLiteral(value));
+  const [format, setFormat] = useState<LiteralFormat>(() => initialFormat(value));
+  const [text, setText] = useState(() => initialText(value));
   const [shown, setShown] = useState(value);
   const [invalid, setInvalid] = useState(false);
 
-  if (shown !== value) {
+  if (!Object.is(shown, value)) {
     setShown(value);
-    const formatted = formatLiteral(value);
-    if (formatted !== text) {
-      setText(formatted);
-      setInvalid(false);
+    if (format === "text") {
+      if (value === undefined) {
+        if (text !== "") setText("");
+        setInvalid(false);
+      } else if (typeof value === "string") {
+        if (text !== value) setText(value);
+        setInvalid(false);
+      } else {
+        setFormat("json");
+        setText(JSON.stringify(value));
+        setInvalid(false);
+      }
+    } else {
+      const current =
+        allowEmpty && text.trim() === "" ? { ok: true as const, value: undefined } : parseJsonStrict(text);
+      if (!current.ok || !sameJsonValue(current.value, value)) {
+        setFormat(initialFormat(value));
+        setText(initialText(value));
+        setInvalid(false);
+      }
     }
   }
 
+  const switchFormat = (nextFormat: LiteralFormat) => {
+    if (nextFormat === format) return;
+    setFormat(nextFormat);
+    if (nextFormat === "text") {
+      setInvalid(false);
+      onChange(allowEmpty && text === "" ? undefined : text);
+      return;
+    }
+    if (allowEmpty && text.trim() === "") {
+      setInvalid(false);
+      onChange(undefined);
+      return;
+    }
+    const parsed = parseJsonStrict(text);
+    if (parsed.ok) {
+      setInvalid(false);
+      onChange(parsed.value);
+    } else {
+      setInvalid(true);
+    }
+  };
+
   return (
-    <Field label={label} error={invalid ? t("binding.json.invalid") : undefined}>
-      <Input
-        mono={typeof value !== "string" && value !== undefined}
-        value={text}
-        onChange={(event) => {
-          const raw = event.target.value;
-          setText(raw);
-          const parsed = parseLiteral(raw, allowEmpty);
-          if (parsed.ok) {
-            setInvalid(false);
-            onChange(parsed.value);
-          } else {
-            setInvalid(true);
-          }
-        }}
+    <>
+      <ChoiceField
+        label={t("binding.formatFor", { field: label })}
+        value={format}
+        options={LITERAL_FORMATS.map((each) => ({ value: each, label: t(`binding.format.${each}`) }))}
+        onChange={switchFormat}
       />
-    </Field>
+      <Field label={label} error={invalid ? t("binding.json.invalid") : undefined}>
+        <Input
+          mono={format === "json"}
+          value={text}
+          onChange={(event) => {
+            const raw = event.target.value;
+            setText(raw);
+            if (format === "text") {
+              setInvalid(false);
+              onChange(allowEmpty && raw === "" ? undefined : raw);
+              return;
+            }
+            if (allowEmpty && raw.trim() === "") {
+              setInvalid(false);
+              onChange(undefined);
+              return;
+            }
+            const parsed = parseJsonStrict(raw);
+            if (parsed.ok) {
+              setInvalid(false);
+              onChange(parsed.value);
+            } else {
+              setInvalid(true);
+            }
+          }}
+        />
+      </Field>
+    </>
   );
 }
 
@@ -212,7 +290,7 @@ export function TextOrBindingField({
     } else if (nextMode === "fromInput") {
       onChange({ fromInput: "" });
     } else {
-      onChange({ fromStep: steps[0]?.id ?? "", path: "" });
+      onChange({ fromStep: "", path: "" });
     }
   };
 
@@ -308,10 +386,7 @@ export function BindingInputEditor({
               if (nextMode === mode) return;
               if (nextMode === "literal") setField(key, binding?.default ?? "");
               else if (nextMode === "fromInput") setField(key, { fromInput: key });
-              else {
-                const firstUpstream = upstreamSteps[0]?.id ?? "";
-                setField(key, { fromStep: firstUpstream, path: "" }, firstUpstream || undefined);
-              }
+              else setField(key, { fromStep: "", path: "" });
             };
 
             return (

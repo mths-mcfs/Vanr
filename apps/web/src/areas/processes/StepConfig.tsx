@@ -6,6 +6,7 @@ import { BindingInputEditor } from "./BindingInputEditor.tsx";
 import { ChoiceField, IdListField, JsonField, NumberField, TextField } from "./fields.tsx";
 import {
   EFFECT_CLASSES,
+  isBindingCandidate,
   MUTATE_OPERATIONS,
   MUTATE_TARGETS,
   type ProcessSpec,
@@ -408,7 +409,7 @@ export function StepConfig({
             options={EFFECT_CLASSES.map((value) => ({ value, label: t(`effect.${value}`) }))}
             onChange={(effect) => onChange({ ...step, config: { ...step.config, effect } })}
           />
-          {runnerOfService(step.config.service) !== null ? (
+          {runnerOfService(step.config.service) !== null || isBindingCandidate(step.config.input) ? (
             <JsonField
               label={t("field.input")}
               error={badJson}
@@ -441,13 +442,22 @@ export function StepConfig({
             options={MUTATE_OPERATIONS.map((value) => ({ value, label: t(`operation.${value}`) }))}
             onChange={(operation) => onChange({ ...step, config: { ...step.config, operation } })}
           />
-          <BindingInputEditor
-            spec={spec}
-            step={step}
-            value={step.config.input}
-            readOnly={readOnly}
-            onChange={updateInput}
-          />
+          {isBindingCandidate(step.config.input) ? (
+            <JsonField
+              label={t("field.input")}
+              error={badJson}
+              value={step.config.input}
+              onChange={(input) => onChange({ ...step, config: withOptional(step.config, "input", input) })}
+            />
+          ) : (
+            <BindingInputEditor
+              spec={spec}
+              step={step}
+              value={step.config.input}
+              readOnly={readOnly}
+              onChange={updateInput}
+            />
+          )}
         </>
       );
   }

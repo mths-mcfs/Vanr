@@ -240,6 +240,10 @@ describe("step input bindings and runner exclusion", () => {
     await app.user.selectOptions(pay.getByRole("combobox", { name: "Source for amount" }), "fromStep");
     await app.user.selectOptions(pay.getByRole("combobox", { name: "Step for amount" }), "check");
     await app.user.type(pay.getByRole("textbox", { name: "Output path for amount" }), "total");
+    await app.user.selectOptions(
+      pay.getByRole("combobox", { name: "Format for Fallback value for amount" }),
+      "json",
+    );
     await app.user.type(pay.getByRole("textbox", { name: "Fallback value for amount" }), "0");
 
     expect(pay.getByRole("switch", { name: "Check the invoice" }).getAttribute("aria-checked")).toBe("true");
@@ -287,7 +291,7 @@ describe("step input bindings and runner exclusion", () => {
     await openCode(app);
     const live = codeSpec();
     expect(live.version).toBe(2);
-    expect(live.steps[2]?.context?.steps).toContain("approve");
+    expect(live.steps[2]?.context?.steps).toEqual(["approve"]);
     expect(validateProcessSpec(live).ok).toBe(true);
 
     await app.user.click(mode("Document"));
@@ -298,6 +302,138 @@ describe("step input bindings and runner exclusion", () => {
     expect(reopened.queryByRole("textbox", { name: "New field name" }) === null).toBe(true);
     expect(reopened.queryByRole("button", { name: "Add field" }) === null).toBe(true);
     expect(reopened.getByRole("textbox", { name: "Input" })).toBeDefined();
+  });
+
+  test.each([
+    {
+      name: "decimal 1.05 in JSON mode keeps intermediate text and saves 1.05",
+      format: "json" as const,
+      typed: "1.05",
+      expectedText: "1.05",
+      expectedValue: 1.05,
+    },
+    {
+      name: "negative decimal -0.5 in JSON mode keeps sign and saves -0.5",
+      format: "json" as const,
+      typed: "-0.5",
+      expectedText: "-0.5",
+      expectedValue: -0.5,
+    },
+    {
+      name: "spaced JSON object preserves typed spacing while saving parsed object",
+      format: "json" as const,
+      typed: '{{"a": 1}',
+      expectedText: '{"a": 1}',
+      expectedValue: { a: 1 },
+    },
+    {
+      name: "long numeric string in text mode stays an exact string",
+      format: "text" as const,
+      typed: "1234567890123456789",
+      expectedText: "1234567890123456789",
+      expectedValue: "1234567890123456789",
+    },
+    {
+      name: "bracketed text in text mode stays a plain string without JSON error",
+      format: "text" as const,
+      typed: "[[Urgent] hi",
+      expectedText: "[Urgent] hi",
+      expectedValue: "[Urgent] hi",
+    },
+  ])("fixed literal typing: $name", async ({ format, typed, expectedText, expectedValue }) => {
+    const { app } = await openEditor();
+    const pay = await openStep(app, "Mark it paid");
+    await addBindingField(app, pay, "val");
+    if (format === "json") {
+      await app.user.selectOptions(pay.getByRole("combobox", { name: "Format for Value for val" }), "json");
+    }
+    const input = pay.getByRole("textbox", { name: "Value for val" });
+    await app.user.type(input, typed);
+    expect(input).toHaveProperty("value", expectedText);
+    expect(pay.queryByText("This is not valid JSON yet.") === null).toBe(true);
+
+    await back(app);
+    await openCode(app);
+    const payStep = codeSpec().steps[2];
+    if (payStep?.kind !== "mutate_workspace") throw new Error("expected mutate_workspace step");
+    expect(payStep.config.input?.val).toEqual(expectedValue);
+  });
+
+  test("JSON mode rejects unsafe integer precision loss without corrupting saved value", async () => {
+    const { app } = await openEditor();
+    const pay = await openStep(app, "Mark it paid");
+    await addBindingField(app, pay, "big");
+    await app.user.selectOptions(pay.getByRole("combobox", { name: "Format for Value for big" }), "json");
+    await app.user.type(pay.getByRole("textbox", { name: "Value for big" }), "9007199254740993");
+    expect(pay.getByText("This is not valid JSON yet.")).toBeDefined();
+
+    await back(app);
+    await openCode(app);
+    const payStep = codeSpec().steps[2];
+    if (payStep?.kind !== "mutate_workspace") throw new Error("expected mutate_workspace step");
+    expect(payStep.config.input?.big).toBe(900719925474099);
+    expect(payStep.config.input?.big).not.toBe(9007199254740992);
+  });
+
+  test("desk spec missing customerReturn starts unselected and allows picking No reply", async () => {
+    const { app } = await openEditor((fake) => {
+      const spec: ProcessSpec = {
+        ...invoiceSpec(),
+        version: 2,
+        triggers: [{ kind: "desk" }],
+      };
+      setPublishedSpec(fake, spec);
+    });
+
+    const ret = within(await screen.findByRole("group", { name: "Customer return" }));
+    const select = ret.getByRole("combobox", { name: "How this process ends for the customer" });
+    expect(select).toHaveProperty("value", "");
+    expect(
+      screen.getByText("A process started from the desk must define how it returns to the customer."),
+    ).toBeDefined();
+
+    await app.user.selectOptions(select, "none");
+    expect(select).toHaveProperty("value", "none");
+    expect(await screen.findByText("Ready to publish")).toBeDefined();
+
+    await openCode(app);
+    expect(codeSpec().customerReturn).toEqual({ kind: "none" });
+    expect(validateProcessSpec(codeSpec()).ok).toBe(true);
+  });
+
+  test("root input binding uses JsonField and BindingInputEditor rejects fromInput/fromStep field names", async () => {
+    const { app } = await openEditor((fake) => {
+      const spec: ProcessSpec = {
+        ...invoiceSpec(),
+        version: 2,
+        steps: invoiceSpec().steps.map((step) =>
+          step.id === "pay" && step.kind === "mutate_workspace"
+            ? {
+                ...step,
+                context: { steps: ["check"] },
+                config: { ...step.config, input: { fromStep: "check", path: "row" } },
+              }
+            : step,
+        ),
+      };
+      setPublishedSpec(fake, spec);
+    });
+
+    const rootBound = await openStep(app, "Mark it paid");
+    expect(rootBound.getByRole("textbox", { name: "Input" })).toBeDefined();
+    expect(rootBound.queryByRole("textbox", { name: "New field name" }) === null).toBe(true);
+
+    app.unmount();
+
+    const normal = await openEditor();
+    const pay = await openStep(normal.app, "Mark it paid");
+    const nameInput = pay.getByRole("textbox", { name: "New field name" });
+    const addBtn = pay.getByRole("button", { name: "Add field" });
+    for (const forbidden of ["fromInput", "fromStep"]) {
+      await normal.app.user.clear(nameInput);
+      await normal.app.user.type(nameInput, forbidden);
+      expect(addBtn, forbidden).toHaveProperty("disabled", true);
+    }
   });
 });
 

@@ -311,7 +311,7 @@ describe("RunProduction in ProcessRunScreen", () => {
 
     const group = within(await screen.findByRole("group", { name: "Deliverables" }));
     expect(group.getByText("1 / 3")).toBeDefined();
-    expect(group.getByText("Missing required: receipt")).toBeDefined();
+    expect(group.getByText("Missing required: Payment receipt")).toBeDefined();
     const items = within(group.getByRole("list", { name: "Run deliverables" })).getAllByRole("listitem");
     expect(within(items[1] as HTMLElement).getByText("Missing required")).toBeDefined();
     expect(within(items[2] as HTMLElement).getByText("Not produced")).toBeDefined();

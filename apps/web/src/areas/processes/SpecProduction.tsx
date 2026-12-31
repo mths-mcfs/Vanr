@@ -80,8 +80,8 @@ export function SpecProduction({
     else addDeliverable();
   };
 
-  const switchCustomerReturnKind = (kind: ProcessCustomerReturnKind) => {
-    if (spec.customerReturn?.kind === kind) return;
+  const switchCustomerReturnKind = (kind: ProcessCustomerReturnKind | "") => {
+    if (kind === "" || spec.customerReturn?.kind === kind) return;
     let next: ProcessCustomerReturn;
     if (kind === "none") next = { kind: "none" };
     else if (kind === "reply") next = { kind: "reply", text: "" };
@@ -184,11 +184,14 @@ export function SpecProduction({
           <ChoiceField
             label={t("doc.customerReturn.kind")}
             hint={hasDesk ? t("doc.customerReturn.deskHint") : t("doc.customerReturn.hint")}
-            value={ret?.kind ?? "none"}
-            options={PROCESS_CUSTOMER_RETURN_KINDS.map((kind) => ({
-              value: kind,
-              label: t(`customerReturn.kind.${kind}`),
-            }))}
+            value={ret?.kind ?? ""}
+            options={[
+              ...(ret === undefined ? [{ value: "" as const, label: t("doc.customerReturn.choose") }] : []),
+              ...PROCESS_CUSTOMER_RETURN_KINDS.map((kind) => ({
+                value: kind,
+                label: t(`customerReturn.kind.${kind}`),
+              })),
+            ]}
             onChange={switchCustomerReturnKind}
           />
           {ret?.kind === "none" && (
