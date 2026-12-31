@@ -380,12 +380,14 @@ export class RunnerHub {
     const invalid = invalidRequest(runnerId, op, opts);
     if (invalid) throw new RunnerCallError("bad_request", invalid);
     const authorized = opts.authorized ?? this.authorization(runnerId, opts.agent?.id);
+    const scopeKey = opts.sector ? `${opts.sector.frame.workspaceId}:${opts.sector.frame.sectorId}` : "";
     const slot = await this.slots.acquire(
       runnerId,
       op,
       opts.agent?.id ?? null,
       opts.signal,
       args as Record<string, unknown>,
+      scopeKey,
     );
     const id = newId("rq");
     let onAbort = () => {};

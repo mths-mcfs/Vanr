@@ -44,6 +44,17 @@ const OP_SLOT_POOL: Readonly<Record<RunnerOp, SlotPool>> = {
 };
 
 const controllerPools = new WeakMap<AbortController, SlotPool>();
+const signalOrderSeq = new WeakMap<AbortSignal, number>();
+let nextOrderSeq = 0;
+
+export function allocateOrderSeq(): number {
+  nextOrderSeq += 1;
+  return nextOrderSeq;
+}
+
+export function orderSeqOf(signal?: AbortSignal): number {
+  return (signal ? signalOrderSeq.get(signal) : undefined) ?? allocateOrderSeq();
+}
 
 export function slotPoolFor(op: RunnerOp): SlotPool {
   return OP_SLOT_POOL[op];
@@ -61,6 +72,7 @@ export function hasSlotFor(inflight: ReadonlyMap<string, AbortController>, op: R
 export function claimSlot(inflight: Map<string, AbortController>, id: string, op: RunnerOp): AbortController {
   const controller = new AbortController();
   controllerPools.set(controller, slotPoolFor(op));
+  signalOrderSeq.set(controller.signal, allocateOrderSeq());
   inflight.set(id, controller);
   return controller;
 }

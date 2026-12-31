@@ -62,6 +62,7 @@ export interface AcquiredSlot {
 interface PendingEntry {
   op: RunnerOp;
   agentId: string | null;
+  scopeKey: string;
   view: number | undefined;
   superseded: Error | null;
 }
@@ -80,10 +81,12 @@ interface PoolState {
 function supersedeSpec(
   controlOp: "live_view.stop" | "browser.policy",
   controlAgentId: string | null,
+  controlScopeKey: string,
   controlArgs: Record<string, unknown>,
   target: PendingEntry,
 ): { code: RunnerErrorCode; message: string } | null {
-  if (controlAgentId !== null && target.agentId !== controlAgentId) return null;
+  if (controlAgentId === null || target.agentId !== controlAgentId) return null;
+  if (target.scopeKey !== controlScopeKey) return null;
   if (controlOp === "live_view.stop") {
     if (target.op !== "live_view.start") return null;
     const stopView = typeof controlArgs.view === "number" ? controlArgs.view : undefined;
@@ -159,16 +162,17 @@ export class RunnerSlotPools<E extends Error> {
     runnerId: string,
     controlOp: "live_view.stop" | "browser.policy",
     controlAgentId: string | null,
+    controlScopeKey: string,
     controlArgs: Record<string, unknown>,
   ) {
     const state = this.pools.get(runnerId)?.get("short");
     if (!state) return;
     for (const waiter of [...state.waiting]) {
-      const spec = supersedeSpec(controlOp, controlAgentId, controlArgs, waiter);
+      const spec = supersedeSpec(controlOp, controlAgentId, controlScopeKey, controlArgs, waiter);
       if (spec) waiter.cancel(this.makeError(spec.code, spec.message));
     }
     for (const entry of state.handoff) {
-      const spec = supersedeSpec(controlOp, controlAgentId, controlArgs, entry);
+      const spec = supersedeSpec(controlOp, controlAgentId, controlScopeKey, controlArgs, entry);
       if (spec) entry.superseded = this.makeError(spec.code, spec.message);
     }
   }
@@ -179,10 +183,11 @@ export class RunnerSlotPools<E extends Error> {
     agentId: string | null,
     signal?: AbortSignal,
     args: Record<string, unknown> = {},
+    scopeKey = "",
   ): Promise<AcquiredSlot> {
     if (signal?.aborted) return Promise.reject(this.makeError("canceled", "Canceled"));
     if (op === "live_view.stop" || op === "browser.policy") {
-      this.supersedeShort(runnerId, op, agentId, args);
+      this.supersedeShort(runnerId, op, agentId, scopeKey, args);
     }
     const pool = slotPoolFor(op);
     const state = this.poolState(runnerId, pool);
@@ -190,7 +195,9 @@ export class RunnerSlotPools<E extends Error> {
     const trackHandoff = POLICY_CARRYING_OPS.has(op);
     if (state.used < SLOT_POOL_LIMITS[pool]) {
       state.used += 1;
-      const pending: PendingEntry | null = trackHandoff ? { op, agentId, view, superseded: null } : null;
+      const pending: PendingEntry | null = trackHandoff
+        ? { op, agentId, scopeKey, view, superseded: null }
+        : null;
       if (pending) state.handoff.add(pending);
       return Promise.resolve(this.lease(runnerId, pool, state, pending));
     }
@@ -208,7 +215,7 @@ export class RunnerSlotPools<E extends Error> {
         if (trackHandoff) state.handoff.add(entry);
         resolve(this.lease(runnerId, pool, state, trackHandoff ? entry : null));
       };
-      const entry: Waiter = { op, agentId, view, superseded: null, go, cancel };
+      const entry: Waiter = { op, agentId, scopeKey, view, superseded: null, go, cancel };
       state.waiting.push(entry);
       signal?.addEventListener("abort", onAbort, { once: true });
     });

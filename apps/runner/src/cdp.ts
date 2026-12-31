@@ -38,6 +38,7 @@ import {
   terminateChrome,
 } from "./browser-profiles";
 import { Cdp, CdpTimeout, sleep, within } from "./cdp-connection";
+import { attachRefCommit, nextReadSeq, orderGuardFor, withLock } from "./cdp-order";
 import { CDP_EVENTS, inputEvent } from "./cdp-schemas";
 import { FrameGate } from "./frame-gate";
 import { type NetBlock, type NetGuard, startNetGuard } from "./net-guard";
@@ -57,6 +58,7 @@ import {
   WORLD,
 } from "./page-scripts";
 import { browserMasker, type SecretStore } from "./secrets";
+import { orderSeqOf } from "./slot-pools";
 
 const VIEWPORT = { width: 1280, height: 800 };
 /** Chrome returns captureScreenshot only after drawing a frame; avoid hanging idle tabs. */
@@ -202,7 +204,6 @@ interface PendingDialog {
 }
 
 let dialogSeq = 0;
-let readSeq = 0;
 let groupSeq = 0;
 
 interface Session {
@@ -408,7 +409,10 @@ export class CdpBrowser implements BrowserDriver {
     signal?: AbortSignal,
   ): Promise<unknown> {
     if (signal?.aborted) throw canceled();
+    const seq = orderSeqOf(signal);
+    const order = orderGuardFor(this);
     const { agent, key, profileId, leaseOwner } = resolveProfileRequest(rawAgent, args);
+    const orderKey = `${key}\0${scopeKey(agent.scope)}`;
     const pool = this.getPool();
     let open = this.sessions.get(key)?.agent ?? this.launching?.get(key);
     if (
@@ -429,6 +433,11 @@ export class CdpBrowser implements BrowserDriver {
     const owner = leaseOwner ?? agent.id;
     const isStale = (s: Session) =>
       s.closed === true || (profileId !== undefined && this.sessions.get(key) !== s);
+    const guardAction = (s: Session) => {
+      if (isStale(s))
+        throw new RunnerError("browser_not_running", "The browser closed before the action ran");
+      pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
+    };
     switch (op) {
       case "browser.close": {
         const by = (args as OpArgs<"browser.close">).driver;
@@ -443,43 +452,42 @@ export class CdpBrowser implements BrowserDriver {
       case "live_view.stop": {
         const s = this.sessions.get(key);
         const { view } = args as OpArgs<"live_view.stop">;
-        if (s?.stream && (view === undefined || view >= s.view)) await this.stopStream(s, "stopped");
+        order.recordStop(orderKey, seq, view);
+        if (s?.stream && order.shouldStop(orderKey, seq, view, s.view)) await this.stopStream(s, "stopped");
         return { streaming: !!s?.stream };
       }
       case "browser.policy": {
         const s = this.sessions.get(key);
-        if (s) this.setPolicy(s, (args as OpArgs<"browser.policy">).policy);
+        if (s && order.claimPolicy(orderKey, seq))
+          this.setPolicy(s, (args as OpArgs<"browser.policy">).policy);
         return { applied: !!s };
       }
       case "live_view.input": {
         const s = this.sessions.get(key);
-        return s
-          ? underSignal(s, signal, this.page(s).sessionId, () =>
-              this.input(key, args as OpArgs<"live_view.input">),
-            )
-          : this.input(key, args as OpArgs<"live_view.input">);
+        const input = () => this.input(key, args as OpArgs<"live_view.input">);
+        return s ? underSignal(s, signal, this.page(s).sessionId, input) : input();
       }
       case "live_view.start": {
         const a = args as OpArgs<"live_view.start">;
+        if (order.isStopped(orderKey, seq, a.view)) return { streaming: !!this.sessions.get(key)?.stream };
         if (leaseOwner !== undefined) pool.assertLease(key, profileId, leaseOwner);
         const mode = resolveHeadedMode(pool.defaultHeaded, args);
         const watch =
           profileId === undefined && !agent.scope && !this.sessions.has(key) && !this.starting?.has(key);
         if (watch) this.watching?.add(key);
-        let s: Session;
-        try {
-          s = await this.session(agent, send, a.policy, key, profileId, leaseOwner ?? null, mode);
-        } finally {
-          if (watch) this.watching?.delete(key);
-        }
+        const s = await this.session(agent, send, a.policy, key, profileId, leaseOwner ?? null, mode).finally(
+          () => watch && this.watching?.delete(key),
+        );
         if (signal?.aborted) throw canceled();
+        if (order.isStopped(orderKey, seq, a.view)) return { streaming: !!s.stream };
         if (isStale(s))
           throw new RunnerError("browser_not_running", "The browser closed before live view started");
         if (leaseOwner !== undefined) pool.claimLease(key, profileId, leaseOwner);
         s.send = send;
         if (watch) s.watchOnly = true;
         if (a.view !== undefined) s.view = a.view;
-        this.setPolicy(s, a.policy);
+        order.recordStart(orderKey, seq);
+        if (!order.isPolicySuperseded(orderKey, seq)) this.setPolicy(s, a.policy);
         return this.startStream(s, a.fps);
       }
       case "browser.inspect": {
@@ -487,20 +495,20 @@ export class CdpBrowser implements BrowserDriver {
         const s = this.sessions.get(key);
         if (!s) throw new RunnerError("not_found", "Your browser is not open; call browser_navigate first");
         pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
-        const run = s.lock.then(async () => {
-          if (isStale(s))
-            throw new RunnerError("browser_not_running", "The browser closed before the action ran");
-          pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
+        return withLock(s, () => {
+          guardAction(s);
           return underSignal(
             s,
             signal,
             this.page(s).sessionId,
-            () => this.holding(s, () => this.inspect(s, a)),
+            () => {
+              guardAction(s);
+              const effective = order.isPolicySuperseded(orderKey, seq) ? { ...a, policy: s.policy } : a;
+              return this.holding(s, () => this.inspect(s, effective));
+            },
             this.opts.opTimeoutMs ?? OP_TIMEOUT_MS,
           );
         });
-        s.lock = run.catch(() => {});
-        return run;
       }
       case "browser.open":
       case "browser.act": {
@@ -509,22 +517,21 @@ export class CdpBrowser implements BrowserDriver {
         const mode = resolveHeadedMode(pool.defaultHeaded, args);
         const policy: BrowserPolicy = { ...a.policy, driver: "agent" };
         const s = await this.session(agent, send, policy, key, profileId, owner, mode);
-        if (isStale(s))
-          throw new RunnerError("browser_not_running", "The browser closed before the action ran");
-        pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
+        guardAction(s);
         pool.claimLease(key, profileId, owner);
         s.send = send;
-        const run = s.lock.then(async () => {
+        return withLock(s, async () => {
           if (signal?.aborted) throw canceled();
-          if (isStale(s))
-            throw new RunnerError("browser_not_running", "The browser closed before the action ran");
-          pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
-          s.agent = agent;
-          s.watchOnly = false;
-          this.setPolicy(s, policy);
-          const work = () =>
-            this.holding(s, async () => {
-              s.op = policy;
+          guardAction(s);
+          const work = () => {
+            guardAction(s);
+            s.agent = agent;
+            s.watchOnly = false;
+            const activePolicy = order.applyAgentPolicy(orderKey, seq, s.policy, policy, (p) =>
+              this.setPolicy(s, p),
+            );
+            return this.holding(s, async () => {
+              s.op = activePolicy;
               s.blocked = s.blocked.map((b) => ({ ...b, before: true }));
               try {
                 return await (op === "browser.open"
@@ -534,6 +541,7 @@ export class CdpBrowser implements BrowserDriver {
                 s.op = null;
               }
             });
+          };
           const { refs, ...r } = await underSignal<Read>(
             s,
             signal,
@@ -542,17 +550,8 @@ export class CdpBrowser implements BrowserDriver {
             this.opts.opTimeoutMs ?? OP_TIMEOUT_MS,
           );
           const out = await this.forAgent(s, await this.withEvidence(s, r));
-          if (!refs) return out;
-          const seq = ++readSeq;
-          const commit = () => {
-            if (signal?.aborted || this.sessions.get(key) !== s || seq < s.refsSeq) return;
-            s.refs = refs;
-            s.refsSeq = seq;
-          };
-          return Object.assign(out, { [ON_SENT]: commit });
+          return attachRefCommit(out, refs, ON_SENT, s, () => this.sessions.get(key) === s, signal);
         });
-        s.lock = run.catch(() => {});
-        return run;
       }
       default:
         throw new RunnerError("bad_request", `Unknown browser op ${op}`);
@@ -561,6 +560,7 @@ export class CdpBrowser implements BrowserDriver {
 
   async close(): Promise<void> {
     this.closing = true;
+    orderGuardFor(this).clear();
     for (const id of new Set([
       ...this.sessions.keys(),
       ...this.starting.keys(),
@@ -1053,7 +1053,7 @@ export class CdpBrowser implements BrowserDriver {
     if (wasStreaming) await s.cdp.send("Page.stopScreencast", {}, wasStreaming.sessionId).catch(() => {});
     s.active = index;
     await s.cdp.send("Target.activateTarget", { targetId: p.targetId }).catch(() => {});
-    if (wasStreaming) await this.startStream(s, wasStreaming.fps, true);
+    if (wasStreaming && s.stream === wasStreaming) await this.startStream(s, wasStreaming.fps, true);
   }
 
   private watchedOnly(key: string): boolean {
@@ -1348,8 +1348,7 @@ export class CdpBrowser implements BrowserDriver {
     }
     const out: { backendNodeId: number; line: string }[] = [];
     const executionContextId = await this.world(s, doc);
-    // Dedicated objectGroup lets a timed-out frame release without affecting siblings.
-    const objectGroup = `vanr-read-${++readSeq}`;
+    const objectGroup = `vanr-read-${nextReadSeq()}`;
     try {
       for (let i = 0; i < candidates.length && out.length < max; i += ELEMENTS_MAX) {
         const batch = (
@@ -2130,7 +2129,8 @@ export class CdpBrowser implements BrowserDriver {
           void s.cdp.send("Page.screencastFrameAck", { sessionId: ack }, sessionId).catch(() => {});
       },
     );
-    s.stream = { fps, sessionId, gate };
+    const stream = { fps, sessionId, gate };
+    s.stream = stream;
     if (s.asking.length > 0) this.showDialog(s);
     await s.cdp.send(
       "Page.startScreencast",
@@ -2144,8 +2144,11 @@ export class CdpBrowser implements BrowserDriver {
       },
       sessionId,
     );
-    // Screencast capture hangs if stream restarts on tab switch; never block forever.
-    const stream = s.stream;
+    if (s.stream !== stream) {
+      if (s.stream?.sessionId !== sessionId)
+        await s.cdp.send("Page.stopScreencast", {}, sessionId).catch(() => {});
+      return { streaming: !!s.stream };
+    }
     void s.cdp
       .send<{ data: string }>(
         "Page.captureScreenshot",

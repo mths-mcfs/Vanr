@@ -826,6 +826,92 @@ describe("runner hub", () => {
     }
   });
 
+  test("control ops do not cancel queued browser ops in another sector or without a matching agent", async () => {
+    const r = await runner("sector-isolation", [SECTOR_SCOPE_FEATURE]);
+    const policyA = { driver: "agent" as const, level: "free" as const, sites: [], privateRanges: [] };
+    const policyB = { driver: "agent" as const, level: "strict" as const, sites: [], privateRanges: [] };
+    const a1 = { id: "a1", handle: "lia" };
+    const a2 = { id: "a2", handle: "ivy" };
+    const sectorA = {
+      runnerId: "sector-isolation",
+      agentId: "a1",
+      frame: { workspaceId: "w1", sectorId: "sec_a", secretAllowlist: [], folders: [] },
+    } as unknown as AuthorizedSectorScope;
+    const sectorB = {
+      runnerId: "sector-isolation",
+      agentId: "a1",
+      frame: { workspaceId: "w1", sectorId: "sec_b", secretAllowlist: [], folders: [] },
+    } as unknown as AuthorizedSectorScope;
+    try {
+      const fillers = Array.from({ length: MAX_INFLIGHT }, (_, i) =>
+        hub.call("sector-isolation", "list", { path: `f${i}` }),
+      );
+      await r.until(MAX_INFLIGHT);
+
+      const sectorAct = hub.call(
+        "sector-isolation",
+        "browser.act",
+        { action: "read", policy: policyA },
+        { agent: a1, sector: sectorA },
+      );
+      const plainStart = hub.call(
+        "sector-isolation",
+        "live_view.start",
+        { fps: 1, policy: policyA, view: 1 },
+        { agent: a2 },
+      );
+
+      const outsidePolicy = hub.call(
+        "sector-isolation",
+        "browser.policy",
+        { policy: policyB },
+        { agent: a1 },
+      );
+      const otherSectorPolicy = hub.call(
+        "sector-isolation",
+        "browser.policy",
+        { policy: policyB },
+        { agent: a1, sector: sectorB },
+      );
+      const agentlessStop = hub.call("sector-isolation", "live_view.stop", { view: 1 });
+      await r.until(MAX_INFLIGHT + 3);
+
+      for (const f of r.frames.filter(
+        (x) => x.type === "request" && (x.op === "browser.policy" || x.op === "live_view.stop"),
+      )) {
+        hub.onResult(socketOf("sector-isolation"), { id: f.id, ok: true, data: {} });
+      }
+      await Promise.all([outsidePolicy, otherSectorPolicy, agentlessStop]);
+
+      for (const f of r.frames.filter((x) => x.type === "request" && x.op === "list")) {
+        hub.onResult(socketOf("sector-isolation"), { id: f.id, ok: true, data: null });
+      }
+      await Promise.all(fillers);
+
+      while (
+        !r.frames.some((f) => f.type === "request" && f.op === "browser.act") ||
+        !r.frames.some((f) => f.type === "request" && f.op === "live_view.start")
+      ) {
+        await Bun.sleep(2);
+      }
+      const actFrame = r.frames.find((f) => f.type === "request" && f.op === "browser.act");
+      const startFrame = r.frames.find((f) => f.type === "request" && f.op === "live_view.start");
+      expect(actFrame?.scope).toEqual(sectorA.frame);
+      expect((startFrame?.agent as { id?: string } | undefined)?.id).toBe("a2");
+      hub.onResult(socketOf("sector-isolation"), { id: actFrame?.id ?? "", ok: true, data: { ok: true } });
+      hub.onResult(socketOf("sector-isolation"), {
+        id: startFrame?.id ?? "",
+        ok: true,
+        data: { streaming: true },
+      });
+      expect(await sectorAct).toEqual({ ok: true });
+      expect(await plainStart).toEqual({ streaming: true });
+    } finally {
+      r.ws.close();
+      await r.closed;
+    }
+  });
+
   test("no_slot refused by runner keeps err.reached false and slot handoff prevents synchronous oversubscription", async () => {
     const r = await runner("no-slot-handoff");
     try {
