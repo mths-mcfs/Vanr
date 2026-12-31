@@ -48,6 +48,7 @@ import {
   acquireRefusal,
   actionDetails,
   consequenceDetailOf,
+  DispatchRefusedError,
   fingerprintOf,
   gateCallOf,
   httpUrl,
@@ -58,6 +59,7 @@ import {
   type Refused,
   refused,
   riskOf,
+  runApprovedTaskBody,
   SITE_REFUSALS,
   sameHttpOrigin,
   sensitiveHit,
@@ -85,15 +87,6 @@ const WAIT_CALL_ALLOWANCE_MS = 10_000;
 const INSTRUCTIONS_MAX = 4_000;
 const SUMMARY_MAX = 4_000;
 
-class DispatchRefusedError extends Error {
-  constructor(
-    readonly url: string,
-    readonly reason: { sensitive: string } | { refusal: Refused; blocked: boolean },
-  ) {
-    super("Browser dispatch was refused");
-  }
-}
-
 export interface SectorBrowserPortDeps {
   db: Db;
   runners: BrowserRunnerHub | RunnerHubLike;
@@ -105,6 +98,7 @@ export interface SectorBrowserPortDeps {
   evaluateEffect?: (run: RunRisk, call: GateCall) => GateDecision;
   onInterventionResumed?: (
     resumed: Extract<ResumeProcessBrowserInterventionResult, { ok: true }>,
+    finalizeLease?: () => Promise<void>,
   ) => Promise<void>;
 }
 
@@ -220,6 +214,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     timeoutMs = task.input.timeoutMs,
   ): Promise<T> {
     const { scope, policy } = await prepareDispatch(task, targetUrl, task.input.action);
+    if (op === "browser.act") await task.input.onBeforeAct?.();
     try {
       const res = await hub.call<T>(
         task.profile.runnerId,
@@ -690,62 +685,28 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     const parsed = httpUrl(input.url);
     if (!parsed) return refused("invalid_url", "URL is not valid");
     const url = parsed.toString();
-    const { lease, profile, expectedFingerprint } = input;
-    const headed = input.headed === true || profile.headed;
     let actDispatched = false;
     const task: RunnableTask = {
       input,
-      profile,
-      lease,
+      profile: input.profile,
+      lease: input.lease,
       url,
-      headed,
+      headed: input.headed === true || input.profile.headed,
       allowSensitive: input.allowSensitive === true,
       markActDispatched: () => {
         actDispatched = true;
       },
       wasActDispatched: () => actDispatched,
     };
-    const visited = [url];
-    try {
-      if (expectedFingerprint !== null) {
-        if (input.action === "navigate") return complete(task, await openPage(task), visited);
-        return complete(task, await actOnPage(task, url, expectedFingerprint), visited);
-      }
-      const opened = await openPage(task);
-      if (input.action === "navigate" || opened.ok === false) return complete(task, opened, visited);
-      if (opened.url) visited.push(opened.url);
-      const lastUrl = visited.at(-1) ?? url;
-      let targetUrl = lastUrl;
-      let expect: string | undefined;
-      const guardsFill = input.action === "fill" && hub.has(profile.runnerId, BROWSER_FILL_EXPECT_FEATURE);
-      if (isAimed(input.action) || guardsFill) {
-        const inspected = await inspectTarget(task, lastUrl);
-        targetUrl = [inspected.url, lastUrl].find((u) => httpUrl(u)) ?? url;
-        if (!inspected.allowed) {
-          const msg = "Browser action is not allowed on the current page";
-          await record(task, { url: targetUrl, outcome: "blocked", message: msg });
-          return refused("site_not_allowed", msg);
-        }
-        const fp = validFingerprint(inspected.fingerprint);
-        if (!fp) {
-          const msg = "Browser inspection did not return a page fingerprint";
-          await record(task, { url: targetUrl, outcome: "error", message: msg });
-          return refused("runner_error", msg);
-        }
-        expect = fp;
-      }
-      return complete(task, await actOnPage(task, targetUrl, expect), visited);
-    } catch (err) {
-      if (err instanceof DispatchRefusedError) {
-        const r =
-          "sensitive" in err.reason
-            ? refused("site_not_allowed", `Sensitive site (${err.reason.sensitive}) blocked dispatch`)
-            : err.reason.refusal;
-        await record(task, { url: err.url, outcome: "blocked", message: r.message });
-        return r;
-      }
-      return handleRunnerFailure(task, err, visited.at(-1) ?? url, false);
-    }
+    return runApprovedTaskBody(input, task, url, {
+      hasFillExpect: hub.has(input.profile.runnerId, BROWSER_FILL_EXPECT_FEATURE),
+      openPage,
+      actOnPage,
+      inspectTarget,
+      complete,
+      record,
+      handleFailure: (t, err, lastUrl) => handleRunnerFailure(t, err, lastUrl, false),
+    });
   }
 
   async function settleInterventionDecision(
@@ -753,9 +714,10 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
   ): Promise<ResumeProcessBrowserInterventionResult> {
     const resumed = await resumeProcessBrowserIntervention(interventionDeps, input);
     if (!resumed.ok) return resumed;
-    try {
-      await deps.onInterventionResumed?.(resumed);
-    } finally {
+    let finalized = false;
+    const finalize = async () => {
+      if (finalized) return;
+      finalized = true;
       await finalizeTaskBrowserLease(interventionDeps, {
         workspaceId: input.workspaceId,
         sectorId: input.sectorId,
@@ -764,6 +726,11 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
         runnerUsed: true,
         now: getNow(),
       });
+    };
+    try {
+      await deps.onInterventionResumed?.(resumed, finalize);
+    } finally {
+      await finalize();
     }
     return resumed;
   }

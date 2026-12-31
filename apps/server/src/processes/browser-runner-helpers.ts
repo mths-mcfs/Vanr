@@ -2,11 +2,12 @@ import type { EffectClass, InjectionSignal } from "@vanr/contract";
 import { type AimedAction, sensitiveCategory } from "@vanr/core/browser-policy";
 import { type GateCall, RiskTracker } from "@vanr/core/effects";
 import { pageSignals } from "@vanr/core/injection";
-import type { BrowserActResult } from "@vanr/core/runner-protocol";
+import type { BrowserActResult, BrowserInspectResult } from "@vanr/core/runner-protocol";
 import type { AcquireBrowserSessionLeaseResult } from "../runners/browser-profiles";
 import { RunnerCallError } from "../runners/hub";
 import type { SectorScopeRefusal } from "../runners/sector-scope";
 import type {
+  ApprovedBrowserTaskInput,
   BrowserTaskAction,
   BrowserTaskInput,
   BrowserTaskOutcome,
@@ -16,6 +17,15 @@ import type {
 export type Refused = Extract<BrowserTaskOutcome, { kind: "refused" }>;
 export type InspectAction = AimedAction | "fill";
 export type PageResult = BrowserActResult & { fingerprint?: unknown; pageFingerprint?: unknown };
+
+export class DispatchRefusedError extends Error {
+  constructor(
+    readonly url: string,
+    readonly reason: { sensitive: string } | { refusal: Refused; blocked: boolean },
+  ) {
+    super("Browser dispatch was refused");
+  }
+}
 
 export const AUTH_MESSAGES: Record<SectorScopeRefusal, string> = {
   not_found: "Sector was not found",
@@ -143,6 +153,19 @@ export function sensitiveHit(res: PageResult): string | null {
   return hit ? (hit.detail ?? "sensitive") : null;
 }
 
+export function approvedSensitiveHit(
+  res: PageResult,
+  approvedUrl: string,
+  allowSensitive: boolean,
+): string | null {
+  const hit = res.blocked?.find((load) => load.reason === "sensitive" && !load.before);
+  if (hit) return hit.detail ?? "sensitive";
+  const landed = httpUrl(res.url);
+  if (!landed) return null;
+  if (allowSensitive && sameHttpOrigin(landed.toString(), approvedUrl)) return null;
+  return sensitiveCategory(landed.hostname);
+}
+
 export const fingerprintOf = (res: PageResult): string | null =>
   validFingerprint(res.fingerprint) ?? validFingerprint(res.pageFingerprint);
 
@@ -194,4 +217,109 @@ export function gateCallOf(input: BrowserTaskInput, url: string, effect: EffectC
     preview: { title: `Browser ${input.action} on ${target}`, body: describeAction(input, url) },
     ...(input.requireApproval ? { policy: "ask" as const } : {}),
   };
+}
+
+export async function runApprovedTaskBody<
+  TTask extends { allowSensitive?: boolean; wasActDispatched?: () => boolean },
+>(
+  input: ApprovedBrowserTaskInput,
+  task: TTask,
+  url: string,
+  ops: {
+    hasFillExpect: boolean;
+    openPage: (task: TTask) => Promise<PageResult>;
+    actOnPage: (task: TTask, targetUrl: string, expect?: string) => Promise<PageResult>;
+    inspectTarget: (task: TTask, targetUrl: string) => Promise<BrowserInspectResult>;
+    complete: (task: TTask, res: PageResult, visited: readonly string[]) => Promise<BrowserTaskOutcome>;
+    record: (
+      task: TTask,
+      step: {
+        url: string;
+        outcome: "ok" | "error" | "blocked";
+        message: string | null;
+        res?: PageResult;
+        signals?: InjectionSignal[];
+      },
+    ) => Promise<void>;
+    handleFailure: (task: TTask, err: unknown, lastUrl: string) => Promise<BrowserTaskOutcome>;
+  },
+): Promise<BrowserTaskOutcome> {
+  const approvedOriginUrl = (input.approvedUrl && httpUrl(input.approvedUrl)?.toString()) ?? url;
+  const allowSensitive = task.allowSensitive === true;
+  const refuseBlocked = async (
+    targetUrl: string,
+    message: string,
+    res?: PageResult,
+  ): Promise<BrowserTaskOutcome> => {
+    await ops.record(task, {
+      url: targetUrl,
+      outcome: "blocked",
+      message,
+      ...(res ? { res, signals: signalsOf(res) } : {}),
+    });
+    return refused("site_not_allowed", message, task.wasActDispatched?.());
+  };
+  const finishApproved = async (res: PageResult, visited: readonly string[]): Promise<BrowserTaskOutcome> => {
+    const cat = approvedSensitiveHit(res, approvedOriginUrl, allowSensitive);
+    if (cat) return refuseBlocked(res.url || url, `Sensitive site (${cat}) blocked approved action`, res);
+    return ops.complete(task, res, visited);
+  };
+  const visited = [url];
+  try {
+    if (input.expectedFingerprint !== null) {
+      const res =
+        input.action === "navigate"
+          ? await ops.openPage(task)
+          : await ops.actOnPage(task, url, input.expectedFingerprint);
+      if (input.action === "navigate" && res.url && !sameHttpOrigin(res.url, approvedOriginUrl)) {
+        return refuseBlocked(res.url, "Browser redirected to a different origin than approved", res);
+      }
+      return finishApproved(res, visited);
+    }
+    const opened = await ops.openPage(task);
+    if (opened.url && !sameHttpOrigin(opened.url, approvedOriginUrl)) {
+      return refuseBlocked(opened.url, "Browser redirected to a different origin than approved", opened);
+    }
+    const openSens = approvedSensitiveHit(opened, approvedOriginUrl, allowSensitive);
+    if (openSens) {
+      return refuseBlocked(opened.url || url, `Sensitive site (${openSens}) blocked approved action`, opened);
+    }
+    if (input.action === "navigate" || opened.ok === false) return ops.complete(task, opened, visited);
+    if (opened.url) visited.push(opened.url);
+    const lastUrl = visited.at(-1) ?? url;
+    let targetUrl = lastUrl;
+    let expect: string | undefined;
+    if (isAimed(input.action) || (input.action === "fill" && ops.hasFillExpect)) {
+      const inspected = await ops.inspectTarget(task, lastUrl);
+      targetUrl = [inspected.url, lastUrl].find((u) => httpUrl(u)) ?? url;
+      if (!sameHttpOrigin(targetUrl, approvedOriginUrl)) {
+        return refuseBlocked(targetUrl, "Browser page origin changed before executing approved action");
+      }
+      const inspSens = approvedSensitiveHit({ ...opened, url: targetUrl }, approvedOriginUrl, allowSensitive);
+      if (inspSens) {
+        return refuseBlocked(targetUrl, `Sensitive site (${inspSens}) blocked approved action`);
+      }
+      if (!inspected.allowed) {
+        return refuseBlocked(targetUrl, "Browser action is not allowed on the current page");
+      }
+      const fp = validFingerprint(inspected.fingerprint);
+      if (!fp) {
+        const msg = "Browser inspection did not return a page fingerprint";
+        await ops.record(task, { url: targetUrl, outcome: "error", message: msg });
+        return refused("runner_error", msg);
+      }
+      expect = fp;
+    }
+    return finishApproved(await ops.actOnPage(task, targetUrl, expect), visited);
+  } catch (err) {
+    if (err instanceof DispatchRefusedError) {
+      const r =
+        "sensitive" in err.reason
+          ? refused("site_not_allowed", `Sensitive site (${err.reason.sensitive}) blocked dispatch`)
+          : err.reason.refusal;
+      await ops.record(task, { url: err.url, outcome: "blocked", message: r.message });
+      return r;
+    }
+    return ops.handleFailure(task, err, visited.at(-1) ?? url);
+  }
 }

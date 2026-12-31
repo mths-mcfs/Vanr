@@ -52,6 +52,7 @@ export interface BrowserTaskInput {
   irreversible?: boolean;
   requireApproval?: boolean;
   idempotencyKey: string;
+  onBeforeAct?: () => Promise<void>;
 }
 
 export interface ApprovedBrowserTaskInput extends BrowserTaskInput {
@@ -59,6 +60,7 @@ export interface ApprovedBrowserTaskInput extends BrowserTaskInput {
   profile: BrowserProfile;
   expectedFingerprint: string | null;
   allowSensitive?: boolean;
+  approvedUrl?: string;
 }
 
 export type BrowserTaskOutcome =

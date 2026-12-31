@@ -73,6 +73,25 @@ export function browserPort(getDeps: () => AppDeps): SectorBrowserPort {
   };
 }
 
+export const failedKeyOutput = (errorCode: string, message: string) => ({
+  content: JSON.stringify({ errorCode, message }),
+  isError: true,
+});
+
+export function failedEffectError(
+  output: { content: string; isError: boolean } | null | undefined,
+): StepError {
+  if (output?.content) {
+    try {
+      const parsed = JSON.parse(output.content) as unknown;
+      if (isPlain(parsed) && typeof parsed.errorCode === "string" && typeof parsed.message === "string") {
+        return new StepError(parsed.errorCode, parsed.message, false);
+      }
+    } catch {}
+  }
+  return effectUnknown();
+}
+
 export function isResolvedBrowserTask(value: unknown): value is ResolvedBrowserTaskConfig {
   return (
     isPlain(value) &&
@@ -175,6 +194,7 @@ async function suspendBrowserIntervention(
   row: StepRow,
   ctx: StepContext,
   outcome: Extract<BrowserTaskOutcome, { kind: "intervention_required" }>,
+  clearEffectKey?: string,
 ): Promise<"waiting"> {
   if (ctx.signal.aborted) {
     await releaseBrowserInterventionById(deps, run.workspaceId, run.sectorId, outcome.payload.interventionId);
@@ -183,6 +203,11 @@ async function suspendBrowserIntervention(
   const { payload, effectClass } = outcome;
   try {
     await deps.db.transaction(async (tx) => {
+      if (clearEffectKey) {
+        await tx
+          .delete(effectKeys)
+          .where(and(eq(effectKeys.key, clearEffectKey), eq(effectKeys.status, "pending")));
+      }
       const [cur] = await tx
         .select({ status: processRunSteps.status, input: processRunSteps.input })
         .from(processRunSteps)
@@ -279,6 +304,8 @@ async function recoverExistingIntervention(
     .orderBy(desc(decisionItems.createdAt), desc(decisionItems.id))
     .limit(1);
   if (!dec || typeof dec.payload.generation !== "number") return null;
+  const key = effectKeyOf(run, step);
+  const [priorKey] = await deps.db.select().from(effectKeys).where(eq(effectKeys.key, key));
   const logs = await deps.db
     .select({ outcome: browserLogEntries.outcome, action: browserLogEntries.action })
     .from(browserLogEntries)
@@ -289,37 +316,50 @@ async function recoverExistingIntervention(
         eq(browserLogEntries.stepId, row.stepId),
       ),
     );
-  const key = effectKeyOf(run, step);
-  if (logs.some((entry) => entry.outcome === "ok" || entry.action?.dispatched === true)) {
+  const logDispatched = logs.some((entry) => entry.outcome === "ok" || entry.action?.dispatched === true);
+  const priorMeta = priorKey?.output ? fromKey(priorKey.output) : null;
+  const provenPreDispatch = priorKey?.status === "pending" && priorMeta?.phase === "pre_dispatch";
+  if (logDispatched || !provenPreDispatch) {
     const message =
-      "Browser action already ran before encountering a sensitive page; manual verification required";
-    await deps.db
-      .update(effectKeys)
-      .set({ status: "failed", output: { content: message, isError: true } })
-      .where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
+      "Browser action dispatch state could not be proven pre-dispatch during recovery; manual verification required";
+    if (priorKey?.status === "pending") {
+      await deps.db
+        .update(effectKeys)
+        .set({
+          status: "failed",
+          output: failedKeyOutput("process.browser_post_action_sensitive", message),
+        })
+        .where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
+    }
     await releaseBrowserInterventionById(deps, run.workspaceId, run.sectorId, existingBi.id);
     throw new StepError("process.browser_post_action_sensitive", message, false);
   }
-  await deps.db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
-  return suspendBrowserIntervention(deps, run, row, ctx, {
-    kind: "intervention_required",
-    effectClass: dec.effect ?? "K3",
-    payload: {
-      interventionId: existingBi.id,
-      runnerId: existingBi.runnerId,
-      profileId: existingBi.profileId,
-      leaseId: existingBi.leaseId,
-      processRunId: run.id,
-      stepId: row.stepId,
-      kind: existingBi.kind,
-      instructions: existingBi.instructions,
-      url: existingBi.url,
-      pageFingerprint: typeof dec.payload.pageFingerprint === "string" ? dec.payload.pageFingerprint : null,
-      generation: dec.payload.generation,
-      actionLabel: typeof dec.payload.actionLabel === "string" ? dec.payload.actionLabel : null,
+  return suspendBrowserIntervention(
+    deps,
+    run,
+    row,
+    ctx,
+    {
+      kind: "intervention_required",
       effectClass: dec.effect ?? "K3",
+      payload: {
+        interventionId: existingBi.id,
+        runnerId: existingBi.runnerId,
+        profileId: existingBi.profileId,
+        leaseId: existingBi.leaseId,
+        processRunId: run.id,
+        stepId: row.stepId,
+        kind: existingBi.kind,
+        instructions: existingBi.instructions,
+        url: existingBi.url,
+        pageFingerprint: typeof dec.payload.pageFingerprint === "string" ? dec.payload.pageFingerprint : null,
+        generation: dec.payload.generation,
+        actionLabel: typeof dec.payload.actionLabel === "string" ? dec.payload.actionLabel : null,
+        effectClass: dec.effect ?? "K3",
+      },
     },
-  });
+    key,
+  );
 }
 
 export async function browserTaskStep(
@@ -358,7 +398,14 @@ export async function browserTaskStep(
   const claimed = await db.transaction(async (tx) => {
     const [mine] = await tx
       .insert(effectKeys)
-      .values({ key, workspaceId: run.workspaceId, tool: call.tool, runId: run.id, status: "pending" })
+      .values({
+        key,
+        workspaceId: run.workspaceId,
+        tool: call.tool,
+        runId: run.id,
+        status: "pending",
+        output: keyOutput({ phase: "pre_dispatch" }),
+      })
       .onConflictDoNothing()
       .returning({ key: effectKeys.key });
     if (mine) await tx.update(processRunSteps).set({ effectKey: key }).where(eq(processRunSteps.id, row.id));
@@ -368,6 +415,13 @@ export async function browserTaskStep(
     const [prior] = await db.select().from(effectKeys).where(eq(effectKeys.key, key));
     if (prior?.status === "done") {
       const output = fromKey(prior.output);
+      if (output.truncated === true) {
+        throw new StepError(
+          "process.output_too_large",
+          "The browser step's output exceeds the size limit",
+          false,
+        );
+      }
       const cachedRisk = readStepRisk(output);
       const persistedOutput = withServerRisk(output, {
         ...cachedRisk,
@@ -381,7 +435,7 @@ export async function browserTaskStep(
       });
       return "recorded";
     }
-    throw effectUnknown();
+    throw prior?.status === "failed" ? failedEffectError(prior.output) : effectUnknown();
   }
 
   let outcome: BrowserTaskOutcome;
@@ -391,6 +445,12 @@ export async function browserTaskStep(
       ...resolved,
       ...(requireApproval ? { requireApproval: true } : {}),
       idempotencyKey: key,
+      onBeforeAct: async () => {
+        await db
+          .update(effectKeys)
+          .set({ output: keyOutput({ phase: "dispatched", dispatched: true }) })
+          .where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
+      },
     });
   } catch (err) {
     await db
@@ -403,16 +463,26 @@ export async function browserTaskStep(
   if (outcome.kind === "completed") {
     const { persistedOutput, persistedResult } = buildCompletedOutput(step.id, resolved, outcome);
     const big = outputTooLarge(persistedOutput);
+    if (big) {
+      await db
+        .update(effectKeys)
+        .set({
+          status: "failed",
+          output: failedKeyOutput(
+            "process.output_too_large",
+            "The browser step's output exceeds the size limit",
+          ),
+        })
+        .where(eq(effectKeys.key, key));
+      tooLarge(persistedOutput);
+    }
     await db.transaction(async (tx) => {
       await tx
         .update(effectKeys)
-        .set({ status: "done", output: keyOutput(big ? { truncated: true } : persistedOutput) })
+        .set({ status: "done", output: keyOutput(persistedOutput) })
         .where(eq(effectKeys.key, key));
-      if (!big) {
-        await writeSuccess(tx, deps, run, row, persistedResult, { effectKey: key });
-      }
+      await writeSuccess(tx, deps, run, row, persistedResult, { effectKey: key });
     });
-    if (big) tooLarge(persistedOutput);
     return "recorded";
   }
 
@@ -428,7 +498,10 @@ export async function browserTaskStep(
         .update(effectKeys)
         .set({
           status: "failed",
-          output: { content: "Browser action dispatched before sensitive page load", isError: true },
+          output: failedKeyOutput(
+            "process.browser_post_action_sensitive",
+            "Browser action dispatched before sensitive page load",
+          ),
         })
         .where(eq(effectKeys.key, key));
       throw new StepError(
@@ -437,8 +510,7 @@ export async function browserTaskStep(
         false,
       );
     }
-    await db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
-    return suspendBrowserIntervention(deps, run, row, ctx, outcome);
+    return suspendBrowserIntervention(deps, run, row, ctx, outcome, key);
   }
 
   const preDispatch = outcome.dispatched !== true && outcome.code !== "runner_error";
