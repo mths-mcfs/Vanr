@@ -4,6 +4,8 @@ import {
   type BindingResolutionErrorCode,
   type BindingScope,
   type CollectedBinding,
+  CUSTOMER_RETURN_REASON_MAX,
+  CUSTOMER_RETURN_TEXT_MAX,
   collectBindings,
   defineOwn,
   FORBIDDEN_SEGMENTS,
@@ -14,18 +16,22 @@ import {
   MAX_PAYLOAD_JSON_CHARS,
   PROCESS_ARTIFACT_KINDS,
   PROCESS_CUSTOMER_RETURN_KINDS,
+  PROCESS_SPEC_V2_VERSION,
+  PROCESS_SPEC_VERSION,
   type ProcessArtifactKind,
   type ProcessCustomerReturn,
   type ProcessCustomerReturnKind,
   type ProcessDeliverableDecl,
   parseBindingPath,
   payloadWithBindings,
+  plainPayload,
   processCustomerReturnSchema,
   processDeliverableSchema,
   processDeliverablesSchema,
   type ResolvedCustomerReturn,
   resolveCustomerReturn,
   resolveInputBindings,
+  specUsesBindings,
   stepIdSchema,
   type ValueBinding,
   validateSpecBindings,
@@ -37,6 +43,8 @@ export {
   type BindingResolutionErrorCode,
   type BindingScope,
   type CollectedBinding,
+  CUSTOMER_RETURN_REASON_MAX,
+  CUSTOMER_RETURN_TEXT_MAX,
   collectBindings,
   FORBIDDEN_SEGMENTS,
   isBindingCandidate,
@@ -45,25 +53,26 @@ export {
   MAX_PAYLOAD_JSON_CHARS,
   PROCESS_ARTIFACT_KINDS,
   PROCESS_CUSTOMER_RETURN_KINDS,
+  PROCESS_SPEC_V2_VERSION,
+  PROCESS_SPEC_VERSION,
   type ProcessArtifactKind,
   type ProcessCustomerReturn,
   type ProcessCustomerReturnKind,
   type ProcessDeliverableDecl,
   parseBindingPath,
   payloadWithBindings,
+  plainPayload,
   processCustomerReturnSchema,
   processDeliverableSchema,
   processDeliverablesSchema,
   type ResolvedCustomerReturn,
   resolveCustomerReturn,
   resolveInputBindings,
+  specUsesBindings,
   type ValueBinding,
   validateSpecBindings,
   valueBindingSchema,
 };
-
-export const PROCESS_SPEC_VERSION = 1;
-export const PROCESS_SPEC_V2_VERSION = 2;
 
 export const STEP_KINDS = [
   "deterministic_code",
@@ -218,122 +227,126 @@ const stepBase = {
   ui: z.strictObject({ x: z.number(), y: z.number() }).optional(),
 };
 
-export const processStepSchema = z.discriminatedUnion("kind", [
-  z.strictObject({
-    ...stepBase,
-    kind: z.literal("deterministic_code"),
-    config: z.strictObject({ source: z.string().min(1).max(20_000) }),
-  }),
-  z.strictObject({
-    ...stepBase,
-    kind: z.literal("query_base"),
-    config: z.strictObject({
-      baseId: refId,
-      viewId: refId.optional(),
-      limit: z.number().int().min(1).max(1000).optional(),
-    }),
-  }),
-  z.strictObject({
-    ...stepBase,
-    kind: z.literal("agent_task"),
-    config: z.strictObject({
-      instructions: z.string().min(1).max(8000),
-      tools: z.array(z.enum(SECTOR_WORKER_TOOLS)).max(SECTOR_WORKER_TOOLS.length).optional(),
-      skills: z.array(z.string().trim().min(1).max(120)).max(10).optional(),
-      maxTurns: z.number().int().min(1).max(8).optional(),
-    }),
-  }),
-  z
-    .strictObject({
+const makeStepSchema = (inputSchema: typeof plainPayload) =>
+  z.discriminatedUnion("kind", [
+    z.strictObject({
       ...stepBase,
-      kind: z.literal("fan_out"),
+      kind: z.literal("deterministic_code"),
+      config: z.strictObject({ source: z.string().min(1).max(20_000) }),
+    }),
+    z.strictObject({
+      ...stepBase,
+      kind: z.literal("query_base"),
       config: z.strictObject({
-        mode: z.enum(["map", "orchestrate"]).default("map"),
-        itemsPath: z.string().trim().min(1).max(200).optional(),
+        baseId: refId,
+        viewId: refId.optional(),
+        limit: z.number().int().min(1).max(1000).optional(),
+      }),
+    }),
+    z.strictObject({
+      ...stepBase,
+      kind: z.literal("agent_task"),
+      config: z.strictObject({
         instructions: z.string().min(1).max(8000),
         tools: z.array(z.enum(SECTOR_WORKER_TOOLS)).max(SECTOR_WORKER_TOOLS.length).optional(),
         skills: z.array(z.string().trim().min(1).max(120)).max(10).optional(),
         maxTurns: z.number().int().min(1).max(8).optional(),
-        maxConcurrency: z.number().int().min(1).max(50).optional(),
-        maxItems: z.number().int().min(1).max(100).optional(),
-        onItemError: z.enum(["fail_fast", "continue"]).optional(),
-        reduceInstructions: z.string().trim().min(1).max(4000).optional(),
       }),
-    })
-    .superRefine((step, ctx) => {
-      if (step.config.mode === "map" && !step.config.itemsPath) {
-        ctx.addIssue({
-          code: "custom",
-          message: 'A "map" fan_out step requires itemsPath',
-          path: ["config", "itemsPath"],
-        });
-      }
     }),
-  z.strictObject({
-    ...stepBase,
-    kind: z.literal("business_ci"),
-    config: z.strictObject({
-      action: z.string().min(1).max(2000),
-      policyPageIds: z.array(refId).min(1).max(50),
-      checks: z.array(businessCiCheckSchema).max(MAX_BUSINESS_CI_CHECKS).optional(),
-    }),
-  }),
-  z.strictObject({
-    ...stepBase,
-    kind: z.literal("debate_check"),
-    config: z.strictObject({
-      question: z.string().min(1).max(2000),
-      sectorIds: z.array(refId).max(20).optional(),
-    }),
-  }),
-  z.strictObject({
-    ...stepBase,
-    kind: z.literal("wait_duration"),
-    config: z.strictObject({ durationMs: timeoutMs }),
-  }),
-  z.strictObject({
-    ...stepBase,
-    kind: z.literal("wait_event"),
-    config: z.strictObject({ event: eventName, match: matchFields.optional(), timeoutMs }),
-  }),
-  z.strictObject({
-    ...stepBase,
-    kind: z.literal("wait_decision"),
-    config: z.strictObject({ question: z.string().min(1).max(2000), timeoutMs }),
-  }),
-  z
-    .strictObject({
+    z
+      .strictObject({
+        ...stepBase,
+        kind: z.literal("fan_out"),
+        config: z.strictObject({
+          mode: z.enum(["map", "orchestrate"]).default("map"),
+          itemsPath: z.string().trim().min(1).max(200).optional(),
+          instructions: z.string().min(1).max(8000),
+          tools: z.array(z.enum(SECTOR_WORKER_TOOLS)).max(SECTOR_WORKER_TOOLS.length).optional(),
+          skills: z.array(z.string().trim().min(1).max(120)).max(10).optional(),
+          maxTurns: z.number().int().min(1).max(8).optional(),
+          maxConcurrency: z.number().int().min(1).max(50).optional(),
+          maxItems: z.number().int().min(1).max(100).optional(),
+          onItemError: z.enum(["fail_fast", "continue"]).optional(),
+          reduceInstructions: z.string().trim().min(1).max(4000).optional(),
+        }),
+      })
+      .superRefine((step, ctx) => {
+        if (step.config.mode === "map" && !step.config.itemsPath) {
+          ctx.addIssue({
+            code: "custom",
+            message: 'A "map" fan_out step requires itemsPath',
+            path: ["config", "itemsPath"],
+          });
+        }
+      }),
+    z.strictObject({
       ...stepBase,
-      kind: z.literal("connector_action"),
+      kind: z.literal("business_ci"),
       config: z.strictObject({
-        service: refId,
-        action: z.string().min(1).max(100),
-        effect: z.enum(["K0", "K1", "K2", "K3"]),
-        input: payloadWithBindings.optional(),
+        action: z.string().min(1).max(2000),
+        policyPageIds: z.array(refId).min(1).max(50),
+        checks: z.array(businessCiCheckSchema).max(MAX_BUSINESS_CI_CHECKS).optional(),
       }),
-    })
-    .superRefine((step, ctx) => {
-      if (runnerOfService(step.config.service) === null) return;
-      if (step.config.action !== RUNNER_WRITE_ACTION)
-        ctx.addIssue({
-          code: "custom",
-          message: `A runner step only takes the action "${RUNNER_WRITE_ACTION}"`,
-          path: ["config", "action"],
-        });
-      const input = runnerWriteInputSchema.safeParse(step.config.input ?? {});
-      for (const i of input.error?.issues ?? [])
-        ctx.addIssue({ code: "custom", message: i.message, path: ["config", "input", ...i.path] });
     }),
-  z.strictObject({
-    ...stepBase,
-    kind: z.literal("mutate_workspace"),
-    config: z.strictObject({
-      target: z.enum(["base_row", "wiki_page", "issue", "calendar_event", "memory"]),
-      operation: z.enum(["create", "update", "delete"]),
-      input: payloadWithBindings.optional(),
+    z.strictObject({
+      ...stepBase,
+      kind: z.literal("debate_check"),
+      config: z.strictObject({
+        question: z.string().min(1).max(2000),
+        sectorIds: z.array(refId).max(20).optional(),
+      }),
     }),
-  }),
-]);
+    z.strictObject({
+      ...stepBase,
+      kind: z.literal("wait_duration"),
+      config: z.strictObject({ durationMs: timeoutMs }),
+    }),
+    z.strictObject({
+      ...stepBase,
+      kind: z.literal("wait_event"),
+      config: z.strictObject({ event: eventName, match: matchFields.optional(), timeoutMs }),
+    }),
+    z.strictObject({
+      ...stepBase,
+      kind: z.literal("wait_decision"),
+      config: z.strictObject({ question: z.string().min(1).max(2000), timeoutMs }),
+    }),
+    z
+      .strictObject({
+        ...stepBase,
+        kind: z.literal("connector_action"),
+        config: z.strictObject({
+          service: refId,
+          action: z.string().min(1).max(100),
+          effect: z.enum(["K0", "K1", "K2", "K3"]),
+          input: inputSchema.optional(),
+        }),
+      })
+      .superRefine((step, ctx) => {
+        if (runnerOfService(step.config.service) === null) return;
+        if (step.config.action !== RUNNER_WRITE_ACTION)
+          ctx.addIssue({
+            code: "custom",
+            message: `A runner step only takes the action "${RUNNER_WRITE_ACTION}"`,
+            path: ["config", "action"],
+          });
+        const input = runnerWriteInputSchema.safeParse(step.config.input ?? {});
+        for (const i of input.error?.issues ?? [])
+          ctx.addIssue({ code: "custom", message: i.message, path: ["config", "input", ...i.path] });
+      }),
+    z.strictObject({
+      ...stepBase,
+      kind: z.literal("mutate_workspace"),
+      config: z.strictObject({
+        target: z.enum(["base_row", "wiki_page", "issue", "calendar_event", "memory"]),
+        operation: z.enum(["create", "update", "delete"]),
+        input: inputSchema.optional(),
+      }),
+    }),
+  ]);
+
+const processStepV1Schema = makeStepSchema(plainPayload);
+export const processStepSchema = makeStepSchema(payloadWithBindings);
 export type ProcessStep = z.infer<typeof processStepSchema>;
 
 const processEdgeSchema = z.strictObject({
@@ -351,18 +364,29 @@ export const processTriggerSchema = z.discriminatedUnion("kind", [
 ]);
 export type ProcessTrigger = z.infer<typeof processTriggerSchema>;
 
-export const processSpecSchema = z.strictObject({
-  version: z.union([z.literal(PROCESS_SPEC_VERSION), z.literal(PROCESS_SPEC_V2_VERSION)]),
+const specCommon = {
   name: z.string().trim().min(1).max(200),
   description: z.string().max(4000).optional(),
   triggers: z.array(processTriggerSchema).min(1).max(20),
   entry: stepId.optional(),
-  steps: z.array(processStepSchema).max(MAX_STEPS),
   edges: z.array(processEdgeSchema).max(MAX_EDGES),
   caps: caps.optional(),
   deliverables: processDeliverablesSchema.optional(),
   customerReturn: processCustomerReturnSchema.optional(),
-});
+};
+
+export const processSpecSchema = z.discriminatedUnion("version", [
+  z.strictObject({
+    version: z.literal(PROCESS_SPEC_VERSION),
+    ...specCommon,
+    steps: z.array(processStepV1Schema).max(MAX_STEPS),
+  }),
+  z.strictObject({
+    version: z.literal(PROCESS_SPEC_V2_VERSION),
+    ...specCommon,
+    steps: z.array(processStepSchema).max(MAX_STEPS),
+  }),
+]);
 export type ProcessSpec = z.infer<typeof processSpecSchema>;
 
 export type ProcessSpecIssueCode =

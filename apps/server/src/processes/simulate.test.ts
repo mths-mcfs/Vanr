@@ -1135,4 +1135,73 @@ describe("value bindings in a dry run", () => {
         "gap_evidence",
       );
   });
+
+  test("business_ci never approves a pending root binding based on launch input facts", () => {
+    const spec = valid({
+      version: 2,
+      name: "Pending root binding",
+      triggers: [{ kind: "manual" }],
+      entry: "ci",
+      steps: [
+        { id: "ci", title: "CI", kind: "business_ci", config: { action: "Pay", policyPageIds: ["pg_cap"] } },
+        {
+          id: "late",
+          title: "Late",
+          kind: "deterministic_code",
+          config: { source: JSON.stringify({ payload: { amount: 500 } }) },
+        },
+        {
+          id: "pay",
+          title: "Pay",
+          kind: "connector_action",
+          config: {
+            service: "slack",
+            action: "post",
+            effect: "K2",
+            input: { fromStep: "late", path: "payload" },
+          },
+          context: { steps: ["late"] },
+        },
+      ],
+      edges: [
+        { from: "ci", to: "late" },
+        { from: "late", to: "pay" },
+      ],
+    });
+    const sim = simulateProcess({
+      spec,
+      input: { amount: 10 },
+      policies: [policy],
+      allowedServices: ["slack"],
+    });
+    expect(sim.status).toBe("failed");
+    expect(sim.steps.find((s) => s.stepId === "ci")?.outcome).toBe("gap_evidence");
+    expect(sim.wouldDo).toEqual([]);
+  });
+
+  test("version 1 specs preserve literal payloads with fromInput keys in simulation", () => {
+    const legacyInput = {
+      metadata: { fromInput: "region", label: "old" },
+      exact: { fromInput: "region" },
+    };
+    const spec = valid({
+      version: 1,
+      name: "Legacy v1",
+      triggers: [{ kind: "manual" }],
+      entry: "act",
+      steps: [
+        {
+          id: "act",
+          title: "Act",
+          kind: "connector_action",
+          config: { service: "slack", action: "post", effect: "K2", input: legacyInput },
+        },
+      ],
+      edges: [],
+    });
+    const sim = simulateProcess({ spec, input: { region: "north" }, allowedServices: ["slack"] });
+    expect(sim.status).toBe("succeeded");
+    const { body } = (sim.output.act as { preview: { body: string } }).preview;
+    expect(JSON.parse(body.slice(body.indexOf("Input: ") + "Input: ".length))).toEqual(legacyInput);
+  });
 });

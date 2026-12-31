@@ -40,7 +40,7 @@ export async function connectorEffect(
   deps: AppDeps,
   cfg: MotorConfig,
   run: RunRow,
-  _spec: ProcessSpec,
+  spec: ProcessSpec,
   step: Extract<ProcessStep, { kind: "connector_action" }>,
   row: StepRow,
   ctx: StepContext,
@@ -52,7 +52,7 @@ export async function connectorEffect(
   if (staged) return stagedEffect(deps, cfg, run, step, row, ctx, risk, effect, staged.write);
   const port = cfg.executors.connector;
   if (!port) throw missing("connector runner");
-  const resolvedInput = await resolveAndPersistStepInput(deps, step, row, ctx);
+  const resolvedInput = await resolveAndPersistStepInput(deps, spec, step, row, ctx);
   const ec = await effectContextFor(deps, cfg, run, step, resolvedInput);
   const call = await gateEffect(deps, cfg, run, step, row, ctx, risk, undefined, ec);
   if (!call) return "waiting";

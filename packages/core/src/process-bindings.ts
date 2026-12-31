@@ -18,11 +18,23 @@ export {
   type ValueBinding,
 };
 
+export const PROCESS_SPEC_VERSION = 1;
+export const PROCESS_SPEC_V2_VERSION = 2;
+export const CUSTOMER_RETURN_TEXT_MAX = 8000;
+export const CUSTOMER_RETURN_REASON_MAX = 2000;
 export const MAX_JSON_DEPTH = 32;
 export const MAX_PAYLOAD_JSON_CHARS = 256 * 1024;
 export const FORBIDDEN_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 export const STEP_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const stepIdSchema = z.string().regex(STEP_ID_PATTERN);
+export const specUsesBindings = (spec: { version: number }): boolean =>
+  spec.version >= PROCESS_SPEC_V2_VERSION;
+
+const CUSTOMER_RETURN_MAX = {
+  text: CUSTOMER_RETURN_TEXT_MAX,
+  reason: CUSTOMER_RETURN_REASON_MAX,
+  summary: CUSTOMER_RETURN_TEXT_MAX,
+} as const;
 
 const BINDING_SEGMENT = /^[A-Za-z0-9_-]{1,64}$/;
 const CANONICAL_INDEX = /^(0|[1-9][0-9]*)$/;
@@ -331,6 +343,18 @@ export const valueBindingSchema: z.ZodType<ValueBinding> = z
     return parsed.binding;
   });
 
+export const plainPayload = z.unknown().transform((value, ctx): { [key: string]: JsonValue } => {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    const copy = copyJson(value, -1, new Set(), new Map(), { bindings: "ignore" })?.copy;
+    if (typeof copy === "object" && copy !== null && !Array.isArray(copy)) return copy;
+  }
+  ctx.addIssue({
+    code: "custom",
+    message: `Expected a plain JSON object with keys of 1 to 64 characters, no cycle, no hole, at most ${MAX_JSON_DEPTH} levels and ${MAX_PAYLOAD_JSON_CHARS} serialized bytes`,
+  });
+  return z.NEVER;
+});
+
 export const payloadWithBindings = z.unknown().transform((value, ctx): { [key: string]: JsonValue } => {
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {
     const fails: CopyFail[] = [];
@@ -360,7 +384,26 @@ const nonEmptyText = (max: number) =>
     .max(max)
     .refine((value) => value.trim().length > 0, "Expected a non-empty string");
 
-const textOrBinding = (max: number) => z.union([nonEmptyText(max), valueBindingSchema]);
+const textOrBinding = (max: number) =>
+  z.union([
+    nonEmptyText(max),
+    valueBindingSchema.superRefine((binding, ctx) => {
+      if (!Object.hasOwn(binding, "default") || binding.default === undefined) return;
+      if (typeof binding.default !== "string" || binding.default.trim().length === 0) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Expected a non-empty string default",
+          path: ["default"],
+        });
+      } else if (binding.default.length > max) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Default exceeds ${max} characters`,
+          path: ["default"],
+        });
+      }
+    }),
+  ]);
 
 export const processDeliverableSchema = z.strictObject({
   key: stepIdSchema,
@@ -387,12 +430,12 @@ export const processDeliverablesSchema = z
   });
 
 export const processCustomerReturnSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("none"), reason: nonEmptyText(2000).optional() }),
-  z.strictObject({ kind: z.literal("reply"), text: textOrBinding(8000) }),
+  z.strictObject({ kind: z.literal("none"), reason: nonEmptyText(CUSTOMER_RETURN_REASON_MAX).optional() }),
+  z.strictObject({ kind: z.literal("reply"), text: textOrBinding(CUSTOMER_RETURN_TEXT_MAX) }),
   z.strictObject({
     kind: z.literal("handoff"),
-    reason: textOrBinding(2000),
-    summary: textOrBinding(8000).optional(),
+    reason: textOrBinding(CUSTOMER_RETURN_REASON_MAX),
+    summary: textOrBinding(CUSTOMER_RETURN_TEXT_MAX).optional(),
   }),
 ]) satisfies z.ZodType<ProcessCustomerReturn>;
 
@@ -441,6 +484,7 @@ export interface BindingValidationIssue {
 
 export function validateSpecBindings(
   spec: {
+    version: number;
     triggers: readonly { kind: string }[];
     steps: readonly {
       id: string;
@@ -463,33 +507,35 @@ export function validateSpecBindings(
       path: ["customerReturn"],
     });
   }
-  for (let i = 0; i < spec.steps.length; i++) {
-    const step = spec.steps[i];
-    if (step === undefined || (step.kind !== "mutate_workspace" && step.kind !== "connector_action"))
-      continue;
-    for (const { binding, path } of collectBindings(step.config.input, ["steps", i, "config", "input"])) {
-      if (binding.fromStep === undefined) continue;
-      if (!ids.has(binding.fromStep)) {
-        issues.push({
-          code: "unknown_step",
-          message: `Step "${step.id}" binds to unknown step "${binding.fromStep}"`,
-          stepIds: [step.id, binding.fromStep],
-          path,
-        });
-      } else if (!upstream.get(step.id)?.has(binding.fromStep)) {
-        issues.push({
-          code: "binding_not_upstream",
-          message: `Step "${step.id}" binds to "${binding.fromStep}", which does not run before it`,
-          stepIds: [step.id],
-          path,
-        });
-      } else if (!step.context?.steps?.includes(binding.fromStep)) {
-        issues.push({
-          code: "binding_missing_context_step",
-          message: `Step "${step.id}" binds to "${binding.fromStep}" without declaring it in context.steps`,
-          stepIds: [step.id],
-          path,
-        });
+  if (specUsesBindings(spec)) {
+    for (let i = 0; i < spec.steps.length; i++) {
+      const step = spec.steps[i];
+      if (step === undefined || (step.kind !== "mutate_workspace" && step.kind !== "connector_action"))
+        continue;
+      for (const { binding, path } of collectBindings(step.config.input, ["steps", i, "config", "input"])) {
+        if (binding.fromStep === undefined) continue;
+        if (!ids.has(binding.fromStep)) {
+          issues.push({
+            code: "unknown_step",
+            message: `Step "${step.id}" binds to unknown step "${binding.fromStep}"`,
+            stepIds: [step.id, binding.fromStep],
+            path,
+          });
+        } else if (!upstream.get(step.id)?.has(binding.fromStep)) {
+          issues.push({
+            code: "binding_not_upstream",
+            message: `Step "${step.id}" binds to "${binding.fromStep}", which does not run before it`,
+            stepIds: [step.id],
+            path,
+          });
+        } else if (!step.context?.steps?.includes(binding.fromStep)) {
+          issues.push({
+            code: "binding_missing_context_step",
+            message: `Step "${step.id}" binds to "${binding.fromStep}" without declaring it in context.steps`,
+            stepIds: [step.id],
+            path,
+          });
+        }
       }
     }
   }
@@ -677,10 +723,18 @@ function resolveReturnField(
       : isBindingCandidate(value)
         ? resolveBindingCopied(value, scope, path, 0).copy
         : value;
+  const max = CUSTOMER_RETURN_MAX[field];
   if (typeof resolved !== "string" || resolved.trim().length === 0) {
     throw new BindingResolutionError(
       "invalid_customer_return_value",
       `customerReturn.${field} must resolve to a non-empty string`,
+      path,
+    );
+  }
+  if (resolved.length > max) {
+    throw new BindingResolutionError(
+      "invalid_customer_return_value",
+      `customerReturn.${field} exceeds ${max} characters`,
       path,
     );
   }

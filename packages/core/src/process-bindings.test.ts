@@ -502,6 +502,7 @@ describe("static binding and desk trigger validation", () => {
 
     const unreachableReturn = validateSpecBindings(
       {
+        version: 2,
         triggers: [{ kind: "desk" }],
         steps: [
           { id: "start", kind: "agent_task", config: { instructions: "Start" } },
@@ -715,19 +716,102 @@ describe("deterministic binding resolver", () => {
 
     for (const bad of [
       { kind: "none", reason: "   " },
+      { kind: "none", reason: "a".repeat(2001) },
       { kind: "reply", text: { fromInput: "empty" } },
       { kind: "reply", text: { fromInput: "count" } },
       { kind: "reply", text: { fromStep: "reply", path: "blank" } },
+      { kind: "reply", text: { fromInput: "overText" } },
+      { kind: "reply", text: { fromInput: "absent", default: "a".repeat(8001) } },
       { kind: "handoff", reason: { fromInput: "count" } },
+      { kind: "handoff", reason: { fromInput: "overReason" } },
+      { kind: "handoff", reason: { fromInput: "absent", default: "a".repeat(2001) } },
       { kind: "handoff", reason: "ok", summary: { fromInput: "empty" } },
+      { kind: "handoff", reason: "ok", summary: { fromInput: "overText" } },
+      { kind: "handoff", reason: "ok", summary: { fromInput: "absent", default: "a".repeat(8001) } },
     ] satisfies ProcessCustomerReturn[]) {
-      expect(() => resolveCustomerReturn(bad, scope)).toThrow(
-        expect.objectContaining({ code: "invalid_customer_return_value" }),
-      );
+      expect(() =>
+        resolveCustomerReturn(bad, {
+          ...scope,
+          input: { ...scope.input, overText: "a".repeat(8001), overReason: "a".repeat(2001) },
+        }),
+      ).toThrow(expect.objectContaining({ code: "invalid_customer_return_value" }));
+    }
+
+    const maxScope = {
+      input: { exactText: "a".repeat(8000), exactReason: "a".repeat(2000) },
+      steps: {},
+    };
+    expect(resolveCustomerReturn({ kind: "reply", text: { fromInput: "exactText" } }, maxScope)).toEqual({
+      kind: "reply",
+      text: "a".repeat(8000),
+    });
+    expect(
+      resolveCustomerReturn(
+        { kind: "reply", text: { fromInput: "missing", default: "a".repeat(8000) } },
+        maxScope,
+      ),
+    ).toEqual({ kind: "reply", text: "a".repeat(8000) });
+    expect(
+      resolveCustomerReturn(
+        {
+          kind: "handoff",
+          reason: { fromInput: "exactReason" },
+          summary: { fromInput: "exactText" },
+        },
+        maxScope,
+      ),
+    ).toEqual({ kind: "handoff", reason: "a".repeat(2000), summary: "a".repeat(8000) });
+
+    for (const badSchema of [
+      { kind: "reply", text: { fromInput: "x", default: "a".repeat(8001) } },
+      { kind: "reply", text: { fromInput: "x", default: "   " } },
+      { kind: "reply", text: { fromInput: "x", default: 123 } },
+      { kind: "handoff", reason: { fromInput: "x", default: "a".repeat(2001) } },
+      { kind: "handoff", reason: "ok", summary: { fromInput: "x", default: "a".repeat(8001) } },
+    ]) {
+      expect(processCustomerReturnSchema.safeParse(badSchema).success).toBe(false);
     }
 
     expect(() =>
+      resolveCustomerReturn({ kind: "reply", text: { fromStep: "absent" } as never }, scope),
+    ).toThrow();
+    expect(() =>
       resolveCustomerReturn({ kind: "reply", text: { fromStep: "reply", path: "absent" } }, scope),
     ).toThrow(expect.objectContaining({ code: "missing_value" }));
+  });
+
+  test("version 1 specs preserve literal payloads containing fromInput or fromStep keys", () => {
+    const legacy = {
+      version: 1,
+      name: "Legacy v1 literal keys",
+      triggers: [{ kind: "manual" }],
+      entry: "act",
+      steps: [
+        {
+          id: "act",
+          kind: "connector_action",
+          title: "Send legacy payload",
+          config: {
+            service: "slack",
+            action: "post",
+            effect: "K2",
+            input: {
+              metadata: { fromInput: "region", label: "old" },
+              nested: { fromInput: "region" },
+              ref: { fromStep: "ghost", path: "x" },
+            },
+          },
+        },
+      ],
+      edges: [],
+    };
+    const res = validateProcessSpec(legacy);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.spec.steps[0]?.kind === "connector_action" && res.spec.steps[0].config.input).toEqual({
+      metadata: { fromInput: "region", label: "old" },
+      nested: { fromInput: "region" },
+      ref: { fromStep: "ghost", path: "x" },
+    });
   });
 });

@@ -15,9 +15,9 @@ import {
   RiskTracker,
   type RunRisk,
 } from "@vanr/core/effects";
-import { type ProcessSpec, type ProcessStep, resolveInputBindings } from "@vanr/core/process-spec";
+import type { ProcessSpec, ProcessStep } from "@vanr/core/process-spec";
 import { SENSITIVE_TOOL } from "../integrations/catalog";
-import { isStagedWrite, previewInputOf } from "./effect-input";
+import * as effectInput from "./effect-input";
 
 export interface StepState {
   status: "failed" | "pending" | "running" | "skipped" | "succeeded" | "waiting";
@@ -810,11 +810,14 @@ function simulateStep(
       };
     }
     case "business_ci": {
-      const calls = gatedEffects(sim.spec, step.id).map((s) => {
-        const resolvedInput = previewInputOf(s, ctx);
-        return effectCall(s, { ...contextFor(s), ...(resolvedInput ? { resolvedInput } : {}) });
-      });
-      const verdict = businessCiVerdict(step, ctx, sim.policies ?? [], risk, calls, { dry: true });
+      const { calls, unresolved } = effectInput.buildGatedCalls(
+        sim.spec,
+        gatedEffects(sim.spec, step.id),
+        ctx,
+        (s, resolvedInput) => effectCall(s, effectInput.withPreviewInput(contextFor(s), resolvedInput)),
+      );
+      const base = businessCiVerdict(step, ctx, sim.policies ?? [], risk, calls, { dry: true });
+      const verdict = effectInput.mergeUnresolvedFindings(base, unresolved);
       const checks = (step.config.checks ?? []).map((c) => ({
         name: c.name,
         runnerId: c.runnerId,
@@ -854,13 +857,13 @@ function simulateStep(
           `The sector holds no active authorization for ${step.config.service}.${step.config.action}`,
         );
       }
-      const resolvedInput = isStagedWrite(step)
-        ? (step.config.input ?? {})
-        : resolveInputBindings(step.config.input, ctx);
-      let call = effectCall(step, { ...ec, resolvedInput });
+      let call = effectCall(step, {
+        ...ec,
+        resolvedInput: effectInput.resolveEffectInput(sim.spec, step, ctx),
+      });
       const scoped = (sim.toolPolicies ?? []).filter((p) => appliesToTool(p, call.tool));
       // Dry runs always ask on restricted tool policies and staged runner writes.
-      let ask = scoped.some((p) => p.restricted) || isStagedWrite(step);
+      let ask = scoped.some((p) => p.restricted) || effectInput.isStagedWrite(step);
       const visible = scoped.filter((p) => !p.restricted);
       if (visible.length > 0) {
         const v = policyVerdict({ calls: [call], ctx, policies: visible, risk });

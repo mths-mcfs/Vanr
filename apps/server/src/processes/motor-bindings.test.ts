@@ -61,10 +61,10 @@ beforeAll(async () => {
 
 afterAll(() => opened?.close());
 
-async function createRun(steps: ProcessStep[], input: Record<string, unknown>) {
+async function createRun(steps: ProcessStep[], input: Record<string, unknown>, version: 1 | 2 = 2) {
   const processId = newId("prc");
   const spec: ProcessSpec = {
-    version: 2,
+    version,
     name: "Bound",
     triggers: [{ kind: "manual" }],
     entry: steps[0]?.id,
@@ -284,6 +284,68 @@ describe("value bindings in the live motor", () => {
     expect(await drive(h.cfg, runId)).toBe("waiting");
     expect(h.ciCalls.map((c) => c.input)).toEqual([resolved]);
   });
+
+  test("business_ci suspends with gap_evidence when a gated effect has a pending root binding", async () => {
+    const h = harness();
+    const ci: ProcessStep = {
+      id: "ci",
+      title: "CI",
+      kind: "business_ci",
+      config: { action: "Pay", policyPageIds: ["pg_any"] },
+    };
+    const late: ProcessStep = {
+      id: "late",
+      title: "Late",
+      kind: "deterministic_code",
+      config: { source: JSON.stringify({ payload: { amount: 500 } }) },
+    };
+    const pay: ProcessStep = {
+      id: "pay",
+      title: "Pay",
+      kind: "connector_action",
+      context: { steps: ["late"] },
+      config: {
+        service: "slack",
+        action: "post",
+        effect: "K2",
+        input: { fromStep: "late", path: "payload" },
+      },
+    };
+    const runId = await createRun([ci, late, pay], { amount: 10 });
+    expect(await drive(h.cfg, runId)).toBe("waiting");
+    const [ciRow] = await attemptsOf(runId, "ci");
+    expect(ciRow?.status).toBe("waiting");
+    expect(ciRow?.output).toMatchObject({ outcome: "gap_evidence" });
+    expect(h.executed).toEqual([]);
+  });
+
+  test.each(kinds)(
+    "version 1 %s executes literal payloads containing fromInput keys unchanged",
+    async ({ kind }) => {
+      const h = harness();
+      const legacyInput = {
+        metadata: { fromInput: "region", label: "old" },
+        exact: { fromInput: "region" },
+      };
+      const step: ProcessStep =
+        kind === "connector_action"
+          ? {
+              id: "act",
+              title: "Act",
+              kind,
+              config: { service: "slack", action: "post", effect: "K2", input: legacyInput },
+            }
+          : {
+              id: "act",
+              title: "Act",
+              kind,
+              config: { target: "issue", operation: "create", input: legacyInput },
+            };
+      const runId = await createRun([step], { region: "north" }, 1);
+      expect(await drive(h.cfg, runId)).toBe("succeeded");
+      expect(h.executed).toEqual([legacyInput]);
+    },
+  );
 
   test("agent_task runs with no agent id", async () => {
     const h = harness();

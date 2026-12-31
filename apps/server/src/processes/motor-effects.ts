@@ -4,6 +4,7 @@ import {
   type ProcessSpec,
   type ProcessStep,
   resolveInputBindings,
+  specUsesBindings,
 } from "@vanr/core/process-spec";
 import { schema } from "@vanr/engine/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -152,10 +153,12 @@ export const effectUnknown = () =>
 
 export async function resolveAndPersistStepInput(
   deps: AppDeps,
+  spec: Pick<ProcessSpec, "version">,
   step: EffectStep,
   row: StepRow,
   ctx: StepContext,
 ): Promise<Record<string, unknown>> {
+  if (!specUsesBindings(spec)) return step.config.input ?? {};
   return deps.db.transaction(async (tx) => {
     const [cur] = await tx
       .select({ input: processRunSteps.input, status: processRunSteps.status })
@@ -186,7 +189,7 @@ export async function workspaceEffect(
   deps: AppDeps,
   cfg: MotorConfig,
   run: RunRow,
-  _spec: ProcessSpec,
+  spec: ProcessSpec,
   step: Extract<ProcessStep, { kind: "mutate_workspace" }>,
   row: StepRow,
   ctx: StepContext,
@@ -194,7 +197,7 @@ export async function workspaceEffect(
 ): Promise<KindResult> {
   const port = cfg.executors.mutate;
   if (!port) throw missing("workspace writer");
-  const resolvedInput = await resolveAndPersistStepInput(deps, step, row, ctx);
+  const resolvedInput = await resolveAndPersistStepInput(deps, spec, step, row, ctx);
   const ec = await effectContextFor(deps, cfg, run, step, resolvedInput);
   if (!(await gateEffect(deps, cfg, run, step, row, ctx, risk, undefined, ec))) return "waiting";
   const key = effectKeyOf(run, step);
