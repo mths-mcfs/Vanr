@@ -194,7 +194,7 @@ export async function recordStep(deps: AppDeps, input: StepInput): Promise<boole
 export function toBrowserLogEntry(row: BrowserLogEntryRow): BrowserLogEntry {
   return {
     id: row.id,
-    agentId: row.agentId,
+    agentId: row.agentId ?? "",
     runId: row.runId,
     channelId: row.channelId,
     tool: row.tool,

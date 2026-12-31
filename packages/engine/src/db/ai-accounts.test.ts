@@ -37,16 +37,20 @@ describe("0040 ai execution accounts and inference schema", () => {
       await pg.exec("COMMIT");
     };
     try {
-      for (const entry of journal.entries.slice(0, -1)) await apply(entry.tag);
+      const targetIdx = journal.entries.findIndex(
+        (entry) => entry.tag === "0040_ai_execution_accounts_and_inference",
+      );
+      if (targetIdx < 0) throw new Error("missing 0040_ai_execution_accounts_and_inference migration entry");
+      for (const entry of journal.entries.slice(0, targetIdx)) await apply(entry.tag);
       await pg.exec(`
         insert into users (id, name, email) values ('u_pre', 'Pre', 'pre@example.com');
         insert into workspaces (id, name) values ('w_pre', 'Pre WS');
         insert into runners (id, workspace_id, name, token_hash, store_key, paired_by_user_id)
           values ('rnr_pre', 'w_pre', 'Existing Runner', 'th_pre', 'sk_pre', 'u_pre');
       `);
-      const last = journal.entries.at(-1);
-      if (!last) throw new Error("missing latest migration entry");
-      await apply(last.tag);
+      const target = journal.entries[targetIdx];
+      if (!target) throw new Error("missing 0040_ai_execution_accounts_and_inference migration entry");
+      await apply(target.tag);
       const row = (
         await pg.query<{ scope: string; roles: string[]; max_concurrent_harnesses: number }>(
           "select scope, roles, max_concurrent_harnesses from runners where id = 'rnr_pre'",
