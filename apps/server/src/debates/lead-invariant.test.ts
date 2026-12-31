@@ -165,6 +165,36 @@ describe("the lead of a debate", () => {
   );
 
   test(
+    "a lead archived during a budget failure, with no votes, stalls without concluding",
+    async () => {
+      const { workspaceId, sectorId, principal } = await setup();
+      const row = await concluding(await open(workspaceId, [sectorId]));
+      const deps = {
+        ...server.deps,
+        runtime: {
+          ...server.deps.runtime,
+          complete: async () => {
+            await archive(principal.id);
+            return { ok: false as const, code: "budget" as const, error: "Budget exhausted" };
+          },
+        },
+      };
+      await synthesize(deps, row);
+      const [after] = await server.deps.db.select().from(debates).where(eq(debates.id, row.id));
+      if (!after) throw new Error("no debate");
+      expectStalled(after, principal.id);
+      const posts = await server.deps.db.select().from(debatePosts).where(eq(debatePosts.debateId, row.id));
+      expect(posts).toEqual([]);
+      const outbox = await server.deps.db
+        .select()
+        .from(effectKeys)
+        .where(eq(effectKeys.workspaceId, workspaceId));
+      expect(outbox).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
     "an archived or missing lead with valid votes still closes the debate on them",
     async () => {
       const { workspaceId, sectorId, principal } = await setup();

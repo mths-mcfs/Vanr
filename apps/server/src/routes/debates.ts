@@ -90,17 +90,7 @@ import {
   suggestionMessage,
 } from "./debate-suggestions";
 
-const {
-  debates,
-  debatePosts,
-  agents,
-  members,
-  runs,
-  issues,
-  sectors,
-  projects,
-  channelMemberships,
-} = schema;
+const { debates, debatePosts, agents, members, runs, issues, sectors, projects, channelMemberships } = schema;
 const person = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const ids = z.array(z.string().min(1).max(64)).max(20);
 export const DEBATE_SECTORS_MAX = 8;
