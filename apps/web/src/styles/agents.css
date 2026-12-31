@@ -1242,7 +1242,6 @@
     border: 1px solid var(--vr-line);
     border-radius: var(--vr-radius-2);
     background-color: var(--vr-bg-sunken);
-    transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .ai-accounts__key[data-tone="open"] {
@@ -1334,12 +1333,6 @@
   @media (max-width: 36rem) {
     .ai-accounts__keys {
       grid-template-columns: minmax(0, 1fr);
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .ai-accounts__key {
-      transition: none;
     }
   }
 }

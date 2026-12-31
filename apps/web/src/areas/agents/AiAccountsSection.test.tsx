@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
+import type { AiAccountRunnerSummary } from "@vanr/client";
 import type { AiExecutionAccount, AiExecutionGrant } from "@vanr/contract";
 import type { FakeServer } from "../../../dev/fake-server.ts";
 import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
-import type { AiAccountRunnerSummary } from "./ai-accounts-client.ts";
 
 const WORKSPACE = "workspace_birchwood";
 const RUNNERS_PATH = `/workspace/${WORKSPACE}/settings/runners`;

@@ -1,5 +1,5 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useApiQuery, useVanrClient } from "@vanr/client/react";
+import type { AiAccountRunnerSummary } from "@vanr/client";
+import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import {
   type AiAccountKind,
   type AiAccountSharing,
@@ -13,12 +13,6 @@ import { Button, Callout, Checkbox, Dialog, DialogContent, Field, Input, Select,
 import { type FormEvent, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import {
-  type AiAccountRunnerSummary,
-  aiAccountsQueryKey,
-  createAiAccount,
-  grantAiAccount,
-} from "./ai-accounts-client.ts";
 import { useOutcome } from "./shared.tsx";
 
 const ALL_SECTORS_VALUE = "__all_sectors__";
@@ -47,8 +41,6 @@ export function RegisterAiAccountDialog({
   const common = useMessages("common");
   const describe = useErrorMessage("settings");
   const outcome = useOutcome();
-  const client = useVanrClient();
-  const queryClient = useQueryClient();
 
   const credentials = useApiQuery("listCredentials", { workspaceId }, { enabled: canManageCredentials });
   const activeCredentials = (credentials.data ?? []).filter((cred) => cred.revokedAt === null);
@@ -74,9 +66,23 @@ export function RegisterAiAccountDialog({
   const [maxConcurrency, setMaxConcurrency] = useState("");
 
   const parsedConcurrency = parseOptionalNumber(maxConcurrency, true);
-  const create = useMutation({
-    mutationFn: () =>
-      createAiAccount(client, workspaceId, {
+  const create = useApiMutation("createAiAccount", {
+    invalidates: () => [{ method: "listAiAccounts" as const, args: { workspaceId } }],
+    onSuccess: (created) => {
+      outcome.done(t("aiAccounts.dialog.registeredDone", { label: created.label }));
+      onClose();
+    },
+  });
+
+  const bindingReady = kind === "api_credential" ? resolvedCredentialId !== "" : resolvedRunnerId !== "";
+  const ready = !create.isPending && label.trim() !== "" && bindingReady && parsedConcurrency !== undefined;
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!ready) return;
+    create.mutate({
+      workspaceId,
+      body: {
         label: label.trim(),
         kind,
         sharing,
@@ -88,20 +94,8 @@ export function RegisterAiAccountDialog({
           parsedConcurrency !== undefined && {
             maxConcurrency: parsedConcurrency,
           }),
-      }),
-    onSuccess: async (created) => {
-      await queryClient.invalidateQueries({ queryKey: aiAccountsQueryKey(workspaceId) });
-      outcome.done(t("aiAccounts.dialog.registeredDone", { label: created.label }));
-      onClose();
-    },
-  });
-
-  const bindingReady = kind === "api_credential" ? resolvedCredentialId !== "" : resolvedRunnerId !== "";
-  const ready = !create.isPending && label.trim() !== "" && bindingReady && parsedConcurrency !== undefined;
-
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    if (ready) create.mutate();
+      },
+    });
   };
 
   return (
@@ -259,8 +253,6 @@ export function GrantAiAccountDialog({
   const common = useMessages("common");
   const describe = useErrorMessage("settings");
   const outcome = useOutcome();
-  const client = useVanrClient();
-  const queryClient = useQueryClient();
 
   const sectors = useApiQuery("listSectors", { workspaceId });
   const activeSectors = (sectors.data ?? []).filter((sector) => sector.archivedAt === null);
@@ -275,17 +267,9 @@ export function GrantAiAccountDialog({
   const parsedDailyRuns = parseOptionalNumber(maxDailyRuns, true);
   const parsedMonthlyUsd = parseOptionalNumber(maxMonthlyUsd, false);
 
-  const grant = useMutation({
-    mutationFn: () =>
-      grantAiAccount(client, workspaceId, account.id, {
-        purposes,
-        sectorId: sectorId === ALL_SECTORS_VALUE ? null : sectorId,
-        maxConcurrency: parsedConcurrency ?? null,
-        maxDailyRuns: parsedDailyRuns ?? null,
-        maxMonthlyUsd: parsedMonthlyUsd ?? null,
-      }),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: aiAccountsQueryKey(workspaceId) });
+  const grant = useApiMutation("grantAiAccount", {
+    invalidates: () => [{ method: "listAiAccounts" as const, args: { workspaceId } }],
+    onSuccess: () => {
       outcome.done(t("aiAccounts.grantDone", { label: account.label }));
       onClose();
     },
@@ -335,7 +319,18 @@ export function GrantAiAccountDialog({
           className="provider-form"
           onSubmit={(event) => {
             event.preventDefault();
-            if (ready) grant.mutate();
+            if (!ready) return;
+            grant.mutate({
+              workspaceId,
+              accountId: account.id,
+              body: {
+                purposes,
+                sectorId: sectorId === ALL_SECTORS_VALUE ? null : sectorId,
+                maxConcurrency: parsedConcurrency ?? null,
+                maxDailyRuns: parsedDailyRuns ?? null,
+                maxMonthlyUsd: parsedMonthlyUsd ?? null,
+              },
+            });
           }}
         >
           <fieldset className="agent-fieldset">

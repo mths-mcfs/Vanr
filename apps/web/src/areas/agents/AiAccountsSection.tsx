@@ -1,6 +1,5 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { isApiError } from "@vanr/client";
-import { useApiQuery, useVanrClient } from "@vanr/client/react";
+import { type AiAccountRunnerSummary, type AiAccountWithGrants, isApiError } from "@vanr/client";
+import { useApiMutation, useApiQuery } from "@vanr/client/react";
 import { type AiExecutionAccount, type AiExecutionGrant, can } from "@vanr/contract";
 import { Button, Callout, ConfirmDialog, EmptyState, Group } from "@vanr/ui";
 import { Plus } from "lucide-react";
@@ -8,15 +7,6 @@ import { useState } from "react";
 import { useRouteParams } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { GrantAiAccountDialog, RegisterAiAccountDialog } from "./AiAccountsDialogs.tsx";
-import {
-  type AiAccountRunnerSummary,
-  type AiAccountWithGrants,
-  aiAccountsQueryKey,
-  consentAiAccount,
-  listAiAccounts,
-  revokeAiAccountConsent,
-  revokeAiAccountGrant,
-} from "./ai-accounts-client.ts";
 import { PartError, PartLoading, useAgentRights, useOutcome } from "./shared.tsx";
 
 type ConfirmAction =
@@ -28,47 +18,54 @@ export function AiAccountsSection() {
   const t = useMessages("settings");
   const common = useMessages("common");
   const outcome = useOutcome();
-  const client = useVanrClient();
-  const queryClient = useQueryClient();
   const { workspaceId } = useRouteParams("settings");
   const rights = useAgentRights(workspaceId);
   const canManageCredentials = can(rights.role, "manage_credentials");
   const currentUserId = rights.userId;
 
-  const accountsQuery = useQuery({
-    queryKey: aiAccountsQueryKey(workspaceId),
-    queryFn: ({ signal }) => listAiAccounts(client, workspaceId, { signal }),
-    retry: false,
-  });
+  const accountsQuery = useApiQuery("listAiAccounts", { workspaceId }, { retry: false });
   const sectorsQuery = useApiQuery("listSectors", { workspaceId });
 
   const [registering, setRegistering] = useState(false);
   const [grantingAccount, setGrantingAccount] = useState<AiExecutionAccount | null>(null);
   const [confirming, setConfirming] = useState<ConfirmAction | null>(null);
 
-  const confirmMutation = useMutation({
-    mutationFn: async (action: ConfirmAction) => {
-      if (action.kind === "offer") {
-        const updated = await consentAiAccount(client, workspaceId, action.account.id);
-        return t("aiAccounts.offeredDone", { label: updated.label });
-      }
-      if (action.kind === "revokeConsent") {
-        const updated = await revokeAiAccountConsent(client, workspaceId, action.account.id);
-        return t("aiAccounts.consentRevokedDone", { label: updated.label });
-      }
-      await revokeAiAccountGrant(client, workspaceId, action.account.id, action.grant.id);
-      return t("aiAccounts.grantRevokedDone");
-    },
-    onSuccess: async (message) => {
-      await queryClient.invalidateQueries({ queryKey: aiAccountsQueryKey(workspaceId) });
+  const invalidates = () => [{ method: "listAiAccounts" as const, args: { workspaceId } }];
+  const offerMutation = useApiMutation("consentAiAccount", {
+    invalidates,
+    onSuccess: (updated) => {
       setConfirming(null);
-      outcome.done(message);
+      outcome.done(t("aiAccounts.offeredDone", { label: updated.label }));
     },
     onError: (error) => {
       setConfirming(null);
       outcome.failed(error);
     },
   });
+  const revokeConsentMutation = useApiMutation("revokeAiAccountConsent", {
+    invalidates,
+    onSuccess: (updated) => {
+      setConfirming(null);
+      outcome.done(t("aiAccounts.consentRevokedDone", { label: updated.label }));
+    },
+    onError: (error) => {
+      setConfirming(null);
+      outcome.failed(error);
+    },
+  });
+  const revokeGrantMutation = useApiMutation("revokeAiAccountGrant", {
+    invalidates,
+    onSuccess: () => {
+      setConfirming(null);
+      outcome.done(t("aiAccounts.grantRevokedDone"));
+    },
+    onError: (error) => {
+      setConfirming(null);
+      outcome.failed(error);
+    },
+  });
+  const confirmBusy =
+    offerMutation.isPending || revokeConsentMutation.isPending || revokeGrantMutation.isPending;
 
   if (accountsQuery.isPending) return <PartLoading />;
   if (accountsQuery.isError) {
@@ -206,9 +203,20 @@ export function AiAccountsSection() {
         confirmLabel={confirmText.label}
         cancelLabel={common("action.cancel")}
         tone={confirming?.kind === "offer" ? "default" : "danger"}
-        confirming={confirmMutation.isPending}
+        confirming={confirmBusy}
         onConfirm={() => {
-          if (confirming !== null) confirmMutation.mutate(confirming);
+          if (confirming === null) return;
+          if (confirming.kind === "offer") {
+            offerMutation.mutate({ workspaceId, accountId: confirming.account.id });
+          } else if (confirming.kind === "revokeConsent") {
+            revokeConsentMutation.mutate({ workspaceId, accountId: confirming.account.id });
+          } else {
+            revokeGrantMutation.mutate({
+              workspaceId,
+              accountId: confirming.account.id,
+              grantId: confirming.grant.id,
+            });
+          }
         }}
       />
     </section>

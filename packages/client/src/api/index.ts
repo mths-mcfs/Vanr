@@ -2,6 +2,7 @@ import type { AnyEndpoint } from "../endpoint.ts";
 import { account } from "./account.ts";
 import { agentLab } from "./agent-lab.ts";
 import { agents } from "./agents.ts";
+import { aiAccounts } from "./ai-accounts.ts";
 import { assignments } from "./assignments.ts";
 import { bases } from "./bases.ts";
 import { chat } from "./chat.ts";
@@ -26,6 +27,7 @@ export const AREAS = {
   chat,
   agents,
   agentLab,
+  aiAccounts,
   control,
   integrations,
   plugins,
@@ -51,6 +53,7 @@ export const endpoints = {
   ...chat,
   ...agents,
   ...agentLab,
+  ...aiAccounts,
   ...control,
   ...integrations,
   ...plugins,

@@ -1,4 +1,5 @@
 export type * from "./api/agents.ts";
+export type * from "./api/ai-accounts.ts";
 export type * from "./api/assignments.ts";
 export type * from "./api/bases.ts";
 export type * from "./api/chat.ts";
