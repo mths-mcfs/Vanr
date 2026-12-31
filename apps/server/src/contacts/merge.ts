@@ -1,6 +1,6 @@
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { lockWorkspaceKeyShare, visibleDeskConversationsSql } from "../desk/access";
 import { badRequest, conflict, forbidden, notFound } from "../http";
@@ -281,7 +281,6 @@ export async function confirmContactMerge(
 ): Promise<DeskContactMergeDto> {
   if (input.sourceContactId === input.targetContactId)
     throw badRequest("Source and target contacts must differ");
-  const now = deps.now();
   const row = await deps.db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     await lockWorkspaceKeyShare(tx, me.workspaceId);
@@ -320,6 +319,25 @@ export async function confirmContactMerge(
       throw conflict("contact.merge_invalid_state", "Both contacts must be active and unmerged");
     }
 
+    const pairIds = [source.id, target.id];
+    const [latestMerge] = await tx
+      .select({ confirmedAt: mergesTbl.confirmedAt })
+      .from(mergesTbl)
+      .where(
+        and(
+          eq(mergesTbl.workspaceId, me.workspaceId),
+          isNotNull(mergesTbl.confirmedAt),
+          or(inArray(mergesTbl.sourceContactId, pairIds), inArray(mergesTbl.targetContactId, pairIds)),
+        ),
+      )
+      .orderBy(desc(mergesTbl.confirmedAt))
+      .limit(1);
+    const wallNow = deps.now();
+    const confirmedAt =
+      latestMerge?.confirmedAt && latestMerge.confirmedAt.getTime() >= wallNow.getTime()
+        ? new Date(latestMerge.confirmedAt.getTime() + 1)
+        : wallNow;
+
     const [identityRows, convRows] = await Promise.all([
       tx
         .select({ id: identitiesTbl.id })
@@ -338,7 +356,7 @@ export async function confirmContactMerge(
     if (movedIdentityIds.length > 0) {
       await tx
         .update(identitiesTbl)
-        .set({ contactId: target.id, updatedAt: now })
+        .set({ contactId: target.id, updatedAt: confirmedAt })
         .where(
           and(
             eq(identitiesTbl.workspaceId, me.workspaceId),
@@ -361,11 +379,16 @@ export async function confirmContactMerge(
     }
     await tx
       .update(contactsTbl)
-      .set({ mergedIntoContactId: target.id, mergedAt: now, mergedByUserId: me.userId, updatedAt: now })
+      .set({
+        mergedIntoContactId: target.id,
+        mergedAt: confirmedAt,
+        mergedByUserId: me.userId,
+        updatedAt: confirmedAt,
+      })
       .where(and(eq(contactsTbl.workspaceId, me.workspaceId), eq(contactsTbl.id, source.id)));
     await tx
       .update(contactsTbl)
-      .set({ updatedAt: now })
+      .set({ updatedAt: confirmedAt })
       .where(and(eq(contactsTbl.workspaceId, me.workspaceId), eq(contactsTbl.id, target.id)));
 
     if (existingMerge) {
@@ -377,8 +400,8 @@ export async function confirmContactMerge(
           movedIdentityIds,
           movedConversationIds,
           confirmedByUserId: me.userId,
-          confirmedAt: now,
-          updatedAt: now,
+          confirmedAt,
+          updatedAt: confirmedAt,
         })
         .where(and(eq(mergesTbl.workspaceId, me.workspaceId), eq(mergesTbl.id, existingMerge.id)))
         .returning();
@@ -398,9 +421,9 @@ export async function confirmContactMerge(
         movedIdentityIds,
         movedConversationIds,
         confirmedByUserId: me.userId,
-        confirmedAt: now,
-        createdAt: now,
-        updatedAt: now,
+        confirmedAt,
+        createdAt: confirmedAt,
+        updatedAt: confirmedAt,
       })
       .returning();
     if (!inserted) throw new Error("Failed to insert contact merge");
@@ -414,7 +437,6 @@ export async function revertContactMerge(
   me: WorkspaceMember,
   mergeId: string,
 ): Promise<DeskContactMergeDto> {
-  const now = deps.now();
   const row = await deps.db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     await lockWorkspaceKeyShare(tx, me.workspaceId);
@@ -436,6 +458,7 @@ export async function revertContactMerge(
       mergeRef.targetContactId,
       "update",
     );
+    const now = deps.now();
     const [merge] = await tx
       .select()
       .from(mergesTbl)
@@ -464,14 +487,7 @@ export async function revertContactMerge(
             eq(mergesTbl.status, "merged"),
             ne(mergesTbl.id, merge.id),
             or(inArray(mergesTbl.sourceContactId, pairIds), inArray(mergesTbl.targetContactId, pairIds)),
-            or(
-              gt(mergesTbl.confirmedAt, merge.confirmedAt),
-              and(
-                eq(mergesTbl.confirmedAt, merge.confirmedAt),
-                eq(mergesTbl.targetContactId, merge.targetContactId),
-                gt(mergesTbl.id, merge.id),
-              ),
-            ),
+            gt(mergesTbl.confirmedAt, merge.confirmedAt),
           ),
         )
         .limit(1);

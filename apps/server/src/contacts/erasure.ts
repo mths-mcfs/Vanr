@@ -300,6 +300,7 @@ async function redactDecisions(
     await tx
       .update(decisionItems)
       .set({
+        status: sql`case when ${decisionItems.status} = 'pending' then 'canceled' else ${decisionItems.status} end`,
         title: MARKER,
         summary: MARKER,
         payload: {
@@ -524,6 +525,13 @@ async function lockContactClosure(tx: Db, workspaceId: string, rootContactId: st
   const byId = new Map(lockedContacts.map((row) => [row.id, row]));
   const root = byId.get(rootContactId);
   if (!root || root.erasedAt !== null) throw notFound("Contact not found");
+  if (root.mergedIntoContactId !== null) {
+    throw conflict(
+      "contact.erasure_merged_source",
+      "Cannot erase a merged contact; erase the target contact instead",
+      { mergedIntoContactId: root.mergedIntoContactId },
+    );
+  }
   for (const row of lockedContacts) {
     if (row.id === rootContactId) continue;
     let current: typeof row | undefined = row;

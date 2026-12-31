@@ -9,12 +9,15 @@ import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { call, ws } from "../../test/route-calls";
 import { memberOf, type Person, seedWorkspace } from "../../test/seed";
 import type { WorkspaceMember } from "../context";
+import { DESK_TEAM_CONSULT_REQUESTED, handleDeskTeamConsultRequested } from "../desk/consult";
 import {
   DESK_DECISION_RELAY_APPLIED,
   DESK_DECISION_RELAY_EFFECT_KIND,
   deskDecisionRelayDedupeKey,
   listDeskDecisionRelayOutcomes,
 } from "../desk/decision-relay-outcomes";
+import { DESK_HANDOFF_REQUESTED, DESK_KNOWLEDGE_GAP, deskOutcomes } from "../desk/outcomes";
+import type { BusEvent } from "../events/bus";
 import { deskAttachmentBlobKey } from "../integrations/desk-inbound-media-helpers";
 import type { RunningServer } from "../server";
 import { type DeskLgpdErasureReport, retryPendingLgpdBlobCleanups } from "./erasure";
@@ -2175,6 +2178,250 @@ describe("desk contacts Round 1 regression fixes", () => {
       expect(outcomes.get(decFailed)?.record.status).toBe("failed");
       expect(outcomes.get(decFailed)?.record.detail).toBe("erased_lgpd");
       expect(outcomes.get(decFailed)?.deliveryError).toBe("erased_lgpd");
+    },
+    SERVER_TEST_MS,
+  );
+});
+
+describe("desk contacts Round 2 regression fixes", () => {
+  test(
+    "assigns strictly increasing confirmedAt under a frozen clock and enforces reverse-order revert",
+    async () => {
+      const t = await setupTeam("r2clock");
+      const cA = await seedContact(t.workspaceId, { displayName: "A" });
+      const cB = await seedContact(t.workspaceId, { displayName: "B" });
+      const cC = await seedContact(t.workspaceId, { displayName: "C" });
+      const adminMe = asMember(t.workspaceId, t.admin, "owner");
+      const fixedNow = new Date("2026-06-15T12:00:00.000Z");
+      const origNow = server.deps.now;
+      let mAC: DeskContactMergeDto;
+      let mBC: DeskContactMergeDto;
+      server.deps.now = () => fixedNow;
+      try {
+        mAC = await confirmContactMerge(server.deps, adminMe, { sourceContactId: cA, targetContactId: cC });
+        mBC = await confirmContactMerge(server.deps, adminMe, { sourceContactId: cB, targetContactId: cC });
+      } finally {
+        server.deps.now = origNow;
+      }
+
+      expect(mAC.confirmedAt).not.toBeNull();
+      expect(mBC.confirmedAt).not.toBeNull();
+      expect(Date.parse(mBC.confirmedAt as string)).toBeGreaterThan(Date.parse(mAC.confirmedAt as string));
+
+      const revACFirst = await call(t.admin, "POST", `${t.w}/desk/contacts/merges/${mAC.id}/revert`);
+      expect(revACFirst.status).toBe(409);
+      expect((revACFirst.body as { error?: { code?: string } }).error?.code).toBe(
+        "contact.merge_out_of_order",
+      );
+
+      expect((await call(t.admin, "POST", `${t.w}/desk/contacts/merges/${mBC.id}/revert`)).status).toBe(200);
+      expect((await call(t.admin, "POST", `${t.w}/desk/contacts/merges/${mAC.id}/revert`)).status).toBe(200);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "rejects erasing a merged source contact while keeping records intact and target erasure working",
+    async () => {
+      const t = await setupTeam("r2src");
+      const bridge = await createBridge(t.admin, t.w, {
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "WA R2",
+        sectorId: t.sectorA,
+      });
+      const cA = await seedContact(t.workspaceId, { displayName: "Merged Src" });
+      const cB = await seedContact(t.workspaceId, { displayName: "Active Tgt" });
+      const idA = await seedIdentity(t.workspaceId, cA, {
+        platform: "whatsapp",
+        identityKind: "phone",
+        identityValue: "5511966660001",
+      });
+      const convA = await seedConv(t.workspaceId, bridge, { contactId: cA });
+      const adminMe = asMember(t.workspaceId, t.admin, "owner");
+      const merged = await confirmContactMerge(server.deps, adminMe, {
+        sourceContactId: cA,
+        targetContactId: cB,
+      });
+
+      const eraseSrc = await call(t.admin, "DELETE", `${t.w}/desk/contacts/${cA}`);
+      expect(eraseSrc.status).toBe(409);
+      expect((eraseSrc.body as { error?: { code?: string } }).error?.code).toBe(
+        "contact.erasure_merged_source",
+      );
+
+      const contactsAfter = await server.deps.db
+        .select()
+        .from(deskContacts)
+        .where(inArray(deskContacts.id, [cA, cB]));
+      expect(contactsAfter.every((row) => row.erasedAt === null)).toBe(true);
+      expect(contactsAfter.find((row) => row.id === cA)?.mergedIntoContactId).toBe(cB);
+      const [idAfter] = await server.deps.db
+        .select({ contactId: deskContactIdentities.contactId })
+        .from(deskContactIdentities)
+        .where(eq(deskContactIdentities.id, idA));
+      const [convAfter] = await server.deps.db
+        .select({ contactId: externalConversations.contactId })
+        .from(externalConversations)
+        .where(eq(externalConversations.id, convA));
+      expect(idAfter?.contactId).toBe(cB);
+      expect(convAfter?.contactId).toBe(cB);
+
+      expect((await call(t.admin, "POST", `${t.w}/desk/contacts/merges/${merged.id}/revert`)).status).toBe(
+        200,
+      );
+      await confirmContactMerge(server.deps, adminMe, { sourceContactId: cA, targetContactId: cB });
+      expect((await call(t.admin, "DELETE", `${t.w}/desk/contacts/${cB}`)).status).toBe(200);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "cancels erased pending desk decisions and rejects subsequent resolve attempts",
+    async () => {
+      const t = await setupTeam("r2dec");
+      const bridge = await createBridge(t.admin, t.w, {
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "WA Dec",
+        sectorId: t.sectorA,
+      });
+      const contactId = await seedContact(t.workspaceId, { displayName: "Pending Victim" });
+      const convId = await seedConv(t.workspaceId, bridge, { contactId });
+      const decisionId = newId("dec");
+      await server.deps.db.insert(decisionItems).values({
+        id: decisionId,
+        workspaceId: t.workspaceId,
+        sectorId: t.sectorA,
+        kind: "desk_handoff",
+        status: "pending",
+        title: "Pending handoff",
+        summary: "Customer asked for human",
+        subjectKind: "desk_conversation",
+        subjectId: convId,
+        payload: { bridgeId: bridge.id, sectorId: t.sectorA, conversationId: convId },
+      });
+
+      expect((await call(t.admin, "DELETE", `${t.w}/desk/conversations/${convId}`)).status).toBe(200);
+      const [erased] = await server.deps.db
+        .select()
+        .from(decisionItems)
+        .where(eq(decisionItems.id, decisionId));
+      expect(erased?.status).toBe("canceled");
+      expect(erased?.title).toBe(ERASURE_MARKER);
+      expect(erased?.resolution).toBeNull();
+
+      const resolveRes = await call(t.admin, "POST", `${t.w}/decisions/${decisionId}/resolve`, {
+        choice: "approve",
+        note: "Should not persist",
+        desk: { replyCustomer: { text: "Should not send" } },
+      });
+      expect(resolveRes.status).toBe(409);
+      const [afterAttempt] = await server.deps.db
+        .select()
+        .from(decisionItems)
+        .where(eq(decisionItems.id, decisionId));
+      expect(afterAttempt?.status).toBe("canceled");
+      expect(afterAttempt?.resolution).toBeNull();
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "skips delayed outcome and consult consumers when conversation is erased or source event is redacted",
+    async () => {
+      const t = await setupTeam("r2delay");
+      const bridge = await createBridge(t.admin, t.w, {
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "WA Delay",
+        sectorId: t.sectorA,
+      });
+      const contactId = await seedContact(t.workspaceId, { displayName: "Delayed Victim" });
+      const erasedConvId = await seedConv(t.workspaceId, bridge, { contactId });
+      const liveConvId = await seedConv(t.workspaceId, bridge, { contactId });
+      const makeEvent = (
+        id: string,
+        type: string,
+        convId: string,
+        extra: Record<string, unknown>,
+      ): BusEvent => ({
+        id,
+        workspaceId: t.workspaceId,
+        sectorId: t.sectorA,
+        type,
+        subjectKind: "desk_conversation",
+        subjectId: convId,
+        actor: null,
+        source: `desk:${bridge.id}`,
+        untrusted: true,
+        occurredAt: new Date("2026-06-15T12:00:00.000Z").toISOString(),
+        attempt: 1,
+        dedupeKey: null,
+        payload: { bridgeId: bridge.id, ...extra },
+      });
+
+      const erasedHandoff = makeEvent(newId("evt"), DESK_HANDOFF_REQUESTED, erasedConvId, {
+        reason: "human",
+        summary: "Late handoff",
+      });
+      const erasedGap = makeEvent(newId("evt"), DESK_KNOWLEDGE_GAP, erasedConvId, {
+        question: "Late gap question",
+        summary: "Late gap",
+      });
+      const erasedConsult = makeEvent(newId("evt"), DESK_TEAM_CONSULT_REQUESTED, erasedConvId, {
+        question: "Late consult question",
+        summary: "Late consult",
+      });
+
+      expect((await call(t.admin, "DELETE", `${t.w}/desk/conversations/${erasedConvId}`)).status).toBe(200);
+
+      const outcomes = deskOutcomes(server.deps, {} as T.ProcessLaunchPort);
+      await outcomes.handle(erasedHandoff);
+      await outcomes.handle(erasedGap);
+      await handleDeskTeamConsultRequested(server.deps, erasedConsult);
+
+      const redactedHandoff = makeEvent(newId("evt"), DESK_HANDOFF_REQUESTED, liveConvId, {
+        reason: "human",
+        summary: "Redacted handoff",
+      });
+      const redactedGap = makeEvent(newId("evt"), DESK_KNOWLEDGE_GAP, liveConvId, {
+        question: "Redacted gap question",
+        summary: "Redacted gap",
+      });
+      const redactedConsult = makeEvent(newId("evt"), DESK_TEAM_CONSULT_REQUESTED, liveConvId, {
+        question: "Redacted consult question",
+        summary: "Redacted consult",
+      });
+      await server.deps.db.insert(domainEvents).values(
+        [redactedHandoff, redactedGap, redactedConsult].map((ev) => ({
+          id: ev.id,
+          workspaceId: ev.workspaceId,
+          sectorId: ev.sectorId,
+          type: ev.type,
+          subjectKind: ev.subjectKind,
+          subjectId: ev.subjectId,
+          actor: null,
+          source: ev.source,
+          untrusted: true,
+          payload: { ...ev.payload, redacted: true },
+        })),
+      );
+
+      await outcomes.handle(redactedHandoff);
+      await outcomes.handle(redactedGap);
+      await handleDeskTeamConsultRequested(server.deps, redactedConsult);
+
+      const created = await server.deps.db
+        .select({ id: decisionItems.id })
+        .from(decisionItems)
+        .where(
+          and(
+            eq(decisionItems.workspaceId, t.workspaceId),
+            inArray(decisionItems.subjectId, [erasedConvId, liveConvId]),
+          ),
+        );
+      expect(created).toHaveLength(0);
     },
     SERVER_TEST_MS,
   );
