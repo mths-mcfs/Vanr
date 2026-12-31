@@ -1,6 +1,6 @@
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { SectorExecutionProfile, SectorPatch, SectorPolicy } from "@vanr/contract";
+import type { Sector, SectorExecutionProfile, SectorPatch, SectorPolicy } from "@vanr/contract";
 import {
   Button,
   Callout,
@@ -71,11 +71,22 @@ export function SettingsView({ browserPolicy, ...props }: SectorTabProps & { bro
   );
 }
 
+type CachedPolicy = { policy: SectorPolicy; updatedAtMs: number; propPolicy: SectorPolicy };
+
+function isPropNewer(sector: Pick<Sector, "policy" | "updatedAt">, latest: CachedPolicy): boolean {
+  if (sector.policy === latest.propPolicy) return false;
+  const propMs = Date.parse(sector.updatedAt);
+  if (Number.isFinite(propMs) && Number.isFinite(latest.updatedAtMs) && propMs !== latest.updatedAtMs) {
+    return propMs > latest.updatedAtMs;
+  }
+  return true;
+}
+
 function AdminPolicyForms({ browserPolicy, ...props }: SectorTabProps & { browserPolicy?: ReactNode }) {
   const [latestPolicy, setLatestPolicy] = useState<SectorPolicy | null>(null);
-  const latestRef = useRef<{ policy: SectorPolicy; propPolicy: SectorPolicy } | null>(null);
-  const propPolicyRef = useRef(props.sector.policy);
-  propPolicyRef.current = props.sector.policy;
+  const latestRef = useRef<CachedPolicy | null>(null);
+  const propSectorRef = useRef({ policy: props.sector.policy, updatedAt: props.sector.updatedAt });
+  propSectorRef.current = { policy: props.sector.policy, updatedAt: props.sector.updatedAt };
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const inFlightRef = useRef(0);
   const update = useApiMutation("updateSector", {
@@ -84,7 +95,7 @@ function AdminPolicyForms({ browserPolicy, ...props }: SectorTabProps & { browse
 
   const clearStaleLatest = () => {
     const latest = latestRef.current;
-    if (inFlightRef.current > 0 || latest === null || propPolicyRef.current === latest.propPolicy) return;
+    if (inFlightRef.current > 0 || latest === null || !isPropNewer(propSectorRef.current, latest)) return;
     latestRef.current = null;
     setLatestPolicy(null);
   };
@@ -92,29 +103,37 @@ function AdminPolicyForms({ browserPolicy, ...props }: SectorTabProps & { browse
   useEffect(() => {
     if (inFlightRef.current > 0) return;
     const latest = latestRef.current;
-    if (latest !== null && props.sector.policy !== latest.propPolicy) {
+    if (
+      latest !== null &&
+      isPropNewer({ policy: props.sector.policy, updatedAt: props.sector.updatedAt }, latest)
+    ) {
       latestRef.current = null;
       setLatestPolicy(null);
     }
-  }, [props.sector.policy]);
+  }, [props.sector.policy, props.sector.updatedAt]);
 
   const savePolicy = (merge: (current: SectorPolicy) => SectorPolicy): Promise<void> => {
     inFlightRef.current += 1;
     const run = queueRef.current.then(async () => {
-      const propBefore = propPolicyRef.current;
+      const propBefore = propSectorRef.current;
       const latest = latestRef.current;
-      const base = latest !== null && propBefore === latest.propPolicy ? latest.policy : propBefore;
+      const base = latest !== null && !isPropNewer(propBefore, latest) ? latest.policy : propBefore.policy;
       const saved = await update.mutateAsync({
         workspaceId: props.workspaceId,
         sectorId: props.sector.id,
         body: { policy: merge(base) },
       });
-      if (propPolicyRef.current === propBefore) {
-        latestRef.current = { policy: saved.policy, propPolicy: propBefore };
-        setLatestPolicy(saved.policy);
-      } else {
+      const nextLatest: CachedPolicy = {
+        policy: saved.policy,
+        updatedAtMs: Date.parse(saved.updatedAt),
+        propPolicy: propBefore.policy,
+      };
+      if (isPropNewer(propSectorRef.current, nextLatest)) {
         latestRef.current = null;
         setLatestPolicy(null);
+      } else {
+        latestRef.current = nextLatest;
+        setLatestPolicy(saved.policy);
       }
     });
     queueRef.current = run.catch(() => {});
