@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { screen, waitFor, within } from "@testing-library/react";
 import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
+import { FakeSectors } from "../sectors/fake-sectors.test.ts";
 
 const WORKSPACE = "workspace_birchwood";
 const PAGE = (id: string) => `/workspace/${WORKSPACE}/debates/${id}`;
@@ -153,5 +154,34 @@ describe("the checker's posts", () => {
     expect(inside.getByText("Source: Suppliers")).toBeDefined();
     expect(inside.getByText("Refuted")).toBeDefined();
     expect(inside.queryByText(/not a check/) === null).toBe(true);
+  });
+
+  test("a sector checker appears in the table and its check post names the sector", async () => {
+    const server = newServer();
+    new FakeSectors(server);
+    const logo = debateOf(server, "deb_logo");
+    logo.sectorIds = ["sec_print"];
+    logo.speakers = [...logo.speakers, { type: "sector", id: "sec_print" }];
+    logo.roles = [{ speaker: { type: "sector", id: "sec_print" }, pseudonym: "C", role: "checker" }];
+    const check = {
+      ...server.debates.post("pst_sector_check", 0, null, "C", "Sector checked the claims.", null, "check"),
+      author: { type: "sector" as const, id: "sec_print" },
+    };
+    check.meta = {
+      role: "checker",
+      checks: [
+        { participant: "A", claim: "Delivery takes two days.", verdict: "supported", source: "Ops Guide" },
+      ],
+    };
+    logo.posts = [...logo.posts, check];
+    await renderApp({ path: PAGE("deb_logo"), signedInAs: "usr_ana", server });
+    await screen.findByRole("list", { name: "At the table" });
+    expect(seat("Print").textContent).toContain("Checker");
+    const post = (await screen.findByText("Sector checked the claims.")).closest("article");
+    if (post === null) throw new Error("the sector check post has no article");
+    const inside = within(post);
+    expect(inside.getByText("Print")).toBeDefined();
+    expect(inside.getByText("Evidence check")).toBeDefined();
+    expect(inside.getByText("Source: Ops Guide")).toBeDefined();
   });
 });

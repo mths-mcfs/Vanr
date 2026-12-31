@@ -45,6 +45,13 @@ export {
   turnPrompt,
 } from "./debates/prompts";
 export {
+  canRatifyDebate,
+  enqueueDebateRatification,
+  isDebateHost,
+  ratifyDebateVerdict,
+  syncVetoToDecision,
+} from "./debates/ratify";
+export {
   type DebatePostRow,
   type DebateRow,
   destinationHash,

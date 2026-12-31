@@ -489,10 +489,26 @@ describe("seating a sector", () => {
       expect(viaSpeakers.status).toBe(404);
       const twice = await open(beto, [s.sales, s.sales]);
       expect([twice.status, twice.body.error?.code]).toEqual([400, "debate.sector_repeated"]);
-      const checker = await open(beto, [s.sales], {
+      const personChecker = await open(beto, [s.sales], {
+        speakers: [
+          { type: "sector", id: s.sales },
+          { type: "person", id: beto.user.id },
+        ],
+        roles: [{ speaker: { type: "person", id: beto.user.id }, role: "checker" }],
+      });
+      expect([personChecker.status, personChecker.body.error?.code]).toEqual([400, "debate.checker_agent"]);
+      const soloSectorChecker = await open(beto, [s.sales], {
         roles: [{ speaker: { type: "sector", id: s.sales }, role: "checker" }],
       });
-      expect([checker.status, checker.body.error?.code]).toEqual([400, "debate.checker_agent"]);
+      expect([soloSectorChecker.status, soloSectorChecker.body.error?.code]).toEqual([
+        400,
+        "debate.no_debaters",
+      ]);
+      const withSectorChecker = await open(ana, [s.sales, s.finance], {
+        roles: [{ speaker: { type: "sector", id: s.finance }, role: "checker" }],
+      });
+      expect(withSectorChecker.status).toBe(201);
+      await call(ana, "POST", `${base}/${withSectorChecker.body.id}/cancel`);
       const none = await call(beto, "POST", base, { title: "t", goal: "g", agentIds: [] });
       expect([none.status, none.body.error?.code]).toEqual([400, "debate.no_seats"]);
       const foreignEstimate = await call(beto, "GET", `${base}/estimate?sectorIds=${s.hidden}&rounds=1`);

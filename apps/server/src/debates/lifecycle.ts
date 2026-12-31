@@ -18,6 +18,7 @@ import { dropOutside } from "./crud";
 import {
   type DebateRow,
   MAX_ROUNDS,
+  modelSeat,
   postRole,
   roundSpeakers,
   same,
@@ -198,7 +199,7 @@ export async function openDebate(deps: AppDeps, input: NewDebate): Promise<Debat
   const roles: Record<string, DebateRole> = {};
   for (const { speaker, role } of input.roles ?? []) {
     if (role === "debater" || !speakers.some((s) => same(s, speaker))) continue;
-    if (role === "checker" && speaker.type !== "agent") continue;
+    if (role === "checker" && !modelSeat(speaker)) continue;
     roles[speakerKey(speaker)] = role;
   }
   const style = input.style ?? "standard";

@@ -9,12 +9,15 @@ import { newId } from "@vanr/engine/ids";
 import { eq } from "drizzle-orm";
 import { claim, forget } from "../claims";
 import type { AppDeps } from "../context";
+import { log } from "../logger";
 import { closeNotifications, notify } from "../notify/notifications";
+import { decisionChanged } from "../realtime/signals";
 import { reindex } from "../search-index";
 import { callClaimed, recordedTurn, TURN_LEASE_MS } from "./claimed";
 import { changeDebate, liveAgents, publishRevealed, revealHidden } from "./crud";
 import { concludedEvent, concludedOutboxKey, drainConcludedOutbox } from "./outbox";
 import { promptNames, synthesisPrompt, transcript } from "./prompts";
+import { enqueueDebateRatification } from "./ratify";
 import {
   type DebatePostRow,
   type DebateRow,
@@ -143,6 +146,7 @@ export async function synthesize(
   let signer: string | null = null;
   let post: DebatePostRow | null = null;
   let stalled = false;
+  const queuedDecision: { value: { decisionId: string; sectorId: string | null } | null } = { value: null };
   const privateDebate = await isPrivateDebate(db, row);
   const done = await changeDebate(deps, row.id, async (fresh, tx) => {
     if (!(fresh.status === "open" && fresh.phase === "concluding" && fresh.round === row.round)) return null;
@@ -237,7 +241,11 @@ export async function synthesize(
         })
         .onConflictDoNothing();
     }
-    if (heard) await insertDomainEvent(tx, concludedEvent(fresh, structured));
+    if (heard) {
+      await insertDomainEvent(tx, concludedEvent(fresh, structured));
+      if (fresh.sectorIds.length > 0)
+        queuedDecision.value = await enqueueDebateRatification(tx, fresh, structured);
+    }
     return {
       status: "done",
       phase: null,
@@ -248,6 +256,12 @@ export async function synthesize(
   });
   if (claimedSynth) await forget(db, synthKey);
   if (!done || stalled) return [];
+  if (queuedDecision.value) {
+    const queued = queuedDecision.value;
+    await decisionChanged(deps, row.workspaceId, queued).catch((err) =>
+      log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: queued.decisionId, err }),
+    );
+  }
   if (post) {
     await publishPost(deps, done, post);
     await reindex(deps, { kind: "debate", id: done.id });

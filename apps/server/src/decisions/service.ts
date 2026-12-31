@@ -25,6 +25,7 @@ import {
   recordDecision,
   trailEntry,
 } from "../control";
+import { ratifyDebateVerdict } from "../debates/ratify";
 import { lockWorkspaceWikiPromotions } from "../desk/faq-budget";
 import { badRequest, conflict, forbidden, notFound } from "../http";
 import { log } from "../logger";
@@ -329,6 +330,88 @@ async function lockPendingItem(
   return locked;
 }
 
+async function runAfterCommit(decisionId: string, after: readonly (() => Promise<void>)[]) {
+  for (const run of after) {
+    try {
+      await run();
+    } catch (err) {
+      log.error("decision.after_commit_failed", { decisionId, err });
+    }
+  }
+}
+
+async function writeDecisionExtras(
+  tx: Tx,
+  ports: DecisionPorts,
+  me: WorkspaceMember,
+  locked: DecisionRow,
+  input: ResolveInput,
+  resolution: DecisionResolution,
+  at: Date,
+  shouldPromoteFaqExternal = false,
+): Promise<(() => Promise<void>)[]> {
+  const actor: ActorRef = { type: "person", id: me.userId };
+  const after: (() => Promise<void>)[] = [];
+  if (input.wiki) {
+    let keepOfficial = false;
+    if (input.wiki.pageId !== null && resolution.choice === "approve" && !shouldPromoteFaqExternal) {
+      const [existing] = await tx
+        .select({ docStatus: knowledgePages.docStatus, sectorId: knowledgePages.sectorId })
+        .from(knowledgePages)
+        .where(
+          and(
+            eq(knowledgePages.id, input.wiki.pageId),
+            eq(knowledgePages.workspaceId, me.workspaceId),
+            isNull(knowledgePages.deletedAt),
+          ),
+        )
+        .for("update");
+      keepOfficial =
+        existing?.docStatus === "official" && (await governs(tx, me.workspaceId, actor, existing.sectorId));
+    }
+    const makeOfficial =
+      keepOfficial ||
+      (stepCheck(locked) &&
+        locked.kind === "knowledge_gap" &&
+        resolution.choice === "approve" &&
+        input.wiki.docKind === "policy" &&
+        input.wiki.pageId === null);
+    const page = await ports.wiki.writePage(tx, {
+      actor,
+      workspaceId: me.workspaceId,
+      ...(input.wiki.pageId === null ? { sectorId: locked.sectorId } : {}),
+      pageId: input.wiki.pageId,
+      title: input.wiki.title,
+      body: input.wiki.body,
+      ...(input.wiki.docKind ? { docKind: input.wiki.docKind } : {}),
+      ...(makeOfficial ? { docStatus: "official" as const } : {}),
+      ...(input.wiki.version !== undefined ? { version: input.wiki.version } : {}),
+    });
+    after.push(page.afterCommit);
+    resolution.wikiPageId = page.value.pageId;
+  }
+  if (input.precedent && locked.sectorId) {
+    const processId =
+      input.precedent.scope === "process" && locked.processRunId
+        ? await runProcess(tx, me.workspaceId, locked.processRunId)
+        : null;
+    const memory = await ports.memory.writePrecedent(tx, {
+      actor,
+      workspaceId: me.workspaceId,
+      sectorId: locked.sectorId,
+      processId,
+      kind: input.precedent.kind,
+      path: input.precedent.path ?? null,
+      text: input.precedent.text,
+      supersedes: input.precedent.supersedes ?? null,
+      validFrom: at,
+    });
+    after.push(memory.afterCommit);
+    resolution.precedentId = memory.value.memoryId;
+  }
+  return after;
+}
+
 export async function resolveDecision(
   deps: AppDeps,
   ports: DecisionPorts,
@@ -353,6 +436,36 @@ export async function resolveDecision(
     throw badRequest("A precedent needs the item's sector", { field: "precedent" });
   if (input.precedent?.scope === "process" && !row.processRunId)
     throw badRequest("Only an item of a process run keeps a process precedent", { field: "precedent" });
+  if (row.kind === "cross_sector_debate" && row.subjectKind === "debate" && row.subjectId) {
+    const hasExtras = Boolean(input.wiki || input.precedent);
+    const out = await ratifyDebateVerdict(deps, me, {
+      source: "decision",
+      debateId: row.subjectId,
+      decisionId: row.id,
+      outcome: input.outcome,
+      choice: input.choice.trim(),
+      note: input.note,
+      ...(input.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: input.expectedUpdatedAt } : {}),
+      ...(input.assertLocked ? { assertLocked: input.assertLocked } : {}),
+      ...(hasExtras
+        ? {
+            lockWorkspace: async (tx) => {
+              await tx
+                .select({ id: workspaces.id })
+                .from(workspaces)
+                .where(eq(workspaces.id, me.workspaceId))
+                .for("no key update");
+              if (input.wiki) await lockWorkspaceWikiPromotions(tx, me.workspaceId);
+            },
+            writeExtras: (tx, locked, resolution, at) =>
+              writeDecisionExtras(tx, ports, me, locked, input, resolution, at),
+          }
+        : {}),
+    });
+    if (!out.decision) throw notFound("Decision not found");
+    await runAfterCommit(out.decision.id, out.after);
+    return out.decision;
+  }
   if (input.desk?.knowledgeAction === "none" && input.wiki)
     throw badRequest("Wiki draft is not allowed when knowledgeAction is none", { field: "wiki" });
   if (input.desk?.knowledgeAction === "base_record" && input.wiki)
@@ -425,69 +538,21 @@ export async function resolveDecision(
     if (!stillVisible) throw notFound("Decision not found");
     if (!mayResolve(currentMe, await sectorRoles(tx, currentMe), locked))
       throw forbidden("Only the sector's leads and workspace admins decide this");
-    const after: (() => Promise<void>)[] = [];
     const resolution: DecisionResolution = {
       choice,
       note: input.note,
       ...(deskActions ? { deskActions } : {}),
     };
-    if (input.wiki) {
-      let keepOfficial = false;
-      if (input.wiki.pageId !== null && choice === "approve" && !shouldPromoteFaqExternal) {
-        const [existing] = await tx
-          .select({ docStatus: knowledgePages.docStatus, sectorId: knowledgePages.sectorId })
-          .from(knowledgePages)
-          .where(
-            and(
-              eq(knowledgePages.id, input.wiki.pageId),
-              eq(knowledgePages.workspaceId, me.workspaceId),
-              isNull(knowledgePages.deletedAt),
-            ),
-          )
-          .for("update");
-        keepOfficial =
-          existing?.docStatus === "official" && (await governs(tx, me.workspaceId, actor, existing.sectorId));
-      }
-      const makeOfficial =
-        keepOfficial ||
-        (stepCheck(locked) &&
-          locked.kind === "knowledge_gap" &&
-          choice === "approve" &&
-          input.wiki.docKind === "policy" &&
-          input.wiki.pageId === null);
-      const page = await ports.wiki.writePage(tx, {
-        actor,
-        workspaceId: me.workspaceId,
-        ...(input.wiki.pageId === null ? { sectorId: locked.sectorId } : {}),
-        pageId: input.wiki.pageId,
-        title: input.wiki.title,
-        body: input.wiki.body,
-        ...(input.wiki.docKind ? { docKind: input.wiki.docKind } : {}),
-        ...(makeOfficial ? { docStatus: "official" as const } : {}),
-        ...(input.wiki.version !== undefined ? { version: input.wiki.version } : {}),
-      });
-      after.push(page.afterCommit);
-      resolution.wikiPageId = page.value.pageId;
-    }
-    if (input.precedent && locked.sectorId) {
-      const processId =
-        input.precedent.scope === "process" && locked.processRunId
-          ? await runProcess(tx, me.workspaceId, locked.processRunId)
-          : null;
-      const memory = await ports.memory.writePrecedent(tx, {
-        actor,
-        workspaceId: me.workspaceId,
-        sectorId: locked.sectorId,
-        processId,
-        kind: input.precedent.kind,
-        path: input.precedent.path ?? null,
-        text: input.precedent.text,
-        supersedes: input.precedent.supersedes ?? null,
-        validFrom: at,
-      });
-      after.push(memory.afterCommit);
-      resolution.precedentId = memory.value.memoryId;
-    }
+    const after = await writeDecisionExtras(
+      tx,
+      ports,
+      me,
+      locked,
+      input,
+      resolution,
+      at,
+      shouldPromoteFaqExternal,
+    );
     const [next] = await tx
       .update(decisionItems)
       .set({ status: input.outcome, resolution, resolvedBy: me.userId, resolvedAt: at, updatedAt: at })
@@ -497,13 +562,7 @@ export async function resolveDecision(
     await wakeIntent(tx, next, actor);
     return { next, after };
   });
-  for (const run of after) {
-    try {
-      await run();
-    } catch (err) {
-      log.error("decision.after_commit_failed", { decisionId: next.id, err });
-    }
-  }
+  await runAfterCommit(next.id, after);
   let finalRow = next;
   if (shouldPromoteFaqExternal && next.resolution?.wikiPageId) {
     const [written] = await db
