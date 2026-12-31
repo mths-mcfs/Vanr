@@ -12,6 +12,7 @@ NO_EXEC=0
 NO_PAIR=0
 NO_SERVICE=0
 FRESH=0
+PAIR_FLAG_USED=0
 
 usage() {
   cat <<'EOF'
@@ -44,17 +45,17 @@ need_value() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --server) need_value "$@"; SERVER="$2"; shift 2 ;;
-    --server=*) SERVER="${1#*=}"; shift ;;
+    --server) need_value "$@"; SERVER="$2"; PAIR_FLAG_USED=1; shift 2 ;;
+    --server=*) SERVER="${1#*=}"; PAIR_FLAG_USED=1; shift ;;
     --bundle) need_value "$@"; BUNDLE_SRC="$2"; shift 2 ;;
     --bundle=*) BUNDLE_SRC="${1#*=}"; shift ;;
     --sha256) need_value "$@"; EXPECTED_SHA256="$2"; shift 2 ;;
     --sha256=*) EXPECTED_SHA256="${1#*=}"; shift ;;
-    --name) need_value "$@"; RUNNER_NAME="$2"; shift 2 ;;
-    --name=*) RUNNER_NAME="${1#*=}"; shift ;;
-    --dir) need_value "$@"; WORKDIR="$2"; shift 2 ;;
-    --dir=*) WORKDIR="${1#*=}"; shift ;;
-    --no-exec) NO_EXEC=1; shift ;;
+    --name) need_value "$@"; RUNNER_NAME="$2"; PAIR_FLAG_USED=1; shift 2 ;;
+    --name=*) RUNNER_NAME="${1#*=}"; PAIR_FLAG_USED=1; shift ;;
+    --dir) need_value "$@"; WORKDIR="$2"; PAIR_FLAG_USED=1; shift 2 ;;
+    --dir=*) WORKDIR="${1#*=}"; PAIR_FLAG_USED=1; shift ;;
+    --no-exec) NO_EXEC=1; PAIR_FLAG_USED=1; shift ;;
     --new) FRESH=1; shift ;;
     --no-pair) NO_PAIR=1; shift ;;
     --no-service) NO_SERVICE=1; shift ;;
@@ -104,6 +105,7 @@ sha256_of() {
 }
 
 RUNNER_HOME="${VANR_RUNNER_HOME:-${HOME}/.vanr-runner}"
+[[ "$RUNNER_HOME" == /* ]] || fail "VANR_RUNNER_HOME must be an absolute path: $RUNNER_HOME"
 BUNDLE="${RUNNER_HOME}/${NAME}.mjs"
 BIN_DIR="${RUNNER_HOME}/bin"
 LAUNCHER="${BIN_DIR}/${NAME}"
@@ -165,6 +167,9 @@ if [[ "$NO_PAIR" -eq 0 ]]; then
     ALREADY_PAIRED=1
   fi
   if [[ "$ALREADY_PAIRED" -eq 1 && "$FRESH" -eq 0 ]]; then
+    if [[ "$PAIR_FLAG_USED" -eq 1 ]]; then
+      fail "runner is already paired in ${RUNNER_HOME}/config.json; pass --new to apply pairing flags"
+    fi
     echo "Runner is already paired in ${RUNNER_HOME}/config.json (pass --new to re-pair)."
   else
     PAIR_ARGS=(pair --server "$SERVER")
@@ -176,16 +181,24 @@ if [[ "$NO_PAIR" -eq 0 ]]; then
   fi
 fi
 
-if [[ "$NO_SERVICE" -eq 0 ]]; then
-  VANR_RUNNER_HOME="$RUNNER_HOME" "$LAUNCHER" service install || fail "service install failed"
-  TARGET_USER="${USER:-$(id -un)}"
+try_enable_linger() {
+  local target_user="$1"
   if command -v loginctl >/dev/null 2>&1; then
-    if loginctl enable-linger "$TARGET_USER" >/dev/null 2>&1; then
-      echo "Enabled linger for ${TARGET_USER} so the service survives SSH logout."
+    if loginctl enable-linger "$target_user" >/dev/null 2>&1; then
+      echo "Enabled linger for ${target_user} so the service survives SSH logout."
     else
-      echo "Could not enable linger automatically. Run: sudo loginctl enable-linger ${TARGET_USER}"
+      echo "Could not enable linger automatically. Run: sudo loginctl enable-linger ${target_user}"
     fi
   else
-    echo "loginctl not found. Ensure the user service persists across logouts (e.g. sudo loginctl enable-linger ${TARGET_USER})."
+    echo "loginctl not found. Ensure the user service persists across logouts (e.g. sudo loginctl enable-linger ${target_user})."
+  fi
+}
+
+if [[ "$NO_SERVICE" -eq 0 ]]; then
+  TARGET_USER="${USER:-$(id -un)}"
+  try_enable_linger "$TARGET_USER"
+  if ! VANR_RUNNER_HOME="$RUNNER_HOME" "$LAUNCHER" service install; then
+    echo "If there is no active systemd user session, enable linger first: sudo loginctl enable-linger ${TARGET_USER}" >&2
+    fail "service install failed"
   fi
 fi

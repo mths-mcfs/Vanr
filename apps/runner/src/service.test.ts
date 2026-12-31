@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PRODUCT } from "@vanr/product";
@@ -20,21 +20,23 @@ interface FakeCall {
 
 function createFakeFs(initial: Record<string, string> = {}) {
   const files = new Map<string, string>(Object.entries(initial));
+  const writes: Array<{ path: string; data: string; encoding: "utf8" | "utf16le" }> = [];
   const dirs = new Set<string>();
   const fs: ServiceFs = {
     existsSync: (path) => files.has(path),
     mkdirSync: (path) => {
       dirs.add(path);
     },
-    writeFileSync: (path, data) => {
+    writeFileSync: (path, data, options) => {
       files.set(path, data);
+      writes.push({ path, data, encoding: options.encoding });
     },
     rmSync: (path) => {
       files.delete(path);
     },
     chmodSync: () => {},
   };
-  return { fs, files, dirs };
+  return { fs, files, writes, dirs };
 }
 
 function createFakeExec(handler: (cmd: string, args: readonly string[]) => Partial<ExecResult> = () => ({})) {
@@ -68,10 +70,11 @@ afterEach(() => {
 });
 
 describe("renderServiceManifest", () => {
-  test("renders Linux systemd unit with default home omitting Environment", () => {
+  test("renders Linux systemd unit with PATH and default home omitting HOME_ENV", () => {
     const m = renderServiceManifest({
       platform: "linux",
       homeDir: "/home/ada",
+      path: "/home/ada/.local/bin:/usr/bin",
       command: ["/usr/bin/node", "/opt/vanr-runner.mjs", "start"],
     });
     expect(m.platform).toBe("linux");
@@ -81,31 +84,33 @@ describe("renderServiceManifest", () => {
     expect(m.content).toContain("ExecStart=/usr/bin/node /opt/vanr-runner.mjs start");
     expect(m.content).toContain("Restart=always");
     expect(m.content).toContain("RestartSec=5");
+    expect(m.content).toContain('Environment="PATH=/home/ada/.local/bin:/usr/bin"');
     expect(m.content).toContain("StandardOutput=journal");
     expect(m.content).toContain("StandardError=journal");
     expect(m.content).toContain("WantedBy=default.target");
-    expect(m.content).not.toContain(`Environment=`);
+    expect(m.content).not.toContain(HOME_ENV);
     expect(m.content.indexOf("StartLimitIntervalSec=0")).toBeLessThan(m.content.indexOf("[Service]"));
   });
 
-  test("escapes spaces, quotes, backslashes, % and $ in Linux unit and custom home", () => {
+  test("escapes spaces, quotes, backslashes, % and $ correctly (no $$ in executable token)", () => {
     const m = renderServiceManifest({
       platform: "linux",
       homeDir: "/home/ada",
       runnerHome: '/srv/my runner/100% "home"\\a',
-      command: ["/opt/node bin/node", '/srv/app 100%/$id/"runner.mjs"', "start"],
+      path: '/home/ada/100% "bin"\\x:/usr/bin',
+      command: ["/opt/a$b/node", '/srv/app 100%/$id/"runner.mjs"', "start"],
     });
-    expect(m.content).toContain(
-      'ExecStart="/opt/node bin/node" "/srv/app 100%%/$$id/\\"runner.mjs\\"" start',
-    );
+    expect(m.content).toContain('ExecStart="/opt/a$b/node" "/srv/app 100%%/$$id/\\"runner.mjs\\"" start');
     expect(m.content).toContain(`Environment="${HOME_ENV}=/srv/my runner/100%% \\"home\\"\\\\a"`);
+    expect(m.content).toContain('Environment="PATH=/home/ada/100%% \\"bin\\"\\\\x:/usr/bin"');
   });
 
-  test("renders macOS LaunchAgent plist with XML escaping and custom home", () => {
+  test("renders macOS LaunchAgent plist with XML escaping, custom home and PATH", () => {
     const m = renderServiceManifest({
       platform: "darwin",
       homeDir: "/Users/ada",
       runnerHome: "/Users/ada/Vanr & Co/<runner> \"home\" '1'",
+      path: "/opt/homebrew/bin:/usr/bin",
       command: ["/usr/local/bin/node", "/Applications/A & B/<runner>.mjs", "start"],
     });
     expect(m.platform).toBe("darwin");
@@ -117,6 +122,7 @@ describe("renderServiceManifest", () => {
     expect(m.content).toContain("<key>RunAtLoad</key>\n  <true/>");
     expect(m.content).toContain("<key>KeepAlive</key>\n  <true/>");
     expect(m.content).toContain(`<key>${HOME_ENV}</key>`);
+    expect(m.content).toContain("<key>PATH</key>\n    <string>/opt/homebrew/bin:/usr/bin</string>");
     expect(m.content).toContain(
       "<string>/Users/ada/Vanr &amp; Co/&lt;runner&gt; &quot;home&quot; &apos;1&apos;</string>",
     );
@@ -128,31 +134,47 @@ describe("renderServiceManifest", () => {
     );
   });
 
-  test("omits EnvironmentVariables on macOS when using default runnerHome", () => {
+  test("omits HOME_ENV and EnvironmentVariables on macOS when default home and empty PATH", () => {
     const m = renderServiceManifest({
       platform: "darwin",
       homeDir: "/Users/ada",
+      path: "",
       command: ["/usr/local/bin/node", "/opt/vanr-runner.mjs", "start"],
     });
     expect(m.content).not.toContain("EnvironmentVariables");
     expect(m.content).toContain(`/Users/ada/${PRODUCT.runnerDir}/logs/${PRODUCT.runnerName}.out.log`);
   });
 
-  test("renders Windows .cmd wrapper with safe quoting, trailing backslash doubling and % escaping", () => {
+  test("renders Windows .cmd wrapper (UTF-8 chcp, restart loop) and task XML (no 72h limit, battery off)", () => {
     const m = renderServiceManifest({
       platform: "win32",
       homeDir: "C:\\Users\\Ada",
-      runnerHome: "C:\\ProgramData\\Vanr & Co\\100% Home",
+      runnerHome: "C:\\ProgramData\\A&B (João)",
+      user: "PC\\João",
       command: ["C:\\Program Files\\nodejs\\node.exe", "C:\\My Dir\\vanr-runner.mjs", "100%\\", "start"],
     });
     expect(m.platform).toBe("win32");
     expect(m.name).toBe("VanrRunner");
-    expect(m.path).toBe(`C:\\ProgramData\\Vanr & Co\\100% Home\\${PRODUCT.runnerName}-service.cmd`);
-    expect(m.content).toContain(`set "${HOME_ENV}=C:\\ProgramData\\Vanr & Co\\100%% Home"\r\n`);
+    expect(m.path).toBe(`C:\\ProgramData\\A&B (João)\\${PRODUCT.runnerName}-service.cmd`);
+    expect(m.content).toContain("chcp 65001 >nul\r\n");
+    expect(m.content).toContain(`set "${HOME_ENV}=C:\\ProgramData\\A&B (João)"\r\n`);
     expect(m.content).toContain(
       '"C:\\Program Files\\nodejs\\node.exe" "C:\\My Dir\\vanr-runner.mjs" "100%%\\\\" "start"\r\n',
     );
-    expect(m.content).toContain("exit /b %ERRORLEVEL%\r\n");
+    expect(m.content).toContain(":loop\r\n");
+    expect(m.content).toContain('if "%EXIT_CODE%"=="0" exit /b 0\r\n');
+    expect(m.content).toContain('if "%EXIT_CODE%"=="2" exit /b %EXIT_CODE%\r\n');
+    expect(m.content).toContain('if "%EXIT_CODE%"=="75" goto loop\r\n');
+    expect(m.content).toContain("goto loop\r\n");
+    expect(m.taskXml).toContain("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>");
+    expect(m.taskXml).toContain("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>");
+    expect(m.taskXml).toContain("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>");
+    expect(m.taskXml).toContain("<UserId>PC\\João</UserId>");
+    expect(m.taskXml).toContain("<LogonType>InteractiveToken</LogonType>");
+    expect(m.taskXml).toContain("<Command>cmd.exe</Command>");
+    expect(m.taskXml).toContain(
+      `<Arguments>/d /s /c &quot;&quot;C:\\ProgramData\\A&amp;B (João)\\${PRODUCT.runnerName}-service.cmd&quot;&quot;</Arguments>`,
+    );
   });
 
   test("omits HOME_ENV on Windows when runnerHome matches default with trailing slash", () => {
@@ -160,6 +182,7 @@ describe("renderServiceManifest", () => {
       platform: "win32",
       homeDir: "C:\\Users\\Ada",
       runnerHome: `C:\\Users\\Ada\\${PRODUCT.runnerDir}\\`,
+      user: "PC\\Ada",
       command: ["C:\\node.exe", "start"],
     });
     expect(m.content).not.toContain(`set "${HOME_ENV}=`);
@@ -171,8 +194,26 @@ describe("renderServiceManifest", () => {
     ["null byte in homeDir", { homeDir: "/home/a\0b" }],
     ["newline in runnerName", { runnerName: "vanr\nrunner" }],
     ["path traversal in runnerName", { runnerName: "../evil" }],
+    ["relative runnerHome on Linux", { runnerHome: "rel/runner" }],
+    [
+      "relative runnerHome on Windows",
+      { platform: "win32" as const, homeDir: "C:\\Users\\Ada", runnerHome: "rel\\runner" },
+    ],
+    ["relative homeDir", { homeDir: "relative/home" }],
     ["empty command", { command: [] }],
-    ["double quote on Windows", { platform: "win32" as const, runnerHome: 'C:\\bad"dir' }],
+    ["control char in PATH", { path: "/usr/bin\n/evil" }],
+    [
+      "double quote on Windows",
+      { platform: "win32" as const, homeDir: "C:\\Users\\Ada", runnerHome: 'C:\\bad"dir' },
+    ],
+    [
+      "double quote in Windows command arg",
+      { platform: "win32" as const, homeDir: "C:\\Users\\Ada", command: ["C:\\node.exe", 'bad"arg'] },
+    ],
+    [
+      "percent in Windows wrapper path",
+      { platform: "win32" as const, homeDir: "C:\\Users\\Ada", runnerHome: "C:\\100% Home" },
+    ],
     ["unsupported platform", { platform: "freebsd" as NodeJS.Platform }],
   ])("rejects fail-closed: %s", (_label, overrides) => {
     expect(() =>
@@ -204,7 +245,7 @@ describe("installService, uninstallService and serviceStatus", () => {
     expect(calls).toEqual([]);
   });
 
-  test("Linux install, status (running/stopped/not_installed) and idempotent uninstall", () => {
+  test("Linux install restarts active unit, status checks active/enabled, and uninstall guards live daemon", () => {
     const { fs, files } = createFakeFs();
     const { exec, calls } = createFakeExec((_cmd, args) => {
       if (args.includes("is-active")) return { status: 0, stdout: "active\n" };
@@ -214,6 +255,7 @@ describe("installService, uninstallService and serviceStatus", () => {
     const opts = {
       platform: "linux" as const,
       homeDir: "/home/ada",
+      path: "/home/ada/.local/bin:/usr/bin",
       command: ["/usr/bin/node", "/opt/vanr-runner.mjs", "start"],
       fs,
       exec,
@@ -226,7 +268,8 @@ describe("installService, uninstallService and serviceStatus", () => {
     expect(files.has(installed.path)).toBe(true);
     expect(calls).toEqual([
       { cmd: "systemctl", args: ["--user", "daemon-reload"] },
-      { cmd: "systemctl", args: ["--user", "enable", "--now", `${PRODUCT.runnerName}.service`] },
+      { cmd: "systemctl", args: ["--user", "enable", `${PRODUCT.runnerName}.service`] },
+      { cmd: "systemctl", args: ["--user", "restart", `${PRODUCT.runnerName}.service`] },
     ]);
 
     expect(serviceStatus(opts)).toEqual({
@@ -257,6 +300,22 @@ describe("installService, uninstallService and serviceStatus", () => {
       enabled: true,
     });
 
+    const stillActiveUninstall = createFakeExec((_cmd, args) => {
+      if (args.includes("disable")) return { status: 1, stderr: "bus error" };
+      if (args.includes("is-active")) return { status: 0, stdout: "active\n" };
+      return { status: 0 };
+    });
+    expect(() => uninstallService({ ...opts, exec: stillActiveUninstall.exec })).toThrow(/Failed to stop/);
+    expect(files.has(installed.path)).toBe(true);
+
+    const busDownUninstall = createFakeExec((_cmd, args) => {
+      if (args.includes("disable")) return { status: 1, stderr: "Failed to connect to bus" };
+      if (args.includes("is-active")) return { status: 1, stdout: "", stderr: "Failed to connect to bus" };
+      return { status: 0 };
+    });
+    expect(() => uninstallService({ ...opts, exec: busDownUninstall.exec })).toThrow(/Failed to stop/);
+    expect(files.has(installed.path)).toBe(true);
+
     calls.length = 0;
     const removed = uninstallService(opts);
     expect(removed.removed).toBe(true);
@@ -270,31 +329,50 @@ describe("installService, uninstallService and serviceStatus", () => {
     expect(uninstallService({ ...opts, exec: missingExec.exec }).removed).toBe(false);
   });
 
-  test("macOS install (bootstrap + fallback load -w), status (print/list) and uninstall", () => {
+  test("macOS install retries bootstrap, confirms with print, checks status and guards uninstall", () => {
     const { fs, files, dirs } = createFakeFs();
+    let bootAttempts = 0;
+    const slept: number[] = [];
     const { exec, calls } = createFakeExec((_cmd, args) => {
-      if (args[0] === "bootstrap") return { status: 5, stderr: "Input/output error" };
+      if (args[0] === "bootstrap") {
+        bootAttempts += 1;
+        return bootAttempts < 3 ? { status: 5, stderr: "Input/output error" } : { status: 0 };
+      }
       if (args[0] === "print") return { status: 0, stdout: "\tstate = running\n" };
       return { status: 0 };
     });
     const opts = {
       platform: "darwin" as const,
       homeDir: "/Users/ada",
+      path: "/opt/homebrew/bin:/usr/bin",
       command: ["/usr/local/bin/node", "/opt/vanr-runner.mjs", "start"],
       uid: 501,
       fs,
       exec,
       isPaired: () => true,
+      sleepMs: (ms: number) => slept.push(ms),
     };
 
     const installed = installService(opts);
     expect(files.has(installed.path)).toBe(true);
     expect(dirs.has(`/Users/ada/${PRODUCT.runnerDir}/logs`)).toBe(true);
+    expect(slept).toEqual([200, 200]);
     expect(calls).toEqual([
       { cmd: "launchctl", args: ["bootout", "gui/501", installed.path] },
       { cmd: "launchctl", args: ["bootstrap", "gui/501", installed.path] },
-      { cmd: "launchctl", args: ["load", "-w", installed.path] },
+      { cmd: "launchctl", args: ["bootstrap", "gui/501", installed.path] },
+      { cmd: "launchctl", args: ["bootstrap", "gui/501", installed.path] },
+      { cmd: "launchctl", args: ["print", `gui/501/${installed.name}`] },
     ]);
+
+    const fallbackNotLoaded = createFakeExec((_cmd, args) => {
+      if (args[0] === "bootstrap") return { status: 5, stderr: "Input/output error" };
+      if (args[0] === "load") return { status: 0 };
+      if (args[0] === "print") return { status: 113, stderr: "Could not find service" };
+      return { status: 0 };
+    });
+    expect(() => installService({ ...opts, exec: fallbackNotLoaded.exec })).toThrow(/Could not find service/);
+
     expect(serviceStatus(opts).state).toBe("running");
 
     const stoppedPrint = createFakeExec(() => ({ status: 0, stdout: "\tstate = not running\n" }));
@@ -312,6 +390,14 @@ describe("installService, uninstallService and serviceStatus", () => {
     });
     expect(serviceStatus({ ...opts, exec: listStopped.exec }).state).toBe("stopped");
 
+    const stillRunningUninstall = createFakeExec((_cmd, args) => {
+      if (args[0] === "bootout" || args[0] === "unload") return { status: 1, stderr: "busy" };
+      if (args[0] === "print") return { status: 0, stdout: "\tstate = running\n" };
+      return { status: 0 };
+    });
+    expect(() => uninstallService({ ...opts, exec: stillRunningUninstall.exec })).toThrow(/Failed to stop/);
+    expect(files.has(installed.path)).toBe(true);
+
     const uninstallCalls = createFakeExec((_cmd, args) => {
       if (args[0] === "bootout") return { status: 1 };
       return { status: 0 };
@@ -327,15 +413,17 @@ describe("installService, uninstallService and serviceStatus", () => {
     expect(uninstallService({ ...opts, exec: uninstallCalls.exec }).removed).toBe(false);
   });
 
-  test("Windows install, status (running/stopped/not_installed) and idempotent uninstall", () => {
-    const { fs, files } = createFakeFs();
-    const { exec, calls } = createFakeExec((_cmd, args) => {
-      if (args[0] === "/Query") return { status: 0, stdout: '"\\VanrRunner","N/A","Running"\r\n' };
+  test("Windows install uses UTF-16LE XML, status reads invariant State enum, and uninstall cleans up", () => {
+    const { fs, files, writes } = createFakeFs();
+    const { exec, calls } = createFakeExec((cmd) => {
+      if (cmd === "powershell.exe") return { status: 0, stdout: "Running" };
       return { status: 0 };
     });
     const opts = {
       platform: "win32" as const,
       homeDir: "C:\\Users\\Ada",
+      runnerHome: "C:\\ProgramData\\A&B (João)",
+      user: "PC\\João",
       command: ["C:\\Program Files\\nodejs\\node.exe", "C:\\vanr\\vanr-runner.mjs", "start"],
       fs,
       exec,
@@ -343,21 +431,14 @@ describe("installService, uninstallService and serviceStatus", () => {
     };
 
     const installed = installService(opts);
+    const xmlPath = `C:\\ProgramData\\A&B (João)\\${PRODUCT.runnerName}-task.xml`;
     expect(files.has(installed.path)).toBe(true);
+    expect(files.has(xmlPath)).toBe(false);
+    const xmlWrite = writes.find((w) => w.path === xmlPath);
+    expect(xmlWrite?.encoding).toBe("utf16le");
+    expect(xmlWrite?.data.startsWith("\uFEFF")).toBe(true);
     expect(calls).toEqual([
-      {
-        cmd: "schtasks",
-        args: [
-          "/Create",
-          "/TN",
-          "VanrRunner",
-          "/TR",
-          `cmd.exe /d /c "${installed.path}"`,
-          "/SC",
-          "ONLOGON",
-          "/F",
-        ],
-      },
+      { cmd: "schtasks", args: ["/Create", "/TN", "VanrRunner", "/XML", xmlPath, "/F"] },
       { cmd: "schtasks", args: ["/Run", "/TN", "VanrRunner"] },
     ]);
     expect(serviceStatus(opts)).toEqual({
@@ -368,25 +449,26 @@ describe("installService, uninstallService and serviceStatus", () => {
       enabled: true,
     });
 
-    const disabledExec = createFakeExec(() => ({
-      status: 0,
-      stdout: '"\\VanrRunner","N/A","Disabled"\r\n',
-    }));
+    const disabledExec = createFakeExec(() => ({ status: 0, stdout: "Disabled" }));
     expect(serviceStatus({ ...opts, exec: disabledExec.exec })).toMatchObject({
       state: "stopped",
       enabled: false,
     });
 
+    const readyExec = createFakeExec(() => ({ status: 0, stdout: "Ready" }));
+    expect(serviceStatus({ ...opts, exec: readyExec.exec })).toMatchObject({
+      state: "stopped",
+      enabled: true,
+    });
+
     calls.length = 0;
     expect(uninstallService(opts).removed).toBe(true);
     expect(files.has(installed.path)).toBe(false);
-    expect(calls).toEqual([
-      { cmd: "schtasks", args: ["/Query", "/TN", "VanrRunner", "/FO", "CSV", "/NH"] },
-      { cmd: "schtasks", args: ["/End", "/TN", "VanrRunner"] },
-      { cmd: "schtasks", args: ["/Delete", "/TN", "VanrRunner", "/F"] },
-    ]);
+    expect(calls.map((c) => c.cmd)).toEqual(["powershell.exe", "schtasks", "schtasks"]);
+    expect(calls[1]?.args).toEqual(["/End", "/TN", "VanrRunner"]);
+    expect(calls[2]?.args).toEqual(["/Delete", "/TN", "VanrRunner", "/F"]);
 
-    const notFoundExec = createFakeExec(() => ({ status: 1, stderr: "not found" }));
+    const notFoundExec = createFakeExec(() => ({ status: 3, stdout: "" }));
     expect(serviceStatus({ ...opts, exec: notFoundExec.exec }).state).toBe("not_installed");
     expect(uninstallService({ ...opts, exec: notFoundExec.exec }).removed).toBe(false);
   });
@@ -404,6 +486,64 @@ describe("installService, uninstallService and serviceStatus", () => {
         isPaired: () => true,
       }),
     ).toThrow(/Failed to connect to bus/);
+  });
+});
+
+describe("docker/vps-runner-setup.sh", () => {
+  test("rejects relative VANR_RUNNER_HOME, rejects pairing flags when already paired, and calls linger before install", () => {
+    const home = makeTempDir();
+    const script = resolve(import.meta.dir, "../../../docker/vps-runner-setup.sh");
+    const rel = Bun.spawnSync(["bash", script, "--no-pair", "--no-service"], {
+      env: { PATH: process.env.PATH ?? "", HOME: home, VANR_RUNNER_HOME: "rel/path" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(rel.exitCode).toBe(1);
+    expect(rel.stderr.toString()).toContain("absolute path");
+
+    const runnerHome = join(home, "runner");
+    mkdirSync(runnerHome, { recursive: true });
+    writeFileSync(join(runnerHome, "config.json"), '{"token":"tok"}\n');
+    const bundle = join(home, "vanr-runner.mjs");
+    writeFileSync(bundle, "#!/usr/bin/env node\nconsole.log('ok');\n");
+    const ignored = Bun.spawnSync(["bash", script, "--bundle", bundle, "--no-exec", "--no-service"], {
+      env: { PATH: process.env.PATH ?? "", HOME: home, VANR_RUNNER_HOME: runnerHome },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(ignored.exitCode).toBe(1);
+    expect(ignored.stderr.toString()).toContain("--new");
+
+    const fakeBin = join(home, "bin");
+    const orderLog = join(home, "order.log");
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(
+      join(fakeBin, "loginctl"),
+      `#!/bin/sh\necho linger >> ${JSON.stringify(orderLog)}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      join(fakeBin, "systemctl"),
+      `#!/bin/sh\necho systemctl >> ${JSON.stringify(orderLog)}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    const fakeBundle = join(home, "runner-entry.mjs");
+    writeFileSync(
+      fakeBundle,
+      `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(orderLog)}, "install\\n");\nprocess.exit(1);\n`,
+    );
+    const failOrder = Bun.spawnSync(["bash", script, "--bundle", fakeBundle, "--no-pair"], {
+      env: {
+        PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+        HOME: home,
+        VANR_RUNNER_HOME: runnerHome,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(failOrder.exitCode).toBe(1);
+    expect(readFileSync(orderLog, "utf8").trim().split("\n")).toEqual(["linger", "install"]);
+    expect(failOrder.stderr.toString()).toContain("sudo loginctl enable-linger");
   });
 });
 
