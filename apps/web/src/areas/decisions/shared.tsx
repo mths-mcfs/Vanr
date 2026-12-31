@@ -39,13 +39,17 @@ export function useSectors(workspaceId: string): Sectors {
   }, [query.data]);
 }
 
-export type Processes = { nameOf: (item: Pick<DecisionItem, "payload">) => string | null };
+export type Processes = {
+  byId: (processId: string | null) => string | null;
+  nameOf: (item: Pick<DecisionItem, "payload">) => string | null;
+};
 
 export function useProcesses(workspaceId: string): Processes {
   const query = useApiQuery("listProcesses", { workspaceId }, { retry: false });
   return useMemo(() => {
     const map = new Map((query.data ?? []).map((process) => [process.id, process.name]));
     return {
+      byId: (processId) => (processId === null ? null : (map.get(processId) ?? null)),
       nameOf: (item) => {
         const id = item.payload.processId;
         return typeof id === "string" ? (map.get(id) ?? null) : null;

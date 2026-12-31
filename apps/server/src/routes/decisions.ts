@@ -1,4 +1,4 @@
-import { can, type DecisionItem, type KnowledgeCoverage } from "@vanr/contract";
+import { can, type DecisionItem, type DecisionOutcomeRecord, type KnowledgeCoverage } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
@@ -8,6 +8,7 @@ import {
 } from "../decisions/actionable-summary";
 import { type BatchResolveResult, batchResolveDecisions } from "../decisions/batch";
 import { coverageFor } from "../decisions/coverage";
+import { listDecisionOutcomes } from "../decisions/outcomes";
 import {
   type DecisionPorts,
   getDecision,
@@ -168,6 +169,17 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
   app.get(`${WORKSPACE}/decisions/:decisionId`, async (c) => {
     const me = requireMember(c);
     return c.json((await getDecision(c.get("deps").db, me, param(c, "decisionId"))) satisfies DecisionItem);
+  });
+
+  app.get(`${WORKSPACE}/decisions/:decisionId/outcomes`, async (c) => {
+    const me = requireMember(c);
+    return c.json(
+      (await listDecisionOutcomes(
+        c.get("deps").db,
+        me,
+        param(c, "decisionId"),
+      )) satisfies DecisionOutcomeRecord[],
+    );
   });
 
   app.post(`${WORKSPACE}/decisions/:decisionId/resolve`, async (c) => {

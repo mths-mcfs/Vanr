@@ -700,4 +700,425 @@ describe("who answers", () => {
       2,
     );
   });
+
+  test("renders structured DecisionBrief with whyNow, ifIgnored, recommendation, option consequences and safe evidence links", async () => {
+    await openItem("dec_ask", {
+      setup: ({ state }) => {
+        const ask = state.items.find((each) => each.id === "dec_ask");
+        if (ask) {
+          ask.payload = {
+            ...ask.payload,
+            processId: "prc_print",
+            brief: {
+              question: "Which paper stock for rush order?",
+              whyNow: "Press slot opens in 20 minutes and awaits stock confirmation.",
+              ifIgnored: "The batch misses today's shipping cutoff.",
+              recommendation: "Matte",
+              options: [
+                {
+                  choice: "Matte",
+                  label: "Matte",
+                  consequence: "In stock today, zero delay.",
+                  recommended: true,
+                },
+                {
+                  choice: "Gloss",
+                  label: "Gloss",
+                  consequence: "Requires restock from warehouse.",
+                },
+              ],
+              evidence: [
+                {
+                  kind: "wiki_page",
+                  label: "Paper stock guide",
+                  refId: "pg_paper",
+                  excerpt: "Matte is standard for rush orders.",
+                },
+                {
+                  kind: "process_run",
+                  label: "Print run #2",
+                  refId: "prun_2",
+                },
+                {
+                  kind: "desk_conversation",
+                  label: "Customer thread",
+                  refId: "dconv_42",
+                },
+                {
+                  kind: "link",
+                  label: "Internal report",
+                  href: `/workspace/${WORKSPACE}/files`,
+                },
+                {
+                  kind: "link",
+                  label: "Unsafe script link",
+                  href: "javascript:alert(1)",
+                },
+                {
+                  kind: "link",
+                  label: "Protocol-relative link",
+                  href: "//evil.example/phish",
+                },
+                {
+                  kind: "link",
+                  label: "Tab bypass link",
+                  href: "/\t/evil.example/x",
+                },
+                {
+                  kind: "link",
+                  label: "Dot segment link",
+                  href: "/.//evil.example/x",
+                },
+              ],
+            },
+          };
+        }
+      },
+    });
+    const brief = within(screen.getByRole("group", { name: "Decision brief" }));
+    expect(brief.getByText("Press slot opens in 20 minutes and awaits stock confirmation.")).toBeDefined();
+    expect(brief.getByText("The batch misses today's shipping cutoff.")).toBeDefined();
+    expect(brief.getByText("In stock today, zero delay.")).toBeDefined();
+    expect(brief.getByText("Requires restock from warehouse.")).toBeDefined();
+    expect(brief.getByText("Recommended")).toBeDefined();
+    expect(brief.getByRole("link", { name: /Paper stock guide/ }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/wiki/pg_paper`,
+    );
+    expect(brief.getByRole("link", { name: /Print run #2/ }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/processes/prc_print/runs/prun_2`,
+    );
+    expect(brief.getByRole("link", { name: /Customer thread/ }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/desk/dconv_42`,
+    );
+    expect(brief.getByRole("link", { name: /Internal report/ }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/files`,
+    );
+    expect(brief.getByText("Unsafe script link")).toBeDefined();
+    expect(brief.queryByRole("link", { name: /Unsafe script link/ })).toBeNull();
+    expect(brief.getByText("Protocol-relative link")).toBeDefined();
+    expect(brief.queryByRole("link", { name: /Protocol-relative link/ })).toBeNull();
+    expect(brief.getByText("Tab bypass link")).toBeDefined();
+    expect(brief.queryByRole("link", { name: /Tab bypass link/ })).toBeNull();
+    expect(brief.getByText("Dot segment link")).toBeDefined();
+    expect(brief.queryByRole("link", { name: /Dot segment link/ })).toBeNull();
+  });
+
+  test("renders live decision_outcomes with statuses and clickable wiki, process, desk links and hidden restricted wiki", async () => {
+    await openItem("dec_handoff", {
+      setup: ({ state }) => {
+        const item = state.items.find((each) => each.id === "dec_handoff");
+        if (item) {
+          Object.assign(item, {
+            status: "resolved",
+            resolvedBy: "usr_ana",
+            resolvedAt: "2026-11-14T11:00:00.000Z",
+            processRunId: "prun_9",
+            payload: { ...item.payload, processId: "prc_support" },
+            resolution: {
+              choice: "taken",
+              note: "Handled directly",
+              wikiPageId: "pg_faq_1",
+              precedentId: "mem_9",
+              deskActions: { replyCustomer: { text: "Order ships tomorrow." } },
+            },
+          });
+        }
+        state.outcomes.set("dec_handoff", [
+          {
+            id: "out_wiki",
+            decisionItemId: "dec_handoff",
+            effectKind: "wiki_write",
+            targetKind: "wiki_page",
+            targetId: "pg_faq_1",
+            status: "succeeded",
+            detail: "Shipping FAQ (official)",
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:02.000Z",
+          },
+          {
+            id: "out_prec",
+            decisionItemId: "dec_handoff",
+            effectKind: "precedent_write",
+            targetKind: "precedent",
+            targetId: "mem_9",
+            status: "succeeded",
+            detail: "shipping/rush: Confirm cutoff before noon",
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:02.000Z",
+          },
+          {
+            id: "out_desk",
+            decisionItemId: "dec_handoff",
+            effectKind: "desk_reply",
+            targetKind: "desk_conversation",
+            targetId: "dconv_1",
+            status: "ambiguous",
+            detail: "gateway_timeout",
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:05.000Z",
+          },
+          {
+            id: "out_proc",
+            decisionItemId: "dec_handoff",
+            effectKind: "process_resume",
+            targetKind: "process_run",
+            targetId: "prun_9",
+            status: "failed",
+            detail: "prc_support (step_timeout)",
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:08.000Z",
+          },
+        ]);
+      },
+    });
+    const outcome = within(screen.getByRole("group", { name: "Outcome" }));
+    expect(await outcome.findByText("Shipping FAQ (official)")).toBeDefined();
+    expect(outcome.getByRole("link", { name: /Wiki page/ }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/wiki/pg_faq_1`,
+    );
+    expect(outcome.getByText("shipping/rush: Confirm cutoff before noon")).toBeDefined();
+    expect(outcome.getByText("A precedent was saved with this decision.")).toBeDefined();
+    expect(outcome.getByText("A wiki page was written with this decision.")).toBeDefined();
+    expect(outcome.getByRole("link", { name: /Customer reply/ }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/desk/dconv_1`,
+    );
+    expect(outcome.getByText("Unconfirmed")).toBeDefined();
+    expect(outcome.getByText("gateway_timeout")).toBeDefined();
+    expect(outcome.getByRole("link", { name: /Process run/ }).getAttribute("href")).toBe(
+      `/workspace/${WORKSPACE}/processes/prc_support/runs/prun_9`,
+    );
+    expect(outcome.getByText("Failed")).toBeDefined();
+    expect(outcome.getByText("prc_support: step_timeout")).toBeDefined();
+
+    cleanup();
+    await openItem("dec_gap", {
+      setup: ({ state }) => {
+        const gap = state.items.find((each) => each.id === "dec_gap");
+        if (gap) {
+          Object.assign(gap, {
+            status: "resolved",
+            resolvedBy: "usr_ana",
+            resolvedAt: "2026-11-14T11:00:00.000Z",
+            resolution: { choice: "Refund", note: null, wikiPageId: "pg_secret" },
+          });
+        }
+        state.outcomes.set("dec_gap", [
+          {
+            id: "out_hidden",
+            decisionItemId: "dec_gap",
+            effectKind: "wiki_write",
+            targetKind: null,
+            targetId: null,
+            status: "succeeded",
+            detail: null,
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:01.000Z",
+          },
+        ]);
+      },
+    });
+    const restricted = within(screen.getByRole("group", { name: "Outcome" }));
+    expect(await restricted.findByText("Restricted page")).toBeDefined();
+    expect(restricted.queryByRole("link", { name: /Wiki page/ })).toBeNull();
+
+    cleanup();
+    await openItem("dec_handoff", {
+      setup: ({ state }) => {
+        const item = state.items.find((each) => each.id === "dec_handoff");
+        if (item) {
+          Object.assign(item, {
+            status: "resolved",
+            resolvedBy: "usr_ana",
+            resolvedAt: "2026-11-14T11:00:00.000Z",
+            payload: {
+              ...item.payload,
+              brief: {
+                question: "Handoff",
+                whyNow: "Customer waiting",
+                ifIgnored: "SLA missed",
+                recommendation: null,
+                options: [],
+                evidence: [],
+              },
+            },
+            resolution: { choice: "taken", note: null },
+          });
+        }
+        state.outcomes.set("dec_handoff", [
+          {
+            id: "out_desk_pending",
+            decisionItemId: "dec_handoff",
+            effectKind: "desk_reply",
+            targetKind: "desk_conversation",
+            targetId: "dconv_1",
+            status: "pending",
+            detail: "pending",
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:01.000Z",
+          },
+          {
+            id: "out_desk_sending",
+            decisionItemId: "dec_handoff",
+            effectKind: "desk_reply",
+            targetKind: "desk_conversation",
+            targetId: "dconv_1",
+            status: "pending",
+            detail: "sending",
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:01.000Z",
+          },
+          {
+            id: "out_desk_hidden",
+            decisionItemId: "dec_handoff",
+            effectKind: "desk_reply",
+            targetKind: null,
+            targetId: null,
+            status: "failed",
+            detail: null,
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:01.000Z",
+          },
+          {
+            id: "out_desk_resume",
+            decisionItemId: "dec_handoff",
+            effectKind: "desk_resume",
+            targetKind: "desk_conversation",
+            targetId: "dconv_1",
+            status: "succeeded",
+            detail: "ai_resumed",
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:01.000Z",
+          },
+          {
+            id: "out_desk_resume_pending",
+            decisionItemId: "dec_handoff",
+            effectKind: "desk_resume",
+            targetKind: "desk_conversation",
+            targetId: "dconv_1",
+            status: "pending",
+            detail: null,
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:01.000Z",
+          },
+          {
+            id: "out_desk_chan_fail",
+            decisionItemId: "dec_handoff",
+            effectKind: "desk_reply",
+            targetKind: "desk_conversation",
+            targetId: "dconv_1",
+            status: "failed",
+            detail: "channel_delivery_failed",
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:01.000Z",
+          },
+          {
+            id: "out_prec_missing",
+            decisionItemId: "dec_handoff",
+            effectKind: "precedent_write",
+            targetKind: "precedent",
+            targetId: null,
+            status: "failed",
+            detail: null,
+            createdAt: "2026-11-14T11:00:01.000Z",
+            recordedAt: "2026-11-14T11:00:01.000Z",
+          },
+        ]);
+      },
+    });
+    const extra = within(screen.getByRole("group", { name: "Outcome" }));
+    expect(await extra.findAllByText("Waiting for delivery")).toHaveLength(2);
+    expect(extra.getByText("Waiting to resume AI")).toBeDefined();
+    expect(extra.getByText("Delivery failed")).toBeDefined();
+    expect(extra.queryByText("channel_delivery_failed")).toBeNull();
+    expect(extra.getByText("Restricted conversation")).toBeDefined();
+    expect(extra.getAllByText("AI automation")).toHaveLength(2);
+    expect(extra.getByText("AI automation resumed")).toBeDefined();
+    expect(extra.getByText("Precedent not found")).toBeDefined();
+    expect(screen.queryByText("SLA missed")).toBeNull();
+
+    cleanup();
+    const ptFake = decisionsServer();
+    const ptItem = ptFake.state.items.find((each) => each.id === "dec_handoff");
+    if (ptItem) {
+      Object.assign(ptItem, {
+        status: "resolved",
+        resolvedBy: "usr_ana",
+        resolvedAt: "2026-11-14T11:00:00.000Z",
+        resolution: { choice: "taken", note: null },
+      });
+    }
+    ptFake.state.outcomes.set("dec_handoff", [
+      {
+        id: "out_pt_fail",
+        decisionItemId: "dec_handoff",
+        effectKind: "desk_reply",
+        targetKind: "desk_conversation",
+        targetId: "dconv_1",
+        status: "failed",
+        detail: "channel_delivery_failed",
+        createdAt: "2026-11-14T11:00:01.000Z",
+        recordedAt: "2026-11-14T11:00:01.000Z",
+      },
+      {
+        id: "out_pt_resume_pending",
+        decisionItemId: "dec_handoff",
+        effectKind: "desk_resume",
+        targetKind: "desk_conversation",
+        targetId: "dconv_1",
+        status: "pending",
+        detail: null,
+        createdAt: "2026-11-14T11:00:01.000Z",
+        recordedAt: "2026-11-14T11:00:01.000Z",
+      },
+    ]);
+    await renderApp({
+      path: page("dec_handoff"),
+      signedInAs: "usr_ana",
+      server: ptFake.server,
+      languages: ["pt-BR"],
+    });
+    const ptOutcome = within(await screen.findByRole("group", { name: "Desfecho" }));
+    expect(await ptOutcome.findByText("Falha na entrega")).toBeDefined();
+    expect(ptOutcome.queryByText("channel_delivery_failed")).toBeNull();
+    expect(ptOutcome.getByText("Aguardando retomada da IA")).toBeDefined();
+  });
+
+  test("does not duplicate item.summary across DecisionHead and DecisionBriefCard", async () => {
+    await openItem("dec_premise", {
+      setup: ({ state }) => {
+        const premise = state.items.find((each) => each.id === "dec_premise");
+        if (premise) {
+          premise.summary = "max(Discount) = 30 (expected <= 10)";
+          premise.payload = {
+            ...premise.payload,
+            brief: {
+              question: premise.title,
+              whyNow: "max(Discount) = 30 (expected <= 10)",
+              ifIgnored: "Agents may continue relying on an outdated cap.",
+              recommendation: null,
+              options: [
+                {
+                  choice: "update_page",
+                  label: "Update page",
+                  consequence: "Reviews and updates the wiki page.",
+                },
+              ],
+              evidence: [
+                {
+                  kind: "wiki_page",
+                  label: premise.title,
+                  refId: "pg_cap",
+                  excerpt: "max(Discount) = 30 (expected <= 10)",
+                },
+              ],
+            },
+          };
+        }
+      },
+    });
+    expect(screen.getAllByText(/= 30 \(expected <= 10\)/)).toHaveLength(1);
+    const brief = within(screen.getByRole("group", { name: "Decision brief" }));
+    expect(brief.getByText("Agents may continue relying on an outdated cap.")).toBeDefined();
+    expect(brief.getByRole("link").getAttribute("href")).toBe(`/workspace/${WORKSPACE}/wiki/pg_cap`);
+  });
 });

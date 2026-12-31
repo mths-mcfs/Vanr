@@ -267,6 +267,26 @@ describe("invalidation table", () => {
         },
         "w",
       ).map((k) => [k.method, k.args]),
+    ).toContainEqual(["getDecisionOutcomes", { workspaceId: "w" }]);
+    expect(
+      keysForEvent(
+        {
+          type: "decision.updated",
+          payload: { decisionId: "dec_1", sectorId: "sec_1" },
+          scope: { kind: "workspace" },
+        },
+        "w",
+      ).map((k) => [k.method, k.args]),
+    ).toContainEqual(["getDecisionOutcomes", { workspaceId: "w", decisionId: "dec_1" }]);
+    expect(
+      keysForEvent(
+        {
+          type: "process.run_updated",
+          payload: { processId: "proc_1", runId: "prun_1", sectorId: "sec_1" },
+          scope: { kind: "workspace" },
+        },
+        "w",
+      ).map((k) => [k.method, k.args]),
     ).toContainEqual(["listSectorSummaries", { workspaceId: "w" }]);
     expect(
       keysForEvent(

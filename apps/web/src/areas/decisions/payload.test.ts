@@ -8,6 +8,7 @@ import {
   captureProblem,
   DECISION_KINDS,
   isDeskEffectApprovalItem,
+  readBrief,
   readPayload,
   resolveBody,
 } from "./payload.ts";
@@ -259,5 +260,42 @@ describe("batch eligibility and compatibility", () => {
     );
     expect(gapKey).not.toBe(gapStepKey);
     expect(debateKey).not.toBe(debateStepKey);
+  });
+});
+
+describe("decision brief parsing and legacy fallback", () => {
+  test("reads structured brief from payload and ignores empty or malformed entries", () => {
+    const brief = readBrief({
+      title: "Approve discount",
+      payload: {
+        brief: {
+          question: "Approve 25% discount?",
+          whyNow: "Deal closes today.",
+          ifIgnored: "Quote expires.",
+          recommendation: "approve",
+          options: [
+            { choice: "approve", label: "Approve", consequence: "Books revenue.", recommended: true },
+            { choice: "", label: "Invalid" },
+          ],
+          evidence: [
+            { kind: "wiki_page", label: "Pricing", refId: "pg_1", excerpt: "Max 20%" },
+            { kind: "broken" },
+          ],
+        },
+      },
+    });
+    expect(brief).toEqual({
+      question: "Approve 25% discount?",
+      whyNow: "Deal closes today.",
+      ifIgnored: "Quote expires.",
+      recommendation: "approve",
+      options: [{ choice: "approve", label: "Approve", consequence: "Books revenue.", recommended: true }],
+      evidence: [{ kind: "wiki_page", label: "Pricing", refId: "pg_1", excerpt: "Max 20%" }],
+    });
+  });
+
+  test("returns null cleanly for legacy items without payload.brief or with empty brief", () => {
+    expect(readBrief({ title: "Pick finish", payload: { options: ["Matte", "Gloss"] } })).toBeNull();
+    expect(readBrief({ title: "Empty", payload: { brief: { question: "Q" } } })).toBeNull();
   });
 });
