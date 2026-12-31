@@ -22,6 +22,7 @@ export { LEASE_OWNER_RE, PROFILE_ID_RE, validateLeaseOwner, validateProfileId };
 
 export const DEFAULT_MAX_CONCURRENT_BROWSERS = 2;
 export const DEFAULT_HUMAN_WAIT_TIMEOUT_MS = 15 * 60_000;
+export const MAX_HUMAN_WAIT_TIMEOUT_MS = 2_147_483_647;
 
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]+$/;
 
@@ -92,6 +93,9 @@ export function validateBrowserConfig(opts?: BrowserPoolConfig): {
     DEFAULT_HUMAN_WAIT_TIMEOUT_MS,
     "humanWaitTimeoutMs",
   );
+  if (humanWaitTimeoutMs > MAX_HUMAN_WAIT_TIMEOUT_MS) {
+    throw new RunnerError("bad_request", `humanWaitTimeoutMs must be at most ${MAX_HUMAN_WAIT_TIMEOUT_MS}`);
+  }
   if (opts?.headed !== undefined && opts?.headless !== undefined && opts.headed === opts.headless) {
     throw new RunnerError("bad_request", "Conflicting headed and headless browser options");
   }
@@ -196,7 +200,11 @@ export function browserProfileDir(home: string, agent: Principal, profileId?: st
   } else if (agent.scope) {
     rel = join(".sectors", agent.scope.workspaceId, agent.scope.sectorId, "profiles", pid);
   } else {
-    rel = join("profiles", agentDir(agent), pid);
+    if (agent.sector) throw new RunnerError("bad_request", "A sector acts only inside its scope");
+    if (!SAFE_ID_RE.test(agent.handle) || !SAFE_ID_RE.test(agent.id)) {
+      throw new RunnerError("bad_request", "Invalid agent identity");
+    }
+    rel = join("profiles", agent.id, pid);
   }
   const candidate = join(browserRoot, rel);
   const realRoot = real(browserRoot);
@@ -277,20 +285,29 @@ export async function spawnChrome(
   try {
     const wsUrl = await new Promise<string>((resolveUrl, reject) => {
       let buf = "";
-      const timer = setTimeout(
-        () => reject(new RunnerError("browser_not_running", "The browser did not start")),
-        timeoutMs,
-      );
-      proc.stderr?.on("data", (chunk: Buffer) => {
+      let settled = false;
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        proc.stderr?.off("data", onData);
+        proc.off("error", onError);
+        proc.off("exit", onExit);
+      };
+      const onData = (chunk: Buffer) => {
         buf += chunk.toString();
         const m = /DevTools listening on (ws:\/\/\S+)/.exec(buf);
         if (m?.[1]) {
-          clearTimeout(timer);
+          cleanup();
           resolveUrl(m[1]);
         }
-      });
-      proc.on("exit", () => {
-        clearTimeout(timer);
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(new RunnerError("browser_not_running", `The browser could not start: ${err.message}`));
+      };
+      const onExit = () => {
+        cleanup();
         const fatal = /FATAL:[^\]]*\]\s*([^\n]{0,200})/.exec(buf)?.[1];
         reject(
           new RunnerError(
@@ -298,11 +315,20 @@ export async function spawnChrome(
             `The browser closed while starting${fatal ? `: ${fatal}` : ""}`,
           ),
         );
-      });
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new RunnerError("browser_not_running", "The browser did not start"));
+      }, timeoutMs);
+      proc.stderr?.on("data", onData);
+      proc.on("error", onError);
+      proc.on("exit", onExit);
     });
     return { proc, wsUrl };
   } catch (err) {
-    proc.kill("SIGKILL");
+    try {
+      proc.kill("SIGKILL");
+    } catch {}
     throw err;
   }
 }

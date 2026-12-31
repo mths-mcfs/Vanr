@@ -20,6 +20,7 @@ import {
   DEFAULT_MAX_CONCURRENT_BROWSERS,
   ensureProfileDir,
   type HumanTimeoutEvent,
+  MAX_HUMAN_WAIT_TIMEOUT_MS,
   resolveHeadedMode,
   resolveProfileRequest,
   sessionKey,
@@ -232,7 +233,16 @@ describe("profileId, leaseOwner, sessionKey and directory isolation", () => {
     const all = [sectorCrm, sectorErp, sectorLegacy, otherSectorCrm, agentCrm, agentLegacy];
     expect(new Set(all).size).toBe(6);
     expect(sectorCrm).toEndWith(join("browser", ".sectors", "workspace_1", "sec_a", "profiles", "crm"));
-    expect(agentCrm).toEndWith(join("browser", "profiles", "lia-89abcdef", "crm"));
+    expect(agentCrm).toEndWith(join("browser", "profiles", agent.id, "crm"));
+
+    const suffixA = browserProfileDir(home, { id: "agt_a12345678", handle: "dup", profileId: "crm" });
+    const suffixB = browserProfileDir(home, { id: "agt_b12345678", handle: "dup", profileId: "crm" });
+    expect(suffixA).not.toBe(suffixB);
+    expect(suffixA).toEndWith(join("browser", "profiles", "agt_a12345678", "crm"));
+    expect(suffixB).toEndWith(join("browser", "profiles", "agt_b12345678", "crm"));
+    const dashA = browserProfileDir(home, { id: "b-c", handle: "a", profileId: "crm" });
+    const dashB = browserProfileDir(home, { id: "c", handle: "a-b", profileId: "crm" });
+    expect(dashA).not.toBe(dashB);
 
     const outside = fresh("outside");
     const escapeBase = join(home, "browser", ".sectors", "workspace_1", "sec_a", "profiles");
@@ -255,6 +265,9 @@ describe("profileId, leaseOwner, sessionKey and directory isolation", () => {
       maxConcurrentBrowsers: DEFAULT_MAX_CONCURRENT_BROWSERS,
       defaultHeaded: false,
     });
+    expect(validateBrowserConfig({ humanWaitTimeoutMs: MAX_HUMAN_WAIT_TIMEOUT_MS })).toMatchObject({
+      humanWaitTimeoutMs: MAX_HUMAN_WAIT_TIMEOUT_MS,
+    });
     for (const bad of [
       { maxConcurrentBrowsers: 0 },
       { maxConcurrentBrowsers: -1 },
@@ -263,6 +276,7 @@ describe("profileId, leaseOwner, sessionKey and directory isolation", () => {
       { humanWaitTimeoutMs: 0 },
       { humanWaitTimeoutMs: -5 },
       { humanWaitTimeoutMs: 2.2 },
+      { humanWaitTimeoutMs: MAX_HUMAN_WAIT_TIMEOUT_MS + 1 },
       { headed: true, headless: true },
       { headed: false, headless: false },
     ]) {
@@ -553,7 +567,7 @@ describe("CdpBrowser profile isolation, concurrency, leases, timeout and display
     const { browser: headlessHost } = makeBrowser({
       maxConcurrentBrowsers: 1,
       headless: false,
-      displayDeps: { platform: "linux", env: {}, exists: () => false },
+      displayDeps: { platform: "linux", env: {}, isSocket: () => false },
     });
     try {
       const caps = headlessHost.capabilities();
@@ -607,7 +621,7 @@ describe("CdpBrowser profile isolation, concurrency, leases, timeout and display
       displayDeps: {
         platform: "linux",
         env: { DISPLAY: ":0" },
-        exists: (p) => p === "/tmp/.X11-unix/X0",
+        isSocket: (p) => p === "/tmp/.X11-unix/X0",
       },
     });
     try {
@@ -622,6 +636,217 @@ describe("CdpBrowser profile isolation, concurrency, leases, timeout and display
       expect(spawnRecords()[0]?.args).not.toContain("--headless=new");
     } finally {
       await headedHost.close();
+    }
+  }, 15_000);
+
+  test("agent browser.close rejects when a person drives an in-flight launch or hands off before deletion", async () => {
+    clearSpawns();
+    process.env.FAKE_LAUNCH_DELAY_MS = "80";
+    const { browser } = makeBrowser({ maxConcurrentBrowsers: 2 });
+    try {
+      const personProfile = sectorPrincipal(scope("sec_a"), "human");
+      const startPerson = browser.handle(
+        "live_view.start",
+        personProfile,
+        { fps: 1, policy: policy("person") },
+        () => true,
+      );
+      await Bun.sleep(15);
+      expect(
+        await codeOf(browser.handle("browser.close", personProfile, { driver: "agent" }, () => true)),
+      ).toBe("person_driving");
+      await startPerson;
+      const personPid = spawnRecords()[0]?.pid as number;
+      expect(pidRunning(personPid)).toBe(true);
+
+      const handoffProfile = sectorPrincipal(scope("sec_a"), "handoff");
+      await browser.handle(
+        "live_view.start",
+        handoffProfile,
+        { fps: 1, policy: policy("agent") },
+        () => true,
+      );
+      const handoffPid = spawnRecords().find((r) => r.pid !== personPid)?.pid as number;
+      expect(pidRunning(handoffPid)).toBe(true);
+      const startingMap = Reflect.get(browser, "starting") as Map<string, Promise<unknown>>;
+      let releaseLaunch: () => void = () => {};
+      const key = sessionKey(handoffProfile);
+      startingMap.set(
+        key,
+        new Promise<void>((resolve) => {
+          releaseLaunch = resolve;
+        }),
+      );
+      const agentClose = browser.handle("browser.close", handoffProfile, { driver: "agent" }, () => true);
+      await Bun.sleep(10);
+      await browser.handle("browser.policy", handoffProfile, { policy: policy("person") }, () => true);
+      startingMap.delete(key);
+      releaseLaunch();
+      expect(await codeOf(agentClose)).toBe("person_driving");
+      expect(pidRunning(handoffPid)).toBe(true);
+
+      expect(
+        await codeOf(browser.handle("browser.close", handoffProfile, { driver: "person" }, () => true)),
+      ).toBe("ok");
+      expect(await codeOf(browser.handle("browser.close", personProfile, {}, () => true))).toBe("ok");
+    } finally {
+      delete process.env.FAKE_LAUNCH_DELAY_MS;
+      await browser.close();
+    }
+  }, 15_000);
+
+  test("concurrent close and profiled action leave no orphaned lease", async () => {
+    clearSpawns();
+    process.env.FAKE_LAUNCH_DELAY_MS = "80";
+    const { browser } = makeBrowser({ maxConcurrentBrowsers: 1 });
+    try {
+      const p1: Principal = { ...agent, scope: scope("sec_a"), profileId: "crm", leaseOwner: "run_1" };
+      const p2: Principal = { ...agent2, scope: scope("sec_a"), profileId: "crm", leaseOwner: "run_2" };
+      const action = browser.handle(
+        "browser.open",
+        p1,
+        { url: "https://example.test", policy: policy() },
+        () => true,
+      );
+      await Bun.sleep(15);
+      const closing = browser.handle("browser.close", sectorPrincipal(scope("sec_a"), "crm"), {}, () => true);
+      const actionCode = await codeOf(action);
+      await closing;
+      expect(actionCode).toBe("browser_not_running");
+      expect(
+        await codeOf(browser.handle("live_view.start", p2, { fps: 1, policy: policy("agent") }, () => true)),
+      ).toBe("ok");
+      await browser.handle("browser.close", sectorPrincipal(scope("sec_a"), "crm"), {}, () => true);
+
+      const origSession = Reflect.get(browser, "session") as (...args: unknown[]) => Promise<unknown>;
+      Object.assign(browser, {
+        session: async (...args: unknown[]) => {
+          const s = await origSession.apply(browser, args);
+          await browser.handle("browser.close", sectorPrincipal(scope("sec_a"), "crm"), {}, () => true);
+          Object.assign(browser, { session: origSession });
+          return s;
+        },
+      });
+      expect(
+        await codeOf(
+          browser.handle("browser.open", p1, { url: "https://example.test", policy: policy() }, () => true),
+        ),
+      ).toBe("browser_not_running");
+      expect(
+        await codeOf(browser.handle("live_view.start", p2, { fps: 1, policy: policy("agent") }, () => true)),
+      ).toBe("ok");
+    } finally {
+      delete process.env.FAKE_LAUNCH_DELAY_MS;
+      await browser.close();
+    }
+  }, 15_000);
+
+  test("explicit live_view.start acquires lease on an existing ownerless profile without blocking ownerless operator calls", async () => {
+    clearSpawns();
+    const { browser } = makeBrowser({ maxConcurrentBrowsers: 1 });
+    try {
+      const ownerless = sectorPrincipal(scope("sec_a"), "crm");
+      const op1: Principal = { ...agent, scope: scope("sec_a"), profileId: "crm", leaseOwner: "op_1" };
+      const op2: Principal = { ...agent2, scope: scope("sec_a"), profileId: "crm", leaseOwner: "op_2" };
+
+      await browser.handle("live_view.start", ownerless, { fps: 1, policy: policy("agent") }, () => true);
+      expect(
+        await codeOf(browser.handle("live_view.start", op1, { fps: 1, policy: policy("agent") }, () => true)),
+      ).toBe("ok");
+      expect(
+        await codeOf(browser.handle("live_view.start", op2, { fps: 1, policy: policy("agent") }, () => true)),
+      ).toBe("no_slot");
+      expect(
+        await codeOf(browser.handle("browser.policy", ownerless, { policy: policy("person") }, () => true)),
+      ).toBe("ok");
+      expect(
+        await codeOf(
+          browser.handle("live_view.start", ownerless, { fps: 2, policy: policy("person") }, () => true),
+        ),
+      ).toBe("ok");
+    } finally {
+      await browser.close();
+    }
+  }, 15_000);
+
+  test("missing Chrome executable rejects promptly with browser_not_running and frees slot", async () => {
+    clearSpawns();
+    const missingChrome = join(rootDir, "does-not-exist-chrome");
+    const { browser } = makeBrowser({ chrome: missingChrome, maxConcurrentBrowsers: 1 });
+    try {
+      const startedAt = Date.now();
+      const errCode = await codeOf(
+        browser.handle(
+          "live_view.start",
+          sectorPrincipal(scope("sec_a"), "crm"),
+          { fps: 1, policy: policy() },
+          () => true,
+        ),
+      );
+      expect(errCode).toBe("browser_not_running");
+      expect(Date.now() - startedAt).toBeLessThan(2000);
+
+      (Reflect.get(browser, "opts") as CdpBrowserOptions).chrome = fakeChrome;
+      expect(
+        await codeOf(
+          browser.handle(
+            "live_view.start",
+            sectorPrincipal(scope("sec_a"), "crm"),
+            { fps: 1, policy: policy() },
+            () => true,
+          ),
+        ),
+      ).toBe("ok");
+    } finally {
+      await browser.close();
+    }
+  }, 15_000);
+
+  test("closed CDP connection performs full teardown before replacement launch within concurrency budget", async () => {
+    clearSpawns();
+    const { browser } = makeBrowser({ maxConcurrentBrowsers: 1 });
+    try {
+      const p = sectorPrincipal(scope("sec_a"), "crm");
+      const events: string[] = [];
+      const streamEndedReasons: string[] = [];
+      await browser.handle("live_view.start", p, { fps: 1, policy: policy() }, (frame) => {
+        if (frame.type === "live_view.stream_ended") streamEndedReasons.push(frame.reason);
+        return true;
+      });
+      const firstPid = spawnRecords()[0]?.pid as number;
+      const sessions = Reflect.get(browser, "sessions") as Map<
+        string,
+        { cdp: { closed: boolean }; guard: { close: () => void } }
+      >;
+      const session = sessions.get(sessionKey(p));
+      expect(session).toBeDefined();
+      const origGuardClose = session?.guard.close.bind(session.guard);
+      if (session && origGuardClose) {
+        session.guard.close = () => {
+          events.push("guard_closed");
+          origGuardClose();
+        };
+      }
+      const origLaunch = Reflect.get(browser, "launch") as (...args: unknown[]) => Promise<unknown>;
+      Object.assign(browser, {
+        launch: (...args: unknown[]) => {
+          events.push("replacement_launch");
+          return origLaunch.apply(browser, args);
+        },
+      });
+      if (session) session.cdp.closed = true;
+
+      expect(
+        await codeOf(browser.handle("live_view.start", p, { fps: 1, policy: policy() }, () => true)),
+      ).toBe("ok");
+      expect(events.slice(0, 2)).toEqual(["guard_closed", "replacement_launch"]);
+      expect(streamEndedReasons).toContain("error");
+      const exitDeadline = Date.now() + 2500;
+      while (pidRunning(firstPid) && Date.now() < exitDeadline) await Bun.sleep(20);
+      expect(pidRunning(firstPid)).toBe(false);
+      expect(spawnRecords()).toHaveLength(2);
+    } finally {
+      await browser.close();
     }
   }, 15_000);
 });

@@ -34,6 +34,7 @@ export function useGuardBrowser(secrets: () => SecretValue[]): void {
       access: {} as Access,
       secrets: { values: async () => secrets(), known: async () => secrets() } as unknown as SecretStore,
       noSandbox: true,
+      maxConcurrentBrowsers: 32,
       resolve: (h) => sites.resolve(h),
       insecureTls: true,
       onBlocked: (agentId, load) => {

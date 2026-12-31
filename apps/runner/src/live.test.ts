@@ -32,6 +32,7 @@ beforeAll(() => {
     access: {} as Access,
     secrets: { values: async () => [], known: async () => [] } as unknown as SecretStore,
     noSandbox: true,
+    maxConcurrentBrowsers: 8,
     resolve: (h) => sites.resolve(h),
     insecureTls: true,
     backlog: () => backlog,

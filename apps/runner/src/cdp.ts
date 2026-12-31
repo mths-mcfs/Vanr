@@ -207,6 +207,7 @@ let groupSeq = 0;
 interface Session {
   key?: string;
   headed?: boolean;
+  closed?: boolean;
   agent: Principal;
   watchOnly?: boolean;
   proc: ChildProcess;
@@ -422,12 +423,17 @@ export class CdpBrowser implements BrowserDriver {
     }
     if (open) sameScope(open, agent);
     const owner = leaseOwner ?? agent.id;
+    const isStale = (s: Session) =>
+      s.closed === true || (profileId !== undefined && this.sessions.get(key) !== s);
     switch (op) {
       case "browser.close": {
         const by = (args as OpArgs<"browser.close">).driver;
         if (by === "agent")
           pool.preflightAgentAccess(key, profileId, owner, this.sessions.get(key)?.policy.driver);
-        await this.closeSession(key, "closed", signal);
+        await this.closeSession(key, "closed", signal, (s) => {
+          sameScope(s.agent, agent);
+          if (by === "agent") pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
+        });
         return { closed: true };
       }
       case "live_view.stop": {
@@ -462,8 +468,11 @@ export class CdpBrowser implements BrowserDriver {
         } finally {
           if (watch) this.watching?.delete(key);
         }
-        if (watch) s.watchOnly = true;
         if (signal?.aborted) throw canceled();
+        if (isStale(s))
+          throw new RunnerError("browser_not_running", "The browser closed before live view started");
+        if (leaseOwner !== undefined) pool.claimLease(key, profileId, leaseOwner);
+        if (watch) s.watchOnly = true;
         if (a.view !== undefined) s.view = a.view;
         this.setPolicy(s, a.policy);
         return this.startStream(s, a.fps);
@@ -474,6 +483,8 @@ export class CdpBrowser implements BrowserDriver {
         if (!s) throw new RunnerError("not_found", "Your browser is not open; call browser_navigate first");
         pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
         const run = s.lock.then(async () => {
+          if (isStale(s))
+            throw new RunnerError("browser_not_running", "The browser closed before the action ran");
           pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
           return underSignal(
             s,
@@ -493,10 +504,14 @@ export class CdpBrowser implements BrowserDriver {
         const mode = resolveHeadedMode(pool.defaultHeaded, args);
         const policy: BrowserPolicy = { ...a.policy, driver: "agent" };
         const s = await this.session(agent, send, policy, key, profileId, owner, mode);
+        if (isStale(s))
+          throw new RunnerError("browser_not_running", "The browser closed before the action ran");
         pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
         pool.claimLease(key, profileId, owner);
         const run = s.lock.then(async () => {
           if (signal?.aborted) throw canceled();
+          if (isStale(s))
+            throw new RunnerError("browser_not_running", "The browser closed before the action ran");
           pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
           s.agent = agent;
           s.watchOnly = false;
@@ -631,8 +646,16 @@ export class CdpBrowser implements BrowserDriver {
       return live;
     }
     if (live?.cdp.closed) {
-      this.sessions.delete(key);
-      pool.release(key);
+      await this.closeSession(key, "error");
+      if (this.closing) throw canceled();
+      const current = this.sessions.get(key);
+      if (current && !current.cdp.closed) {
+        sameScope(current.agent, agent);
+        if (leaseOwner !== null) pool.assertLease(key, profileId, leaseOwner);
+        assertSessionMode(current.headed, mode);
+        current.send = send;
+        return current;
+      }
     }
     let start = this.starting.get(key);
     if (!start) {
@@ -721,6 +744,7 @@ export class CdpBrowser implements BrowserDriver {
       proc.on("exit", () => {
         guard.close();
         if (this.sessions.get(key) !== s) return;
+        s.closed = true;
         this.sessions.delete(key);
         this.getPool().release(key);
         const st = s.stream;
@@ -1028,11 +1052,18 @@ export class CdpBrowser implements BrowserDriver {
     return (this.starting?.has(key) ?? false) && (this.watching?.has(key) ?? false);
   }
 
-  private async closeSession(key: string, reason: "closed" | "error", signal?: AbortSignal) {
+  private async closeSession(
+    key: string,
+    reason: "closed" | "error",
+    signal?: AbortSignal,
+    guard?: (s: Session) => void,
+  ) {
     await this.starting?.get(key)?.catch(() => {});
     if (signal?.aborted) throw canceled();
     const s = this.sessions.get(key);
     if (!s) return;
+    guard?.(s);
+    s.closed = true;
     this.sessions.delete(key);
     this.getPool().release(key);
     const st = s.stream;
