@@ -179,7 +179,7 @@ export interface WorkspaceMutationPort {
   ): Promise<StepResult & { afterCommit?: () => Promise<void> }>;
 }
 
-const LEGACY_INPUT_REQUIRED = /\binput_required\b|asked for input a (?:process|worker) can't give/i;
+const LEGACY_INPUT_REQUIRED = /\binput_required\b|asked for input a process can't give/i;
 
 export type EffectNotSentCode = "input_required" | (string & Record<never, never>);
 
@@ -333,7 +333,7 @@ export function redactSecrets(text: string): string {
     .replace(/\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted]")
     .replace(/\bwhsec_[A-Za-z0-9+/=_-]+/g, "[redacted]")
     .replace(
-      /\b(?:(?:sk|pk|rk|ghp|gho|ghs|ghu|xox[abprs])[-_][A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9._-]{10,}|AKIA[A-Z0-9]{12,})/g,
+      /\b(?:(?:sk|pk|rk|ghp|gho|ghs|ghu|xox[abprs])[-_][A-Za-z0-9_-]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[A-Za-z0-9_-]{30,}|ya29\.[A-Za-z0-9._-]{10,}|AKIA[A-Z0-9]{12,})/g,
       "[redacted]",
     );
 }

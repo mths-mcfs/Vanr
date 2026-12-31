@@ -153,14 +153,15 @@ describe("EffectNotSent and notSent helpers", () => {
     expect(notSentCode(err)).toBe(expectedCode);
   });
 
-  test("errorText extracts and redacts duck-typed object messages", () => {
+  test("errorText extracts and redacts duck-typed object messages including AIza and github_pat", () => {
     expect(
       errorText({
         dispatched: false,
         retryable: false,
-        message: "Failed with Bearer secret_token_12345",
+        message:
+          "Failed with Bearer secret_token_12345 AIzaSyD1234567890abcdefghijklmno12345 github_pat_11ABCDEF1234567890_tok",
       }),
-    ).toBe("Failed with Bearer [redacted]");
+    ).toBe("Failed with Bearer [redacted] [redacted] [redacted]");
   });
 });
 

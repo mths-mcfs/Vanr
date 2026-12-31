@@ -117,7 +117,7 @@ export async function draftProcess(input: {
   };
 }
 
-const FENCE = /^```(?:json)?\r?\n([\s\S]*)\r?\n```$/;
+const FENCE = /^```(?:json)?\n([\s\S]*)\n```$/;
 
 function reclassified(spec: ProcessSpec): ProcessSpec {
   return {

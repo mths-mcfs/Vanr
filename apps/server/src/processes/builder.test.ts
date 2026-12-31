@@ -262,36 +262,46 @@ describe("builder fallback diagnostics", () => {
     name: string;
     completer: () => Promise<string>;
     expectedReason: "model_error" | "invalid_json" | "invalid_spec";
-    expectErrorContains: string;
+    expectErrorContains: string[];
     mustNotContain?: string[];
   }[] = [
     {
-      name: "completer exception redacts Bearer and sk- secrets",
+      name: "completer exception redacts Bearer, sk-, AIza and github_pat secrets",
       completer: async () => {
-        throw new Error("upstream 401 with Bearer top_secret_token_999 and sk-proj-supersecretkey123456");
+        throw new Error(
+          "upstream 401 with Bearer top_secret_token_999 sk-proj-supersecretkey123456 AIzaSyD1234567890abcdefghijklmno12345 github_pat_11ABCDEF1234567890_secret",
+        );
       },
       expectedReason: "model_error",
-      expectErrorContains: "Bearer [redacted]",
-      mustNotContain: ["top_secret_token_999", "sk-proj-supersecretkey123456"],
+      expectErrorContains: ["Bearer [redacted]", "[redacted]"],
+      mustNotContain: [
+        "top_secret_token_999",
+        "sk-proj-supersecretkey123456",
+        "AIzaSyD1234567890abcdefghijklmno12345",
+        "github_pat_11ABCDEF1234567890_secret",
+      ],
     },
     {
-      name: "non-JSON text reports invalid_json and redacts secrets",
-      completer: async () => "sk-proj-invalidjsonsecret123456 is not json",
+      name: "non-JSON text reports invalid_json and redacts echoed tokens",
+      completer: async () => "AIzaSyD1234567890abcdefghijklmno12345 is not json",
       expectedReason: "invalid_json",
-      expectErrorContains: "JSON",
-      mustNotContain: ["sk-proj-invalidjsonsecret123456"],
+      expectErrorContains: ["JSON", "[redacted]"],
+      mustNotContain: ["AIzaSyD1234567890abcdefghijklmno12345"],
     },
     {
-      name: "JSON failing processSpecSchema reports invalid_spec with schema summary",
+      name: "JSON failing processSpecSchema reports invalid_spec and redacts echoed keys",
       completer: async () =>
         JSON.stringify({
-          version: 99,
+          version: 1,
           name: "Bad",
-          triggers: "not-an-array",
+          triggers: [{ kind: "manual" }],
           steps: [],
+          edges: [],
+          github_pat_11ABCDEF1234567890_secretkey: true,
         }),
       expectedReason: "invalid_spec",
-      expectErrorContains: "version",
+      expectErrorContains: ["Unrecognized key", "[redacted]"],
+      mustNotContain: ["github_pat_11ABCDEF1234567890_secretkey"],
     },
   ];
 
@@ -312,7 +322,9 @@ describe("builder fallback diagnostics", () => {
       expect(out.source).toBe("rules");
       expect(out.fallback?.reason).toBe(expectedReason);
       expect(out.fallback?.error).toBeDefined();
-      expect(out.fallback?.error).toContain(expectErrorContains);
+      for (const expected of expectErrorContains) {
+        expect(out.fallback?.error).toContain(expected);
+      }
       for (const secret of mustNotContain ?? []) {
         expect(out.fallback?.error).not.toContain(secret);
       }
@@ -326,7 +338,9 @@ describe("builder fallback diagnostics", () => {
         sectorId: "sec_1",
       });
       expect(typeof payload.error).toBe("string");
-      expect(payload.error).toContain(expectErrorContains);
+      for (const expected of expectErrorContains) {
+        expect(String(payload.error)).toContain(expected);
+      }
       for (const secret of mustNotContain ?? []) {
         expect(String(payload.error)).not.toContain(secret);
       }
