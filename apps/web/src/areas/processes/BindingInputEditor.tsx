@@ -18,7 +18,8 @@ const BINDING_MODES: readonly BindingMode[] = ["literal", "fromInput", "fromStep
 const LITERAL_FORMATS: readonly LiteralFormat[] = ["text", "json"];
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype", "fromInput", "fromStep"]);
 const JSON_TOKENS = /"(?:\\.|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
-const INT_TOKEN = /^-?(?:0|[1-9]\d*)$/;
+const NUM_PARTS = /^-?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 export function bindingModeOf(value: unknown): BindingMode {
   if (!isBindingCandidate(value)) return "literal";
@@ -28,17 +29,29 @@ export function bindingModeOf(value: unknown): BindingMode {
 function hasUnsafeIntegerToken(raw: string): boolean {
   for (const match of raw.matchAll(JSON_TOKENS)) {
     const token = match[0];
-    if (token.startsWith('"') || !INT_TOKEN.test(token) || token === "-0") continue;
-    const num = Number(token);
-    if (!Number.isSafeInteger(num) || String(num) !== token) return true;
+    if (token.startsWith('"')) continue;
+    const parts = NUM_PARTS.exec(token);
+    if (parts === null) continue;
+    const frac = parts[2] ?? "";
+    const exp = parts[3] === undefined ? 0 : Number(parts[3]);
+    const trimmed = `${parts[1] ?? ""}${frac}`.replace(/^0+/, "");
+    if (trimmed === "") continue;
+    const digits = trimmed.replace(/0+$/, "");
+    const scale = exp - frac.length + (trimmed.length - digits.length);
+    if (scale < 0) continue;
+    if (!Number.isSafeInteger(scale) || digits.length + scale > 17) return true;
+    const exact = BigInt(`${digits}${"0".repeat(scale)}`);
+    if (exact > MAX_SAFE_BIGINT) return true;
   }
   return false;
 }
 
-function hasNonFinite(value: unknown): boolean {
-  if (typeof value === "number") return !Number.isFinite(value);
-  if (Array.isArray(value)) return value.some(hasNonFinite);
-  if (typeof value === "object" && value !== null) return Object.values(value).some(hasNonFinite);
+function hasUnsafeNumber(value: unknown): boolean {
+  if (typeof value === "number") {
+    return !Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value));
+  }
+  if (Array.isArray(value)) return value.some(hasUnsafeNumber);
+  if (typeof value === "object" && value !== null) return Object.values(value).some(hasUnsafeNumber);
   return false;
 }
 
@@ -46,7 +59,7 @@ function parseJsonStrict(raw: string): { ok: true; value: unknown } | { ok: fals
   if (hasUnsafeIntegerToken(raw)) return { ok: false };
   try {
     const value: unknown = JSON.parse(raw);
-    if (hasNonFinite(value)) return { ok: false };
+    if (hasUnsafeNumber(value)) return { ok: false };
     return { ok: true, value };
   } catch {
     return { ok: false };
@@ -90,52 +103,50 @@ function LiteralValueField({
   const [format, setFormat] = useState<LiteralFormat>(() => initialFormat(value));
   const [text, setText] = useState(() => initialText(value));
   const [shown, setShown] = useState(value);
+  const [emitted, setEmitted] = useState(value);
+  const [baseline, setBaseline] = useState(value);
   const [invalid, setInvalid] = useState(false);
 
   if (!Object.is(shown, value)) {
     setShown(value);
-    if (format === "text") {
-      if (value === undefined) {
-        if (text !== "") setText("");
-        setInvalid(false);
-      } else if (typeof value === "string") {
-        if (text !== value) setText(value);
-        setInvalid(false);
-      } else {
-        setFormat("json");
-        setText(JSON.stringify(value));
-        setInvalid(false);
-      }
-    } else {
-      const current =
-        allowEmpty && text.trim() === "" ? { ok: true as const, value: undefined } : parseJsonStrict(text);
-      if (!current.ok || !sameJsonValue(current.value, value)) {
-        setFormat(initialFormat(value));
-        setText(initialText(value));
-        setInvalid(false);
-      }
+    if (!sameJsonValue(emitted, value)) {
+      setEmitted(value);
+      setBaseline(value);
+      setFormat(initialFormat(value));
+      setText(initialText(value));
+      setInvalid(false);
     }
   }
+
+  const emit = (next: unknown) => {
+    setEmitted(next);
+    onChange(next);
+  };
 
   const switchFormat = (nextFormat: LiteralFormat) => {
     if (nextFormat === format) return;
     setFormat(nextFormat);
     if (nextFormat === "text") {
       setInvalid(false);
-      onChange(allowEmpty && text === "" ? undefined : text);
+      const next = allowEmpty && text === "" ? undefined : text;
+      setBaseline(next);
+      emit(next);
       return;
     }
     if (allowEmpty && text.trim() === "") {
       setInvalid(false);
-      onChange(undefined);
+      setBaseline(undefined);
+      emit(undefined);
       return;
     }
     const parsed = parseJsonStrict(text);
     if (parsed.ok) {
       setInvalid(false);
-      onChange(parsed.value);
+      setBaseline(parsed.value);
+      emit(parsed.value);
     } else {
       setInvalid(true);
+      emit(baseline);
     }
   };
 
@@ -151,25 +162,34 @@ function LiteralValueField({
         <Input
           mono={format === "json"}
           value={text}
+          onFocus={() => {
+            if (!invalid) setBaseline(emitted);
+          }}
+          onBlur={() => {
+            if (!invalid) setBaseline(emitted);
+          }}
           onChange={(event) => {
             const raw = event.target.value;
             setText(raw);
             if (format === "text") {
               setInvalid(false);
-              onChange(allowEmpty && raw === "" ? undefined : raw);
+              const next = allowEmpty && raw === "" ? undefined : raw;
+              setBaseline(next);
+              emit(next);
               return;
             }
             if (allowEmpty && raw.trim() === "") {
               setInvalid(false);
-              onChange(undefined);
+              emit(undefined);
               return;
             }
             const parsed = parseJsonStrict(raw);
             if (parsed.ok) {
               setInvalid(false);
-              onChange(parsed.value);
+              emit(parsed.value);
             } else {
               setInvalid(true);
+              emit(baseline);
             }
           }}
         />

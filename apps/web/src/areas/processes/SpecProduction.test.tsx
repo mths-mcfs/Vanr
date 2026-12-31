@@ -359,21 +359,36 @@ describe("step input bindings and runner exclusion", () => {
     expect(payStep.config.input?.val).toEqual(expectedValue);
   });
 
-  test("JSON mode rejects unsafe integer precision loss without corrupting saved value", async () => {
-    const { app } = await openEditor();
-    const pay = await openStep(app, "Mark it paid");
-    await addBindingField(app, pay, "big");
-    await app.user.selectOptions(pay.getByRole("combobox", { name: "Format for Value for big" }), "json");
-    await app.user.type(pay.getByRole("textbox", { name: "Value for big" }), "9007199254740993");
-    expect(pay.getByText("This is not valid JSON yet.")).toBeDefined();
+  test.each([
+    { label: "plain integer", typed: "9007199254740993" },
+    { label: "decimal integer notation", typed: "9007199254740993.0" },
+    { label: "exponent integer notation", typed: "9007199254740993e0" },
+    { label: "nested object unsafe integer", typed: '{{"id": 9007199254740993.0}' },
+    { label: "nested array unsafe integer", typed: "[[9007199254740993e0]" },
+  ])(
+    "JSON mode rejects $label and restores original value instead of truncated prefix",
+    async ({ typed }) => {
+      const { app } = await openEditor((fake) => {
+        const spec = invoiceSpec();
+        const pay = spec.steps[2];
+        if (pay?.kind === "mutate_workspace") {
+          pay.config = { target: "base_row", operation: "update", input: { big: 42 } };
+        }
+        setPublishedSpec(fake, spec);
+      });
+      const pay = await openStep(app, "Mark it paid");
+      const input = pay.getByRole("textbox", { name: "Value for big" });
+      await app.user.clear(input);
+      await app.user.type(input, typed);
+      expect(pay.getByText("This is not valid JSON yet.")).toBeDefined();
 
-    await back(app);
-    await openCode(app);
-    const payStep = codeSpec().steps[2];
-    if (payStep?.kind !== "mutate_workspace") throw new Error("expected mutate_workspace step");
-    expect(payStep.config.input?.big).toBe(900719925474099);
-    expect(payStep.config.input?.big).not.toBe(9007199254740992);
-  });
+      await back(app);
+      await openCode(app);
+      const payStep = codeSpec().steps[2];
+      if (payStep?.kind !== "mutate_workspace") throw new Error("expected mutate_workspace step");
+      expect(payStep.config.input?.big).toBe(42);
+    },
+  );
 
   test("desk spec missing customerReturn starts unselected and allows picking No reply", async () => {
     const { app } = await openEditor((fake) => {
