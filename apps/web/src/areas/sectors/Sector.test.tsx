@@ -1305,6 +1305,51 @@ describe("a sector's execution policy", () => {
     expect(updateCalls().at(-1)?.params.policy).toEqual(expected);
   });
 
+  test("reconciles a newer external restore of the original policy value even with structural sharing", async () => {
+    const { server, sectors } = setup();
+    const initialPolicy = {
+      secretAllowlist: ["GH_TOKEN"],
+      browser: { level: "strict" as const, sites: [] },
+    };
+    const print = seedPrintPolicy(sectors, structuredClone(initialPolicy));
+    const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const executionForm = within(await screen.findByRole("form", { name: "Execution policy" }));
+    const browserForm = within(await screen.findByRole("form", { name: "Browser policy" }));
+    const getCalls = () => server.calls.filter((call) => call.method === "getSector");
+    const updateCalls = () => server.calls.filter((call) => call.method === "updateSector");
+
+    await app.user.click(browserForm.getByRole("radio", { name: /Free/ }));
+    const getsBeforeFirst = getCalls().length;
+    server.force("getSector", { kind: "error", status: 500, code: "internal" }, 1);
+    await app.user.click(browserForm.getByRole("button", { name: "Save browser policy" }));
+    await waitFor(() => expect(print.policy.browser?.level).toBe("free"));
+    await waitFor(() => expect(getCalls().length).toBeGreaterThan(getsBeforeFirst));
+    await waitFor(() =>
+      expect(browserForm.getByRole("radio", { name: /Free/ }).getAttribute("aria-checked")).toBe("true"),
+    );
+
+    const getsBeforeExternal = getCalls().length;
+    print.policy = structuredClone(initialPolicy);
+    print.updatedAt = new Date(Date.parse(print.updatedAt) + 1000).toISOString();
+    await act(async () => {
+      server.emit(WORKSPACE, { type: "sector.updated", sectorId: "sec_print" });
+    });
+    await waitFor(() => expect(getCalls().length).toBeGreaterThan(getsBeforeExternal));
+    await waitFor(() =>
+      expect(browserForm.getByRole("radio", { name: /Strict/ }).getAttribute("aria-checked")).toBe("true"),
+    );
+
+    await app.user.type(executionForm.getByRole("textbox", { name: /^Allowed secrets/ }), "\nSTRIPE_API_KEY");
+    await app.user.click(executionForm.getByRole("button", { name: "Save policy" }));
+    await waitFor(() => expect(updateCalls()).toHaveLength(2));
+    const expected = {
+      secretAllowlist: ["GH_TOKEN", "STRIPE_API_KEY"],
+      browser: { level: "strict" as const, sites: [] },
+    };
+    await waitFor(() => expect(print.policy).toEqual(expected));
+    expect(updateCalls().at(-1)?.params.policy).toEqual(expected);
+  });
+
   test("hides policy controls and browser slot from leads while keeping settings functional", async () => {
     const { server, sectors } = setup();
     const print = seedPrintPolicy(sectors, { browser: initialBrowser, requireSandbox: true });

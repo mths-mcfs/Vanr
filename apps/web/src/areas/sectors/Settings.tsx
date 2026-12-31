@@ -74,12 +74,11 @@ export function SettingsView({ browserPolicy, ...props }: SectorTabProps & { bro
 type CachedPolicy = { policy: SectorPolicy; updatedAtMs: number; propPolicy: SectorPolicy };
 
 function isPropNewer(sector: Pick<Sector, "policy" | "updatedAt">, latest: CachedPolicy): boolean {
-  if (sector.policy === latest.propPolicy) return false;
   const propMs = Date.parse(sector.updatedAt);
   if (Number.isFinite(propMs) && Number.isFinite(latest.updatedAtMs) && propMs !== latest.updatedAtMs) {
     return propMs > latest.updatedAtMs;
   }
-  return true;
+  return sector.policy !== latest.propPolicy;
 }
 
 function AdminPolicyForms({ browserPolicy, ...props }: SectorTabProps & { browserPolicy?: ReactNode }) {
