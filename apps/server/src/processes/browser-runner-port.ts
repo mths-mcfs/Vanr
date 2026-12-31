@@ -601,12 +601,12 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     };
     if (!inspected.allowed) return block("Browser action is not allowed on the current page");
     const fingerprint = validFingerprint(inspected.fingerprint);
-    const proceed = async (): Promise<ActionCheck> => {
-      if (fingerprint) return { ok: true, url: targetUrl, expect: fingerprint };
+    if (!fingerprint) {
       const message = "Browser inspection did not return a page fingerprint";
       await record(task, { url: targetUrl, outcome: "error", message });
       return { ok: false, outcome: refused("runner_error", message) };
-    };
+    }
+    const proceed = (): ActionCheck => ({ ok: true, url: targetUrl, expect: fingerprint });
     if (!isAimed(action)) return proceed();
     const consequence = consequenceOf(inspected.element, action, consequenceDetailOf(input));
     if (consequence === null) return proceed();

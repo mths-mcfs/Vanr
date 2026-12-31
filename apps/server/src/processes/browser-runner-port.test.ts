@@ -914,6 +914,42 @@ describe("revalidation before every dispatch", () => {
     expect((await stepsOf(fix)).map((step) => step.outcome)).toEqual(["error"]);
     expect((await leasesOf(fix)).map((lease) => lease.state)).toEqual(["released"]);
   });
+
+  test("refuses a consequential click with blank fingerprint instead of opening an unpinned confirmation", async () => {
+    const fix = await seedSector();
+    const { hub, ops } = makeHub((call) =>
+      call.op === "browser.inspect"
+        ? {
+            url: PORTAL,
+            allowed: true,
+            element: {
+              tag: "button",
+              label: "Place order",
+              submits: true,
+              form: { label: "Checkout", fields: [] },
+              editable: false,
+              control: true,
+            },
+            fingerprint: "   ",
+          }
+        : pageOf(),
+    );
+    expect(await portWith(hub).executeTask(taskOf(fix, { action: "click", selector: "#buy" }))).toEqual({
+      kind: "refused",
+      code: "runner_error",
+      message: "Browser inspection did not return a page fingerprint",
+    });
+    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect(await interventionsOf(fix)).toEqual([]);
+    expect(
+      await opened.db
+        .select()
+        .from(schema.decisionItems)
+        .where(eq(schema.decisionItems.sectorId, fix.sectorId)),
+    ).toEqual([]);
+    expect((await stepsOf(fix)).map((step) => step.outcome)).toEqual(["error"]);
+    expect((await leasesOf(fix)).map((lease) => lease.state)).toEqual(["released"]);
+  });
 });
 
 describe("resume and expiry", () => {
