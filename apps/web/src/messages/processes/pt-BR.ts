@@ -292,6 +292,10 @@ export default {
   "binding.field.placeholder": "email",
   "binding.field.add": "Adicionar campo",
   "binding.field.remove": "Remover campo {field}",
+  "binding.legacyV1Step":
+    "Esta etapa v1 contém chaves literais chamadas fromInput ou fromStep. Edite como JSON simples aqui ou renomeie-as antes de ativar bindings v2 neste processo.",
+  "binding.legacyV1Blocked":
+    "Os bindings do processo ficam bloqueados enquanto etapas v1 ({steps}) ainda mantiverem chaves literais fromInput ou fromStep.",
   "step.prompt": "Diga o que esta etapa deve fazer.",
 
   "field.source": "Modelo",

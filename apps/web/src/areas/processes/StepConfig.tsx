@@ -1,17 +1,20 @@
 import { useApiQuery } from "@vanr/client/react";
 import { SECTOR_WORKER_TOOLS, type SectorWorkerTool } from "@vanr/core/process-spec";
-import { Checkbox, Field } from "@vanr/ui";
+import { Callout, Checkbox, Field } from "@vanr/ui";
 import { useMessages } from "../../i18n/react.tsx";
 import { BindingInputEditor } from "./BindingInputEditor.tsx";
 import { ChoiceField, IdListField, JsonField, NumberField, TextField } from "./fields.tsx";
 import {
+  collectBindings,
   EFFECT_CLASSES,
   isBindingCandidate,
+  legacyBindingLiteralSteps,
   MUTATE_OPERATIONS,
   MUTATE_TARGETS,
   type ProcessSpec,
   type ProcessStep,
   runnerOfService,
+  specUsesBindings,
   withStepBindingContext,
 } from "./spec.ts";
 
@@ -102,14 +105,23 @@ export function StepConfig({
   spec: ProcessSpec;
   step: ProcessStep;
   readOnly?: boolean;
-  onChange: (step: ProcessStep) => void;
+  onChange: (step: ProcessStep, promote?: boolean) => void;
 }) {
   const t = useMessages("processes");
   const badJson = t("field.json.invalid");
-  const updateInput = (input: Record<string, unknown> | undefined, addContextStep?: string) => {
+  const legacySteps = legacyBindingLiteralSteps(spec);
+  const stepHasLegacyLiteral =
+    !specUsesBindings(spec) &&
+    (step.kind === "connector_action" || step.kind === "mutate_workspace") &&
+    collectBindings(step.config.input).length > 0;
+  const updateInput = (
+    input: Record<string, unknown> | undefined,
+    addContextStep?: string,
+    promote = false,
+  ) => {
     if (step.kind !== "connector_action" && step.kind !== "mutate_workspace") return;
     const next = { ...step, config: withOptional(step.config, "input", input) } as ProcessStep;
-    onChange(addContextStep ? withStepBindingContext(next, addContextStep) : next);
+    onChange(addContextStep ? withStepBindingContext(next, addContextStep) : next, promote);
   };
   switch (step.kind) {
     case "deterministic_code":
@@ -409,19 +421,31 @@ export function StepConfig({
             options={EFFECT_CLASSES.map((value) => ({ value, label: t(`effect.${value}`) }))}
             onChange={(effect) => onChange({ ...step, config: { ...step.config, effect } })}
           />
-          {runnerOfService(step.config.service) !== null || isBindingCandidate(step.config.input) ? (
-            <JsonField
-              label={t("field.input")}
-              error={badJson}
-              value={step.config.input}
-              onChange={(input) => onChange({ ...step, config: withOptional(step.config, "input", input) })}
-            />
+          {runnerOfService(step.config.service) !== null ||
+          stepHasLegacyLiteral ||
+          (specUsesBindings(spec) && isBindingCandidate(step.config.input)) ? (
+            <>
+              {stepHasLegacyLiteral && (
+                <div className="processes__field-row">
+                  <Callout tone="warning" role="status">
+                    {t("binding.legacyV1Step")}
+                  </Callout>
+                </div>
+              )}
+              <JsonField
+                label={t("field.input")}
+                error={badJson}
+                value={step.config.input}
+                onChange={(input) => onChange({ ...step, config: withOptional(step.config, "input", input) })}
+              />
+            </>
           ) : (
             <BindingInputEditor
               spec={spec}
               step={step}
               value={step.config.input}
               readOnly={readOnly}
+              legacySteps={legacySteps}
               onChange={updateInput}
             />
           )}
@@ -442,19 +466,29 @@ export function StepConfig({
             options={MUTATE_OPERATIONS.map((value) => ({ value, label: t(`operation.${value}`) }))}
             onChange={(operation) => onChange({ ...step, config: { ...step.config, operation } })}
           />
-          {isBindingCandidate(step.config.input) ? (
-            <JsonField
-              label={t("field.input")}
-              error={badJson}
-              value={step.config.input}
-              onChange={(input) => onChange({ ...step, config: withOptional(step.config, "input", input) })}
-            />
+          {stepHasLegacyLiteral || (specUsesBindings(spec) && isBindingCandidate(step.config.input)) ? (
+            <>
+              {stepHasLegacyLiteral && (
+                <div className="processes__field-row">
+                  <Callout tone="warning" role="status">
+                    {t("binding.legacyV1Step")}
+                  </Callout>
+                </div>
+              )}
+              <JsonField
+                label={t("field.input")}
+                error={badJson}
+                value={step.config.input}
+                onChange={(input) => onChange({ ...step, config: withOptional(step.config, "input", input) })}
+              />
+            </>
           ) : (
             <BindingInputEditor
               spec={spec}
               step={step}
               value={step.config.input}
               readOnly={readOnly}
+              legacySteps={legacySteps}
               onChange={updateInput}
             />
           )}

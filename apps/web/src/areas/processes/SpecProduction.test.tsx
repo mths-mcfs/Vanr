@@ -450,6 +450,76 @@ describe("step input bindings and runner exclusion", () => {
       expect(addBtn, forbidden).toHaveProperty("disabled", true);
     }
   });
+
+  test("v1 spec with binding-shaped literal payloads stays v1 across edits and blocks silent v2 promotion", async () => {
+    const legacyInput = {
+      nested: { fromInput: "region" },
+      metadata: { fromInput: "region", label: "old" },
+    };
+    const { app } = await openEditor((fake) => {
+      const spec = invoiceSpec();
+      const pay = spec.steps[2];
+      if (pay?.kind === "mutate_workspace") {
+        pay.config = { target: "base_row", operation: "update", input: legacyInput };
+      }
+      spec.steps.push({
+        id: "notify",
+        kind: "mutate_workspace",
+        title: "Log note",
+        config: { target: "memory", operation: "create", input: { note: "ok" } },
+      });
+      spec.edges.push({ from: "pay", to: "notify" });
+      setPublishedSpec(fake, spec);
+    });
+
+    const check = await openStep(app, "Check the invoice");
+    await app.user.clear(check.getByRole("textbox", { name: "Title" }));
+    await app.user.type(check.getByRole("textbox", { name: "Title" }), "Verify invoice");
+    await back(app);
+
+    const pay = await openStep(app, "Mark it paid");
+    expect(pay.getByText(/This v1 step contains literal keys named fromInput or fromStep/)).toBeDefined();
+    expect(pay.getByRole("textbox", { name: "Input" })).toBeDefined();
+    await back(app);
+
+    const notify = await openStep(app, "Log note");
+    expect(notify.getByText(/Process bindings are locked while v1 steps \(pay\)/)).toBeDefined();
+    const sourceSelect = notify.getByRole("combobox", { name: "Source for note" }) as HTMLSelectElement;
+    expect(Array.from(sourceSelect.options).map((option) => option.value)).toEqual(["literal"]);
+    await back(app);
+
+    await app.user.selectOptions(screen.getByRole("combobox", { name: "Trigger 1" }), "desk");
+    await openCode(app);
+    const live = codeSpec();
+    expect(live.version).toBe(1);
+    const payStep = live.steps[2];
+    if (payStep?.kind !== "mutate_workspace") throw new Error("expected mutate_workspace step");
+    expect(payStep.config.input).toEqual(legacyInput);
+    expect(validateProcessSpec(live).ok).toBe(true);
+  });
+
+  test("existing multiline string literal preserves line breaks across edits", async () => {
+    const { app } = await openEditor((fake) => {
+      const spec = invoiceSpec();
+      const pay = spec.steps[2];
+      if (pay?.kind === "mutate_workspace") {
+        pay.config = { target: "base_row", operation: "update", input: { body: "First\nSecond" } };
+      }
+      setPublishedSpec(fake, spec);
+    });
+
+    const pay = await openStep(app, "Mark it paid");
+    const body = pay.getByRole("textbox", { name: "Value for body" });
+    expect(body).toHaveProperty("value", "First\nSecond");
+    await app.user.type(body, " updated");
+    expect(body).toHaveProperty("value", "First\nSecond updated");
+
+    await back(app);
+    await openCode(app);
+    const payStep = codeSpec().steps[2];
+    if (payStep?.kind !== "mutate_workspace") throw new Error("expected mutate_workspace step");
+    expect(payStep.config.input?.body).toBe("First\nSecond updated");
+  });
 });
 
 describe("readOnly SpecProduction and BindingInputEditor", () => {

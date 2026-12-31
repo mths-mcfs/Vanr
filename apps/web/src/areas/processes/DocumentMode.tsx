@@ -314,7 +314,7 @@ export function StepView({
   const kindOptions = STEP_KINDS.map((value) => ({ value, label: t(`kind.${value}`) }));
   const index = spec.steps.findIndex((each) => each.id === step.id);
   const name = step.title || step.id;
-  const update = (next: ProcessStep) => onChange(replaceStep(spec, step.id, next));
+  const update = (next: ProcessStep, promote = false) => onChange(replaceStep(spec, step.id, next, promote));
   const others = spec.steps.filter((each) => each.id !== step.id);
   const reads = step.context?.steps ?? [];
   const toggleRead = (id: string, on: boolean) =>

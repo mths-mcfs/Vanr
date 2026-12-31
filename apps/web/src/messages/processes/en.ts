@@ -288,6 +288,10 @@ export default {
   "binding.field.placeholder": "email",
   "binding.field.add": "Add field",
   "binding.field.remove": "Remove field {field}",
+  "binding.legacyV1Step":
+    "This v1 step contains literal keys named fromInput or fromStep. Edit them here as plain JSON, or rename them before switching this process to v2 bindings.",
+  "binding.legacyV1Blocked":
+    "Process bindings are locked while v1 steps ({steps}) still hold literal fromInput or fromStep keys.",
   "step.prompt": "Say what this step should do.",
 
   "field.source": "Template",

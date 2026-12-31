@@ -19,6 +19,7 @@ import {
   runnerOfService,
   STEP_KINDS,
   type StepKind,
+  specUsesBindings,
   type ValueBinding,
   validateProcessSpec,
 } from "@vanr/core/process-spec";
@@ -39,12 +40,14 @@ export type {
 
 export type ProcessSpecIssue = Omit<EngineIssue, "code"> & { code: string };
 export {
+  collectBindings,
   isBindingCandidate,
   PROCESS_ARTIFACT_KINDS,
   PROCESS_CUSTOMER_RETURN_KINDS,
   PROCESS_SPEC_V2_VERSION,
   runnerOfService,
   STEP_KINDS,
+  specUsesBindings,
 };
 
 export const TRIGGER_KINDS = [
@@ -126,19 +129,19 @@ const mapStep = (spec: ProcessSpec, id: string, change: (step: ProcessStep) => P
   steps: spec.steps.map((step) => (step.id === id ? change(step) : step)),
 });
 
-export function specNeedsV2(spec: ProcessSpec): boolean {
-  if (spec.version >= PROCESS_SPEC_V2_VERSION) return true;
-  if (spec.deliverables !== undefined || spec.customerReturn !== undefined) return true;
-  if (spec.triggers.some((trigger) => trigger.kind === "desk")) return true;
-  return spec.steps.some(
-    (step) =>
-      (step.kind === "mutate_workspace" || step.kind === "connector_action") &&
-      collectBindings(step.config.input).length > 0,
-  );
+export function legacyBindingLiteralSteps(spec: ProcessSpec): string[] {
+  if (specUsesBindings(spec)) return [];
+  return spec.steps
+    .filter(
+      (step) =>
+        (step.kind === "mutate_workspace" || step.kind === "connector_action") &&
+        collectBindings(step.config.input).length > 0,
+    )
+    .map((step) => step.id);
 }
 
 export function promoteSpecVersion(spec: ProcessSpec): ProcessSpec {
-  if (!specNeedsV2(spec) || spec.version === PROCESS_SPEC_V2_VERSION) return spec;
+  if (specUsesBindings(spec) || legacyBindingLiteralSteps(spec).length > 0) return spec;
   return { ...spec, version: PROCESS_SPEC_V2_VERSION };
 }
 
@@ -175,8 +178,8 @@ export function withStepBindingContext(step: ProcessStep, fromStepId: string): P
   return withReads(step, [...current, fromStepId]);
 }
 
-export function replaceStep(spec: ProcessSpec, id: string, next: ProcessStep): ProcessSpec {
-  return promoteSpecVersion(mapStep(spec, id, () => next));
+export function replaceStep(spec: ProcessSpec, id: string, next: ProcessStep, promote = false): ProcessSpec {
+  return mapStep(promote ? promoteSpecVersion(spec) : spec, id, () => next);
 }
 
 export function addStep(spec: ProcessSpec, step: ProcessStep): ProcessSpec {
@@ -257,7 +260,7 @@ export function setTriggers(spec: ProcessSpec, triggers: ProcessTrigger[]): Proc
     hasDesk && !hadDesk && spec.customerReturn === undefined
       ? { ...spec, triggers, customerReturn: { kind: "none" as const } }
       : { ...spec, triggers };
-  return promoteSpecVersion(withReturn);
+  return hasDesk ? promoteSpecVersion(withReturn) : withReturn;
 }
 
 export function setDeliverables(
@@ -265,8 +268,8 @@ export function setDeliverables(
   deliverables: ProcessDeliverableDecl[] | "none" | undefined,
 ): ProcessSpec {
   const { deliverables: _old, ...rest } = spec;
-  const next = deliverables === undefined ? rest : { ...rest, deliverables };
-  return promoteSpecVersion(next);
+  if (deliverables === undefined) return rest;
+  return promoteSpecVersion({ ...rest, deliverables });
 }
 
 export function setCustomerReturn(
@@ -274,8 +277,8 @@ export function setCustomerReturn(
   customerReturn: ProcessCustomerReturn | undefined,
 ): ProcessSpec {
   const { customerReturn: _old, ...rest } = spec;
-  const next = customerReturn === undefined ? rest : { ...rest, customerReturn };
-  return promoteSpecVersion(next);
+  if (customerReturn === undefined) return rest;
+  return promoteSpecVersion({ ...rest, customerReturn });
 }
 
 export function newTrigger(kind: ProcessTrigger["kind"]): ProcessTrigger {

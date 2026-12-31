@@ -1,4 +1,4 @@
-import { Button, Field, Input } from "@vanr/ui";
+import { Button, Callout, Field, Input, Textarea } from "@vanr/ui";
 import { Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
@@ -7,6 +7,7 @@ import {
   isBindingCandidate,
   type ProcessSpec,
   type ProcessStep,
+  specUsesBindings,
   upstreamStepIds,
   type ValueBinding,
 } from "./spec.ts";
@@ -159,8 +160,9 @@ function LiteralValueField({
         onChange={switchFormat}
       />
       <Field label={label} error={invalid ? t("binding.json.invalid") : undefined}>
-        <Input
+        <Textarea
           mono={format === "json"}
+          rows={text.includes("\n") ? 3 : 2}
           value={text}
           onFocus={() => {
             if (!invalid) setBaseline(emitted);
@@ -350,24 +352,32 @@ export function BindingInputEditor({
   step,
   value,
   readOnly = false,
+  legacySteps = [],
   onChange,
 }: {
   spec: ProcessSpec;
   step: ProcessStep;
   value: Record<string, unknown> | undefined;
   readOnly?: boolean;
-  onChange: (nextInput: Record<string, unknown> | undefined, addContextStep?: string) => void;
+  legacySteps?: readonly string[];
+  onChange: (
+    nextInput: Record<string, unknown> | undefined,
+    addContextStep?: string,
+    promote?: boolean,
+  ) => void;
 }) {
   const t = useMessages("processes");
   const [newKey, setNewKey] = useState("");
   const entries = Object.entries(value ?? {});
+  const allowBindings = legacySteps.length === 0;
+  const availableModes: readonly BindingMode[] = allowBindings ? BINDING_MODES : ["literal"];
   const upstreamSteps = upstreamStepIds(spec, step.id).map((id) => ({
     id,
     title: spec.steps.find((each) => each.id === id)?.title || id,
   }));
 
-  const setField = (key: string, nextValue: unknown, addContextStep?: string) => {
-    onChange({ ...(value ?? {}), [key]: nextValue }, addContextStep);
+  const setField = (key: string, nextValue: unknown, addContextStep?: string, promote = false) => {
+    onChange({ ...(value ?? {}), [key]: nextValue }, addContextStep, promote);
   };
 
   const removeField = (key: string) => {
@@ -395,18 +405,26 @@ export function BindingInputEditor({
         <p className="processes__code-label">{t("field.input")}</p>
         <p className="processes__hint">{t("binding.input.hint")}</p>
       </div>
+      {!allowBindings && (
+        <div className="processes__field-row">
+          <Callout tone="warning" role="status">
+            {t("binding.legacyV1Blocked", { steps: legacySteps.join(", ") })}
+          </Callout>
+        </div>
+      )}
       {entries.length === 0 ? (
         <p className="processes__field-row processes__hint">{t("binding.input.empty")}</p>
       ) : (
         <ul className="processes__step-rows" aria-label={t("binding.input.list")}>
           {entries.map(([key, entryValue]) => {
-            const mode = bindingModeOf(entryValue);
-            const binding = isBindingCandidate(entryValue) ? (entryValue as ValueBinding) : null;
+            const mode = specUsesBindings(spec) ? bindingModeOf(entryValue) : "literal";
+            const binding =
+              mode !== "literal" && isBindingCandidate(entryValue) ? (entryValue as ValueBinding) : null;
             const switchMode = (nextMode: BindingMode) => {
               if (nextMode === mode) return;
               if (nextMode === "literal") setField(key, binding?.default ?? "");
-              else if (nextMode === "fromInput") setField(key, { fromInput: key });
-              else setField(key, { fromStep: "", path: "" });
+              else if (nextMode === "fromInput") setField(key, { fromInput: key }, undefined, true);
+              else setField(key, { fromStep: "", path: "" }, undefined, true);
             };
 
             return (
@@ -426,7 +444,7 @@ export function BindingInputEditor({
                 <ChoiceField
                   label={t("binding.modeFor", { field: key })}
                   value={mode}
-                  options={BINDING_MODES.map((each) => ({ value: each, label: t(`binding.mode.${each}`) }))}
+                  options={availableModes.map((each) => ({ value: each, label: t(`binding.mode.${each}`) }))}
                   onChange={switchMode}
                 />
                 {mode === "literal" ? (
@@ -444,7 +462,7 @@ export function BindingInputEditor({
                       steps={upstreamSteps}
                       emptyStepsHint={t("binding.step.noneUpstream")}
                       textDefault={false}
-                      onChange={(next, stepId) => setField(key, next, stepId)}
+                      onChange={(next, stepId) => setField(key, next, stepId, true)}
                     />
                   )
                 )}
