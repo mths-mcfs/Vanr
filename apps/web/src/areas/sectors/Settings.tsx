@@ -15,12 +15,13 @@ import {
   Textarea,
   useToast,
 } from "@vanr/ui";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type ReactNode, useState } from "react";
 import { useGo } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { type SectorTabProps, sectorChanged } from "./access.ts";
 import { useResources } from "./resources.ts";
+import { SectorPolicyForm } from "./SectorPolicyForm.tsx";
 import { DESCRIPTION_MAX, isArchived, NAME_MAX, parseBudget } from "./shared.ts";
 import { SectorLink } from "./TabState.tsx";
 
@@ -50,12 +51,18 @@ export function SetupGroup({ workspaceId, sector, access }: SectorTabProps) {
 }
 
 /** The settings sub-view; the page opens it only for the sector's lead or an admin, and never once archived. */
-export function SettingsView(props: SectorTabProps) {
+export function SettingsView({ browserPolicy, ...props }: SectorTabProps & { browserPolicy?: ReactNode }) {
   return (
     <>
       <SettingsForm {...props} />
       <ExecutionProfileForm {...props} />
-      {props.access.admin && <DangerZone {...props} />}
+      {props.access.admin && (
+        <>
+          <SectorPolicyForm {...props} />
+          {browserPolicy}
+          <DangerZone {...props} />
+        </>
+      )}
     </>
   );
 }

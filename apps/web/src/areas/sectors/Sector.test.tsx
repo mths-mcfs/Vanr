@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { act, screen, waitFor, within } from "@testing-library/react";
-import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { chooseOption, newServer, newTestRuntime, renderApp } from "../../../test/app.tsx";
+import { AppProviders } from "../../app/context.tsx";
 import { FakeSectors, WORKSPACE } from "./fake-sectors.test.ts";
+import { SettingsView } from "./Settings.tsx";
 
 const LIST = `/workspace/${WORKSPACE}/sectors`;
 const PRINT = `${LIST}/sec_print`;
@@ -810,5 +812,254 @@ describe("a sector's projects", () => {
     expect(within(screen.getByRole("main")).queryByRole("button", { name: "New project" }) === null).toBe(
       true,
     );
+  });
+});
+
+describe("a sector's execution policy", () => {
+  const initialBrowser = {
+    level: "strict" as const,
+    sites: [{ pattern: "docs.example.com", access: "read" as const }],
+  };
+
+  function seedPrintPolicy(sectors: FakeSectors, policy: (typeof sectors.sectors)[number]["policy"]) {
+    const print = sectors.sectors[0];
+    if (print === undefined) throw new Error("no Print");
+    print.policy = policy;
+    return print;
+  }
+
+  test("an admin edits requireSandbox, commands, and secretAllowlist while preserving browser policy across reload", async () => {
+    const { server, sectors } = setup();
+    const print = seedPrintPolicy(sectors, { browser: initialBrowser });
+    const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const form = within(await screen.findByRole("form", { name: "Execution policy" }));
+
+    const sandbox = form.getByRole("switch", { name: "Require sandbox" });
+    expect(sandbox.getAttribute("aria-checked")).toBe("false");
+    expect(form.getByRole("button", { name: "Save policy" }).hasAttribute("disabled")).toBe(true);
+
+    await app.user.click(sandbox);
+    await chooseOption(app, form.getByRole("combobox", { name: /^Command approval/ }), "Manual");
+
+    const prefix = form.getByRole("textbox", { name: /^Starts with/ });
+    await app.user.type(prefix, "git push");
+    await chooseOption(app, form.getByRole("combobox", { name: /^Then/ }), "Deny");
+    await app.user.click(form.getByRole("button", { name: "Add rule" }));
+
+    await chooseOption(app, form.getByRole("combobox", { name: /^Applies to/ }), "Folder or file");
+    await app.user.type(prefix, "dist/release");
+    await chooseOption(app, form.getByRole("combobox", { name: /^Then/ }), "Ask");
+    await app.user.click(prefix);
+    await app.user.keyboard("{Enter}");
+    expect(within(form.getByRole("list", { name: "Command rules" })).getAllByRole("listitem")).toHaveLength(
+      2,
+    );
+
+    const secrets = form.getByRole("textbox", { name: /^Allowed secrets/ });
+    await app.user.type(secrets, "GH_TOKEN\nSTRIPE_API_KEY");
+    await app.user.click(form.getByRole("button", { name: "Save policy" }));
+
+    const expected = {
+      browser: initialBrowser,
+      requireSandbox: true,
+      commands: {
+        mode: "manual" as const,
+        rules: [
+          { kind: "command" as const, prefix: "git push", action: "deny" as const },
+          { kind: "path" as const, prefix: "dist/release", action: "ask" as const },
+        ],
+      },
+      secretAllowlist: ["GH_TOKEN", "STRIPE_API_KEY"],
+    };
+    await waitFor(() => expect(print.policy).toEqual(expected));
+    expect(server.calls.filter((call) => call.method === "updateSector").at(-1)?.params.policy).toEqual(
+      expected,
+    );
+    app.unmount();
+
+    await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const reloaded = within(await screen.findByRole("form", { name: "Execution policy" }));
+    expect(reloaded.getByRole("switch", { name: "Require sandbox" }).getAttribute("aria-checked")).toBe(
+      "true",
+    );
+    expect(reloaded.getByRole("combobox", { name: /^Command approval/ }).textContent).toContain("Manual");
+    const list = within(reloaded.getByRole("list", { name: "Command rules" }));
+    expect(list.getByText("git push")).toBeDefined();
+    expect(list.getByText("dist/release")).toBeDefined();
+    expect((reloaded.getByRole("textbox", { name: /^Allowed secrets/ }) as HTMLTextAreaElement).value).toBe(
+      "GH_TOKEN\nSTRIPE_API_KEY",
+    );
+  });
+
+  test("preserves concurrent updates to policy.browser and clears optional fields when reset", async () => {
+    const { server, sectors } = setup();
+    const print = seedPrintPolicy(sectors, {
+      browser: initialBrowser,
+      requireSandbox: true,
+      commands: { mode: "auto", rules: [{ kind: "command", prefix: "npm test", action: "allow" }] },
+      secretAllowlist: ["GH_TOKEN"],
+    });
+    const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const form = within(await screen.findByRole("form", { name: "Execution policy" }));
+
+    const secrets = form.getByRole("textbox", { name: /^Allowed secrets/ });
+    await app.user.clear(secrets);
+    await app.user.type(secrets, "NEW_TOKEN");
+
+    const updatedBrowser = {
+      level: "free" as const,
+      sites: [{ pattern: "app.example.com", access: "write" as const }],
+    };
+    print.policy = { ...print.policy, browser: updatedBrowser };
+    await act(async () => {
+      server.emit(WORKSPACE, { type: "sector.updated", sectorId: "sec_print" });
+    });
+    await waitFor(() =>
+      expect((form.getByRole("textbox", { name: /^Allowed secrets/ }) as HTMLTextAreaElement).value).toBe(
+        "NEW_TOKEN",
+      ),
+    );
+    await app.user.click(form.getByRole("button", { name: "Save policy" }));
+    await waitFor(() => expect(print.policy.secretAllowlist).toEqual(["NEW_TOKEN"]));
+    expect(print.policy.browser).toEqual(updatedBrowser);
+
+    await app.user.click(form.getByRole("switch", { name: "Require sandbox" }));
+    await chooseOption(app, form.getByRole("combobox", { name: /^Command approval/ }), "Runner default");
+    await app.user.clear(form.getByRole("textbox", { name: /^Allowed secrets/ }));
+    await app.user.click(form.getByRole("button", { name: "Save policy" }));
+    await waitFor(() => expect(print.policy).toEqual({ browser: updatedBrowser }));
+  });
+
+  test("validates command rule prefix, duplicates, rule limit, and secret allowlist entries", async () => {
+    const { server, sectors } = setup();
+    const rules = Array.from({ length: 100 }, (_, i) => ({
+      kind: "command" as const,
+      prefix: `cmd-${i}`,
+      action: "ask" as const,
+    }));
+    seedPrintPolicy(sectors, { commands: { mode: "auto", rules } });
+    const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const form = within(await screen.findByRole("form", { name: "Execution policy" }));
+
+    expect(form.getByText("Up to 100 command rules.")).toBeDefined();
+    const prefix = form.getByRole("textbox", { name: /^Starts with/ });
+    fireEvent.change(prefix, { target: { value: "cmd-0" } });
+    expect(form.getByText("A rule for this kind and prefix already exists.")).toBeDefined();
+    expect(form.getByRole("button", { name: "Add rule" }).hasAttribute("disabled")).toBe(true);
+
+    await chooseOption(app, form.getByRole("combobox", { name: /^Applies to/ }), "Folder or file");
+    expect(form.queryByText("A rule for this kind and prefix already exists.")).toBeNull();
+    expect(form.getByRole("button", { name: "Add rule" }).hasAttribute("disabled")).toBe(true);
+
+    await app.user.click(form.getByRole("button", { name: "Remove the rule cmd-99" }));
+    expect(form.queryByText("Up to 100 command rules.")).toBeNull();
+    expect(form.getByRole("button", { name: "Add rule" }).hasAttribute("disabled")).toBe(false);
+
+    fireEvent.change(prefix, { target: { value: "a".repeat(301) } });
+    expect(form.getByText("Keep the prefix to 300 characters or fewer.")).toBeDefined();
+    expect(form.getByRole("button", { name: "Add rule" }).hasAttribute("disabled")).toBe(true);
+
+    fireEvent.change(prefix, { target: { value: "echo\0boom" } });
+    expect(form.getByText("Write the prefix on a single line without control characters.")).toBeDefined();
+    expect(form.getByRole("button", { name: "Add rule" }).hasAttribute("disabled")).toBe(true);
+
+    const secrets = form.getByRole("textbox", { name: /^Allowed secrets/ });
+    const save = () => form.getByRole("button", { name: "Save policy" });
+    for (const [value, message] of [
+      ["API_KEY\n API_KEY ", "Duplicate secret name: API_KEY."],
+      ["S".repeat(201), "Each secret name must be 200 characters or fewer."],
+      [Array.from({ length: 201 }, (_, i) => `SECRET_${i}`).join("\n"), "Up to 200 allowed secrets."],
+    ] as const) {
+      fireEvent.change(secrets, { target: { value } });
+      expect(form.getByText(message)).toBeDefined();
+      expect(save().hasAttribute("disabled")).toBe(true);
+    }
+  });
+
+  test("hides policy controls and browser slot from leads while keeping settings functional", async () => {
+    const { server, sectors } = setup();
+    const print = seedPrintPolicy(sectors, { browser: initialBrowser, requireSandbox: true });
+    const app = await renderApp({ path: SETTINGS, signedInAs: "usr_iris", server });
+    expect(await screen.findByRole("form", { name: "Settings" })).toBeDefined();
+    expect(screen.queryByRole("form", { name: "Execution policy" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Require sandbox" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: /^Allowed secrets/ })).toBeNull();
+
+    const name = within(screen.getByRole("form", { name: "Settings" })).getByRole("textbox", {
+      name: /Name/,
+    });
+    await app.user.clear(name);
+    await app.user.type(name, "Print Ops");
+    await app.user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(print.name).toBe("Print Ops"));
+    app.unmount();
+
+    const leadRuntime = newTestRuntime({ path: SETTINGS, signedInAs: "usr_iris", server });
+    const leadAccess = {
+      me: "usr_iris",
+      admin: false,
+      manage: true,
+      member: true,
+      known: true,
+      error: null,
+      retry: () => {},
+      seesSpend: false,
+      accessGeneration: 0,
+    };
+    const leadView = await act(async () =>
+      render(
+        <AppProviders runtime={leadRuntime.runtime}>
+          <SettingsView
+            workspaceId={WORKSPACE}
+            sector={print}
+            access={leadAccess}
+            browserPolicy={<section aria-label="Browser policy">Slot content</section>}
+          />
+        </AppProviders>,
+      ),
+    );
+    expect(await leadView.findByRole("form", { name: "Settings" })).toBeDefined();
+    expect(leadView.queryByRole("region", { name: "Browser policy" })).toBeNull();
+    leadView.unmount();
+
+    const adminRuntime = newTestRuntime({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const adminView = await act(async () =>
+      render(
+        <AppProviders runtime={adminRuntime.runtime}>
+          <SettingsView
+            workspaceId={WORKSPACE}
+            sector={print}
+            access={{ ...leadAccess, me: "usr_ana", admin: true, seesSpend: true }}
+            browserPolicy={<section aria-label="Browser policy">Slot content</section>}
+          />
+        </AppProviders>,
+      ),
+    );
+    expect(await adminView.findByRole("region", { name: "Browser policy" })).toBeDefined();
+    expect(adminView.getByRole("form", { name: "Execution policy" })).toBeDefined();
+    adminView.unmount();
+  });
+
+  test("rejects policy edits from non-admins and invalid policy payloads in the fake server", async () => {
+    const { server, jar } = newTestRuntime({ path: SETTINGS });
+    new FakeSectors(server);
+    const url = `https://vanr.test/api/v1/workspaces/${WORKSPACE}/sectors/sec_print`;
+    const fetcher = server.fetch(jar);
+
+    jar.session = server.sessionFor("usr_iris");
+    const forbidden = await fetcher(url, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ policy: { requireSandbox: true } }),
+    });
+    expect(forbidden.status).toBe(403);
+
+    jar.session = server.sessionFor("usr_ana");
+    const invalid = await fetcher(url, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ policy: { secretAllowlist: ["x".repeat(201)] } }),
+    });
+    expect(invalid.status).toBe(400);
   });
 });

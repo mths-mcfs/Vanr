@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { screen, within } from "@testing-library/react";
-import { newServer, renderApp } from "../../../test/app.tsx";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { chooseOption, newServer, renderApp } from "../../../test/app.tsx";
 import { FakeSectors, WORKSPACE } from "./fake-sectors.test.ts";
 
 describe("os setores em português", () => {
@@ -64,5 +64,44 @@ describe("os setores em português", () => {
     expect(within(print).getByText("1 pendente")).toBeDefined();
     expect(within(print).getByText("US$ 50 de US$ 200")).toBeDefined();
     expect(server.calls.filter((call) => call.method === "listSectorSummaries")).toHaveLength(1);
+  });
+
+  test("as configurações de política de execução falam português e respeitam papel de admin", async () => {
+    const server = newServer();
+    const sectors = new FakeSectors(server);
+    const app = await renderApp({
+      path: `/workspace/${WORKSPACE}/sectors/sec_print?view=settings`,
+      signedInAs: "usr_ana",
+      server,
+      languages: ["pt-BR"],
+    });
+    const form = within(await screen.findByRole("form", { name: "Política de execução" }));
+    expect(form.getByRole("switch", { name: "Exigir sandbox" })).toBeDefined();
+    expect(form.getByRole("combobox", { name: /^Aprovação de comandos/ })).toBeDefined();
+    const secrets = form.getByRole("textbox", { name: /^Segredos permitidos/ });
+
+    fireEvent.change(secrets, { target: { value: "GH_TOKEN\nGH_TOKEN" } });
+    expect(form.getByText("Nome de segredo duplicado: GH_TOKEN.")).toBeDefined();
+    expect(form.getByRole("button", { name: "Salvar política" }).hasAttribute("disabled")).toBe(true);
+
+    fireEvent.change(secrets, { target: { value: "GH_TOKEN" } });
+    await chooseOption(app, form.getByRole("combobox", { name: /^Aprovação de comandos/ }), "Manual");
+    await app.user.click(form.getByRole("button", { name: "Salvar política" }));
+    await waitFor(() =>
+      expect(sectors.sectors[0]?.policy).toEqual({
+        commands: { mode: "manual", rules: [] },
+        secretAllowlist: ["GH_TOKEN"],
+      }),
+    );
+    app.unmount();
+
+    await renderApp({
+      path: `/workspace/${WORKSPACE}/sectors/sec_print?view=settings`,
+      signedInAs: "usr_iris",
+      server,
+      languages: ["pt-BR"],
+    });
+    expect(await screen.findByRole("form", { name: "Configurações" })).toBeDefined();
+    expect(screen.queryByRole("form", { name: "Política de execução" })).toBeNull();
   });
 });
