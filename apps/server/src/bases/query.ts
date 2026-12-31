@@ -33,6 +33,7 @@ import {
   derivedCellSql as jcell,
   numOfSql as numOf,
   redactRowComputed,
+  staleCalcVersionFor,
   textOfSql as textOf,
 } from "./derived-access";
 
@@ -376,7 +377,7 @@ export interface RowPage {
 function rowsWhere(table: TableRow, q: Narrowing, ctx: QueryCtx): SQL {
   validateFilter(q.filter, table.defs);
   validateFilter(q.within, table.defs);
-  const sctx: SqlCtx = { ...ctx, calcVersion: table.calcVersion };
+  const sctx: SqlCtx = { ...ctx, calcVersion: staleCalcVersionFor(table) };
   const conds: SQL[] = [sql`${R.tableId} = ${table.id}`];
   if (q.filter) conds.push(filterSql(q.filter, table.defs, sctx));
   if (q.within) conds.push(filterSql(q.within, table.defs, sctx));
@@ -390,13 +391,14 @@ export async function queryRows(db: Db | Tx, table: TableRow, q: RowQuery, ctx: 
   const defs = table.defs;
   validateSorts(q.sorts, defs);
   const where = rowsWhere(table, q, ctx);
-  const order = orderSql(q.sorts, defs, ctx.hiddenProps, table.calcVersion);
+  const calcV = staleCalcVersionFor(table);
+  const order = orderSql(q.sorts, defs, ctx.hiddenProps, calcV);
 
   if (q.groupBy) {
     const def = defs.find((d) => d.id === q.groupBy?.prop);
     if (!def || !groupable(def))
       throw bad("base.bad_group", "Can't group by this property", { prop: q.groupBy.prop });
-    const key = groupKey(def, ctx.hiddenProps, table.calcVersion);
+    const key = groupKey(def, ctx.hiddenProps, calcV);
     // GROUP BY 1 avoids mismatched parameter numbers across repeated SQL expressions.
     const grouped = db
       .select({ key: sql<string | null>`${key}`.as("k"), n: sql<number>`count(*)::int`.as("n") })
@@ -801,8 +803,9 @@ export async function summarizeRows(
     picked.push({ def, fn });
   }
   if (!picked.length) return {};
+  const calcV = staleCalcVersionFor(table);
   const cols = picked.map(
-    (p, i) => sql`${summarySql(p.def, p.fn, ctx.hiddenProps, table.calcVersion)} as ${sql.raw(`"s${i}"`)}`,
+    (p, i) => sql`${summarySql(p.def, p.fn, ctx.hiddenProps, calcV)} as ${sql.raw(`"s${i}"`)}`,
   );
   const row = z
     .record(z.string(), summaryCell)
@@ -811,7 +814,7 @@ export async function summarizeRows(
   for (const [i, p] of picked.entries()) {
     const v =
       p.fn === "count_unique" && isList(p.def)
-        ? await uniqueItems(db, p.def, where, ctx.hiddenProps, table.calcVersion)
+        ? await uniqueItems(db, p.def, where, ctx.hiddenProps, calcV)
         : (row[`s${i}`] ?? null);
     if (p.fn === "earliest" || p.fn === "latest") out[p.def.id] = typeof v === "string" ? { start: v } : null;
     else if (p.fn === "date_range") out[p.def.id] = typeof v === "object" ? v : null;
@@ -848,12 +851,13 @@ export async function aggregateRows(
 ): Promise<BaseAggregateResult> {
   const defs = table.defs;
   const where = rowsWhere(table, q, ctx);
+  const calcV = staleCalcVersionFor(table);
   let value: SQL = sql`count(*)::float8`;
   if (q.agg !== "count") {
     const y = defs.find((d) => d.id === q.y);
     if (!y || filterKind(y) !== "number")
       throw bad("base.bad_chart", "Pick a number property to add up", { prop: q.y ?? null });
-    const n = numOf(jcell(y, ctx.hiddenProps, table.calcVersion));
+    const n = numOf(jcell(y, ctx.hiddenProps, calcV));
     // Exact `numeric` maps overflow to `not_finite` instead of 500.
     value = {
       sum: sql`coalesce(sum(${n}), 0)`,
@@ -873,7 +877,7 @@ export async function aggregateRows(
   }
   const def = defs.find((d) => d.id === q.x);
   if (!def || !groupable(def)) throw bad("base.bad_chart", "Can't group by this property", { prop: q.x });
-  const key = groupKey(def, ctx.hiddenProps, table.calcVersion);
+  const key = groupKey(def, ctx.hiddenProps, calcV);
   const grouped = db
     .select({ key: sql<string | null>`${key}`.as("k"), v: sql<number | string | null>`${value}`.as("v") })
     .from(R)

@@ -40,7 +40,7 @@ import {
   toTable,
   type ViewRow,
 } from "./core";
-import { redactRowComputed, unreadableDerivedPropIds } from "./derived-access";
+import { redactRowComputed, relationDerivedPropIds, unreadableDerivedPropIds } from "./derived-access";
 import {
   checkRefs,
   checkRelationIds,
@@ -474,6 +474,7 @@ export async function computeRowsInMemory<R extends CalcRow & { computed: Record
     const normalizedRow = props === row.props ? row : { ...row, props };
     out.push({
       ...normalizedRow,
+      calcVersion: table.calcVersion,
       computed: computeRow(table, normalizedRow, { now: ctx.now, names: ctx.names, linked, plan }),
     });
   }
@@ -1349,6 +1350,8 @@ async function writeSchemaTx(
     });
   }
   const { defs, recalc } = await prepareSchema(tx, current, input, viewer);
+  const nextRelDerived = relationDerivedPropIds(defs);
+  const clearedDerived = [...relationDerivedPropIds(current.defs)].filter((id) => !nextRelDerived.has(id));
   const [row] = await tx
     .update(dbTables)
     .set({
@@ -1359,6 +1362,16 @@ async function writeSchemaTx(
     })
     .where(eq(dbTables.id, table.id))
     .returning();
+  if (clearedDerived.length) {
+    const keysSql = sql.join(
+      clearedDerived.map((k) => sql`${k}`),
+      sql`, `,
+    );
+    await tx
+      .update(dbRows)
+      .set({ computed: sql`${dbRows.computed} - array[${keysSql}]::text[]` })
+      .where(eq(dbRows.tableId, table.id));
+  }
   await tx.update(dbDatabases).set({ updatedAt: at }).where(eq(dbDatabases.id, table.databaseId));
   const touched = new Set([table.databaseId]);
   for (const v of await tx.select().from(dbViews).where(eq(dbViews.tableId, table.id))) {

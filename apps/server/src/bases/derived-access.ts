@@ -190,12 +190,23 @@ export function nonPublicDerivedPropIds(db: Queryable, table: TableRow): Promise
   return computeHiddenDerivedPropIds(db, table, publicDatabasesSql(table.workspaceId));
 }
 
+export const hasRelationOrRollup = (defs: readonly PropDef[]): boolean =>
+  defs.some((d) => d.type === "relation" || d.type === "rollup");
+
+export const staleCalcVersionFor = (table: Pick<TableRow, "defs" | "calcVersion">): number | undefined =>
+  hasRelationOrRollup(table.defs) ? table.calcVersion : undefined;
+
 export function redactRowComputed<T extends { computed: Record<string, unknown>; calcVersion?: number }>(
   row: T,
   hiddenProps?: ReadonlySet<string>,
   table?: Pick<TableRow, "defs" | "calcVersion">,
 ): T {
-  if (table && row.calcVersion !== undefined && row.calcVersion < table.calcVersion) {
+  if (
+    table &&
+    hasRelationOrRollup(table.defs) &&
+    row.calcVersion !== undefined &&
+    row.calcVersion < table.calcVersion
+  ) {
     return Object.keys(row.computed).length ? { ...row, computed: {} } : row;
   }
   let next: Record<string, unknown> | null = null;
