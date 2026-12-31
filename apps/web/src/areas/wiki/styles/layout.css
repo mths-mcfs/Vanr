@@ -68,9 +68,14 @@
   }
 
   .wiki-untrusted__reason,
+  .wiki-untrusted__note,
   .wiki-untrusted__error {
     margin: var(--vr-space-1) 0 0;
     overflow-wrap: anywhere;
+  }
+
+  .wiki-untrusted__note {
+    color: var(--vr-fg-muted);
   }
 
   .wiki-untrusted__error {

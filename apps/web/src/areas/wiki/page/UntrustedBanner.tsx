@@ -3,19 +3,23 @@ import { isApiError } from "@vanr/client";
 import { queryKey, useApiMutation, useVanrClient } from "@vanr/client/react";
 import type { WikiPage } from "@vanr/contract";
 import { Button, Callout, ConfirmDialog, useToast } from "@vanr/ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+
+type PendingConfirm = { slug: string; version: number; title: string };
 
 export function UntrustedPageBanner({
   workspaceId,
   page,
   canPromote,
+  unpublished,
   onPromoted,
 }: {
   workspaceId: string;
   page: WikiPage;
   canPromote: boolean;
+  unpublished: boolean;
   onPromoted: () => Promise<void>;
 }) {
   const t = useMessages("wiki");
@@ -24,22 +28,36 @@ export function UntrustedPageBanner({
   const toast = useToast();
   const client = useVanrClient();
   const queries = useQueryClient();
-  const [confirming, setConfirming] = useState(false);
+  const [pending, setPending] = useState<PendingConfirm | null>(null);
 
   const promote = useApiMutation("promoteWikiPageTrust", {
     onSuccess: async (saved, args) => {
-      setConfirming(false);
+      setPending(null);
       const pageKey = queryKey(client, "getWikiPage", { workspaceId, pageId: args.pageId });
       await queries.cancelQueries({ queryKey: pageKey, exact: true });
-      queries.setQueryData<WikiPage>(pageKey, saved);
+      queries.setQueryData<WikiPage>(pageKey, (prev) =>
+        prev !== undefined && prev.version > saved.version ? prev : saved,
+      );
       await onPromoted();
       toast.push({ tone: "success", title: t("trust.promotedToast", { title: saved.title }) });
     },
     onError: (error) => {
-      setConfirming(false);
+      setPending(null);
       if (isApiError(error) && error.status === 409) void onPromoted();
     },
   });
+
+  const isStaleTarget =
+    pending !== null &&
+    (!canPromote ||
+      unpublished ||
+      page.untrusted !== true ||
+      pending.slug !== page.slug ||
+      pending.version !== page.version);
+
+  useEffect(() => {
+    if (isStaleTarget && !promote.isPending) setPending(null);
+  }, [isStaleTarget, promote.isPending]);
 
   if (page.untrusted !== true) return null;
 
@@ -58,7 +76,8 @@ export function UntrustedPageBanner({
               size="sm"
               variant="primary"
               loading={promote.isPending}
-              onClick={() => setConfirming(true)}
+              disabled={unpublished}
+              onClick={() => setPending({ slug: page.slug, version: page.version, title: page.title })}
             >
               {t("trust.promote")}
             </Button>
@@ -67,6 +86,7 @@ export function UntrustedPageBanner({
       >
         <p>{t("trust.bannerBody")}</p>
         {reason !== "" && <p className="wiki-untrusted__reason">{t("trust.reason", { reason })}</p>}
+        {canPromote && unpublished && <p className="wiki-untrusted__note">{t("trust.publishFirst")}</p>}
         {promote.isError && (
           <p className="wiki-untrusted__error" role="alert">
             {describe(promote.error)}
@@ -74,21 +94,24 @@ export function UntrustedPageBanner({
         )}
       </Callout>
       <ConfirmDialog
-        open={confirming}
+        open={pending !== null && (promote.isPending || !isStaleTarget)}
         onOpenChange={(open) => {
-          if (!open && !promote.isPending) setConfirming(false);
+          if (!open && !promote.isPending) setPending(null);
         }}
-        title={t("trust.confirmTitle", { title: page.title })}
+        title={t("trust.confirmTitle", { title: pending?.title ?? page.title })}
         description={t("trust.confirmBody")}
         confirmLabel={t("trust.promote")}
         cancelLabel={common("action.cancel")}
         confirming={promote.isPending}
         onConfirm={() => {
-          if (promote.isPending) return;
+          if (promote.isPending || pending === null || isStaleTarget) {
+            if (isStaleTarget && !promote.isPending) setPending(null);
+            return;
+          }
           promote.mutate({
             workspaceId,
-            pageId: page.slug,
-            body: { parentVersion: page.version },
+            pageId: pending.slug,
+            body: { parentVersion: pending.version },
           });
         }}
       />

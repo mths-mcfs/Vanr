@@ -578,7 +578,10 @@ function RowEditor({
           row={saved}
           unsaved={title !== savedTitle || body !== savedBody}
           onPromoted={(promoted) => {
-            savedRef.current = { ...(savedRef.current ?? saved), ...promoted };
+            const latest = savedRef.current;
+            if (latest === undefined || promoted.version > latest.version) {
+              savedRef.current = { ...(latest ?? saved), ...promoted };
+            }
           }}
         />
         {visibleError !== null && (

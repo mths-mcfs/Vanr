@@ -1,13 +1,15 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { isApiError, type ResultOf } from "@vanr/client";
+import { type BaseQueryResult, isApiError, type ResultOf } from "@vanr/client";
 import { type KeyPrefix, prefixKey, queryKey, useApiMutation, useVanrClient } from "@vanr/client/react";
 import type { BaseRow } from "@vanr/contract";
 import { Button, Callout, ConfirmDialog, Icon, useToast } from "@vanr/ui";
 import { ShieldAlert } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
-import { useReplaceRow } from "./data.ts";
+
+type PendingConfirm = { rowId: string; version: number };
+type QueryPages = { pages: BaseQueryResult[]; pageParams: unknown[] };
 
 export function UntrustedRowBadge({ row }: { row: Pick<BaseRow, "untrusted"> }) {
   const t = useMessages("files");
@@ -41,8 +43,7 @@ export function UntrustedRowBanner({
   const toast = useToast();
   const client = useVanrClient();
   const queries = useQueryClient();
-  const replaceRow = useReplaceRow(workspaceId);
-  const [confirming, setConfirming] = useState(false);
+  const [pending, setPending] = useState<PendingConfirm | null>(null);
 
   const staleKeys = (rowId: string): KeyPrefix[] => [
     { method: "getBaseRow", args: { workspaceId, baseId, rowId } },
@@ -53,13 +54,27 @@ export function UntrustedRowBanner({
 
   const promote = useApiMutation("promoteBaseRowTrust", {
     onSuccess: async (promoted, args) => {
-      setConfirming(false);
+      setPending(null);
       const rowKey = queryKey(client, "getBaseRow", { workspaceId, baseId, rowId: args.rowId });
       await queries.cancelQueries({ queryKey: rowKey, exact: true });
       queries.setQueryData<ResultOf<"getBaseRow">>(rowKey, (prev) =>
-        prev === undefined ? prev : { ...prev, ...promoted },
+        prev === undefined || prev.version > promoted.version ? prev : { ...prev, ...promoted },
       );
-      replaceRow(tableId, promoted);
+      queries.setQueriesData<QueryPages>(
+        { queryKey: prefixKey(client, { method: "createBaseTableQuery", args: { workspaceId, tableId } }) },
+        (data) => {
+          if (data?.pages === undefined) return data;
+          return {
+            ...data,
+            pages: data.pages.map((page) => ({
+              ...page,
+              rows: page.rows.map((each) =>
+                each.id === promoted.id && promoted.version > each.version ? promoted : each,
+              ),
+            })),
+          };
+        },
+      );
       onPromoted(promoted);
       toast.push({ tone: "success", title: t("row.promotedTrust") });
       await Promise.all(
@@ -69,7 +84,7 @@ export function UntrustedRowBanner({
       );
     },
     onError: (error, args) => {
-      setConfirming(false);
+      setPending(null);
       if (isApiError(error) && error.status === 409) {
         void Promise.all(
           staleKeys(args.rowId).map((prefix) =>
@@ -79,6 +94,14 @@ export function UntrustedRowBanner({
       }
     },
   });
+
+  const isStaleTarget =
+    pending !== null &&
+    (unsaved || row.untrusted !== true || pending.rowId !== row.id || pending.version !== row.version);
+
+  useEffect(() => {
+    if (isStaleTarget && !promote.isPending) setPending(null);
+  }, [isStaleTarget, promote.isPending]);
 
   if (row.untrusted !== true) return null;
 
@@ -95,7 +118,7 @@ export function UntrustedRowBanner({
             variant="primary"
             loading={promote.isPending}
             disabled={unsaved}
-            onClick={() => setConfirming(true)}
+            onClick={() => setPending({ rowId: row.id, version: row.version })}
           >
             {t("row.promoteTrust")}
           </Button>
@@ -110,9 +133,9 @@ export function UntrustedRowBanner({
         )}
       </Callout>
       <ConfirmDialog
-        open={confirming}
+        open={pending !== null && (promote.isPending || !isStaleTarget)}
         onOpenChange={(open) => {
-          if (!open && !promote.isPending) setConfirming(false);
+          if (!open && !promote.isPending) setPending(null);
         }}
         title={t("row.promoteTrustTitle")}
         description={t("row.promoteTrustBody")}
@@ -120,15 +143,15 @@ export function UntrustedRowBanner({
         cancelLabel={common("action.cancel")}
         confirming={promote.isPending}
         onConfirm={() => {
-          if (promote.isPending || unsaved) {
-            if (unsaved) setConfirming(false);
+          if (promote.isPending || pending === null || isStaleTarget) {
+            if (isStaleTarget && !promote.isPending) setPending(null);
             return;
           }
           promote.mutate({
             workspaceId,
             baseId,
-            rowId: row.id,
-            body: { parentVersion: row.version },
+            rowId: pending.rowId,
+            body: { parentVersion: pending.version },
           });
         }}
       />

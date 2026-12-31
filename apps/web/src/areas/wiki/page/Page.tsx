@@ -1357,6 +1357,7 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                 workspaceId={workspaceId}
                 page={p}
                 canPromote={canWrite && (!pageGoverned || governs)}
+                unpublished={unpublished}
                 onPromoted={refresh}
               />
               <PageHeader
