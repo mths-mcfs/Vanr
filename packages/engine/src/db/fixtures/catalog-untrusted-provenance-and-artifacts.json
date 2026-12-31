@@ -1,0 +1,231 @@
+{
+  "tables": ["process_artifacts"],
+  "columns": [
+    {
+      "table": "db_rows",
+      "name": "untrusted",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "untrusted",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "untrusted_reason",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_artifacts",
+      "name": "artifact_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_artifacts",
+      "name": "artifact_kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_artifacts",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "process_artifacts",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_run_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_artifacts",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_artifacts",
+      "name": "step_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "process_artifacts",
+      "name": "untrusted",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "process_artifacts",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "db_rows",
+      "name": "db_rows_untrusted_not_null",
+      "type": "n",
+      "definition": "NOT NULL untrusted"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_untrusted_not_null",
+      "type": "n",
+      "definition": "NOT NULL untrusted"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_artifact_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL artifact_id"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_artifact_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL artifact_kind"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((artifact_kind = ANY (ARRAY['wiki_page'::text, 'base_row'::text, 'file'::text, 'issue'::text, 'decision'::text, 'external'::text])))"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_process_run_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL process_run_id"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_run_sector_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id, process_run_id) REFERENCES process_runs(workspace_id, sector_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_sector_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL sector_id"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE RESTRICT"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_step_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL step_id"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_untrusted_not_null",
+      "type": "n",
+      "definition": "NOT NULL untrusted"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "db_rows",
+      "name": "db_rows_untrusted_idx",
+      "definition": "CREATE INDEX db_rows_untrusted_idx ON public.db_rows USING btree (table_id) WHERE (untrusted = true)"
+    },
+    {
+      "table": "knowledge_pages",
+      "name": "knowledge_pages_untrusted_idx",
+      "definition": "CREATE INDEX knowledge_pages_untrusted_idx ON public.knowledge_pages USING btree (workspace_id) WHERE (untrusted = true)"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_pkey",
+      "definition": "CREATE UNIQUE INDEX process_artifacts_pkey ON public.process_artifacts USING btree (id)"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_run_idx",
+      "definition": "CREATE INDEX process_artifacts_run_idx ON public.process_artifacts USING btree (workspace_id, process_run_id, created_at)"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_sector_idx",
+      "definition": "CREATE INDEX process_artifacts_sector_idx ON public.process_artifacts USING btree (workspace_id, sector_id, created_at)"
+    },
+    {
+      "table": "process_artifacts",
+      "name": "process_artifacts_target_idx",
+      "definition": "CREATE INDEX process_artifacts_target_idx ON public.process_artifacts USING btree (workspace_id, artifact_kind, artifact_id)"
+    }
+  ]
+}

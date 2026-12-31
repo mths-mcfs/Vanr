@@ -102,3 +102,51 @@ export interface ProcessRunStep {
   status: ProcessRunStepStatus;
   stepId: string;
 }
+
+export type ValueBinding =
+  | { default?: unknown; fromInput: string; fromStep?: never; path?: never }
+  | { default?: unknown; fromInput?: never; fromStep: string; path: string };
+
+export type ProcessCustomerReturnKind = "handoff" | "none" | "reply";
+
+export const PROCESS_CUSTOMER_RETURN_KINDS = [
+  "none",
+  "reply",
+  "handoff",
+] as const satisfies readonly ProcessCustomerReturnKind[];
+
+export type ProcessCustomerReturn =
+  | { kind: "none"; reason?: string }
+  | { kind: "reply"; text: string | ValueBinding }
+  | { kind: "handoff"; reason: string | ValueBinding; summary?: string | ValueBinding };
+
+export type ProcessArtifactKind = "base_row" | "decision" | "external" | "file" | "issue" | "wiki_page";
+
+export const PROCESS_ARTIFACT_KINDS = [
+  "wiki_page",
+  "base_row",
+  "file",
+  "issue",
+  "decision",
+  "external",
+] as const satisfies readonly ProcessArtifactKind[];
+
+export interface ProcessArtifactRef {
+  id: string;
+  artifactId: string;
+  artifactKind: ProcessArtifactKind;
+  createdAt: string;
+  processRunId: string;
+  sectorId: string;
+  stepId: string;
+  untrusted: boolean;
+}
+
+export interface ProcessDeliverableDecl {
+  description?: string;
+  destinationId?: string | null;
+  key: string;
+  kind: ProcessArtifactKind;
+  required?: boolean;
+  title: string;
+}

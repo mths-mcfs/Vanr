@@ -211,6 +211,8 @@ export const knowledgePages = pgTable(
     icon: text("icon"),
     cover: jsonb("cover").$type<WikiCover>(),
     isTemplate: boolean("is_template").notNull().default(false),
+    untrusted: boolean("untrusted").notNull().default(false),
+    untrustedReason: text("untrusted_reason"),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
     deletedAt: ts("deleted_at"),
@@ -225,6 +227,7 @@ export const knowledgePages = pgTable(
     index("knowledge_pages_doc_idx").on(t.workspaceId, t.docKind, t.docStatus),
     index("knowledge_pages_sector_idx").on(t.workspaceId, t.sectorId).where(sql`sector_id is not null`),
     index("knowledge_pages_parent_idx").on(t.workspaceId, t.parentId),
+    index("knowledge_pages_untrusted_idx").on(t.workspaceId).where(sql`untrusted = true`),
     // Deleting the parent clears only `parent_id` (`ON DELETE SET NULL (parent_id)` in migration SQL).
     foreignKey({
       name: "knowledge_pages_parent_tenant_fk",

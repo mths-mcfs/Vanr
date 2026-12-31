@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DEFAULT_MCP_SCOPES } from "@vanr/contract";
-import { CONTRACT_DIR, generate, OUTPUT } from "../scripts/gen-schemas.ts";
+import { CONTRACT_DIR, exportedTypes, generate, OUTPUT } from "../scripts/gen-schemas.ts";
 import { integrations } from "../src/api/integrations.ts";
 import * as C from "../src/contract-schemas.ts";
 import * as s from "../src/schema.ts";
@@ -234,6 +236,149 @@ describe("contract schemas", () => {
       textVars: null,
     };
     expect(s.parse(C.IssueActivity, comment)).toEqual(comment);
+  });
+
+  test("Wave 0 shared contracts validate trust, inference, browser profiles, processes and decisions", () => {
+    const provenance = {
+      trust: "untrusted" as const,
+      originKind: "desk" as const,
+      originRef: "conv_1",
+      reason: "customer_input",
+      markedAt: "2026-12-30T10:00:00.000Z",
+      promotion: null,
+    };
+    expect(s.parse(C.TrustProvenance, provenance)).toEqual(provenance);
+    expect(C.TrustProvenance.check({ trust: "invalid" }, "$").ok).toBe(false);
+
+    const sectorActor = {
+      sectorId: "sec_1",
+      publishedByUserId: "u_1",
+      processId: "proc_1",
+      version: 2,
+    };
+    expect(s.parse(C.SectorServiceActor, sectorActor)).toEqual(sectorActor);
+    expect(s.parse(C.ProcessActorRef, { id: "sec_1", type: "sector" })).toEqual({
+      id: "sec_1",
+      type: "sector",
+    });
+
+    const route = {
+      purpose: "process" as const,
+      sectorId: "sec_1",
+      allowPaidFallback: false,
+      lanes: [
+        {
+          kind: "harness" as const,
+          priority: 1,
+          accountId: "acc_1",
+          executor: "codex" as const,
+          mode: "harness_managed_loop" as const,
+          model: "openai/gpt-5.4",
+          effort: "high" as const,
+        },
+      ],
+    };
+    expect(s.parse(C.AiRoute, route)).toEqual(route);
+    expect(C.InferenceFailureClass.check("refused", "$").ok).toBe(true);
+    expect(C.InferenceFailureClass.check("transient", "$").ok).toBe(false);
+
+    const interventionPayload = {
+      interventionId: "int_1",
+      profileId: "prof_1",
+      leaseId: "lease_1",
+      generation: 3,
+      runnerId: "run_1",
+      kind: "login" as const,
+      instructions: "Sign in to portal",
+      url: "https://portal.internal.test",
+      pageFingerprint: "sha256:abc",
+      processRunId: "pr_1",
+      stepId: "step_browser",
+      effectClass: "K3" as const,
+      actionLabel: "Submit invoice",
+    };
+    expect(s.parse(C.BrowserInterventionDecisionPayload, interventionPayload)).toEqual(interventionPayload);
+
+    const customerReturn = {
+      kind: "reply" as const,
+      text: { fromStep: "draft_reply", path: "body", default: "Received" },
+    };
+    expect(s.parse(C.ProcessCustomerReturn, customerReturn)).toEqual(customerReturn);
+
+    const deliverable = {
+      key: "summary_doc",
+      title: "Customer Summary",
+      kind: "wiki_page" as const,
+      destinationId: "folder_sales",
+      required: true,
+    };
+    expect(s.parse(C.ProcessDeliverableDecl, deliverable)).toEqual(deliverable);
+
+    const brief = {
+      question: "Approve invoice payment?",
+      whyNow: "Due in 2 hours",
+      recommendation: "Approve after confirming PO match",
+      options: [{ choice: "approve", label: "Approve", consequence: "Releases funds", recommended: true }],
+      evidence: [{ kind: "base_row", label: "PO #42", refId: "row_42" }],
+      ifIgnored: "Vendor shipment pauses automatically",
+    };
+    expect(s.parse(C.DecisionBrief, brief)).toEqual(brief);
+
+    const summary = {
+      total: 4,
+      overdue: 1,
+      groupCount: 2,
+      byKind: { action_approval: 3, desk_handoff: 1 },
+      bySector: [{ sectorId: "sec_1", count: 4 }],
+      updatedAt: "2026-12-30T10:00:00.000Z",
+    };
+    expect(s.parse(C.ActionableDecisionsSummary, summary)).toEqual(summary);
+  });
+
+  test("ValueBinding enforces mutually exclusive input vs step sources", () => {
+    expect(s.parse(C.ValueBinding, { fromInput: "customer" })).toEqual({ fromInput: "customer" });
+    expect(s.parse(C.ValueBinding, { fromInput: "customer", default: "fallback" })).toEqual({
+      fromInput: "customer",
+      default: "fallback",
+    });
+    expect(s.parse(C.ValueBinding, { fromStep: "draft", path: "body" })).toEqual({
+      fromStep: "draft",
+      path: "body",
+    });
+    expect(C.ValueBinding.check({ fromInput: "customer", fromStep: "draft", path: "body" }, "$").ok).toBe(
+      false,
+    );
+    expect(C.ValueBinding.check({ fromInput: "customer", path: "body" }, "$").ok).toBe(false);
+    expect(C.ValueBinding.check({ fromStep: "draft" }, "$").ok).toBe(false);
+  });
+
+  test("exportedTypes handles nested barrels, cycles, aliases, and star re-exported declarations", () => {
+    const dir = mkdtempSync(join(tmpdir(), "vanr-exported-types-"));
+    try {
+      mkdirSync(join(dir, "nested"));
+      writeFileSync(
+        join(dir, "index.ts"),
+        'export type * from "./nested/barrel.ts";\nexport * from "./a.ts";\n',
+      );
+      writeFileSync(join(dir, "nested", "barrel.ts"), 'export type * from "../leaf.ts";\n');
+      writeFileSync(
+        join(dir, "leaf.ts"),
+        "export interface LeafInterface { id: string; }\nexport type LeafAlias = string;\nexport type { InternalA, InternalB as AliasedB };\n",
+      );
+      writeFileSync(join(dir, "a.ts"), 'export * from "./b.ts";\nexport interface CycleA { a: string; }\n');
+      writeFileSync(join(dir, "b.ts"), 'export * from "./a.ts";\nexport type CycleB = number;\n');
+      const found = exportedTypes(dir);
+      expect([...found].sort()).toEqual([
+        "AliasedB",
+        "CycleA",
+        "CycleB",
+        "InternalA",
+        "LeafAlias",
+        "LeafInterface",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
