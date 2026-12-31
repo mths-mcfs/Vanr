@@ -256,7 +256,36 @@ describe("invalidation table", () => {
       "w",
     ).map((k) => k.method);
     expect(sectorKeys).toContain("listProjects");
+    expect(sectorKeys).toContain("listSectorSummaries");
     expect(sectorKeys).toContain("getProject");
+    expect(
+      keysForEvent(
+        {
+          type: "process.run_updated",
+          payload: { processId: "proc_1", runId: "prun_1", sectorId: "sec_1" },
+          scope: { kind: "workspace" },
+        },
+        "w",
+      ).map((k) => [k.method, k.args]),
+    ).toContainEqual(["listSectorSummaries", { workspaceId: "w" }]);
+    expect(
+      keysForEvent(
+        {
+          type: "decision.updated",
+          payload: { decisionId: "dec_1", sectorId: "sec_1" },
+          scope: { kind: "workspace" },
+        },
+        "w",
+      ).map((k) => [k.method, k.args]),
+    ).toContainEqual(["listSectorSummaries", { workspaceId: "w" }]);
+    for (const type of ["approval.requested", "approval.resolved"] as const) {
+      expect(
+        keysForEvent(
+          { type, payload: { approvalId: "apr_1", agentId: "agt_1" }, scope: { kind: "workspace" } },
+          "w",
+        ).map((k) => [k.method, k.args]),
+      ).toContainEqual(["listSectorSummaries", { workspaceId: "w" }]);
+    }
     expect(sectorKeys).toContain("listWorkTags");
     expect(sectorKeys).toContain("listWorkTemplates");
     expect(sectorKeys).toContain("listIssueViews");
@@ -2478,5 +2507,26 @@ describe("incremental message cache patching", () => {
       off?.();
       qc.clear();
     }
+  });
+
+  test("process.run_updated invalidates listProcesses inside the event's workspace", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+    const ownList = queryKey(client, "listProcesses", { workspaceId: "w" });
+    const ownArchived = queryKey(client, "listProcesses", { workspaceId: "w", query: { archived: "1" } });
+    const otherWsList = queryKey(client, "listProcesses", { workspaceId: "w2" });
+    for (const key of [ownList, ownArchived, otherWsList]) qc.setQueryData(key, []);
+
+    const event = {
+      type: "process.run_updated" as const,
+      payload: { processId: "prc_1", runId: "run_1", sectorId: "sec_1", status: "waiting" as const },
+      scope: { kind: "workspace" as const },
+    };
+    expect(keysForEvent(event, "w")).toContainEqual({ method: "listProcesses", args: { workspaceId: "w" } });
+    await invalidateForEvent(qc, event, "w", client);
+    expect(qc.getQueryState(ownList)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(ownArchived)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(otherWsList)?.isInvalidated).toBe(false);
+    qc.clear();
   });
 });

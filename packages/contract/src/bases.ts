@@ -192,6 +192,7 @@ export interface BaseSummary {
   /** Wiki page where the database is embedded (the page keeps the block; the database keeps the link). */
   page: { slug: string; title: string } | null;
   rowCount: number;
+  sectorId: string | null;
   /** The database's own source; `null` for a linked database. */
   tableId: string | null;
   title: string;

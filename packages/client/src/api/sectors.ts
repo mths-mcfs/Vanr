@@ -2,7 +2,7 @@ import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";
 import * as s from "../schema.ts";
-import { SectorBudgetStatus } from "./shapes.ts";
+import { SectorActivitySummary, SectorBudgetStatus } from "./shapes.ts";
 
 const W = "/api/v1/workspaces/:workspaceId/sectors" as const;
 const S = `${W}/:sectorId` as const;
@@ -17,6 +17,9 @@ export interface CreateSectorGrantBody {
 
 export const sectors = {
   listSectors: e("GET", W, s.field("sectors", s.array(C.Sector))).query<{ archived?: "0" | "1" }>(),
+  listSectorSummaries: e("GET", `${W}/summary`, s.field("summaries", s.array(SectorActivitySummary))).query<{
+    window?: T.CoverageWindow;
+  }>(),
   createSector: e("POST", W, One).body<T.SectorInput>(),
   getSector: e("GET", S, One),
   updateSector: e("PATCH", S, One).body<T.SectorPatch>(),

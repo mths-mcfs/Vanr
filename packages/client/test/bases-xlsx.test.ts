@@ -11,6 +11,7 @@ const sampleBase = {
   tableId: "dbt_1",
   page: null,
   rowCount: 1,
+  sectorId: null,
   createdBy: { type: "person" as const, id: "u1" },
   updatedAt: "2026-05-01T00:00:00.000Z",
   deletable: true,

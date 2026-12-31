@@ -1,3 +1,4 @@
+import type { SectorActivitySummary } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
 import { can, type Sector } from "@vanr/contract";
 import { Button, ErrorState, Group, Input, Row, Screen, StatusBadge, Tile } from "@vanr/ui";
@@ -7,7 +8,7 @@ import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import { useMe } from "./access.ts";
+import { useMe, useMoney } from "./access.ts";
 import { NewSector } from "./NewSector.tsx";
 import { filterSectors, iconOf, isArchived, isPaused, NAME_MAX, toneOf } from "./shared.ts";
 
@@ -38,7 +39,9 @@ function SectorList({ workspaceId, admin }: { workspaceId: string; admin: boolea
   const go = useGo();
   const [search, setSearch] = useState("");
   useDocumentTitle(shell("route.sectors"));
+  const money = useMoney();
   const list = useApiQuery("listSectors", { workspaceId, query: { archived: "1" } });
+  const summaries = useApiQuery("listSectorSummaries", { workspaceId }, { retry: false });
 
   // The screen's heading, in every state, for assistive tech and the outline: the screen shows no title.
   const heading = <h1 className="vr-visually-hidden">{shell("route.sectors")}</h1>;
@@ -65,6 +68,7 @@ function SectorList({ workspaceId, admin }: { workspaceId: string; admin: boolea
   const shown = filterSectors(list.data, searchable ? search : "");
   const live = shown.filter((sector) => !isArchived(sector));
   const archived = shown.filter(isArchived);
+  const summaryById = new Map((summaries.data ?? []).map((item) => [item.sectorId, item]));
   return (
     <Screen className="sectors">
       {heading}
@@ -102,14 +106,20 @@ function SectorList({ workspaceId, admin }: { workspaceId: string; admin: boolea
           {live.length > 0 && (
             <Group list aria-label={shell("route.sectors")}>
               {live.map((sector) => (
-                <SectorRow key={sector.id} workspaceId={workspaceId} sector={sector} />
+                <SectorRow
+                  key={sector.id}
+                  workspaceId={workspaceId}
+                  sector={sector}
+                  summary={summaryById.get(sector.id)}
+                  money={money}
+                />
               ))}
             </Group>
           )}
           {archived.length > 0 && (
             <Group list label={t("list.archived")}>
               {archived.map((sector) => (
-                <SectorRow key={sector.id} workspaceId={workspaceId} sector={sector} />
+                <SectorRow key={sector.id} workspaceId={workspaceId} sector={sector} money={money} />
               ))}
             </Group>
           )}
@@ -119,10 +129,60 @@ function SectorList({ workspaceId, admin }: { workspaceId: string; admin: boolea
   );
 }
 
-function SectorRow({ workspaceId, sector }: { workspaceId: string; sector: Sector }) {
+function sectorSignals(
+  summary: SectorActivitySummary | undefined,
+  paused: boolean,
+  t: ReturnType<typeof useMessages<"sectors">>,
+  money: (usd: number) => string,
+): { key: string; text: string; tone?: "danger" | "decision" }[] {
+  const signals: { key: string; text: string; tone?: "danger" | "decision" }[] = [];
+  if (summary !== undefined) {
+    if (summary.failed > 0) {
+      signals.push({
+        key: "failed",
+        text: t("list.summary.failed", { count: summary.failed }),
+        tone: "danger",
+      });
+    }
+    if (summary.pendingDecisions > 0) {
+      signals.push({
+        key: "pending",
+        text: summary.pendingDecisionsMore
+          ? t("list.summary.pendingMore", { count: summary.pendingDecisions })
+          : t("list.summary.pending", { count: summary.pendingDecisions }),
+        tone: "decision",
+      });
+    }
+    if (summary.spendUsd !== undefined && summary.spendUsd >= 0.005) {
+      const cap = summary.capUsd;
+      const hasCap = cap !== undefined && cap !== null;
+      signals.push({
+        key: "budget",
+        text: hasCap
+          ? t("list.summary.budget", { spent: money(summary.spendUsd), cap: money(cap) })
+          : money(summary.spendUsd),
+        ...(hasCap && summary.spendUsd >= cap && { tone: "danger" as const }),
+      });
+    }
+  }
+  if (paused) signals.push({ key: "paused", text: t("list.paused") });
+  return signals;
+}
+
+function SectorRow({
+  workspaceId,
+  sector,
+  summary,
+  money,
+}: {
+  workspaceId: string;
+  sector: Sector;
+  summary?: SectorActivitySummary;
+  money: (usd: number) => string;
+}) {
   const t = useMessages("sectors");
-  // An archived sector sits under its own label: saying it again on the row adds nothing.
   const paused = isPaused(sector) && !isArchived(sector);
+  const signals = sectorSignals(summary, paused, t, money);
   return (
     <Row
       className="sectors__row"
@@ -133,7 +193,17 @@ function SectorRow({ workspaceId, sector }: { workspaceId: string; sector: Secto
           {sector.description !== "" && <span className="sectors__about">{sector.description}</span>}
         </>
       }
-      {...(paused && { value: t("list.paused") })}
+      {...(signals.length > 0 && {
+        value: (
+          <span className="sectors__summary">
+            {signals.map((signal) => (
+              <span key={signal.key} className="sectors__signal" data-tone={signal.tone}>
+                {signal.text}
+              </span>
+            ))}
+          </span>
+        ),
+      })}
       link={<AppLink route="sector" params={{ workspaceId, sectorId: sector.id }} />}
     />
   );

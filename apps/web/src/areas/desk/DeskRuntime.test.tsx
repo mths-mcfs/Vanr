@@ -108,6 +108,7 @@ const summary = (id: string, title: string, kind: "database" | "linked", tableId
   kind,
   page: null,
   rowCount: 3,
+  sectorId: null,
   tableId,
   title,
   updatedAt: AT,

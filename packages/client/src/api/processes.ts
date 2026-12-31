@@ -1,6 +1,7 @@
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e, NOTHING } from "../endpoint.ts";
+import type { Infer } from "../schema.ts";
 import * as s from "../schema.ts";
 import { ProcessDraft, ProcessPublished, ProcessRunPage, ProcessSaved, ProcessSimulation } from "./shapes.ts";
 
@@ -9,6 +10,30 @@ const P = `${W}/:processId` as const;
 const R = `${P}/runs/:runId` as const;
 const One = s.field("process", C.Process);
 const Run = s.field("run", C.ProcessRun);
+
+export const ProcessLastRunSummary = s.object({
+  lastRun: s.nullable(
+    s.object({
+      id: s.string,
+      status: C.ProcessRunStatus,
+      createdAt: s.string,
+      finishedAt: s.nullable(s.string),
+    }),
+  ),
+  failedCount7d: s.number,
+  waitingCount: s.number,
+  waitingDecisionCount: s.number,
+});
+export type ProcessLastRunSummary = Infer<typeof ProcessLastRunSummary>;
+
+export const ProcessListItem = s.merge(
+  C.Process,
+  s.object({
+    lastRunSummary: s.optional(ProcessLastRunSummary),
+    publishedTriggers: s.optional(s.nullable(s.array(s.unknown))),
+  }),
+);
+export type ProcessListItem = Infer<typeof ProcessListItem>;
 
 export interface CreateProcessBody {
   sectorId: string;
@@ -34,17 +59,15 @@ export interface SimulateProcessBody {
 export interface StartProcessRunBody {
   input?: Record<string, unknown>;
   mode?: T.ProcessRunMode;
-  /** Duplicate keys return 200 with `duplicate`. */
   dedupeKey?: string;
 }
 
 export const processes = {
-  listProcesses: e("GET", W, s.field("processes", s.array(C.Process))).query<{
+  listProcesses: e("GET", W, s.field("processes", s.array(ProcessListItem))).query<{
     sectorId?: string;
     archived?: "0" | "1";
   }>(),
   createProcess: e("POST", W, ProcessSaved).body<CreateProcessBody>(),
-  /** Drafts a process spec from a description; persists nothing. */
   createProcessDraft: e("POST", `${W}/draft`, ProcessDraft).body<DraftProcessBody>(),
   getProcess: e("GET", P, One),
   updateProcess: e("PATCH", P, ProcessSaved).body<{
@@ -62,7 +85,6 @@ export const processes = {
   pauseProcess: e("POST", `${P}/pause`, One).body<{ reason?: string | null }>(),
   resumeProcess: e("POST", `${P}/resume`, One),
   archiveProcess: e("POST", `${P}/archive`, One),
-  /** Dry run of a draft or version: writes, calls, and sends nothing. */
   simulateProcess: e(
     "POST",
     `${P}/simulate`,
