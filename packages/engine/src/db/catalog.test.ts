@@ -20,6 +20,7 @@ import connectorsP1 from "./fixtures/catalog-connectors-p1.json";
 import conversation from "./fixtures/catalog-conversation.json";
 import debatesP1 from "./fixtures/catalog-debates-p1.json";
 import deskChannelTruth from "./fixtures/catalog-desk-channel-truth.json";
+import deskContactsAndIdentities from "./fixtures/catalog-desk-contacts-and-identities.json";
 import deskCredentialHealth from "./fixtures/catalog-desk-credential-health.json";
 import deskFacts from "./fixtures/catalog-desk-facts.json";
 import deskIntents from "./fixtures/catalog-desk-intents.json";
@@ -1960,6 +1961,7 @@ const additions: MigrationDelta[] = [
   untrustedProvenanceAndArtifacts,
   aiExecutionAccountsAndInference,
   browserProfilesAndSessions,
+  deskContactsAndIdentities,
 ];
 
 const sections = [

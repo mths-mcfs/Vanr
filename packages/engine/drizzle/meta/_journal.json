@@ -295,6 +295,13 @@
       "when": 1798694116460,
       "tag": "0041_browser_profiles_and_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1798695589343,
+      "tag": "0042_desk_contacts_and_identities",
+      "breakpoints": true
     }
   ]
 }

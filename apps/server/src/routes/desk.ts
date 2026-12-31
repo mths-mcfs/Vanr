@@ -18,6 +18,7 @@ import { imageResponse } from "../images";
 import * as desk from "../integrations/desk-bridges";
 import { deskConfigBody, deskPersonaBody } from "../integrations/desk-compiler";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
+import { registerDeskContacts } from "./contacts";
 
 const s = (max: number, min = 1) => z.string().trim().min(min).max(max);
 const attach = z
@@ -339,4 +340,5 @@ export function registerDesk(app: Hono<AppEnv>) {
       }),
     ),
   );
+  registerDeskContacts(app);
 }

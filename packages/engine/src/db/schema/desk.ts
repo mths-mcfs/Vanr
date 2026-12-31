@@ -16,6 +16,7 @@ import {
 import { credentials } from "./agents";
 import { users } from "./auth";
 import { createdAt, ts, updatedAt } from "./columns";
+import { deskContacts } from "./contacts";
 import { mailConnections } from "./integrations";
 import { pluginInstallations } from "./plugins";
 import { processes } from "./processes";
@@ -243,6 +244,7 @@ export const externalConversations = pgTable(
     platform: text("platform", { enum: PLAT }).$type<T.DeskPlatform>().notNull(),
     destinationEpoch: integer("destination_epoch").notNull().default(1),
     externalKey: text("external_key").notNull(),
+    contactId: text("contact_id"),
     contactName: text("contact_name"),
     contactHandle: text("contact_handle").notNull(),
     contactAvatarUrl: text("contact_avatar_url"),
@@ -301,11 +303,19 @@ export const externalConversations = pgTable(
       columns: [t.workspaceId, t.bridgeId],
       foreignColumns: [externalBridges.workspaceId, externalBridges.id],
     }).onDelete("cascade"),
+    foreignKey({
+      name: "external_conversations_contact_tenant_fk",
+      columns: [t.workspaceId, t.contactId],
+      foreignColumns: [deskContacts.workspaceId, deskContacts.id],
+    }).onDelete("set null"),
     uniqueIndex("external_conversations_bridge_epoch_key_uq").on(
       t.bridgeId,
       t.destinationEpoch,
       t.externalKey,
     ),
+    index("external_conversations_ws_contact_idx")
+      .on(t.workspaceId, t.contactId)
+      .where(sql`${t.contactId} is not null`),
     index("external_conversations_workspace_status_idx").on(t.workspaceId, t.status, t.lastMessageAt),
     index("external_conversations_bridge_epoch_created_idx").on(t.bridgeId, t.destinationEpoch, t.createdAt),
     index("external_conversations_pause_sla_idx")

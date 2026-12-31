@@ -5,6 +5,7 @@ export * from "./auth";
 export * from "./bases";
 export * from "./browser-profiles";
 export * from "./chat";
+export * from "./contacts";
 export * from "./content";
 export * from "./control";
 export * from "./desk";

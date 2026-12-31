@@ -1,0 +1,717 @@
+{
+  "tables": ["desk_contact_identities", "desk_contact_merges", "desk_contacts"],
+  "columns": [
+    {
+      "table": "desk_contact_identities",
+      "name": "bridge_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "contact_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "identity_kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "identity_value",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "platform",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "raw_value",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "verified",
+      "type": "boolean",
+      "notNull": true,
+      "default": "false",
+      "collation": null
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "confirmed_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "confirmed_by_user_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "match_key",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "moved_conversation_ids",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "moved_identity_ids",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "reason",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "reverted_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "reverted_by_user_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "source_contact_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'suggested'::text",
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "target_contact_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contacts",
+      "name": "base_row_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contacts",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_contacts",
+      "name": "display_name",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contacts",
+      "name": "erased_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contacts",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contacts",
+      "name": "merged_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contacts",
+      "name": "merged_by_user_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contacts",
+      "name": "merged_into_contact_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contacts",
+      "name": "notes",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "desk_contacts",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "desk_contacts",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "external_conversations",
+      "name": "contact_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "db_rows",
+      "name": "db_rows_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_bridge_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, bridge_id) REFERENCES external_bridges(workspace_id, id) ON DELETE SET NULL (bridge_id)"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_contact_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL contact_id"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_contact_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, contact_id) REFERENCES desk_contacts(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_identity_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL identity_kind"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_identity_value_not_null",
+      "type": "n",
+      "definition": "NOT NULL identity_value"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((identity_kind = ANY (ARRAY['phone'::text, 'email'::text, 'handle'::text, 'external_key'::text])))"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_platform_chk",
+      "type": "c",
+      "definition": "CHECK ((platform = ANY (ARRAY['whatsapp'::text, 'instagram'::text, 'facebook'::text, 'email'::text, 'plugin'::text])))"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_platform_not_null",
+      "type": "n",
+      "definition": "NOT NULL platform"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_raw_value_chk",
+      "type": "c",
+      "definition": "CHECK (((length(btrim(raw_value)) > 0) AND (lower(btrim(raw_value)) !~~ 'email-unauth:%'::text)))"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_raw_value_not_null",
+      "type": "n",
+      "definition": "NOT NULL raw_value"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_value_chk",
+      "type": "c",
+      "definition": "CHECK (((length(btrim(identity_value)) > 0) AND (lower(btrim(identity_value)) !~~ 'email-unauth:%'::text)))"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_verified_not_null",
+      "type": "n",
+      "definition": "NOT NULL verified"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_confirmed_by_user_id_users_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (confirmed_by_user_id) REFERENCES users(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_distinct_contacts_chk",
+      "type": "c",
+      "definition": "CHECK ((source_contact_id <> target_contact_id))"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_lifecycle_chk",
+      "type": "c",
+      "definition": "CHECK ((((status = ANY (ARRAY['suggested'::text, 'dismissed'::text])) AND (confirmed_at IS NULL) AND (reverted_at IS NULL)) OR ((status = 'merged'::text) AND (confirmed_at IS NOT NULL) AND (reverted_at IS NULL)) OR ((status = 'reverted'::text) AND (confirmed_at IS NOT NULL) AND (reverted_at IS NOT NULL))))"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_moved_conversation_ids_not_null",
+      "type": "n",
+      "definition": "NOT NULL moved_conversation_ids"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_moved_identity_ids_not_null",
+      "type": "n",
+      "definition": "NOT NULL moved_identity_ids"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_moved_ids_chk",
+      "type": "c",
+      "definition": "CHECK (((jsonb_typeof(moved_identity_ids) = 'array'::text) AND (jsonb_typeof(moved_conversation_ids) = 'array'::text)))"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_reason_nonempty_chk",
+      "type": "c",
+      "definition": "CHECK ((length(btrim(reason)) > 0))"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_reason_not_null",
+      "type": "n",
+      "definition": "NOT NULL reason"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_reverted_by_user_id_users_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (reverted_by_user_id) REFERENCES users(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_source_contact_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL source_contact_id"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_source_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, source_contact_id) REFERENCES desk_contacts(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['suggested'::text, 'merged'::text, 'dismissed'::text, 'reverted'::text])))"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_target_contact_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL target_contact_id"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_target_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, target_contact_id) REFERENCES desk_contacts(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_base_row_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, base_row_id) REFERENCES db_rows(workspace_id, id) ON DELETE SET NULL (base_row_id)"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_merged_at_chk",
+      "type": "c",
+      "definition": "CHECK (((merged_into_contact_id IS NULL) OR (merged_at IS NOT NULL)))"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_merged_by_user_id_users_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (merged_by_user_id) REFERENCES users(id) ON DELETE SET NULL"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_merged_into_self_chk",
+      "type": "c",
+      "definition": "CHECK (((merged_into_contact_id IS NULL) OR (merged_into_contact_id <> id)))"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_merged_into_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, merged_into_contact_id) REFERENCES desk_contacts(workspace_id, id) ON DELETE SET NULL (merged_into_contact_id)"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "external_conversations",
+      "name": "external_conversations_contact_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, contact_id) REFERENCES desk_contacts(workspace_id, id) ON DELETE SET NULL (contact_id)"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "db_rows",
+      "name": "db_rows_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX db_rows_workspace_id_id_uq ON public.db_rows USING btree (workspace_id, id)"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_pkey",
+      "definition": "CREATE UNIQUE INDEX desk_contact_identities_pkey ON public.desk_contact_identities USING btree (id)"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX desk_contact_identities_workspace_id_id_uq ON public.desk_contact_identities USING btree (workspace_id, id)"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_ws_contact_idx",
+      "definition": "CREATE INDEX desk_contact_identities_ws_contact_idx ON public.desk_contact_identities USING btree (workspace_id, contact_id)"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_ws_kind_val_idx",
+      "definition": "CREATE INDEX desk_contact_identities_ws_kind_val_idx ON public.desk_contact_identities USING btree (workspace_id, identity_kind, identity_value)"
+    },
+    {
+      "table": "desk_contact_identities",
+      "name": "desk_contact_identities_ws_plat_kind_val_uq",
+      "definition": "CREATE UNIQUE INDEX desk_contact_identities_ws_plat_kind_val_uq ON public.desk_contact_identities USING btree (workspace_id, platform, identity_kind, identity_value)"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_pkey",
+      "definition": "CREATE UNIQUE INDEX desk_contact_merges_pkey ON public.desk_contact_merges USING btree (id)"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_ws_source_idx",
+      "definition": "CREATE INDEX desk_contact_merges_ws_source_idx ON public.desk_contact_merges USING btree (workspace_id, source_contact_id)"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_ws_status_idx",
+      "definition": "CREATE INDEX desk_contact_merges_ws_status_idx ON public.desk_contact_merges USING btree (workspace_id, status, created_at)"
+    },
+    {
+      "table": "desk_contact_merges",
+      "name": "desk_contact_merges_ws_target_idx",
+      "definition": "CREATE INDEX desk_contact_merges_ws_target_idx ON public.desk_contact_merges USING btree (workspace_id, target_contact_id)"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_pkey",
+      "definition": "CREATE UNIQUE INDEX desk_contacts_pkey ON public.desk_contacts USING btree (id)"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_workspace_base_row_idx",
+      "definition": "CREATE INDEX desk_contacts_workspace_base_row_idx ON public.desk_contacts USING btree (workspace_id, base_row_id) WHERE (base_row_id IS NOT NULL)"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX desk_contacts_workspace_id_id_uq ON public.desk_contacts USING btree (workspace_id, id)"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_workspace_merged_into_idx",
+      "definition": "CREATE INDEX desk_contacts_workspace_merged_into_idx ON public.desk_contacts USING btree (workspace_id, merged_into_contact_id) WHERE (merged_into_contact_id IS NOT NULL)"
+    },
+    {
+      "table": "desk_contacts",
+      "name": "desk_contacts_workspace_updated_idx",
+      "definition": "CREATE INDEX desk_contacts_workspace_updated_idx ON public.desk_contacts USING btree (workspace_id, updated_at)"
+    },
+    {
+      "table": "external_conversations",
+      "name": "external_conversations_ws_contact_idx",
+      "definition": "CREATE INDEX external_conversations_ws_contact_idx ON public.external_conversations USING btree (workspace_id, contact_id) WHERE (contact_id IS NOT NULL)"
+    }
+  ]
+}

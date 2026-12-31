@@ -6,6 +6,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { linkInboundDeskConversation } from "../contacts/service";
 import type { AppDeps, WorkspaceMember } from "../context";
 import {
   canAccessDeskConversation,
@@ -2043,6 +2044,7 @@ export async function receiveDeskWebhook(
       processed++;
       lastConvId = out.conv.id;
       lastMsgId = out.msg.id;
+      await linkInboundDeskConversation(deps, out.bridge, out.conv, true);
       await emitDeskConversationEvent(deps, out.bridge.workspaceId, {
         type: "desk.message_created",
         conversationId: out.conv.id,
@@ -2176,7 +2178,8 @@ export function pollDeskEmailBridges(
       pollMs: lim.mailPollMs,
       maxPerPoll: lim.mailMaxPerPoll,
       enqueue,
-      onCreated: async (bridge, conv, msg, _senderId, _senderAuthenticated, inlineBlobs, admission) => {
+      onCreated: async (bridge, conv, msg, _senderId, senderAuthenticated, inlineBlobs, admission) => {
+        await linkInboundDeskConversation(deps, bridge, conv, senderAuthenticated);
         await emitDeskConversationEvent(deps, bridge.workspaceId, {
           type: "desk.message_created",
           conversationId: conv.id,
