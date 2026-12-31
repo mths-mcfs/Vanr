@@ -1683,4 +1683,99 @@ describe("Sector principal harness isolation and client dispatch", () => {
       });
     }
   });
+
+  test("reconnect backoff resets on each accepted welcome and grows on consecutive failed connects", async () => {
+    const home = fresh("backoff-home");
+    const realWs = globalThis.WebSocket;
+    const realSetTimeout = globalThis.setTimeout;
+    const realRandom = Math.random;
+    const delays: number[] = [];
+    class FakeSocket {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    }
+    globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+    Math.random = () => 0.5;
+    globalThis.setTimeout = ((_fn: unknown, ms?: number) => {
+      if (typeof ms === "number" && ms >= 1000 && ms <= 60_000) delays.push(ms);
+      const t = realSetTimeout(() => {}, 0);
+      clearTimeout(t);
+      return t;
+    }) as unknown as typeof setTimeout;
+    try {
+      const c = Object.create(RunnerClient.prototype) as Record<string, unknown>;
+      Object.assign(c, {
+        ws: null,
+        stopped: false,
+        attempt: 0,
+        hadWelcome: false,
+        heartbeatMs: 100_000,
+        inflight: new Map(),
+        terminals: new Map(),
+        toolCalls: new Map(),
+        maskState: { kind: "empty" },
+        heldFrames: [],
+        welcomeWaiters: [],
+        agents: [],
+        cliSent: "{}",
+        cliCheckedAt: Date.now(),
+        opts: { home, version: "1.0.0", backoffBaseMs: 1000, log: () => {} },
+        config: {
+          server: "https://example.invalid",
+          runnerId: "rnr_1",
+          name: "laptop",
+          workDir: join(home, "ws"),
+          paused: false,
+          access: { folders: [], tools: { claude: false, codex: false, commands: false, browser: false } },
+          autoUpdate: false,
+        },
+        cli: { states: () => ({}) },
+        jobs: { pending: () => [], redeliver: () => {} },
+        inference: { onDisconnect: () => {}, onReconnect: () => {} },
+        executors: [],
+        sandbox: sandboxOff(),
+        secrets: { unlock: async () => {}, masks: async () => [], lock: () => {} },
+        refreshMasks: async () => {},
+        saveAgents: () => {},
+        connect: () => {},
+      });
+      const openSocket = Reflect.get(c, "openSocket") as (s: string) => void;
+      const onFrame = Reflect.get(c, "onFrame") as (f: unknown, ws: unknown) => Promise<void>;
+      for (let i = 0; i < 4; i++) {
+        openSocket.call(c, `rst_session_${String(i).padStart(12, "0")}`);
+        const ws = Reflect.get(c, "ws") as FakeSocket;
+        await onFrame.call(
+          c,
+          {
+            type: "welcome",
+            runnerId: "rnr_1",
+            name: "laptop",
+            heartbeatMs: 100_000,
+            storeKey: "k",
+            agents: [],
+          },
+          ws,
+        );
+        ws.onclose?.();
+      }
+      expect(delays).toEqual([1000, 1000, 1000, 1000]);
+
+      delays.length = 0;
+      for (let i = 0; i < 4; i++) {
+        openSocket.call(c, `rst_fail_${String(i).padStart(12, "0")}`);
+        (Reflect.get(c, "ws") as FakeSocket).onclose?.();
+      }
+      expect(delays).toEqual([2000, 4000, 8000, 16000]);
+    } finally {
+      globalThis.WebSocket = realWs;
+      globalThis.setTimeout = realSetTimeout;
+      Math.random = realRandom;
+    }
+  });
 });

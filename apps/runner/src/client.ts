@@ -561,6 +561,7 @@ export class RunnerClient {
         await this.secrets.unlock(frame.storeKey, frame.runnerId);
         if (!socket || this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         this.hadWelcome = true;
+        this.attempt = 0;
         await this.refreshMasks();
         if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         if (frame.name !== this.config.name) this.saveConfig({ name: frame.name });
