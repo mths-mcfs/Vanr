@@ -8,9 +8,10 @@ import type {
   ProcessStatus,
   SectorBudgetPort,
 } from "@vanr/contract";
+import { isStorable } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../../test/harness";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "../../../test/seed";
 import { channelRow, seedAgent, toolRun } from "../../../test/tool-run";
@@ -539,6 +540,14 @@ describe("coordinate_sector_processes", () => {
       expect(planA?.preview?.body).toBe('0: Sales / Follow up v1 (dry_run) {"lead":"A"}');
       expect(planB?.preview?.body).toBe('0: Sales / Follow up v1 (dry_run) {"lead":"B"}');
       expect(planA?.preview?.body).not.toBe(planB?.preview?.body);
+
+      const emojiPlan = await tool.plan?.(ctx(), {
+        batchKey: "preview-emoji",
+        items: [{ sector: "sales", process: "Follow up", input: { x: `${"a".repeat(492)}😀` } }],
+      });
+      expect(emojiPlan?.preview?.body).toBeDefined();
+      expect(isStorable(emojiPlan?.preview?.body ?? "")).toBe(true);
+      await server.deps.db.execute(sql`select ${JSON.stringify(emojiPlan?.preview)}::jsonb`);
 
       const mixedInput = {
         batchKey: "revoke-failed",

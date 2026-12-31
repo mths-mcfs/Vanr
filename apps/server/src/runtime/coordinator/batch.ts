@@ -1,5 +1,5 @@
 import type { ProcessLaunchResult, ProcessRunMode, ProcessRunStatus } from "@vanr/contract";
-import { isStorable } from "@vanr/core/props";
+import { isStorable, storableText } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
 import { and, eq, ne } from "drizzle-orm";
 import { z } from "zod";
@@ -240,7 +240,7 @@ export const coordinateSectorProcesses = (ports: CoordinatorPorts) =>
           body: runnable
             .map(
               (item) =>
-                `${item.index}: ${item.sectorName} / ${item.processName} v${item.version} (${item.mode}) ${short(JSON.stringify(item.input), 500)}`,
+                `${item.index}: ${item.sectorName} / ${item.processName} v${item.version} (${item.mode}) ${storableText(short(JSON.stringify(item.input), 500))}`,
             )
             .join("\n"),
         },

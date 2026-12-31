@@ -12,7 +12,7 @@ import { memberOf, type Person, seedChannel, seedWorkspace } from "../../test/se
 import type { WorkspaceMember } from "../context";
 import type { RunningServer } from "../server";
 import { openDebate } from "./lifecycle";
-import { ratifyDebateVerdict } from "./ratify";
+import { ratifyDebateVerdict, vetoDebate } from "./ratify";
 import { synthesize } from "./synthesis";
 
 const { channelMemberships, debatePosts, debates, decisionItems, members, sectorMembers, sectors } = schema;
@@ -687,6 +687,49 @@ describe("cross-sector debate ratification", () => {
       });
       expect(reverted.status).toBe(200);
       expect(reverted.body.verdictState?.state).toBe("reverted");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "veto revalidates live membership and channel access inside the transaction",
+    async () => {
+      const ctx = await team();
+      const actor = await memberOf(server, ctx.workspaceId, "VetoAdmin", email("vetoadm"), "admin");
+      const item = await concludedDebate(ctx, { sectorIds: [ctx.sales, ctx.finance] });
+      await server.deps.db
+        .update(members)
+        .set({ role: "member" })
+        .where(and(eq(members.workspaceId, ctx.workspaceId), eq(members.userId, actor.user.id)));
+      const staleMe: WorkspaceMember = {
+        workspaceId: ctx.workspaceId,
+        userId: actor.user.id,
+        role: "admin",
+        handle: "stale",
+      };
+      await expect(vetoDebate(server.deps, staleMe, item.debate.id, "demoted")).rejects.toMatchObject({
+        status: 403,
+      });
+      const [debateRow] = await server.deps.db.select().from(debates).where(eq(debates.id, item.debate.id));
+      const [decRow] = await server.deps.db
+        .select()
+        .from(decisionItems)
+        .where(eq(decisionItems.id, item.decision?.id ?? ""));
+      expect(debateRow?.veto).toBeNull();
+      expect(decRow?.status).toBe("pending");
+
+      const priv = await seedChannel(server, ctx.workspaceId, {
+        name: `priv-veto-${++n}`,
+        visibility: "private",
+        members: [ctx.admin, actor],
+      });
+      const privItem = await concludedDebate(ctx, { sectorIds: [], channelId: priv, by: actor });
+      await server.deps.db
+        .delete(channelMemberships)
+        .where(and(eq(channelMemberships.channelId, priv), eq(channelMemberships.memberId, actor.user.id)));
+      await expect(vetoDebate(server.deps, staleMe, privItem.debate.id, "gone")).rejects.toMatchObject({
+        status: 404,
+      });
     },
     SERVER_TEST_MS,
   );

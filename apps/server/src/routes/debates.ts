@@ -66,20 +66,18 @@ import {
   scheduleAdvance,
   speakerKey,
   stopDebate,
-  syncVetoToDecision,
   toDebatesFor,
   toDetail,
   toPost,
   turnKey,
+  vetoDebate,
   visibleDebateById,
   visibleDebates,
 } from "../debates";
 import { debateEstimate, speakerAgents, speakerSectors } from "../estimates";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { createIssue, issueSeenBy, visibleIssuesSql } from "../issues";
-import { log } from "../logger";
 import { closeNotifications } from "../notify/notifications";
-import { decisionChanged } from "../realtime/signals";
 import { readsSector } from "../routines";
 import { requirePlanOwners } from "../runners/plans";
 import { createPage } from "../wiki/wiki";
@@ -328,9 +326,6 @@ async function requireDestinationAllowed(deps: AppDeps, row: DebateRow) {
 
 const replaced = (list: readonly DebateDestination[], next: DebateDestination) =>
   list.map((d) => (d.id === next.id ? next : d));
-
-const canVeto = (row: DebateRow, me: WorkspaceMember) =>
-  row.speakers.some((s) => s.type === "person" && s.id === me.userId) || isDebateHost(row, me);
 
 const postBody = z
   .object({
@@ -900,29 +895,7 @@ export function registerDebates(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await debateOf(c, me);
     const { reason } = await readJson(c, vetoBody);
-    const closedDecision: { value: { decisionId: string; sectorId: string | null } | null } = { value: null };
-    const saved = await changeLocked(deps, row, async (fresh, tx) => {
-      if (!canVeto(fresh, me)) throw forbidden("Only who sits at the table or runs the debate can veto");
-      if (fresh.status !== "done") throw conflict("debate.not_done", "The debate has no verdict yet");
-      if (fresh.veto) throw conflict("debate.already_vetoed", "The verdict was already vetoed");
-      const now = deps.now();
-      const at = now.toISOString();
-      closedDecision.value = await syncVetoToDecision(tx, fresh, me.userId, reason, now);
-      return {
-        veto: { by: me.userId, reason, at },
-        destinations: fresh.destinations.map((d) =>
-          d.status === "proposed"
-            ? { ...d, status: "refused" as const, decidedBy: me.userId, decidedAt: at }
-            : d,
-        ),
-      };
-    });
-    if (closedDecision.value) {
-      const closed = closedDecision.value;
-      await decisionChanged(deps, me.workspaceId, closed).catch((err) =>
-        log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: closed.decisionId, err }),
-      );
-    }
+    const saved = await vetoDebate(deps, me, row.id, reason);
     return c.json<DebateDetail>(await toDetail(deps, saved, me));
   });
 

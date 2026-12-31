@@ -9,7 +9,7 @@ import { withoutUnreadPages } from "../decisions/query";
 import { badRequest, conflict, forbidden, notFound } from "../http";
 import { log } from "../logger";
 import { decisionChanged } from "../realtime/signals";
-import { afterSave, lockDebate } from "./crud";
+import { afterSave, changeDebate, lockDebate } from "./crud";
 import type { DebateRow, DebateSet, Tx } from "./types";
 
 const { channelMemberships, channels, debates, decisionItems, members, sectorMembers } = schema;
@@ -138,6 +138,81 @@ export type RatifyInput =
       writeExtras?: (tx: Tx, row: DecisionRow, res: DecisionResolution, at: Date) => Promise<AfterFn[]>;
     };
 
+export async function liveDebateMember(
+  tx: Tx,
+  me: WorkspaceMember,
+  locked: Pick<DebateRow, "workspaceId" | "channelId">,
+): Promise<WorkspaceMember> {
+  if (locked.workspaceId !== me.workspaceId) throw notFound("Debate not found");
+  const [member] = await tx
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, me.userId)))
+    .for("share");
+  if (!member) throw notFound("Debate not found");
+  if (locked.channelId) {
+    const [ch] = await tx
+      .select({ kind: channels.kind, visibility: channels.visibility })
+      .from(channels)
+      .where(and(eq(channels.id, locked.channelId), eq(channels.workspaceId, locked.workspaceId)))
+      .for("share");
+    if (!ch) throw notFound("Debate not found");
+    if (!(ch.kind === "channel" && ch.visibility === "public")) {
+      const [cm] = await tx
+        .select({ memberId: channelMemberships.memberId })
+        .from(channelMemberships)
+        .where(
+          and(
+            eq(channelMemberships.channelId, locked.channelId),
+            eq(channelMemberships.memberType, "person"),
+            eq(channelMemberships.memberId, me.userId),
+          ),
+        )
+        .for("share");
+      if (!cm) throw notFound("Debate not found");
+    }
+  }
+  return { ...me, role: member.role };
+}
+
+const canVetoDebate = (row: DebateRow, me: WorkspaceMember) =>
+  row.speakers.some((s) => s.type === "person" && s.id === me.userId) || isDebateHost(row, me);
+
+export async function vetoDebate(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  debateId: string,
+  reason: string,
+): Promise<DebateRow> {
+  let closed: { decisionId: string; sectorId: string | null } | null = null;
+  const saved = await changeDebate(deps, debateId, async (fresh, tx) => {
+    const liveMe = await liveDebateMember(tx, me, fresh);
+    if (!canVetoDebate(fresh, liveMe))
+      throw forbidden("Only who sits at the table or runs the debate can veto");
+    if (fresh.status !== "done") throw notDone();
+    if (fresh.veto) throw conflict("debate.already_vetoed", "The verdict was already vetoed");
+    const now = deps.now();
+    const at = now.toISOString();
+    closed = await syncVetoToDecision(tx, fresh, liveMe.userId, reason, now);
+    return {
+      veto: { by: liveMe.userId, reason, at },
+      destinations: fresh.destinations.map((d) =>
+        d.status === "proposed"
+          ? { ...d, status: "refused" as const, decidedBy: liveMe.userId, decidedAt: at }
+          : d,
+      ),
+    };
+  });
+  if (!saved) throw notFound("Debate not found");
+  if (closed) {
+    const hit = closed as { decisionId: string; sectorId: string | null };
+    await decisionChanged(deps, me.workspaceId, hit).catch((err) =>
+      log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: hit.decisionId, err }),
+    );
+  }
+  return saved;
+}
+
 export async function ratifyDebateVerdict(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -150,36 +225,8 @@ export async function ratifyDebateVerdict(
   const committed = await db.transaction(async (tx) => {
     if (isDec && input.lockWorkspace) await input.lockWorkspace(tx);
     const locked = await lockDebate(tx, input.debateId);
-    if (!locked || locked.workspaceId !== me.workspaceId) throw notFound("Debate not found");
-    const [member] = await tx
-      .select({ role: members.role })
-      .from(members)
-      .where(and(eq(members.workspaceId, me.workspaceId), eq(members.userId, me.userId)))
-      .for("share");
-    if (!member) throw notFound("Debate not found");
-    const liveMe: WorkspaceMember = { ...me, role: member.role };
-    if (locked.channelId) {
-      const [ch] = await tx
-        .select({ kind: channels.kind, visibility: channels.visibility })
-        .from(channels)
-        .where(and(eq(channels.id, locked.channelId), eq(channels.workspaceId, locked.workspaceId)))
-        .for("share");
-      if (!ch) throw notFound("Debate not found");
-      if (!(ch.kind === "channel" && ch.visibility === "public")) {
-        const [cm] = await tx
-          .select({ memberId: channelMemberships.memberId })
-          .from(channelMemberships)
-          .where(
-            and(
-              eq(channelMemberships.channelId, locked.channelId),
-              eq(channelMemberships.memberType, "person"),
-              eq(channelMemberships.memberId, me.userId),
-            ),
-          )
-          .for("share");
-        if (!cm) throw notFound("Debate not found");
-      }
-    }
+    if (!locked) throw notFound("Debate not found");
+    const liveMe = await liveDebateMember(tx, me, locked);
     if (!(await canRatifyDebate(tx, liveMe, locked)))
       throw forbidden(
         locked.sectorIds.length === 0

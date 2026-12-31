@@ -48,8 +48,10 @@ export {
   canRatifyDebate,
   enqueueDebateRatification,
   isDebateHost,
+  liveDebateMember,
   ratifyDebateVerdict,
   syncVetoToDecision,
+  vetoDebate,
 } from "./debates/ratify";
 export {
   type DebatePostRow,
