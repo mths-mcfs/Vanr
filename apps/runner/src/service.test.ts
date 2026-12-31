@@ -413,12 +413,14 @@ describe("installService, uninstallService and serviceStatus", () => {
     expect(uninstallService({ ...opts, exec: uninstallCalls.exec }).removed).toBe(false);
   });
 
-  test("Windows install uses UTF-16LE XML, status reads invariant State enum, and uninstall cleans up", () => {
+  test("Windows install uses UTF-16LE XML, stops running task on reinstall, reads invariant State enum, and uninstall cleans up", () => {
     const { fs, files, writes } = createFakeFs();
+    let taskState: { status: number; stdout: string } = { status: 3, stdout: "" };
     const { exec, calls } = createFakeExec((cmd) => {
-      if (cmd === "powershell.exe") return { status: 0, stdout: "Running" };
+      if (cmd === "powershell.exe") return taskState;
       return { status: 0 };
     });
+    const slept: number[] = [];
     const opts = {
       platform: "win32" as const,
       homeDir: "C:\\Users\\Ada",
@@ -428,6 +430,7 @@ describe("installService, uninstallService and serviceStatus", () => {
       fs,
       exec,
       isPaired: () => true,
+      sleepMs: (ms: number) => slept.push(ms),
     };
 
     const installed = installService(opts);
@@ -437,10 +440,67 @@ describe("installService, uninstallService and serviceStatus", () => {
     const xmlWrite = writes.find((w) => w.path === xmlPath);
     expect(xmlWrite?.encoding).toBe("utf16le");
     expect(xmlWrite?.data.startsWith("\uFEFF")).toBe(true);
-    expect(calls).toEqual([
-      { cmd: "schtasks", args: ["/Create", "/TN", "VanrRunner", "/XML", xmlPath, "/F"] },
-      { cmd: "schtasks", args: ["/Run", "/TN", "VanrRunner"] },
-    ]);
+    expect(calls.map((c) => c.cmd)).toEqual(["powershell.exe", "schtasks", "schtasks"]);
+    expect(calls[1]?.args).toEqual(["/Create", "/TN", "VanrRunner", "/XML", xmlPath, "/F"]);
+    expect(calls[2]?.args).toEqual(["/Run", "/TN", "VanrRunner"]);
+    expect(slept).toEqual([]);
+
+    const events: string[] = [];
+    let polls = 0;
+    const reinstallFs: ServiceFs = {
+      ...fs,
+      writeFileSync: (path, data, options) => {
+        events.push(`write:${path === installed.path ? "cmd" : "xml"}`);
+        fs.writeFileSync(path, data, options);
+      },
+    };
+    const reinstallExec = createFakeExec((cmd, args) => {
+      if (cmd === "powershell.exe") {
+        polls += 1;
+        events.push("query");
+        return polls <= 2 ? { status: 0, stdout: "Running" } : { status: 0, stdout: "Ready" };
+      }
+      events.push(`${args[0]}`);
+      return { status: 0 };
+    });
+    const reinstallSlept: number[] = [];
+    installService({
+      ...opts,
+      fs: reinstallFs,
+      exec: reinstallExec.exec,
+      sleepMs: (ms: number) => reinstallSlept.push(ms),
+    });
+    expect(events).toEqual(["query", "/End", "query", "query", "write:cmd", "write:xml", "/Create", "/Run"]);
+    expect(reinstallSlept).toEqual([200]);
+
+    const stuckFiles = new Map([[installed.path, "old-wrapper"]]);
+    const stuckFs: ServiceFs = {
+      existsSync: (path) => stuckFiles.has(path),
+      mkdirSync: () => {},
+      writeFileSync: (path, data) => {
+        stuckFiles.set(path, data);
+      },
+      rmSync: (path) => {
+        stuckFiles.delete(path);
+      },
+    };
+    const stuckExec = createFakeExec((cmd) => {
+      if (cmd === "powershell.exe") return { status: 0, stdout: "Running" };
+      return { status: 0 };
+    });
+    const stuckSlept: number[] = [];
+    expect(() =>
+      installService({
+        ...opts,
+        fs: stuckFs,
+        exec: stuckExec.exec,
+        sleepMs: (ms: number) => stuckSlept.push(ms),
+      }),
+    ).toThrow(/Failed to stop/);
+    expect(stuckFiles.get(installed.path)).toBe("old-wrapper");
+    expect(stuckSlept).toHaveLength(9);
+
+    taskState = { status: 0, stdout: "Running" };
     expect(serviceStatus(opts)).toEqual({
       platform: "win32",
       name: "VanrRunner",

@@ -467,6 +467,22 @@ export function installService(opts: ServiceOptions = {}): ServiceManifest {
   if (!manifest.taskXml) {
     throw new Error("Could not determine current Windows user for scheduled task registration");
   }
+  const existingState = queryWindowsTaskState(ctx, manifest.name);
+  if (existingState?.toLowerCase() === "running") {
+    ctx.exec("schtasks", ["/End", "/TN", manifest.name]);
+    let stopped = false;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const state = queryWindowsTaskState(ctx, manifest.name);
+      if (state === null || state.toLowerCase() !== "running") {
+        stopped = true;
+        break;
+      }
+      if (attempt < 9) ctx.sleepMs(200);
+    }
+    if (!stopped) {
+      throw new Error(`Failed to stop ${manifest.name} before reinstalling: task is still running`);
+    }
+  }
   const xmlPath = win32.join(ctx.runnerHome, `${ctx.runnerName}-task.xml`);
   ctx.fs.mkdirSync(win32.dirname(manifest.path), { recursive: true, mode: 0o700 });
   ctx.fs.writeFileSync(manifest.path, manifest.content, { encoding: "utf8", mode: 0o700 });
