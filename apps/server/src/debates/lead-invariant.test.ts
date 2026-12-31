@@ -11,15 +11,16 @@ import type { RunningServer } from "../server";
 import { synthesize } from "./synthesis";
 import type { DebateRow } from "./types";
 
-const { agents, debates, debatePosts, sectors } = schema;
+const { agents, debates, debatePosts, effectKeys, sectors } = schema;
 
 let server: RunningServer;
 let ana: Person;
-let duringSynthesis: (() => Promise<void>) | null = null;
+let duringSynthesis: (() => Promise<string | undefined>) | null = null;
 beforeAll(async () => {
   const fake = fakeProvider();
   const scripted = textProvider(async () => {
-    await duringSynthesis?.();
+    const text = await duringSynthesis?.();
+    if (text !== undefined) return text;
     throw new Error("The model is down");
   });
   server = await startTestServer({
@@ -127,6 +128,7 @@ describe("the lead of a debate", () => {
       const row = await concluding(await open(workspaceId, [sectorId]));
       duringSynthesis = async () => {
         await archive(principal.id);
+        return undefined;
       };
       try {
         expectStalled(await synthesized(row), principal.id);
@@ -138,23 +140,56 @@ describe("the lead of a debate", () => {
   );
 
   test(
-    "an archived lead with valid votes still closes the debate on them",
+    "a lead archived after writing a synthesis, with no votes, stalls atomically without concluding",
     async () => {
       const { workspaceId, sectorId, principal } = await setup();
       const row = await concluding(await open(workspaceId, [sectorId]));
-      await server.deps.db.insert(debatePosts).values({
-        id: newId("dpost"),
-        debateId: row.id,
-        author: { type: "sector", id: sectorId },
-        kind: "turn",
-        round: 0,
-        body: "Yes",
-        claimData: { answer: "Yes", key: "yes", confidence: 0.6, reason: "", evidence: [], changed: false },
-      });
+      duringSynthesis = async () => {
+        await archive(principal.id);
+        return JSON.stringify({ summary: "Should not land", decision: "Yes" });
+      };
+      try {
+        expectStalled(await synthesized(row), principal.id);
+        const posts = await server.deps.db.select().from(debatePosts).where(eq(debatePosts.debateId, row.id));
+        expect(posts).toEqual([]);
+        const outbox = await server.deps.db
+          .select()
+          .from(effectKeys)
+          .where(eq(effectKeys.workspaceId, workspaceId));
+        expect(outbox).toEqual([]);
+      } finally {
+        duringSynthesis = null;
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "an archived or missing lead with valid votes still closes the debate on them",
+    async () => {
+      const { workspaceId, sectorId, principal } = await setup();
+      const addVote = (debateId: string) =>
+        server.deps.db.insert(debatePosts).values({
+          id: newId("dpost"),
+          debateId,
+          author: { type: "sector", id: sectorId },
+          kind: "turn",
+          round: 0,
+          body: "Yes",
+          claimData: { answer: "Yes", key: "yes", confidence: 0.6, reason: "", evidence: [], changed: false },
+        });
+      const archivedLeadRow = await concluding(await open(workspaceId, [sectorId]));
+      await addVote(archivedLeadRow.id);
       await archive(principal.id);
-      const after = await synthesized(row);
-      expect(after.status).toBe("done");
-      expect(after.synthesis).toMatchObject({ structured: { decision: "Yes" } });
+      const afterArchived = await synthesized(archivedLeadRow);
+      expect(afterArchived.status).toBe("done");
+      expect(afterArchived.synthesis).toMatchObject({ structured: { decision: "Yes" } });
+
+      const missingLeadRow = await concluding(await open(workspaceId, [sectorId]), { leadAgentId: null });
+      await addVote(missingLeadRow.id);
+      const afterMissing = await synthesized(missingLeadRow);
+      expect(afterMissing.status).toBe("done");
+      expect(afterMissing.synthesis).toMatchObject({ structured: { decision: "Yes" } });
     },
     SERVER_TEST_MS,
   );

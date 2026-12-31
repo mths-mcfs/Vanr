@@ -136,12 +136,13 @@ export async function synthesize(
       return stall(result.error.slice(0, 300));
     }
   } else {
-    const fromVotes = leadId ? voted(row) : null;
+    const fromVotes = voted(row);
     if (!fromVotes && !peopleOnly) return stall(NO_LEAD);
     structured = fromVotes ?? { summary: "" };
   }
   let signer: string | null = null;
   let post: DebatePostRow | null = null;
+  let stalled = false;
   const privateDebate = await isPrivateDebate(db, row);
   const done = await changeDebate(deps, row.id, async (fresh, tx) => {
     if (!(fresh.status === "open" && fresh.phase === "concluding" && fresh.round === row.round)) return null;
@@ -161,10 +162,20 @@ export async function synthesize(
         throw err;
       }
     };
+    const freshPeopleOnly = fresh.agentIds.length === 0 && fresh.sectorIds.length === 0;
     if (lead && leadWrote) {
       if (await holds(lead.id)) signer = lead.id;
       else {
-        structured = onVotes(fresh);
+        const fromVotes = voted(fresh);
+        if (!fromVotes && !freshPeopleOnly) {
+          stalled = true;
+          return {
+            status: "stalled" as const,
+            phase: null,
+            stallInfo: { agentId: lead.id, round: row.round, reason: NO_LEAD, synthesis: true as const },
+          };
+        }
+        structured = fromVotes ?? { summary: "" };
         fallback = null;
         runId = null;
       }
@@ -182,8 +193,7 @@ export async function synthesize(
       lead && signer === lead.id && drafts.length && !privateDebate
         ? drafts.map((d) => newDestination(d, { type: "agent", id: lead.id }))
         : [];
-    const peopleOnly = fresh.agentIds.length === 0 && fresh.sectorIds.length === 0;
-    if (signer || peopleOnly) {
+    if (signer || freshPeopleOnly) {
       const [inserted] = await tx
         .insert(debatePosts)
         .values({
@@ -231,7 +241,7 @@ export async function synthesize(
     };
   });
   if (claimedSynth) await forget(db, synthKey);
-  if (!done) return [];
+  if (!done || stalled) return [];
   if (post) {
     await publishPost(deps, done, post);
     await reindex(deps, { kind: "debate", id: done.id });

@@ -10,7 +10,7 @@ import type { RunningServer } from "../server";
 import { AGENT_TOOLS } from "./content-tools";
 import { DEBATE_TOOLS } from "./debate-tools";
 
-const { agents, channelMemberships, debates, debatePosts, sectorMembers, sectors } = schema;
+const { agents, channelMemberships, debates, debatePosts, messages, sectorMembers, sectors } = schema;
 
 let server: RunningServer;
 let ana: Person;
@@ -124,6 +124,36 @@ describe("open_debate", () => {
       ]);
       const rows = await server.deps.db.select().from(debates).where(eq(debates.workspaceId, t.workspaceId));
       expect(rows).toEqual([]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "accepting a sector suggestion preserves sectors, checks access and Principal availability",
+    async () => {
+      const t = await setup();
+      const run = await t.as(ana);
+      expect((await run.call("open_debate", { ...proposal, sectorIds: ["finance"] })).isError).toBe(false);
+      const [msg] = await server.deps.db.select().from(messages).where(eq(messages.channelId, t.general));
+      if (!msg) throw new Error("suggestion message missing");
+      const acceptUrl = `/api/v1/workspaces/${t.workspaceId}/debate-suggestions/${msg.id}/accept`;
+
+      const denied = await t.beto.browser.json(acceptUrl, "POST", {});
+      expect(denied.status).toBe(404);
+
+      await server.deps.db.update(agents).set({ archivedAt: new Date() }).where(eq(agents.id, t.agent.id));
+      const noPrincipal = await ana.browser.json(acceptUrl, "POST", {});
+      expect(noPrincipal.status).toBe(404);
+
+      await server.deps.db.update(agents).set({ archivedAt: null }).where(eq(agents.id, t.agent.id));
+      const accepted = await ana.browser.json(acceptUrl, "POST", {});
+      expect(accepted.status).toBe(201);
+      const payload = (await accepted.json()) as { debate: { id: string } };
+      const [row] = await server.deps.db.select().from(debates).where(eq(debates.id, payload.debate.id));
+      expect(row?.sectorIds).toEqual([t.finance]);
+      expect(row?.agentIds).toEqual([]);
+      expect(row?.leadAgentId).toBe(t.agent.id);
+      await server.deps.runtime.settle();
     },
     SERVER_TEST_MS,
   );

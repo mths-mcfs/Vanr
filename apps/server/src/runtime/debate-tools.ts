@@ -31,7 +31,7 @@ const POST_PREVIEW_CHARS = 1500;
 const DECISION_PREVIEW_CHARS = 200;
 const short = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const self = (ctx: ToolContext): ActorRef => ({ type: "agent", id: ctx.agent.id });
-const sectorRef = z.string().trim().min(1).max(64);
+const sectorRef = z.string().trim().min(1).max(80);
 
 async function domain<T>(work: Promise<T>): Promise<T> {
   try {
@@ -129,7 +129,7 @@ const openDebateTool = defineStored({
       });
       return "Posted the suggestion; the person can open it.";
     }
-    if (!agentIds.length && !(await principalOf(ctx.deps.db, ctx.workspaceId)))
+    if (sectorIds.length && !(await principalOf(ctx.deps.db, ctx.workspaceId)))
       throw new ToolInputError("The workspace has no Principal Agent");
     const untrusted = untrustedSources(ctx.risk).join(", ");
     const debate = await domain(
