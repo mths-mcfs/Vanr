@@ -380,13 +380,20 @@ export class RunnerHub {
     const invalid = invalidRequest(runnerId, op, opts);
     if (invalid) throw new RunnerCallError("bad_request", invalid);
     const authorized = opts.authorized ?? this.authorization(runnerId, opts.agent?.id);
-    const release = await this.slots.acquire(runnerId, op, opts.agent?.id ?? null, opts.signal);
+    const slot = await this.slots.acquire(
+      runnerId,
+      op,
+      opts.agent?.id ?? null,
+      opts.signal,
+      args as Record<string, unknown>,
+    );
     const id = newId("rq");
     let onAbort = () => {};
     let delivered = false;
     try {
       if (opts.signal?.aborted) throw canceled();
       if (!authorized()) throw new RunnerCallError("canceled", "Canceled: the access it ran under changed");
+      slot.claim();
       return await new Promise<T>((resolve, reject) => {
         // On abort, tell the runner to stop and drop the pending entry immediately.
         onAbort = () => {
@@ -482,7 +489,7 @@ export class RunnerHub {
     } finally {
       this.deleteTerminal(id);
       opts.signal?.removeEventListener("abort", onAbort);
-      release();
+      slot.release();
     }
   }
 

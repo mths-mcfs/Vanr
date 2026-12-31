@@ -43,12 +43,30 @@ const OP_SLOT_POOL: Readonly<Record<RunnerOp, SlotPool>> = {
   "staging.discard": "short",
 };
 
+const POLICY_CARRYING_OPS: ReadonlySet<RunnerOp> = new Set([
+  "browser.open",
+  "browser.act",
+  "browser.inspect",
+  "live_view.start",
+]);
+
 export function slotPoolFor(op: RunnerOp): SlotPool {
   return OP_SLOT_POOL[op];
 }
 
-interface Waiter {
+export interface AcquiredSlot {
+  claim: () => void;
+  release: () => void;
+}
+
+interface PendingEntry {
+  op: RunnerOp;
   agentId: string | null;
+  view: number | undefined;
+  superseded: Error | null;
+}
+
+interface Waiter extends PendingEntry {
   go: () => void;
   cancel: (err: Error) => void;
 }
@@ -56,6 +74,28 @@ interface Waiter {
 interface PoolState {
   used: number;
   waiting: Waiter[];
+  handoff: Set<PendingEntry>;
+}
+
+function supersedeSpec(
+  controlOp: "live_view.stop" | "browser.policy",
+  controlAgentId: string | null,
+  controlArgs: Record<string, unknown>,
+  target: PendingEntry,
+): { code: RunnerErrorCode; message: string } | null {
+  if (controlAgentId !== null && target.agentId !== controlAgentId) return null;
+  if (controlOp === "live_view.stop") {
+    if (target.op !== "live_view.start") return null;
+    const stopView = typeof controlArgs.view === "number" ? controlArgs.view : undefined;
+    if (stopView !== undefined && target.view !== undefined && stopView < target.view) return null;
+    return { code: "canceled", message: "Canceled: live view was stopped" };
+  }
+  if (!POLICY_CARRYING_OPS.has(target.op)) return null;
+  const driver = (controlArgs.policy as { driver?: unknown } | undefined)?.driver;
+  if (driver === "person" && target.op !== "live_view.start") {
+    return { code: "person_driving", message: "A person is driving the browser" };
+  }
+  return { code: "canceled", message: "Canceled: browser policy changed" };
 }
 
 export class RunnerSlotPools<E extends Error> {
@@ -71,49 +111,90 @@ export class RunnerSlotPools<E extends Error> {
     }
     let state = byPool.get(pool);
     if (!state) {
-      state = { used: 0, waiting: [] };
+      state = { used: 0, waiting: [], handoff: new Set() };
       byPool.set(pool, state);
     }
     return state;
   }
 
   private prune(runnerId: string, pool: SlotPool, state: PoolState) {
-    if (state.used > 0 || state.waiting.length > 0) return;
+    if (state.used > 0 || state.waiting.length > 0 || state.handoff.size > 0) return;
     const byPool = this.pools.get(runnerId);
     if (!byPool) return;
     byPool.delete(pool);
     if (byPool.size === 0) this.pools.delete(runnerId);
   }
 
-  private releaser(runnerId: string, pool: SlotPool, state: PoolState): () => void {
+  private lease(
+    runnerId: string,
+    pool: SlotPool,
+    state: PoolState,
+    pending: PendingEntry | null,
+  ): AcquiredSlot {
     let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const next = state.waiting.shift();
-      if (next) {
-        next.go();
-        return;
-      }
-      state.used = Math.max(0, state.used - 1);
-      this.prune(runnerId, pool, state);
+    const clearPending = () => {
+      if (pending) state.handoff.delete(pending);
+    };
+    return {
+      claim: () => {
+        clearPending();
+        if (pending?.superseded) throw pending.superseded;
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        clearPending();
+        const next = state.waiting.shift();
+        if (next) {
+          next.go();
+          return;
+        }
+        state.used = Math.max(0, state.used - 1);
+        this.prune(runnerId, pool, state);
+      },
     };
   }
 
-  async acquire(
+  private supersedeShort(
+    runnerId: string,
+    controlOp: "live_view.stop" | "browser.policy",
+    controlAgentId: string | null,
+    controlArgs: Record<string, unknown>,
+  ) {
+    const state = this.pools.get(runnerId)?.get("short");
+    if (!state) return;
+    for (const waiter of [...state.waiting]) {
+      const spec = supersedeSpec(controlOp, controlAgentId, controlArgs, waiter);
+      if (spec) waiter.cancel(this.makeError(spec.code, spec.message));
+    }
+    for (const entry of state.handoff) {
+      const spec = supersedeSpec(controlOp, controlAgentId, controlArgs, entry);
+      if (spec) entry.superseded = this.makeError(spec.code, spec.message);
+    }
+  }
+
+  acquire(
     runnerId: string,
     op: RunnerOp,
     agentId: string | null,
     signal?: AbortSignal,
-  ): Promise<() => void> {
-    if (signal?.aborted) throw this.makeError("canceled", "Canceled");
+    args: Record<string, unknown> = {},
+  ): Promise<AcquiredSlot> {
+    if (signal?.aborted) return Promise.reject(this.makeError("canceled", "Canceled"));
+    if (op === "live_view.stop" || op === "browser.policy") {
+      this.supersedeShort(runnerId, op, agentId, args);
+    }
     const pool = slotPoolFor(op);
     const state = this.poolState(runnerId, pool);
+    const view = op === "live_view.start" && typeof args.view === "number" ? args.view : undefined;
+    const trackHandoff = POLICY_CARRYING_OPS.has(op);
     if (state.used < SLOT_POOL_LIMITS[pool]) {
       state.used += 1;
-      return this.releaser(runnerId, pool, state);
+      const pending: PendingEntry | null = trackHandoff ? { op, agentId, view, superseded: null } : null;
+      if (pending) state.handoff.add(pending);
+      return Promise.resolve(this.lease(runnerId, pool, state, pending));
     }
-    await new Promise<void>((resolve, reject) => {
+    return new Promise<AcquiredSlot>((resolve, reject) => {
       const cancel = (err: Error) => {
         signal?.removeEventListener("abort", onAbort);
         const idx = state.waiting.indexOf(entry);
@@ -124,13 +205,13 @@ export class RunnerSlotPools<E extends Error> {
       const onAbort = () => cancel(this.makeError("canceled", "Canceled"));
       const go = () => {
         signal?.removeEventListener("abort", onAbort);
-        resolve();
+        if (trackHandoff) state.handoff.add(entry);
+        resolve(this.lease(runnerId, pool, state, trackHandoff ? entry : null));
       };
-      const entry: Waiter = { agentId, go, cancel };
+      const entry: Waiter = { op, agentId, view, superseded: null, go, cancel };
       state.waiting.push(entry);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
-    return this.releaser(runnerId, pool, state);
   }
 
   cancelWaiting(runnerId: string, code: RunnerErrorCode, message: string, agentId?: string) {

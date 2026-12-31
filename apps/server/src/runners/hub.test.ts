@@ -3,6 +3,8 @@ import { getEventListeners } from "node:events";
 import {
   INTERACTIVE_TERMINAL_FEATURE,
   MAX_INFLIGHT,
+  opArgs,
+  type RunnerOp,
   SECTOR_PRINCIPAL_FEATURE,
   SECTOR_SCOPE_FEATURE,
   STAGING_OVERLAY_FEATURE,
@@ -21,7 +23,13 @@ import {
   TERMINAL_LEASE_MS,
 } from "./hub";
 import { type AuthorizedSectorScope, authorizeSectorPrincipal, runnerFolderResource } from "./sector-scope";
-import { CONTROL_INFLIGHT, SLOT_POOL_LIMITS, slotPoolFor } from "./slot-pools";
+import {
+  CONTROL_INFLIGHT,
+  RunnerSlotPools,
+  SLOT_POOL_LIMITS,
+  type SlotPool,
+  slotPoolFor,
+} from "./slot-pools";
 
 let hub = new RunnerHub();
 const sockets = new Map<string, RunnerSocket>();
@@ -640,6 +648,184 @@ describe("runner hub", () => {
     }
   });
 
+  test("every RunnerOp in opArgs maps to its expected hub slot pool", () => {
+    const ops = Object.keys(opArgs) as RunnerOp[];
+    const byPool: Record<SlotPool, RunnerOp[]> = { inference: [], short: [], control: [] };
+    for (const op of ops) byPool[slotPoolFor(op)].push(op);
+    expect(byPool.inference).toEqual(["harness.turn"]);
+    expect(byPool.control.sort()).toEqual([
+      "access.reduce",
+      "browser.policy",
+      "job.cancel",
+      "live_view.stop",
+    ]);
+    expect(byPool.short.length).toBe(ops.length - 5);
+    expect(SLOT_POOL_LIMITS).toEqual({
+      inference: MAX_INFLIGHT,
+      short: MAX_INFLIGHT,
+      control: CONTROL_INFLIGHT,
+    });
+  });
+
+  test("live_view.stop cancels queued live_view.start for matching agent and view without blocking control", async () => {
+    const r = await runner("live-view-order");
+    const policy = { driver: "agent" as const, level: "free" as const, sites: [], privateRanges: [] };
+    const a1 = { id: "a1", handle: "lia" };
+    const a2 = { id: "a2", handle: "ivy" };
+    try {
+      const fillers = Array.from({ length: MAX_INFLIGHT }, (_, i) =>
+        hub.call("live-view-order", "list", { path: `f${i}` }),
+      );
+      await r.until(MAX_INFLIGHT);
+
+      const staleStart = hub
+        .call("live-view-order", "live_view.start", { fps: 1, policy, view: 10 }, { agent: a1 })
+        .catch((err: unknown) => err);
+      const newerStart = hub.call(
+        "live-view-order",
+        "live_view.start",
+        { fps: 1, policy, view: 11 },
+        { agent: a1 },
+      );
+      const otherAgentStart = hub.call(
+        "live-view-order",
+        "live_view.start",
+        { fps: 1, policy, view: 10 },
+        { agent: a2 },
+      );
+
+      const stopCall = hub.call("live-view-order", "live_view.stop", { view: 10 }, { agent: a1 });
+      await r.until(MAX_INFLIGHT + 1);
+      const stopFrame = r.frames.find((f) => f.type === "request" && f.op === "live_view.stop");
+      expect(stopFrame).toBeDefined();
+
+      const staleErr = await staleStart;
+      expect(staleErr).toBeInstanceOf(RunnerCallError);
+      expect((staleErr as RunnerCallError).code).toBe("canceled");
+      expect((staleErr as RunnerCallError).reached).toBe(false);
+
+      hub.onResult(socketOf("live-view-order"), {
+        id: stopFrame?.id ?? "",
+        ok: true,
+        data: { streaming: false },
+      });
+      await stopCall;
+
+      for (const f of r.frames.filter((x) => x.type === "request" && x.op === "list")) {
+        hub.onResult(socketOf("live-view-order"), { id: f.id, ok: true, data: null });
+      }
+      await Promise.all(fillers);
+
+      while (r.frames.filter((f) => f.type === "request" && f.op === "live_view.start").length < 2) {
+        await Bun.sleep(2);
+      }
+      await Bun.sleep(20);
+      const starts = r.frames.filter((f) => f.type === "request" && f.op === "live_view.start");
+      expect(starts).toHaveLength(2);
+      expect(
+        starts.map((f) => [(f.agent as { id?: string } | undefined)?.id, (f.args as { view?: number }).view]),
+      ).toEqual([
+        ["a1", 11],
+        ["a2", 10],
+      ]);
+      for (const f of starts) hub.onResult(socketOf("live-view-order"), { id: f.id, ok: true, data: {} });
+      await Promise.all([newerStart, otherAgentStart]);
+    } finally {
+      r.ws.close();
+      await r.closed;
+    }
+  });
+
+  test("browser.policy invalidates queued policy-carrying ops for the same agent before short frees", async () => {
+    const r = await runner("policy-order");
+    const policyA = { driver: "agent" as const, level: "free" as const, sites: [], privateRanges: [] };
+    const policyB = { driver: "agent" as const, level: "balanced" as const, sites: [], privateRanges: [] };
+    const policyPerson = {
+      driver: "person" as const,
+      level: "balanced" as const,
+      sites: [],
+      privateRanges: [],
+    };
+    const a1 = { id: "a1", handle: "lia" };
+    const a2 = { id: "a2", handle: "ivy" };
+    try {
+      const fillers = Array.from({ length: MAX_INFLIGHT }, (_, i) =>
+        hub.call("policy-order", "list", { path: `f${i}` }),
+      );
+      await r.until(MAX_INFLIGHT);
+
+      const staleAct = hub
+        .call("policy-order", "browser.act", { action: "read", policy: policyA }, { agent: a1 })
+        .catch((err: unknown) => err);
+      const staleOpen = hub
+        .call("policy-order", "browser.open", { url: "https://example.com", policy: policyA }, { agent: a1 })
+        .catch((err: unknown) => err);
+      const staleStart = hub
+        .call("policy-order", "live_view.start", { fps: 1, policy: policyA, view: 1 }, { agent: a1 })
+        .catch((err: unknown) => err);
+      const otherAgentAct = hub.call(
+        "policy-order",
+        "browser.act",
+        { action: "read", policy: policyA },
+        { agent: a2 },
+      );
+
+      const policyUpdate = hub.call("policy-order", "browser.policy", { policy: policyB }, { agent: a1 });
+      await r.until(MAX_INFLIGHT + 1);
+      const policyFrame = r.frames.find((f) => f.type === "request" && f.op === "browser.policy");
+      expect(policyFrame).toBeDefined();
+
+      for (const stale of [staleAct, staleOpen, staleStart]) {
+        const err = await stale;
+        expect(err).toBeInstanceOf(RunnerCallError);
+        expect((err as RunnerCallError).code).toBe("canceled");
+        expect((err as RunnerCallError).reached).toBe(false);
+      }
+
+      const personBlockedAct = hub
+        .call("policy-order", "browser.act", { action: "read", policy: policyB }, { agent: a1 })
+        .catch((err: unknown) => err);
+      const personPolicy = hub.call(
+        "policy-order",
+        "browser.policy",
+        { policy: policyPerson },
+        { agent: a1 },
+      );
+      const personErr = await personBlockedAct;
+      expect(personErr).toBeInstanceOf(RunnerCallError);
+      expect((personErr as RunnerCallError).code).toBe("person_driving");
+      expect((personErr as RunnerCallError).reached).toBe(false);
+
+      await r.until(MAX_INFLIGHT + 2);
+      for (const f of r.frames.filter((x) => x.type === "request" && x.op === "browser.policy")) {
+        hub.onResult(socketOf("policy-order"), { id: f.id, ok: true, data: { applied: true } });
+      }
+      await Promise.all([policyUpdate, personPolicy]);
+
+      for (const f of r.frames.filter((x) => x.type === "request" && x.op === "list")) {
+        hub.onResult(socketOf("policy-order"), { id: f.id, ok: true, data: null });
+      }
+      await Promise.all(fillers);
+
+      while (!r.frames.some((f) => f.type === "request" && f.op === "browser.act")) {
+        await Bun.sleep(2);
+      }
+      await Bun.sleep(20);
+      const browserReqs = r.frames.filter(
+        (f) =>
+          f.type === "request" &&
+          (f.op === "browser.act" || f.op === "browser.open" || f.op === "live_view.start"),
+      );
+      expect(browserReqs).toHaveLength(1);
+      expect((browserReqs[0]?.agent as { id?: string } | undefined)?.id).toBe("a2");
+      hub.onResult(socketOf("policy-order"), { id: browserReqs[0]?.id ?? "", ok: true, data: {} });
+      await otherAgentAct;
+    } finally {
+      r.ws.close();
+      await r.closed;
+    }
+  });
+
   test("no_slot refused by runner keeps err.reached false and slot handoff prevents synchronous oversubscription", async () => {
     const r = await runner("no-slot-handoff");
     try {
@@ -655,41 +841,30 @@ describe("runner hub", () => {
       expect((err as RunnerCallError).code).toBe("no_slot");
       expect((err as RunnerCallError).reached).toBe(false);
 
-      const active = Array.from({ length: SLOT_POOL_LIMITS.control }, (_, i) =>
-        hub.call("no-slot-handoff", "job.cancel", { jobId: `j_${i}` }),
+      const pools = new RunnerSlotPools((code, message) => new RunnerCallError(code, message));
+      const leases = await Promise.all(
+        Array.from({ length: SLOT_POOL_LIMITS.control }, () => pools.acquire("r-sync", "job.cancel", null)),
       );
-      await r.until(1 + CONTROL_INFLIGHT);
-      const queued = hub.call("no-slot-handoff", "job.cancel", { jobId: "j_queued" });
-      const reqIds = r.frames.filter((f) => f.type === "request" && f.op === "job.cancel").map((f) => f.id);
-      hub.onResult(socketOf("no-slot-handoff"), { id: reqIds[0] ?? "", ok: true, data: null });
-      await active[0];
-      const racing = hub.call("no-slot-handoff", "job.cancel", { jobId: "j_racing" });
-      await Bun.sleep(20);
-      const sentCancels = r.frames.filter((f) => f.type === "request" && f.op === "job.cancel");
-      expect(sentCancels).toHaveLength(CONTROL_INFLIGHT + 1);
-      expect(sentCancels.at(-1)?.args).toEqual({ jobId: "j_queued" });
+      let queuedAcquired = false;
+      const queuedLease = pools.acquire("r-sync", "job.cancel", null).then((s) => {
+        queuedAcquired = true;
+        return s;
+      });
+      leases[0]?.release();
+      let racingAcquired = false;
+      const racingLease = pools.acquire("r-sync", "job.cancel", null).then((s) => {
+        racingAcquired = true;
+        return s;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(queuedAcquired).toBe(true);
+      expect(racingAcquired).toBe(false);
 
-      for (const f of sentCancels.slice(1)) {
-        hub.onResult(socketOf("no-slot-handoff"), { id: f.id, ok: true, data: null });
-      }
-      while (
-        !r.frames.some(
-          (f) =>
-            f.type === "request" &&
-            f.op === "job.cancel" &&
-            (f.args as { jobId?: string }).jobId === "j_racing",
-        )
-      ) {
-        await Bun.sleep(2);
-      }
-      const racingFrame = r.frames.find(
-        (f) =>
-          f.type === "request" &&
-          f.op === "job.cancel" &&
-          (f.args as { jobId?: string }).jobId === "j_racing",
-      );
-      hub.onResult(socketOf("no-slot-handoff"), { id: racingFrame?.id ?? "", ok: true, data: null });
-      await Promise.all([...active, queued, racing]);
+      for (const s of leases.slice(1)) s.release();
+      (await queuedLease).release();
+      (await racingLease).release();
+      expect(racingAcquired).toBe(true);
     } finally {
       r.ws.close();
       await r.closed;
