@@ -1,17 +1,26 @@
 import {
   ACP_HARNESS_FEATURE,
+  BROWSER_FILL_EXPECT_FEATURE,
+  BROWSER_GUARD_FEATURE,
+  BROWSER_HEADED_FEATURE,
   CODE_EVAL_FEATURE,
+  CODE_MODE_FEATURE,
   INFERENCE_DURABLE_FEATURE,
+  INTERACTIVE_TERMINAL_FEATURE,
   JOB_DENY_FEATURE,
   MAX_INFLIGHT,
   type RunnerFrame,
   type RunnerOp,
+  SECTOR_BROWSER_FEATURE,
   SECTOR_HARNESS_FEATURE,
   SECTOR_PRINCIPAL_FEATURE,
   SECTOR_SCOPE_FEATURE,
   STAGING_OVERLAY_FEATURE,
   VALIDATE_RUN_FEATURE,
 } from "@vanr/core/runner-protocol";
+import type { BrowserDriver } from "./browser";
+import { type DisplayDetectDeps, detectDisplay } from "./browser-display";
+import { ptyAvailable } from "./ops";
 
 export const heldFrameKey = (frame: RunnerFrame): string | null =>
   frame.type === "job.done"
@@ -21,6 +30,26 @@ export const heldFrameKey = (frame: RunnerFrame): string | null =>
       : frame.type === "cli.changed"
         ? "cli"
         : null;
+
+export const browserFeaturesOf = (hasBrowser: boolean, headedDisplay?: boolean): string[] =>
+  hasBrowser
+    ? [
+        BROWSER_GUARD_FEATURE,
+        BROWSER_FILL_EXPECT_FEATURE,
+        SECTOR_BROWSER_FEATURE,
+        ...((headedDisplay ?? detectDisplay().available) ? [BROWSER_HEADED_FEATURE] : []),
+      ]
+    : [];
+
+export const hasHeadedDisplay = (browser: BrowserDriver | null, deps?: DisplayDetectDeps): boolean =>
+  browser !== null && (browser.capabilities?.().headed ?? detectDisplay(deps).available);
+
+export const featuresOf = (hasBrowser: boolean, codeMode = true, headedDisplay?: boolean): string[] => [
+  ...browserFeaturesOf(hasBrowser, headedDisplay),
+  ...RUNNER_BASE_FEATURES,
+  ...(codeMode ? [CODE_MODE_FEATURE] : []),
+  ...(ptyAvailable() ? [INTERACTIVE_TERMINAL_FEATURE] : []),
+];
 
 export const RUNNER_BASE_FEATURES = [
   JOB_DENY_FEATURE,

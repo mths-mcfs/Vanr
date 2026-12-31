@@ -1,19 +1,20 @@
 import {
-  type BlockedReason,
   COMMAND_APPROVAL_MODES,
   COMMAND_RULE_ACTIONS,
   COMMAND_RULE_KINDS,
   COMMAND_RULES_MAX,
   HARNESS_EXECUTORS,
   INFERENCE_FAILURE_CLASSES,
-  type InferenceFailureClass,
   type RunnerAccess,
   type RunnerCli,
   type RunnerSandbox,
 } from "@vanr/contract";
 import { z } from "zod";
-import { browserPolicy, type ElementFacts, secretBrowserBinding } from "./browser-policy";
+import { browserPolicy, secretBrowserBinding } from "./browser-policy";
 import {
+  BROWSER_HUMAN_WAIT_MAX_MS,
+  BROWSER_LEASE_OWNER_RE,
+  BROWSER_PROFILE_ID_RE,
   DOMAIN_RE,
   HARNESS_MODEL_ID_RE,
   HARNESS_PROMPT_MAX,
@@ -24,14 +25,13 @@ import {
   INFERENCE_RECONNECT_WINDOW_MIN_MS,
   INFERENCE_REQUEST_ID_RE,
   INFERENCE_TERMINAL_STATUSES,
-  type InferenceStatus,
-  type InferenceTerminalStatus,
   JOB_STATUSES,
-  MAX_CODE_MODE_LOGS,
   MAX_SECTOR_FOLDERS,
   MAX_SECTOR_SECRETS,
   RUNNER_ERROR_CODES,
   RUNNER_TOOLS,
+  SECTOR_BROWSER_FEATURE,
+  SECTOR_BROWSER_OPS,
   SECTOR_HARNESS_FEATURE,
   STAGING_ID_RE,
   STAGING_OVERLAY_FEATURE,
@@ -43,8 +43,10 @@ import {
   VALIDATE_RUN_FEATURE,
   VALIDATE_RUN_MAX_SECONDS,
 } from "./runner-protocol-constants";
+import type { InferenceErrorBody } from "./runner-protocol-results";
 
 export * from "./runner-protocol-constants";
+export * from "./runner-protocol-results";
 
 const REJECT_REASONS = ["invalid_token", "revoked", "outdated", "replaced"] as const;
 export type RejectReason = (typeof REJECT_REASONS)[number];
@@ -190,8 +192,7 @@ const inferenceErrorBody = z.object({
   code: z.enum(RUNNER_ERROR_CODES),
   message: z.string().max(2000),
   failureClass: z.enum(INFERENCE_FAILURE_CLASSES),
-});
-export type InferenceErrorBody = z.infer<typeof inferenceErrorBody>;
+}) satisfies z.ZodType<InferenceErrorBody>;
 
 export const inferenceDoneFrame = z
   .object({
@@ -366,6 +367,16 @@ export const serverFrame = z.discriminatedUnion("type", [
 export type ServerFrame = z.infer<typeof serverFrame>;
 
 const watch = z.number().int().optional();
+const browserSession = {
+  profileId: z.string().regex(BROWSER_PROFILE_ID_RE).optional(),
+  leaseOwner: z.string().regex(BROWSER_LEASE_OWNER_RE).optional(),
+};
+const browserLaunch = {
+  ...browserSession,
+  headed: z.boolean().optional(),
+  headless: z.boolean().optional(),
+  humanWaitTimeoutMs: z.number().int().min(1).max(BROWSER_HUMAN_WAIT_MAX_MS).optional(),
+};
 
 const harnessToolsSchema = z
   .array(
@@ -489,7 +500,7 @@ export const opArgs = {
     }),
     z.object({ disableTool: z.enum(RUNNER_TOOLS) }),
   ]),
-  "browser.open": z.object({ url: z.string().min(1).max(4000), policy: browserPolicy }),
+  "browser.open": z.object({ url: z.string().min(1).max(4000), policy: browserPolicy, ...browserLaunch }),
   "browser.act": z.object({
     action: z.enum([
       "back",
@@ -513,25 +524,33 @@ export const opArgs = {
     ms: z.number().int().min(0).max(30_000).optional(),
     name: z.string().max(100).optional(),
     index: z.number().int().min(0).max(50).optional(),
-    /** Fingerprint from `browser.inspect`; mismatch aborts with `page_changed`. */
     expect: z.string().max(100).optional(),
     policy: browserPolicy,
+    ...browserLaunch,
   }),
   "browser.inspect": z.object({
     action: z.enum(["click", "fill", "press", "upload", "check", "select"]),
     selector: z.string().max(2000).optional(),
     policy: browserPolicy,
+    ...browserSession,
   }),
-  /** `agent`: the runner rejects it if a person is in control. Without `driver`, it was a person. */
-  "browser.close": z.object({ driver: z.literal("agent").optional() }),
-  /** `view`: the server's watch. A stop older than the last start changes nothing (none: an older server). */
-  "live_view.start": z.object({ fps: z.number().int().min(1).max(15), policy: browserPolicy, view: watch }),
-  "live_view.stop": z.object({ view: watch }),
-  /** Valid only with the runner knowing (through `browser.policy`) that a person drives. */
+  "browser.close": z.object({ driver: z.literal("agent").optional(), ...browserSession }),
+  "live_view.start": z.object({
+    fps: z.number().int().min(1).max(15),
+    policy: browserPolicy,
+    view: watch,
+    ...browserLaunch,
+  }),
+  "live_view.stop": z.object({ view: watch, ...browserSession }),
   "live_view.input": z.object({
     events: z.array(z.record(z.string(), z.unknown())).max(100),
+    ...browserSession,
   }),
-  "browser.policy": z.object({ policy: browserPolicy }),
+  "browser.policy": z.object({
+    policy: browserPolicy,
+    ...browserSession,
+    humanWaitTimeoutMs: browserLaunch.humanWaitTimeoutMs,
+  }),
   /** Runs read-only snapshot check with no network, secrets, or Unix sockets. */
   "validate.run": z.object({
     argv: z.array(z.string().min(1).max(4000)).min(1).max(100),
@@ -563,223 +582,20 @@ export const opArgs = {
 
 export type RunnerOp = keyof typeof opArgs;
 
-export function featureFor(op: RunnerOp, opts?: { sector?: boolean }): string | null {
+export function featureFor(
+  op: RunnerOp,
+  opts?: { sector?: boolean; sectorPrincipal?: boolean },
+): string | null {
   if (op === "validate.run") return VALIDATE_RUN_FEATURE;
   if (op.startsWith("staging.")) return STAGING_OVERLAY_FEATURE;
   if (op === "inference.start" || op === "inference.status" || op === "inference.cancel")
     return INFERENCE_DURABLE_FEATURE;
   if (op === "harness.turn" && opts?.sector) return SECTOR_HARNESS_FEATURE;
+  if (opts?.sectorPrincipal && (SECTOR_BROWSER_OPS as readonly string[]).includes(op))
+    return SECTOR_BROWSER_FEATURE;
   return null;
 }
 export type OpArgs<O extends RunnerOp> = z.input<(typeof opArgs)[O]>;
-
-export interface ExecResult {
-  exitCode: number | null;
-  stdout: string;
-  stderr: string;
-  truncated: boolean;
-  timedOut: boolean;
-  durationMs: number;
-  blocked: string[];
-}
-
-export interface CodeEvalResult {
-  output: string;
-  result: string | null;
-  error: string | null;
-  truncated: boolean;
-  timedOut: boolean;
-  durationMs: number;
-}
-
-export interface CodeModeLogEntry {
-  level: "log" | "info" | "warn" | "error";
-  text: string;
-}
-
-export interface CodeModeUndoBoundary {
-  /** Whether any `bash` command executed during the script (shell side effects are NOT reverted by `undo()`). */
-  bashRan: boolean;
-  bashCalls: number;
-  note: string | null;
-}
-
-export interface CodeModeMutationSummary {
-  /** Workspace paths modified/created via `write`/`edit` that remain active (not rolled back by `undo()`). */
-  filesChanged: string[];
-  revertedCount: number;
-  undoCalls: number;
-  /** Rollback boundary metadata for side effects outside file journaling (e.g. `bash`). */
-  rollbackBoundary: CodeModeUndoBoundary;
-}
-
-export interface CodeModeResult {
-  kind: "ok" | "error" | "timeout" | "oom" | "killed";
-  result: string | null;
-  error: string | null;
-  /** Console output captured from the script (masked before truncation). */
-  output: string;
-  /** Structured console log entries (masked before truncation). */
-  logs: CodeModeLogEntry[];
-  /** Host tool calls attempted (including refused calls). */
-  calls: number;
-  /** Whether any op read workspace files or command output (raises Risk Flag A on the server). */
-  readExternal: boolean;
-  mutated: boolean;
-  /** Whether any `bash` call executed across this run. */
-  bashRan: boolean;
-  /** Hosts blocked by the sandbox proxy across all `bash` calls in this run. */
-  blocked: string[];
-  mutations: CodeModeMutationSummary;
-  truncated: boolean;
-  timedOut: boolean;
-  durationMs: number;
-}
-
-export const codeModeResult = z.object({
-  kind: z.enum(["ok", "error", "timeout", "oom", "killed"]),
-  result: z.string().nullable(),
-  error: z.string().nullable(),
-  output: z.string(),
-  logs: z
-    .array(z.object({ level: z.enum(["log", "info", "warn", "error"]), text: z.string() }))
-    .max(MAX_CODE_MODE_LOGS),
-  calls: z.number().int().min(0),
-  readExternal: z.boolean(),
-  mutated: z.boolean(),
-  bashRan: z.boolean(),
-  blocked: z.array(z.string().max(253)).max(50),
-  mutations: z.object({
-    filesChanged: z.array(z.string().max(1024)).max(500),
-    revertedCount: z.number().int().min(0),
-    undoCalls: z.number().int().min(0),
-    rollbackBoundary: z.object({
-      bashRan: z.boolean(),
-      bashCalls: z.number().int().min(0),
-      note: z.string().max(2000).nullable(),
-    }),
-  }),
-  truncated: z.boolean(),
-  timedOut: z.boolean(),
-  durationMs: z.number().min(0),
-}) satisfies z.ZodType<CodeModeResult>;
-
-export interface ReadResult {
-  path: string;
-  content: string;
-  encoding: "utf8" | "base64";
-  size: number;
-  truncated: boolean;
-}
-
-export interface ListResult {
-  path: string;
-  entries: { name: string; kind: "file" | "dir" | "link" | "other"; size: number }[];
-  truncated: boolean;
-}
-
-export interface StoredSecretInfo {
-  name: string;
-  target: "env" | "file";
-  updatedAt: string;
-}
-
-export interface HarnessTurnResult {
-  text: string;
-  usage: { inputTokens: number; outputTokens: number; cachedTokens: number };
-  model: string | null;
-}
-
-export interface InferenceStartResult {
-  requestId: string;
-  status: InferenceStatus;
-  startedAt: string;
-  endedAt: string | null;
-  deduplicated: boolean;
-}
-
-export interface InferenceStatusResult {
-  requestId: string;
-  status: InferenceStatus;
-  hasTools: boolean;
-  delivered: boolean;
-  startedAt: string | null;
-  endedAt: string | null;
-  result: HarnessTurnResult | null;
-  error: InferenceErrorBody | null;
-}
-
-export interface InferenceCancelResult {
-  requestId: string;
-  status: InferenceTerminalStatus;
-  canceled: boolean;
-}
-
-export type { InferenceFailureClass };
-
-export interface BlockedLoad {
-  url: string;
-  reason: BlockedReason;
-  /** Sensitive-site category or proxy-blocked address kind. */
-  detail?: string;
-  /** Blocked between the previous answer and this action (a timer or a background request of the page), not by it. */
-  before?: boolean;
-}
-
-export interface BrowserActResult {
-  ok: boolean;
-  url: string;
-  title: string;
-  text?: string;
-  tabs?: { url: string; title: string; active: boolean }[];
-  screenshot?: string;
-  /** Loads blocked since the last answer; pre-action blocks carry `before: true`. */
-  blocked?: BlockedLoad[];
-  dialogs?: { type: string; message: string }[];
-  /** JPEG thumbnail (base64) of the page after the action, for the per-step log; none on a sensitive site. */
-  shot?: string;
-}
-
-export interface BrowserInspectResult {
-  /** Current page URL (origin-only on sensitive sites). */
-  url: string;
-  /** Whether the origin rule allows this action on the page. */
-  allowed: boolean;
-  /** `null` when nothing matches the selector/focus or the agent may not read the page. */
-  element: ElementFacts | null;
-  /** Page + element fingerprint echoed back in `browser.act.expect`. */
-  fingerprint: string;
-}
-
-export interface ValidateRunResult {
-  outcome: "passed" | "failed" | "timed_out" | "canceled";
-  /** `false` when the sandbox or the check never started: the exit code is not the check's. */
-  started: boolean;
-  exitCode: number | null;
-  signal: string | null;
-  stdout: string;
-  stderr: string;
-  outputTruncated: boolean;
-  assertions: { kind: "exit_code" | "stdout_includes" | "stderr_includes"; passed: boolean }[];
-  snapshot: { sha256: string; files: number; bytes: number; intact: boolean; excluded: number };
-  durationMs: number;
-}
-
-export interface StagingManifestEntry {
-  path: string;
-  change: "added" | "modified" | "deleted";
-  baseSha256: string | null;
-  stagedSha256: string | null;
-  size: number;
-}
-
-/** Per-file promote; `rolled_back_partial` lists rollback failures in `conflicts`. */
-export interface StagingPromoteResult {
-  status: "promoted" | "conflicted" | "rolled_back" | "rolled_back_partial";
-  promoted: string[];
-  rolledBack: string[];
-  conflicts: { path: string; phase: "preflight" | "commit" | "rollback"; reason: string; message: string }[];
-}
 
 export function connectUrl(server: string): string {
   const u = new URL(server);

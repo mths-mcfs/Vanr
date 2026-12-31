@@ -27,6 +27,7 @@ import type { GuardedConnector } from "./integrations/sql-identity";
 import type { Mailer } from "./mailer";
 import type { MessageRow } from "./messages";
 import type { PushSender } from "./notify/push";
+import type { SectorBrowserRuntimePort } from "./processes/browser-runner-port";
 import type { ProcessMotor } from "./processes/motor";
 import type { AsyncRateLimitStore } from "./rate-limit";
 import type { Hub } from "./realtime/hub";
@@ -68,6 +69,7 @@ export interface AppDeps {
   assignmentVerifier?: Verifier;
   /** Unset in hand-built test deps (process routes return 503). */
   processes?: ProcessMotor;
+  sectorBrowser?: SectorBrowserRuntimePort;
   rateLimitStore?: AsyncRateLimitStore;
 }
 

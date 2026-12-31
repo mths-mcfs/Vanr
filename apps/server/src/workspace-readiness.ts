@@ -19,6 +19,7 @@ import {
   holdWorkspaceKeys,
   platformKeyAvailable,
 } from "./models";
+import { listEligibleAccountsForPurpose } from "./runners/ai-accounts";
 
 const { agents, credentials, workspaces } = schema;
 
@@ -164,6 +165,21 @@ export async function createCredentialAndPromote(
   return created;
 }
 
+export async function hasWorkspaceHarnessRoute(deps: AppDeps, workspaceId: string): Promise<boolean> {
+  const eligible = await listEligibleAccountsForPurpose(deps.db, {
+    workspaceId,
+    purpose: "principal",
+  });
+  return eligible.some(
+    ({ account, grant }) =>
+      account.kind === "runner_harness" &&
+      account.sharing === "workspace" &&
+      grant !== null &&
+      account.runnerId !== null &&
+      deps.runners?.isOnline(account.runnerId) === true,
+  );
+}
+
 export async function resolveWorkspaceReadiness(
   deps: AppDeps,
   me: WorkspaceMember,
@@ -191,11 +207,12 @@ export async function resolveWorkspaceReadiness(
       (!resolution.effectiveId && resolution.primaryRevoked && platformKeyAvailable(deps)));
   const target: AnsweringTarget = blocked ? { kind: "none" } : await answeringTarget(deps, payer);
   const principalOnModel = !principal || principal.harnessKind === "model";
+  const checkHarnessRoute = opts?.hasHarnessRoute ?? ((wsId: string) => hasWorkspaceHarnessRoute(deps, wsId));
   const harnessRouteReady =
     principalOnModel &&
     target.kind === "none" &&
     payer.credentialId === null &&
-    Boolean(await opts?.hasHarnessRoute?.(workspaceId));
+    Boolean(await checkHarnessRoute(workspaceId));
   const customMatchesUnderAny =
     target.kind === "any" &&
     principal !== null &&

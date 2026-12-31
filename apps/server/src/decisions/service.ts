@@ -563,6 +563,36 @@ export async function resolveDecision(
     return { next, after };
   });
   await runAfterCommit(next.id, after);
+  if (
+    deps.sectorBrowser &&
+    next.subjectKind === "browser_intervention" &&
+    next.subjectId !== null &&
+    next.sectorId !== null
+  ) {
+    try {
+      const resumed = await deps.sectorBrowser.resumeIntervention({
+        workspaceId: me.workspaceId,
+        sectorId: next.sectorId,
+        interventionId: next.subjectId,
+        decisionItemId: next.id,
+        now: deps.now(),
+      });
+      if (!resumed.ok && resumed.reason !== "decision_rejected") {
+        log.warn("decision.browser_intervention_resume_failed", {
+          decisionId: next.id,
+          interventionId: next.subjectId,
+          reason: resumed.reason,
+          requireReapproval: resumed.requireReapproval,
+        });
+      }
+    } catch (err) {
+      log.warn("decision.browser_intervention_resume_error", {
+        decisionId: next.id,
+        interventionId: next.subjectId,
+        err,
+      });
+    }
+  }
   let finalRow = next;
   if (shouldPromoteFaqExternal && next.resolution?.wikiPageId) {
     const [written] = await db

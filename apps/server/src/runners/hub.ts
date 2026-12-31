@@ -2,6 +2,7 @@ import type { RunTerminalReason } from "@vanr/contract";
 import {
   type AgentRef,
   BROWSER_FILL_EXPECT_FEATURE,
+  BROWSER_HEADED_FEATURE,
   CODE_MODE_FEATURE,
   featureFor,
   type HarnessEvent,
@@ -190,14 +191,19 @@ function missingFeature(
   args: Record<string, unknown>,
   opts: CallOptions,
 ): string | null {
+  const sectorPrincipal = Boolean(opts.sector && opts.sector.agentId === null);
+  const needsHeaded =
+    (op === "browser.open" || op === "browser.act" || op === "live_view.start") &&
+    (args.headed === true || args.headless === false);
   const needed = [
-    featureFor(op, { sector: Boolean(opts.sector) }),
+    featureFor(op, { sector: Boolean(opts.sector), sectorPrincipal }),
     (op === "browser.inspect" && args.action === "fill") ||
     (op === "browser.act" && args.action === "fill" && args.expect !== undefined)
       ? BROWSER_FILL_EXPECT_FEATURE
       : null,
+    needsHeaded ? BROWSER_HEADED_FEATURE : null,
     opts.sector ? SECTOR_SCOPE_FEATURE : null,
-    opts.sector && opts.sector.agentId === null ? SECTOR_PRINCIPAL_FEATURE : null,
+    sectorPrincipal ? SECTOR_PRINCIPAL_FEATURE : null,
   ];
   return needed.find((f): f is string => f !== null && !has(f)) ?? null;
 }
@@ -221,7 +227,7 @@ export function defaultDeadlineMs(op: RunnerOp, args: Record<string, unknown>): 
 
 const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
 const SECTOR_SELF: ReadonlySet<string> = new Set(SECTOR_PRINCIPAL_OPS);
-const REMOVAL_OPS: ReadonlySet<string> = new Set(["secret.remove", "staging.discard"]);
+const REMOVAL_OPS: ReadonlySet<string> = new Set(["secret.remove", "staging.discard", "browser.close"]);
 
 /** Rejects malformed frames or mismatched agent/runner/principal sector scopes before send. */
 function invalidRequest(runnerId: string, op: RunnerOp, opts: CallOptions): string | null {

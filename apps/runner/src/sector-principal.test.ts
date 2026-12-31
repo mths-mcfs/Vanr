@@ -11,14 +11,17 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  BROWSER_HEADED_FEATURE,
   INFERENCE_DURABLE_FEATURE,
   type RunnerFrame,
+  SECTOR_BROWSER_FEATURE,
   SECTOR_HARNESS_FEATURE,
   SECTOR_PRINCIPAL_FEATURE,
   SECTOR_PRINCIPAL_OPS,
   type SectorScope,
 } from "@vanr/core/runner-protocol";
 import { Access, agentDir, type Principal, RunnerError, sectorPrincipal } from "./access";
+import type { BrowserDriver } from "./browser";
 import { featuresOf, RunnerClient } from "./client";
 import { type LedgerRun, OpLedger } from "./op-ledger";
 import {
@@ -69,10 +72,16 @@ function setup(folders: { path: string; agents: string[] }[]) {
   return { access, home, ctx };
 }
 
-test("the runner says it takes the sector without an agent, for validations, stagings, and durable inference", () => {
+test("the runner says it takes the sector without an agent, for validations, stagings, durable inference, and sector browser", () => {
   expect(featuresOf(false)).toContain(SECTOR_PRINCIPAL_FEATURE);
   expect(featuresOf(false)).toContain(SECTOR_HARNESS_FEATURE);
   expect(featuresOf(false)).toContain(INFERENCE_DURABLE_FEATURE);
+  expect(featuresOf(false)).not.toContain(SECTOR_BROWSER_FEATURE);
+  expect(featuresOf(false)).not.toContain(BROWSER_HEADED_FEATURE);
+  expect(featuresOf(true, true, false)).toContain(SECTOR_BROWSER_FEATURE);
+  expect(featuresOf(true, true, false)).not.toContain(BROWSER_HEADED_FEATURE);
+  expect(featuresOf(true, true, true)).toContain(SECTOR_BROWSER_FEATURE);
+  expect(featuresOf(true, true, true)).toContain(BROWSER_HEADED_FEATURE);
   expect([...SECTOR_PRINCIPAL_OPS]).toEqual([
     "validate.run",
     "staging.create",
@@ -84,6 +93,10 @@ test("the runner says it takes the sector without an agent, for validations, sta
     "inference.start",
     "inference.status",
     "inference.cancel",
+    "browser.open",
+    "browser.act",
+    "browser.inspect",
+    "browser.close",
   ]);
 });
 
@@ -267,4 +280,113 @@ test("the client runs the sector without an agent only for its ops, in its works
   seen.length = 0;
   await request("bare", { scope: undefined });
   expect(seen).toEqual([null]);
+});
+
+test("the client dispatches sector principal browser ops with isolated principal and preserves profile/launch fields", async () => {
+  const sent: RunnerFrame[] = [];
+  const handled: { op: string; agent: Principal; args: unknown }[] = [];
+  const browser: BrowserDriver = {
+    handle: async (op, principal, args) => {
+      handled.push({ op, agent: principal, args });
+      return op === "browser.close"
+        ? { closed: true }
+        : { ok: true, url: "https://portal.example.com", title: "Portal" };
+    },
+    capabilities: () => ({
+      headed: false,
+      display: { available: false, kind: "none", display: null, headlessOnly: true, reason: "headless" },
+      maxConcurrentBrowsers: 2,
+    }),
+    close: async () => {},
+  };
+  const workDir = fresh("browser-ws");
+  const access = new Access(() => ({
+    access: { folders: [], tools: { claude: false, codex: false, commands: false, browser: true } },
+    workDir,
+    paused: false,
+  }));
+  const c = Object.create(RunnerClient.prototype) as Record<string, unknown>;
+  Object.assign(c, {
+    ws: { readyState: WebSocket.OPEN, send: (s: string) => sent.push(JSON.parse(s)) },
+    inflight: new Map(),
+    maskState: { kind: "empty" },
+    heldFrames: [],
+    reading: null,
+    access,
+    browser,
+    secrets: { masks: async () => [] },
+    opts: { log: () => {}, home: fresh("browser-home") },
+    config: { workspaceId: "workspace_1" },
+    ledger: new OpLedger(fresh("browser-ledger")),
+  });
+  const policy = { driver: "agent" as const, level: "free" as const, sites: [], privateRanges: [] };
+  const request = (id: string, fields: Record<string, unknown>) =>
+    (Reflect.get(c, "onRequest") as (f: unknown) => Promise<void>).call(c, {
+      type: "request",
+      id,
+      agent: null,
+      stream: false,
+      scope: scope("sec_a"),
+      ...fields,
+    });
+  const last = () => sent.at(-1) as Extract<RunnerFrame, { type: "result" }>;
+
+  await request("open_sector", {
+    op: "browser.open",
+    args: {
+      url: "https://portal.example.com",
+      policy,
+      profileId: "crm_portal",
+      leaseOwner: "bsl_100",
+      headless: true,
+      humanWaitTimeoutMs: 45_000,
+    },
+  });
+  expect(last()).toMatchObject({ id: "open_sector", ok: true });
+  expect(handled[0]?.op).toBe("browser.open");
+  expect(handled[0]?.agent).toEqual(sector("sec_a"));
+  expect(handled[0]?.args).toMatchObject({
+    url: "https://portal.example.com",
+    profileId: "crm_portal",
+    leaseOwner: "bsl_100",
+    headless: true,
+    humanWaitTimeoutMs: 45_000,
+  });
+
+  await request("close_sector", {
+    op: "browser.close",
+    args: { profileId: "crm_portal", leaseOwner: "bsl_100" },
+  });
+  expect(last()).toMatchObject({ id: "close_sector", ok: true, data: { closed: true } });
+  expect(handled[1]?.op).toBe("browser.close");
+  expect(handled[1]?.agent).toEqual(sector("sec_a"));
+  expect(handled[1]?.args).toEqual({ profileId: "crm_portal", leaseOwner: "bsl_100" });
+
+  await request("live_view_sector_denied", {
+    op: "live_view.start",
+    args: { fps: 1, policy },
+  });
+  expect(last()).toMatchObject({ id: "live_view_sector_denied", ok: false, error: { code: "bad_request" } });
+
+  await request("bare_browser_denied", {
+    scope: undefined,
+    op: "browser.open",
+    args: { url: "https://portal.example.com", policy },
+  });
+  expect(last()).toMatchObject({ id: "bare_browser_denied", ok: false, error: { code: "bad_request" } });
+  expect(handled).toHaveLength(2);
+
+  const hasHeaded = Reflect.get(c, "hasHeadedDisplay") as () => boolean;
+  expect(hasHeaded.call(c)).toBe(false);
+  Object.assign(c, {
+    browser: {
+      ...browser,
+      capabilities: () => ({
+        headed: true,
+        display: { available: true, kind: "x11", display: ":0", headlessOnly: false, reason: null },
+        maxConcurrentBrowsers: 2,
+      }),
+    },
+  });
+  expect(hasHeaded.call(c)).toBe(true);
 });

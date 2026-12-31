@@ -1,10 +1,19 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { and, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../test/harness";
 import { memberOf, type Person, principalIn, seedWorkspace } from "../test/seed";
 import { DESK_PROVIDER_RECOVERED } from "./desk/notify";
 import { WORKSPACE_PRIMARY_CREDENTIAL_KEY } from "./models";
+import {
+  createAiExecutionAccount,
+  grantAiExecutionAccount,
+  revokeAiExecutionGrant,
+  revokeOwnerConsent,
+  setOwnerWorkspaceConsent,
+} from "./runners/ai-accounts";
+import type { RunnerSocket } from "./runners/hub";
 import type { RunningServer } from "./server";
 import { resolveWorkspaceReadiness, workspaceReadiness } from "./workspace-readiness";
 
@@ -533,6 +542,146 @@ describe("workspace readiness and first-credential activation", () => {
           },
         );
         expect(detail.aiRouteKind).toBe("test");
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "evaluates live Mode A/B readiness via eligible workspace harness accounts and runner presence",
+    async () => {
+      await withModelConfig({ provider: "workspace_only" }, async () => {
+        const { owner, workspaceId, w } = await setup();
+        const ownerMember = {
+          workspaceId,
+          userId: owner.user.id,
+          role: "owner" as const,
+          handle: "owner",
+        };
+        const runnerId = newId("rnr");
+        await server.deps.db.insert(schema.runners).values({
+          id: runnerId,
+          workspaceId,
+          name: "Mode B Runner",
+          tokenHash: `hash_${runnerId}`,
+          storeKey: `key_${runnerId}`,
+          pairedByUserId: owner.user.id,
+          scope: "workspace",
+        });
+
+        const fakeSocket = {
+          data: {
+            kind: "runner",
+            runnerId,
+            workspaceId,
+            lastFrameAt: Date.now(),
+            helloTimer: null,
+            pingTimer: null,
+            closed: false,
+          },
+          send: () => 1,
+          close: () => {},
+        } as unknown as RunnerSocket;
+
+        const account = await createAiExecutionAccount(server.deps.db, {
+          workspaceId,
+          actorUserId: owner.user.id,
+          label: "Shared Claude",
+          kind: "runner_harness",
+          sharing: "personal",
+          runnerId,
+          executor: "claude_code",
+        });
+
+        try {
+          server.deps.runners.register(runnerId, fakeSocket, []);
+          expect(await resolveWorkspaceReadiness(server.deps, ownerMember)).toMatchObject({
+            aiReady: false,
+            issue: "no_credential",
+            aiRouteKind: "none",
+          });
+
+          await setOwnerWorkspaceConsent(server.deps.db, {
+            workspaceId,
+            actorUserId: owner.user.id,
+            accountId: account.id,
+          });
+          expect(await resolveWorkspaceReadiness(server.deps, ownerMember)).toMatchObject({
+            aiReady: false,
+            issue: "no_credential",
+            aiRouteKind: "none",
+          });
+
+          const grant = await grantAiExecutionAccount(server.deps.db, {
+            workspaceId,
+            actorUserId: owner.user.id,
+            accountId: account.id,
+            purposes: ["principal"],
+          });
+
+          expect(await resolveWorkspaceReadiness(server.deps, ownerMember)).toMatchObject({
+            aiReady: true,
+            issue: null,
+            principalModelCompatible: true,
+            aiRouteKind: "harness",
+          });
+          expect((await call(owner, "GET", `${w}/overview`)).body.readiness).toEqual({
+            mailProvider: "file",
+            aiReady: true,
+            hasActiveCredential: false,
+            hasPrimaryCredential: false,
+            principalModelCompatible: true,
+            issue: null,
+          });
+
+          server.deps.runners.unregister(fakeSocket);
+          expect(await resolveWorkspaceReadiness(server.deps, ownerMember)).toMatchObject({
+            aiReady: false,
+            issue: "no_credential",
+            aiRouteKind: "none",
+          });
+          expect((await call(owner, "GET", `${w}/overview`)).body.readiness).toMatchObject({
+            aiReady: false,
+            issue: "no_credential",
+          });
+
+          server.deps.runners.register(runnerId, fakeSocket, []);
+          expect((await call(owner, "GET", `${w}/overview`)).body.readiness.aiReady).toBe(true);
+
+          await revokeAiExecutionGrant(server.deps.db, {
+            workspaceId,
+            actorUserId: owner.user.id,
+            grantId: grant.id,
+          });
+          expect(await resolveWorkspaceReadiness(server.deps, ownerMember)).toMatchObject({
+            aiReady: false,
+            issue: "no_credential",
+            aiRouteKind: "none",
+          });
+          expect((await call(owner, "GET", `${w}/overview`)).body.readiness.aiReady).toBe(false);
+
+          await grantAiExecutionAccount(server.deps.db, {
+            workspaceId,
+            actorUserId: owner.user.id,
+            accountId: account.id,
+            purposes: ["principal"],
+          });
+          expect((await call(owner, "GET", `${w}/overview`)).body.readiness.aiReady).toBe(true);
+
+          await revokeOwnerConsent(server.deps.db, {
+            workspaceId,
+            actorUserId: owner.user.id,
+            accountId: account.id,
+          });
+          expect(await resolveWorkspaceReadiness(server.deps, ownerMember)).toMatchObject({
+            aiReady: false,
+            issue: "no_credential",
+            aiRouteKind: "none",
+          });
+          expect((await call(owner, "GET", `${w}/overview`)).body.readiness.aiReady).toBe(false);
+        } finally {
+          server.deps.runners.unregister(fakeSocket);
+        }
       });
     },
     SERVER_TEST_MS,
