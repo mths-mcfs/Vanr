@@ -256,7 +256,36 @@ describe("invalidation table", () => {
       "w",
     ).map((k) => k.method);
     expect(sectorKeys).toContain("listProjects");
+    expect(sectorKeys).toContain("listSectorSummaries");
     expect(sectorKeys).toContain("getProject");
+    expect(
+      keysForEvent(
+        {
+          type: "process.run_updated",
+          payload: { processId: "proc_1", runId: "prun_1", sectorId: "sec_1" },
+          scope: { kind: "workspace" },
+        },
+        "w",
+      ).map((k) => [k.method, k.args]),
+    ).toContainEqual(["listSectorSummaries", { workspaceId: "w" }]);
+    expect(
+      keysForEvent(
+        {
+          type: "decision.updated",
+          payload: { decisionId: "dec_1", sectorId: "sec_1" },
+          scope: { kind: "workspace" },
+        },
+        "w",
+      ).map((k) => [k.method, k.args]),
+    ).toContainEqual(["listSectorSummaries", { workspaceId: "w" }]);
+    for (const type of ["approval.requested", "approval.resolved"] as const) {
+      expect(
+        keysForEvent(
+          { type, payload: { approvalId: "apr_1", agentId: "agt_1" }, scope: { kind: "workspace" } },
+          "w",
+        ).map((k) => [k.method, k.args]),
+      ).toContainEqual(["listSectorSummaries", { workspaceId: "w" }]);
+    }
     expect(sectorKeys).toContain("listWorkTags");
     expect(sectorKeys).toContain("listWorkTemplates");
     expect(sectorKeys).toContain("listIssueViews");

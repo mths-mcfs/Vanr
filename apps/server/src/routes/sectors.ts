@@ -6,6 +6,7 @@ import { findModel } from "@vanr/engine/models/catalog";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
+import { coverageFor } from "../decisions/coverage";
 import { badRequest, forbidden, param, readJson, readQuery } from "../http";
 import { credentialOf } from "../models";
 import { sectorChanged } from "../realtime/signals";
@@ -32,6 +33,7 @@ import {
   toSectorMember,
   updateSector,
 } from "../sectors";
+import { summarizeSectorActivity } from "../sectors-summary";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
 const SECTOR = `${WORKSPACE}/sectors/:sectorId`;
@@ -100,6 +102,7 @@ const grantPolicy = z
 
 const name = z.string().trim().min(1).max(80);
 const description = z.string().max(2000);
+const summaryQuery = z.object({ window: z.enum(["7d", "30d"]).default("7d") });
 
 const access = (c: Ctx) => sectorAccess(c.get("deps").db, requireMember(c), param(c, "sectorId"));
 
@@ -146,6 +149,22 @@ export function registerSectors(app: Hono<AppEnv>) {
     const row = await createSector(db, { ...input, workspaceId: me.workspaceId, by: me.userId, at: now() });
     sectorChanged(c.get("deps"), row.workspaceId, row.id);
     return c.json(shown(c, row), 201);
+  });
+
+  app.get(`${WORKSPACE}/sectors/summary`, async (c) => {
+    const me = requireMember(c);
+    const { window } = readQuery(c, summaryQuery);
+    const { db, now } = c.get("deps");
+    const summaries = await summarizeSectorActivity(
+      db,
+      {
+        budget: sectorBudget(db),
+        coverage: (viewer) => coverageFor(db, viewer),
+      },
+      me,
+      { window, at: now() },
+    );
+    return c.json({ summaries });
   });
 
   app.get(SECTOR, async (c) => {

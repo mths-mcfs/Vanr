@@ -39,4 +39,30 @@ describe("os setores em português", () => {
     expect(await within(refunds).findByText("espera você")).toBeDefined();
     expect(screen.getByText("Política oficial")).toBeDefined();
   });
+
+  test("a lista exibe exceções em português com uma única chamada de resumo", async () => {
+    const server = newServer();
+    const sectors = new FakeSectors(server);
+    const baseRun = sectors.runs[0];
+    if (!baseRun) throw new Error("missing fake run");
+    sectors.runs.push({
+      ...baseRun,
+      id: "prun_pt_fail",
+      status: "failed",
+      wait: null,
+      finishedAt: "2026-11-09T09:00:00.000Z",
+    });
+    await renderApp({
+      path: `/workspace/${WORKSPACE}/sectors`,
+      signedInAs: "usr_ana",
+      server,
+      languages: ["pt-BR"],
+    });
+    const live = await screen.findByRole("list", { name: "Setores" });
+    const print = within(live).getByRole("link", { name: /Print/ });
+    expect(await within(print).findByText("1 falha")).toBeDefined();
+    expect(within(print).getByText("1 pendente")).toBeDefined();
+    expect(within(print).getByText("US$ 50 de US$ 200")).toBeDefined();
+    expect(server.calls.filter((call) => call.method === "listSectorSummaries")).toHaveLength(1);
+  });
 });

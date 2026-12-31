@@ -4,6 +4,9 @@ import * as C from "../contract-schemas.ts";
 import { pathParamNames } from "../endpoint.ts";
 import type { ServerErrorCode } from "../errors.ts";
 import * as s from "../schema.ts";
+import { type FakeSector, fakeSectorSummaries } from "./fake-sectors.ts";
+
+export type { FakeSector };
 
 class Fail extends Error {
   constructor(
@@ -23,15 +26,6 @@ interface Request {
 }
 
 type Handler = (req: Request) => unknown;
-
-export interface FakeSector {
-  id: string;
-  workspaceId: string;
-  name: string;
-  archivedAt: string | null;
-  memberIds: string[];
-  leadIds: string[];
-}
 
 export interface FakeState {
   users: T.User[];
@@ -3861,6 +3855,12 @@ export function createFakeServer(options: FakeServerOptions = {}): FakeServer {
         sessions: [],
         busy: [],
       } satisfies T.CalendarRange;
+    },
+
+    listSectorSummaries: (req) => {
+      const out = fakeSectorSummaries(state.sectors, membership(req.params.workspaceId), req.query);
+      if (out === null) throw new Fail(400, "invalid_request", "Invalid window");
+      return out;
     },
   };
 
