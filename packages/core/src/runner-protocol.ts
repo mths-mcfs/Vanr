@@ -193,16 +193,29 @@ const inferenceErrorBody = z.object({
 });
 export type InferenceErrorBody = z.infer<typeof inferenceErrorBody>;
 
-export const inferenceDoneFrame = z.object({
-  type: z.literal("inference.done"),
-  requestId: z.string().min(1).max(64),
-  attemptId: z.string().min(1).max(64).optional(),
-  status: z.enum(INFERENCE_TERMINAL_STATUSES),
-  result: harnessTurnResultSchema.nullable().optional(),
-  error: inferenceErrorBody.nullable().optional(),
-  startedAt: z.string().max(64).nullable().optional(),
-  endedAt: z.string().max(64).nullable().optional(),
-});
+export const inferenceDoneFrame = z
+  .object({
+    type: z.literal("inference.done"),
+    requestId: z.string().min(1).max(64),
+    attemptId: z.string().min(1).max(64).optional(),
+    status: z.enum(INFERENCE_TERMINAL_STATUSES),
+    result: harnessTurnResultSchema.nullable().optional(),
+    error: inferenceErrorBody.nullable().optional(),
+    startedAt: z.string().max(64).nullable().optional(),
+    endedAt: z.string().max(64).nullable().optional(),
+  })
+  .superRefine((frame, ctx) => {
+    if (frame.status === "completed" && !frame.result) {
+      ctx.addIssue({ code: "custom", path: ["status"], message: "completed inference requires result" });
+    }
+    if (frame.status !== "completed" && frame.result) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["result"],
+        message: "non-completed inference cannot carry result",
+      });
+    }
+  });
 export type InferenceDoneFrame = z.infer<typeof inferenceDoneFrame>;
 
 export const terminalState = z.object({

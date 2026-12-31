@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { HARNESS_EXECUTORS, type HarnessExecutor } from "@vanr/contract";
@@ -31,7 +31,7 @@ import { assemble, Flows, type Masks } from "./outbound";
 export type InferenceStartArgs = z.output<(typeof opArgs)["inference.start"]>;
 
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
-const ACKED_KEEP_MAX = 200;
+const DEFAULT_ACKED_KEEP_MAX = 2000;
 const TERMINAL_STATUSES: ReadonlySet<InferenceStatus> = new Set([
   "completed",
   "failed",
@@ -40,8 +40,6 @@ const TERMINAL_STATUSES: ReadonlySet<InferenceStatus> = new Set([
 ]);
 const NOT_STARTED_CODES: ReadonlySet<RunnerErrorCode> = new Set([
   "no_slot",
-  "not_logged_in",
-  "plan_limit",
   "sandbox_not_ready",
   "unsupported",
 ]);
@@ -56,6 +54,7 @@ const REFUSED_CODES: ReadonlySet<RunnerErrorCode> = new Set([
 interface InferenceJournalEntry {
   requestId: string;
   attemptId?: string;
+  pairingKey: string;
   scopeKey: string;
   agentId: string;
   executor: HarnessExecutor;
@@ -67,6 +66,7 @@ interface InferenceJournalEntry {
   startedAt: string | null;
   endedAt: string | null;
   delivered: boolean;
+  ackedAt: number | null;
   expiresAt: number;
 }
 
@@ -74,6 +74,7 @@ const journalSchema = z.array(
   z.object({
     requestId: z.string().min(1).max(64),
     attemptId: z.string().min(1).max(64).optional(),
+    pairingKey: z.string().default("default"),
     scopeKey: z.string().max(200),
     agentId: z.string().min(1).max(128),
     executor: z.enum(HARNESS_EXECUTORS),
@@ -85,6 +86,7 @@ const journalSchema = z.array(
     startedAt: z.string().nullable(),
     endedAt: z.string().nullable(),
     delivered: z.boolean(),
+    ackedAt: z.number().nullable().default(null),
     expiresAt: z.number(),
   }),
 ) satisfies z.ZodType<InferenceJournalEntry[]>;
@@ -106,17 +108,22 @@ interface ActiveInference {
   reconnectWindowMs: number;
   controller: AbortController;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
+  reconnectDeadlineAt: number | null;
+  progressed: boolean;
   toolCalls: Map<string, PendingToolCall>;
   masks: Masks;
 }
 
 export interface InferenceQueueOptions {
   home: string;
+  pairingKey?: () => string;
   send: (frame: RunnerFrame, masks?: Masks) => boolean;
   isConnected: () => boolean;
   knownMasks?: (agentId: string) => Masks;
   allMasks?: () => Masks;
+  onError?: (err: unknown) => void;
   maxConcurrent?: () => number;
+  maxAcked?: number;
   ttlMs?: number;
   now?: () => number;
   runTurn: (
@@ -139,13 +146,20 @@ function failureClassFor(code: RunnerErrorCode): InferenceFailureClass {
   return "unknown";
 }
 
-function toInferenceError(err: unknown): { status: InferenceTerminalStatus; error: InferenceErrorBody } {
+function toInferenceError(
+  err: unknown,
+  progressed: boolean,
+): { status: InferenceTerminalStatus; error: InferenceErrorBody } {
   if (err instanceof RunnerError) {
     return err.code === "canceled"
       ? { status: "canceled", error: { code: "canceled", message: err.message, failureClass: "unknown" } }
       : {
           status: "failed",
-          error: { code: err.code, message: err.message, failureClass: failureClassFor(err.code) },
+          error: {
+            code: err.code,
+            message: err.message,
+            failureClass: progressed ? "unknown" : failureClassFor(err.code),
+          },
         };
   }
   return {
@@ -162,16 +176,23 @@ export class InferenceQueue {
   private readonly entries = new Map<string, InferenceJournalEntry>();
   private readonly active = new Map<string, ActiveInference>();
   private readonly ttlMs: number;
+  private readonly maxAcked: number;
   private readonly nowMs: () => number;
 
   constructor(private readonly opts: InferenceQueueOptions) {
     this.ttlMs = opts.ttlMs ?? DEFAULT_TTL_MS;
+    this.maxAcked = Math.max(0, Math.floor(opts.maxAcked ?? DEFAULT_ACKED_KEEP_MAX));
     this.nowMs = opts.now ?? Date.now;
     this.load();
   }
 
+  private get currentPairingKey(): string {
+    return this.opts.pairingKey?.() ?? "default";
+  }
+
   private get dir(): string {
-    return join(this.opts.home, "inference");
+    const hash = createHash("sha256").update(this.currentPairingKey).digest("hex");
+    return join(this.opts.home, "inference", hash);
   }
 
   private get journalPath(): string {
@@ -244,37 +265,50 @@ export class InferenceQueue {
     this.save();
   }
 
-  private pruneExpired(): boolean {
+  private hasExpired(): boolean {
     const now = this.nowMs();
-    let changed = false;
     for (const [id, entry] of this.entries) {
-      if (!this.active.has(id) && entry.expiresAt <= now) {
-        this.entries.delete(id);
-        changed = true;
-      }
+      if (!this.active.has(id) && entry.expiresAt <= now) return true;
     }
-    return changed;
+    return false;
   }
 
   private save(): void {
     ensureDir(this.dir);
-    this.pruneExpired();
-    const list = [...this.entries.values()];
+    const now = this.nowMs();
+    const list = [...this.entries.values()].filter((e) => this.active.has(e.requestId) || e.expiresAt > now);
     const activeOrPending = list.filter((e) => !e.delivered || !isTerminal(e.status));
     const acked = list
       .filter((e) => e.delivered && isTerminal(e.status))
-      .slice(-ACKED_KEEP_MAX)
-      .map((e) => ({ ...e, result: null, error: null }));
-    const kept = [...activeOrPending, ...acked];
+      .sort((a, b) => (a.ackedAt ?? 0) - (b.ackedAt ?? 0));
+    const keptAcked = (this.maxAcked > 0 ? acked.slice(-this.maxAcked) : []).map((e) => ({
+      ...e,
+      result: null,
+      error: null,
+    }));
+    const kept = [...activeOrPending, ...keptAcked];
+    writePrivate(this.journalPath, JSON.stringify(kept));
     this.entries.clear();
     for (const e of kept) this.entries.set(e.requestId, e);
-    writePrivate(this.journalPath, JSON.stringify(kept));
+  }
+
+  private trySave(): void {
+    try {
+      this.save();
+    } catch (err) {
+      this.opts.onError?.(err);
+    }
   }
 
   private requireOwned(principal: Principal, requestId: string): InferenceJournalEntry {
-    if (this.pruneExpired()) this.save();
+    if (this.hasExpired()) this.trySave();
     const entry = this.entries.get(requestId);
-    if (!entry || entry.scopeKey !== scopeKey(principal.scope) || entry.agentId !== principal.id) {
+    if (
+      !entry ||
+      (!this.active.has(requestId) && entry.expiresAt <= this.nowMs()) ||
+      entry.scopeKey !== scopeKey(principal.scope) ||
+      entry.agentId !== principal.id
+    ) {
       throw new RunnerError("not_found", "Unknown inference request");
     }
     return entry;
@@ -282,6 +316,7 @@ export class InferenceQueue {
 
   private deliver(entry: InferenceJournalEntry, masks: Masks = []): boolean {
     if (!isTerminal(entry.status) || entry.delivered) return false;
+    if (entry.pairingKey !== this.currentPairingKey) return false;
     return this.opts.send(this.doneFrame(entry, masks), this.masksFor(entry.agentId, masks));
   }
 
@@ -298,7 +333,11 @@ export class InferenceQueue {
     if (!entry || isTerminal(entry.status)) return;
     const live = this.active.get(requestId);
     if (live) {
-      if (live.reconnectTimer) clearTimeout(live.reconnectTimer);
+      if (live.reconnectTimer) {
+        clearTimeout(live.reconnectTimer);
+        live.reconnectTimer = null;
+      }
+      live.reconnectDeadlineAt = null;
       this.active.delete(requestId);
     }
     entry.status = outcome.status;
@@ -309,7 +348,7 @@ export class InferenceQueue {
     entry.status = safe.status;
     entry.result = safe.result ?? null;
     entry.error = safe.error ?? null;
-    this.save();
+    this.trySave();
     this.deliver(entry, masks);
   }
 
@@ -322,24 +361,40 @@ export class InferenceQueue {
     const live = this.active.get(requestId);
     const entry = this.entries.get(requestId);
     if (!entry || isTerminal(entry.status)) return;
-    if (live) {
-      for (const call of live.toolCalls.values()) {
-        if (call.settled) continue;
-        call.settled = true;
-        call.outcome = { content: message, isError: true };
-        call.resolve(call.outcome);
+    try {
+      if (live) {
+        for (const call of live.toolCalls.values()) {
+          if (call.settled) continue;
+          call.settled = true;
+          call.outcome = { content: message, isError: true };
+          call.resolve(call.outcome);
+        }
       }
+      this.finish(
+        requestId,
+        { status, result: null, error: { code, message, failureClass: "unknown" } },
+        live?.masks ?? [],
+      );
+    } finally {
+      live?.controller.abort();
     }
-    this.finish(
-      requestId,
-      { status, result: null, error: { code, message, failureClass: "unknown" } },
-      live?.masks ?? [],
-    );
-    live?.controller.abort();
   }
 
   private armReconnectTimer(active: ActiveInference): void {
     if (!active.hasTools || active.reconnectTimer) return;
+    const now = this.nowMs();
+    const deadline = active.reconnectDeadlineAt ?? now + active.reconnectWindowMs;
+    active.reconnectDeadlineAt = deadline;
+    const remaining = Math.max(0, deadline - now);
+    if (remaining === 0) {
+      this.abortActive(
+        active.requestId,
+        "interrupted",
+        "offline",
+        "Connection did not recover within reconnect window",
+      );
+      return;
+    }
     active.reconnectTimer = setTimeout(() => {
       active.reconnectTimer = null;
       this.abortActive(
@@ -348,7 +403,7 @@ export class InferenceQueue {
         "offline",
         "Connection did not recover within reconnect window",
       );
-    }, active.reconnectWindowMs);
+    }, remaining);
     active.reconnectTimer.unref?.();
   }
 
@@ -357,10 +412,10 @@ export class InferenceQueue {
   }
 
   start(principal: Principal, args: InferenceStartArgs, masks: Masks = []): InferenceStartResult {
-    if (this.pruneExpired()) this.save();
+    const now = this.nowMs();
     const key = scopeKey(principal.scope);
     const existing = this.entries.get(args.requestId);
-    if (existing) {
+    if (existing && (this.active.has(existing.requestId) || existing.expiresAt > now)) {
       if (existing.scopeKey !== key || existing.agentId !== principal.id) {
         throw new RunnerError("not_allowed", "Inference request belongs to another principal or scope");
       }
@@ -380,6 +435,7 @@ export class InferenceQueue {
     const entry: InferenceJournalEntry = {
       requestId: args.requestId,
       ...(args.attemptId ? { attemptId: args.attemptId } : {}),
+      pairingKey: this.currentPairingKey,
       scopeKey: key,
       agentId: principal.id,
       executor: args.executor,
@@ -391,10 +447,17 @@ export class InferenceQueue {
       startedAt,
       endedAt: null,
       delivered: false,
-      expiresAt: this.nowMs() + this.ttlMs,
+      ackedAt: null,
+      expiresAt: now + this.ttlMs,
     };
-    this.entries.set(entry.requestId, entry);
-    this.save();
+    try {
+      this.entries.set(entry.requestId, entry);
+      this.save();
+    } catch (err) {
+      if (existing) this.entries.set(existing.requestId, existing);
+      else this.entries.delete(entry.requestId);
+      throw err;
+    }
 
     const controller = new AbortController();
     const live: ActiveInference = {
@@ -403,6 +466,8 @@ export class InferenceQueue {
       reconnectWindowMs: args.reconnectWindowMs ?? INFERENCE_RECONNECT_WINDOW_DEFAULT_MS,
       controller,
       reconnectTimer: null,
+      reconnectDeadlineAt: null,
+      progressed: false,
       toolCalls: new Map(),
       masks,
     };
@@ -434,7 +499,9 @@ export class InferenceQueue {
       .runTurn(principal, turnArgs, {
         signal: controller.signal,
         emit: (event) => {
-          if (!this.active.has(args.requestId)) return;
+          const current = this.active.get(args.requestId);
+          if (!current) return;
+          current.progressed = true;
           const text = flows.push("text", event.text);
           if (text) {
             this.opts.send({ type: "harness.event", id: args.requestId, event: { ...event, text } }, masks);
@@ -450,7 +517,7 @@ export class InferenceQueue {
         },
         (err) => {
           emitTail();
-          const mapped = toInferenceError(err);
+          const mapped = toInferenceError(err, live.progressed);
           this.finish(args.requestId, { status: mapped.status, result: null, error: mapped.error }, masks);
         },
       );
@@ -482,6 +549,7 @@ export class InferenceQueue {
     if (!live.hasTools) {
       return Promise.resolve({ content: "Tools are disabled for this inference request", isError: true });
     }
+    live.progressed = true;
     const existing = live.toolCalls.get(callId);
     if (existing) {
       return existing.settled && existing.outcome ? Promise.resolve(existing.outcome) : existing.promise;
@@ -536,30 +604,36 @@ export class InferenceQueue {
   ack(requestId: string): boolean {
     const entry = this.entries.get(requestId);
     if (!entry || !isTerminal(entry.status)) return false;
+    if (entry.delivered) return true;
     entry.delivered = true;
+    entry.ackedAt = this.nowMs();
     entry.result = null;
     entry.error = null;
+    this.entries.delete(requestId);
+    this.entries.set(requestId, entry);
     this.save();
     return true;
   }
 
   onDisconnect(): void {
-    for (const live of this.active.values()) {
+    for (const live of [...this.active.values()]) {
       if (live.hasTools) this.armReconnectTimer(live);
     }
   }
 
   onReconnect(): void {
-    for (const live of this.active.values()) {
-      if (live.reconnectTimer) {
-        clearTimeout(live.reconnectTimer);
-        live.reconnectTimer = null;
-      }
+    if (!this.opts.isConnected()) return;
+    for (const live of [...this.active.values()]) {
       const entry = this.entries.get(live.requestId);
       if (!entry || isTerminal(entry.status)) continue;
+      let replayOk = true;
       for (const call of live.toolCalls.values()) {
         if (call.settled) continue;
-        this.opts.send(
+        if (!this.opts.isConnected()) {
+          replayOk = false;
+          break;
+        }
+        const sent = this.opts.send(
           {
             type: "harness.tool",
             id: live.requestId,
@@ -569,15 +643,29 @@ export class InferenceQueue {
           },
           this.masksFor(entry.agentId, call.masks),
         );
+        if (!sent || !this.opts.isConnected()) replayOk = false;
+      }
+      if (replayOk && this.opts.isConnected()) {
+        if (live.reconnectTimer) {
+          clearTimeout(live.reconnectTimer);
+          live.reconnectTimer = null;
+        }
+        live.reconnectDeadlineAt = null;
+      } else if (live.hasTools && !live.reconnectTimer) {
+        this.armReconnectTimer(live);
       }
     }
-    this.redeliver();
+    if (this.opts.isConnected()) this.redeliver();
   }
 
   redeliver(): void {
-    if (this.pruneExpired()) this.save();
+    if (this.hasExpired()) this.trySave();
+    const now = this.nowMs();
+    const key = this.currentPairingKey;
     for (const entry of this.entries.values()) {
-      if (isTerminal(entry.status) && !entry.delivered) this.deliver(entry);
+      if (entry.pairingKey === key && entry.expiresAt > now && isTerminal(entry.status) && !entry.delivered) {
+        this.deliver(entry);
+      }
     }
   }
 

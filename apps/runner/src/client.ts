@@ -286,10 +286,13 @@ export class RunnerClient {
     });
     this.inference = new InferenceQueue({
       home: opts.home,
+      pairingKey: () => `${this.config.server}|${this.config.workspaceId}|${this.config.runnerId}`,
       send: (frame, masks) => this.send(frame, masks),
       isConnected: () => this.connected,
       knownMasks: (agentId) => this.masksOf(agentId),
       allMasks: () => this.allMasks() ?? [],
+      onError: (err) =>
+        this.log(`inference journal error: ${err instanceof Error ? err.message : String(err)}`),
       runTurn: (agent, turnArgs, io) => this.harnesses.turn(agent, turnArgs, io),
     });
   }
@@ -529,7 +532,7 @@ export class RunnerClient {
         return;
       }
       if (frame.type === "welcome") welcomed = true;
-      void this.onFrame(frame).catch((err) => this.log(`frame failed: ${String(err)}`));
+      void this.onFrame(frame, ws).catch((err) => this.log(`frame failed: ${String(err)}`));
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
@@ -554,14 +557,17 @@ export class RunnerClient {
     }, this.heartbeatMs * 2);
   }
 
-  private async onFrame(frame: ServerFrame) {
+  private async onFrame(frame: ServerFrame, ws?: WsLike) {
     switch (frame.type) {
-      case "welcome":
+      case "welcome": {
+        const socket = ws ?? this.ws;
         this.heartbeatMs = frame.heartbeatMs;
         this.saveAgents(frame.agents);
         await this.secrets.unlock(frame.storeKey, frame.runnerId);
+        if (!socket || this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         this.hadWelcome = true;
         await this.refreshMasks();
+        if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
         if (frame.name !== this.config.name) this.saveConfig({ name: frame.name });
         this.log(`connected as ${frame.name}`);
         this.jobs.redeliver();
@@ -573,6 +579,7 @@ export class RunnerClient {
           void this.tryUpdate();
         }
         return;
+      }
       case "agents":
         this.saveAgents(frame.agents);
         await this.refreshMasks();

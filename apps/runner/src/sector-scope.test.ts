@@ -630,6 +630,12 @@ test("the client runs a sector request only as the server authorized it", async 
     opts: { log: () => {}, home: fresh("home") },
     config: { workspaceId: "workspace_1" },
     ledger: new OpLedger(fresh("ledger")),
+    harnesses: {
+      turn: async (principal: Principal) => {
+        seen.push(principal);
+        return { text: "ok", usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }, model: null };
+      },
+    },
     run: async (_op: string, _args: unknown, ctx: OpContext) => {
       seen.push(ctx.agent);
       return { stagingId: `staging-00000${++runs}` };
@@ -659,6 +665,13 @@ test("the client runs a sector request only as the server authorized it", async 
     scope: scope("sec_a"),
     op: "harness.turn",
     args: { runId: "run_00001", executor: "claude_code", system: "", prompt: "p", tools: [] },
+  });
+  expect(last()).toMatchObject({ ok: true });
+  expect(seen.at(-1)).toEqual(inSector("sec_a"));
+  await request("r4b", {
+    scope: scope("sec_a"),
+    op: "access.reduce",
+    args: { disableTool: "commands" },
   });
   expect(last()).toMatchObject({ ok: false, error: { code: "not_allowed" } });
   await request("r5", { op: "exec", args: { command: "true" }, idempotencyKey: "key_00000001" });

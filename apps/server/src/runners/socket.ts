@@ -24,7 +24,7 @@ import {
 } from "./browser-live";
 import { CONNECTION_MAX_MS, consumeSession } from "./credentials";
 import type { RunnerSocket, RunnerSocketData } from "./hub";
-import { reconcileInferenceDone } from "./inference-journal";
+import { handleDurableInferenceTool, reconcileInferenceDone } from "./inference-journal";
 import { applyJobEvent, finishJob } from "./jobs";
 import { agentsUsing, runnerSealer } from "./runners";
 import { offeredUpdate } from "./update";
@@ -98,6 +98,7 @@ export async function runnerMessage(deps: AppDeps, ws: RunnerSocket, raw: string
       deps.runners.onHarnessEvent(ws, frame);
       return;
     case "harness.tool":
+      if (handleDurableInferenceTool(deps, { workspaceId, runnerId }, frame)) return;
       deps.runners.onHarnessTool(ws, frame);
       return;
     case "cli.changed": {

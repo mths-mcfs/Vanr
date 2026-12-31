@@ -458,10 +458,12 @@ function minimal(type: string, frame: unknown, why: string): unknown {
     }
     case "inference.done": {
       const requestId = idOf(field(frame, "requestId"));
+      const attemptId = idOf(field(frame, "attemptId"));
       return (
         requestId && {
           type,
           requestId,
+          ...(attemptId ? { attemptId } : {}),
           status: "failed",
           result: null,
           error: { code: "internal", message: why, failureClass: "unknown" },
@@ -534,6 +536,7 @@ function neutralOf(schema: z.ZodType): unknown {
 }
 
 function fixAt(frame: Record<string, unknown>, path: PropertyKey[]): Fix | null {
+  if (frame.type === "inference.done" && frame.status === "completed" && path[0] === "result") return null;
   if (
     frame.type === "hello" &&
     path[0] === "jobs" &&

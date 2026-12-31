@@ -225,5 +225,47 @@ describe("durable inference and sector harness protocol", () => {
         isError: false,
       }).success,
     ).toBe(false);
+
+    const sampleTurnResult = {
+      text: "ok",
+      usage: { inputTokens: 1, outputTokens: 2, cachedTokens: 0 },
+      model: "claude-sonnet-4",
+    };
+
+    expect(
+      runnerFrame.safeParse({
+        type: "inference.done",
+        requestId: "inf_req_1234",
+        status: "completed",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      runnerFrame.safeParse({
+        type: "inference.done",
+        requestId: "inf_req_1234",
+        status: "completed",
+        result: null,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      runnerFrame.safeParse({
+        type: "inference.done",
+        requestId: "inf_req_1234",
+        status: "failed",
+        result: sampleTurnResult,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      runnerFrame.safeParse({
+        type: "inference.done",
+        requestId: "inf_req_1234",
+        status: "failed",
+        result: null,
+        error: { code: "harness_failed", message: "boom", failureClass: "unknown" },
+      }).success,
+    ).toBe(true);
   });
 });

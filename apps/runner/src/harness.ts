@@ -344,6 +344,12 @@ export class Harnesses {
     if (agent.sector && !agent.scope) {
       throw new RunnerError("bad_request", "A sector harness turn requires a sector scope");
     }
+    if (agent.scope && !isolated(this.opts.sandbox.status())) {
+      throw new RunnerError(
+        "sandbox_not_ready",
+        this.opts.sandbox.status().reason ?? "Live OS sandbox is required for sector harness turns",
+      );
+    }
     const computeOnly = args.tools.length === 0;
     const callTool = computeOnly
       ? async (): Promise<ToolOutcome> => ({

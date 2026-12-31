@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -17,12 +19,13 @@ import { Access, agentDir, type Principal, RunnerError, sectorPrincipal } from "
 import { CliWatch } from "./cli";
 import { RunnerClient } from "./client";
 import { Harnesses, type HarnessTurnArgs } from "./harness";
-import { InferenceQueue, type InferenceStartArgs } from "./inference-queue";
+import { InferenceQueue, type InferenceQueueOptions, type InferenceStartArgs } from "./inference-queue";
 import { McpBridge, type ToolOutcome } from "./mcp";
 import { OpLedger } from "./op-ledger";
 import type { Masks } from "./outbound";
-import { defaultPolicyContext, sandboxOff } from "./sandbox";
+import { agentCliStateDir, type CommandSandbox, sandboxOff, type WrapInput } from "./sandbox";
 import { fakeCliBin, fakeCliLog, testMcpCommand } from "./testing/fake-cli";
+import { signedInPolicy } from "./testing/sandbox";
 
 const rootDir = mkdtempSync(join(tmpdir(), "vanr-inference-queue-"));
 const fresh = (name: string) => mkdtempSync(join(rootDir, `${name}-`));
@@ -73,29 +76,36 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void
   }
 }
 
-function readJournal(home: string): Record<string, unknown>[] {
-  return JSON.parse(readFileSync(join(home, "inference", "journal.json"), "utf8")) as Record<
-    string,
-    unknown
-  >[];
+function journalDirFor(home: string, pairingKey = "default"): string {
+  const hash = createHash("sha256").update(pairingKey).digest("hex");
+  return join(home, "inference", hash);
 }
 
-function createHarness() {
+function journalPathFor(home: string, pairingKey = "default"): string {
+  return join(journalDirFor(home, pairingKey), "journal.json");
+}
+
+function readJournal(home: string, pairingKey = "default"): Record<string, unknown>[] {
+  return JSON.parse(readFileSync(journalPathFor(home, pairingKey), "utf8")) as Record<string, unknown>[];
+}
+
+function createHarness(pairingKey = "default") {
   const home = fresh("home");
   const sent: RunnerFrame[] = [];
   let connected = true;
   let clock = 1_700_000_000_000;
   let knownMasks: Masks = [];
+  let sendFilter: ((frame: RunnerFrame) => boolean) | null = null;
   const createQueue = (
-    runTurn: InferenceQueue["start"] extends never
-      ? never
-      : ConstructorParameters<typeof InferenceQueue>[0]["runTurn"],
-    extra: Partial<ConstructorParameters<typeof InferenceQueue>[0]> = {},
+    runTurn: InferenceQueueOptions["runTurn"],
+    extra: Partial<InferenceQueueOptions> = {},
   ) =>
     new InferenceQueue({
       home,
+      ...(pairingKey !== "default" ? { pairingKey: () => pairingKey } : {}),
       send: (frame) => {
         if (!connected) return false;
+        if (sendFilter && !sendFilter(frame)) return false;
         sent.push(frame);
         return true;
       },
@@ -117,8 +127,11 @@ function createHarness() {
     setKnownMasks: (masks: Masks) => {
       knownMasks = masks;
     },
-    journalDir: join(home, "inference"),
-    journalPath: join(home, "inference", "journal.json"),
+    setSendFilter: (fn: ((frame: RunnerFrame) => boolean) | null) => {
+      sendFilter = fn;
+    },
+    journalDir: journalDirFor(home, pairingKey),
+    journalPath: journalPathFor(home, pairingKey),
     createQueue,
   };
 }
@@ -460,14 +473,387 @@ describe("InferenceQueue durability and redelivery", () => {
     });
     expect(runs).toBe(0);
   });
+
+  test("retains 201+ acknowledged dedupe tombstones and evicts oldest acked first when over maxAcked", async () => {
+    const h = createHarness();
+    let runs = 0;
+    const queue = h.createQueue(async (_principal, turnArgs) => {
+      runs += 1;
+      return sampleResult(`ok-${turnArgs.runId}`);
+    });
+
+    for (let i = 1; i <= 201; i++) {
+      const requestId = `inf_ack_${String(i).padStart(6, "0")}`;
+      queue.start(agent, startArgs({ requestId }));
+      await waitFor(() => queue.status(agent, requestId).status === "completed");
+      expect(queue.ack(requestId)).toBe(true);
+    }
+
+    expect(runs).toBe(201);
+    const dup201 = queue.start(agent, startArgs({ requestId: "inf_ack_000201" }));
+    expect(dup201.deduplicated).toBe(true);
+    expect(dup201.status).toBe("completed");
+    expect(runs).toBe(201);
+
+    const h2 = createHarness();
+    let runs2 = 0;
+    const capped = h2.createQueue(
+      async (_principal, turnArgs) => {
+        runs2 += 1;
+        return sampleResult(`cap-${turnArgs.runId}`);
+      },
+      { maxAcked: 2 },
+    );
+    for (const [id, at] of [
+      ["inf_cap_000001", 1_700_000_000_010],
+      ["inf_cap_000002", 1_700_000_000_020],
+      ["inf_cap_000003", 1_700_000_000_030],
+    ] as const) {
+      capped.start(agent, startArgs({ requestId: id }));
+      await waitFor(() => capped.status(agent, id).status === "completed");
+      h2.setClock(at);
+      expect(capped.ack(id)).toBe(true);
+    }
+    expect(runs2).toBe(3);
+    expect(readJournal(h2.home).map((e) => e.requestId)).toEqual(["inf_cap_000002", "inf_cap_000003"]);
+    expect(capped.start(agent, startArgs({ requestId: "inf_cap_000003" })).deduplicated).toBe(true);
+    expect(runs2).toBe(3);
+    expect(() => capped.status(agent, "inf_cap_000001")).toThrow(RunnerError);
+  });
+
+  test("rolls back start() on journal write failure and always aborts active turns on abort write failure", async () => {
+    const h = createHarness();
+    const errors: unknown[] = [];
+    let runs = 0;
+    const gate = deferred<HarnessTurnResult>();
+    const signals: AbortSignal[] = [];
+    const queue = h.createQueue(
+      async (_principal, _turnArgs, io) => {
+        runs += 1;
+        signals.push(io.signal);
+        return await gate.promise;
+      },
+      { onError: (err) => errors.push(err) },
+    );
+
+    mkdirSync(h.journalPath, { recursive: true });
+    expect(() => queue.start(agent, startArgs({ requestId: "inf_fail_start_1" }))).toThrow();
+    expect(runs).toBe(0);
+    expect(() => queue.status(agent, "inf_fail_start_1")).toThrow(RunnerError);
+
+    rmSync(h.journalPath, { recursive: true, force: true });
+    const retried = queue.start(agent, startArgs({ requestId: "inf_fail_start_1" }));
+    expect(retried.deduplicated).toBe(false);
+    expect(runs).toBe(1);
+
+    rmSync(h.journalPath, { force: true });
+    mkdirSync(h.journalPath, { recursive: true });
+    const canceled = queue.cancel(agent, "inf_fail_start_1");
+    expect(canceled).toEqual({ requestId: "inf_fail_start_1", status: "canceled", canceled: true });
+    expect(signals[0]?.aborted).toBe(true);
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    expect(
+      h.sent.find((f) => f.type === "inference.done" && f.requestId === "inf_fail_start_1"),
+    ).toMatchObject({ status: "canceled", result: null });
+
+    const hThrow = createHarness();
+    const gateThrow = deferred<HarnessTurnResult>();
+    let throwSignal: AbortSignal | undefined;
+    const throwingQueue = hThrow.createQueue(
+      async (_principal, _turnArgs, io) => {
+        throwSignal = io.signal;
+        return await gateThrow.promise;
+      },
+      {
+        onError: () => {
+          throw new Error("onError boom");
+        },
+      },
+    );
+    throwingQueue.start(agent, startArgs({ requestId: "inf_fail_throw_1" }));
+    rmSync(hThrow.journalPath, { force: true });
+    mkdirSync(hThrow.journalPath, { recursive: true });
+    expect(() => throwingQueue.cancel(agent, "inf_fail_throw_1")).toThrow("onError boom");
+    expect(throwSignal?.aborted).toBe(true);
+
+    const hExpire = createHarness();
+    let expireSignal: AbortSignal | undefined;
+    let expireTool: ToolOutcome | undefined;
+    const expireErrors: unknown[] = [];
+    const expireQueue = hExpire.createQueue(
+      async (_principal, _turnArgs, io) => {
+        expireSignal = io.signal;
+        expireTool = await io.callTool("lookup", {}, "call_fail_exp");
+        return sampleResult("never");
+      },
+      { onError: (err) => expireErrors.push(err) },
+    );
+    expireQueue.start(
+      agent,
+      startArgs({
+        requestId: "inf_fail_exp_001",
+        hasTools: true,
+        tools: [{ name: "lookup", description: "Lookup", inputSchema: { type: "object" } }],
+        reconnectWindowMs: 40,
+      }),
+    );
+    await waitFor(() => hExpire.sent.some((f) => f.type === "harness.tool"));
+    rmSync(hExpire.journalPath, { force: true });
+    mkdirSync(hExpire.journalPath, { recursive: true });
+    hExpire.setConnected(false);
+    expireQueue.onDisconnect();
+    await waitFor(() => expireSignal?.aborted === true);
+    await waitFor(() => expireTool !== undefined);
+    expect(expireTool?.isError).toBe(true);
+    expect(expireErrors.length).toBeGreaterThanOrEqual(1);
+
+    gate.resolve(sampleResult("late"));
+    gateThrow.resolve(sampleResult("late"));
+  });
+
+  test("classifies failureClass as unknown after tool or emit progress and keeps strict pre-spawn not_started", async () => {
+    const h = createHarness();
+    const queue = h.createQueue(async (_principal, turnArgs, io) => {
+      if (turnArgs.runId === "inf_prog_planlim") {
+        await io.callTool("lookup", {}, "call_prog_1");
+        throw new RunnerError("plan_limit", "limit hit");
+      }
+      if (turnArgs.runId === "inf_prog_noslot1") {
+        await io.callTool("lookup", {}, "call_prog_2");
+        throw new RunnerError("no_slot", "slot lost");
+      }
+      if (turnArgs.runId === "inf_prog_emit_01") {
+        io.emit({ kind: "text", text: "partial" });
+        throw new RunnerError("no_slot", "slot lost after text");
+      }
+      if (turnArgs.runId === "inf_pre_planlim1") {
+        throw new RunnerError("plan_limit", "limit");
+      }
+      if (turnArgs.runId === "inf_pre_notlog01") {
+        throw new RunnerError("not_logged_in", "auth");
+      }
+      throw new RunnerError("no_slot", "full");
+    });
+
+    const toolDef = [{ name: "lookup", description: "Lookup", inputSchema: { type: "object" } }];
+    queue.start(agent, startArgs({ requestId: "inf_prog_planlim", hasTools: true, tools: toolDef }));
+    await waitFor(() => h.sent.some((f) => f.type === "harness.tool" && f.id === "inf_prog_planlim"));
+    queue.onToolResult("inf_prog_planlim", "call_prog_1", { content: "ok", isError: false });
+    await waitFor(() => queue.status(agent, "inf_prog_planlim").status === "failed");
+    expect(queue.status(agent, "inf_prog_planlim").error?.failureClass).toBe("unknown");
+
+    queue.start(agent, startArgs({ requestId: "inf_prog_noslot1", hasTools: true, tools: toolDef }));
+    await waitFor(() => h.sent.some((f) => f.type === "harness.tool" && f.id === "inf_prog_noslot1"));
+    queue.onToolResult("inf_prog_noslot1", "call_prog_2", { content: "ok", isError: false });
+    await waitFor(() => queue.status(agent, "inf_prog_noslot1").status === "failed");
+    expect(queue.status(agent, "inf_prog_noslot1").error?.failureClass).toBe("unknown");
+
+    queue.start(agent, startArgs({ requestId: "inf_prog_emit_01" }));
+    await waitFor(() => queue.status(agent, "inf_prog_emit_01").status === "failed");
+    expect(queue.status(agent, "inf_prog_emit_01").error?.failureClass).toBe("unknown");
+
+    queue.start(agent, startArgs({ requestId: "inf_pre_planlim1" }));
+    await waitFor(() => queue.status(agent, "inf_pre_planlim1").status === "failed");
+    expect(queue.status(agent, "inf_pre_planlim1").error?.failureClass).toBe("unknown");
+
+    queue.start(agent, startArgs({ requestId: "inf_pre_notlog01" }));
+    await waitFor(() => queue.status(agent, "inf_pre_notlog01").status === "failed");
+    expect(queue.status(agent, "inf_pre_notlog01").error?.failureClass).toBe("unknown");
+
+    queue.start(agent, startArgs({ requestId: "inf_pre_noslot01" }));
+    await waitFor(() => queue.status(agent, "inf_pre_noslot01").status === "failed");
+    expect(queue.status(agent, "inf_pre_noslot01").error?.failureClass).toBe("not_started");
+  });
+
+  test("retains original reconnect deadline when replay send fails and ignores stale welcome after close", async () => {
+    const h = createHarness();
+    const aborted = deferred<void>();
+    let capturedSignal: AbortSignal | undefined;
+    const queue = h.createQueue(async (_principal, _turnArgs, io) => {
+      capturedSignal = io.signal;
+      io.signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+      await io.callTool("lookup", { n: 1 }, "call_replay_fail");
+      return sampleResult("never");
+    });
+
+    queue.start(
+      agent,
+      startArgs({
+        requestId: "inf_replay_fail1",
+        hasTools: true,
+        tools: [{ name: "lookup", description: "Lookup", inputSchema: { type: "object" } }],
+        reconnectWindowMs: 240,
+      }),
+    );
+    await waitFor(() => h.sent.some((f) => f.type === "harness.tool"));
+
+    const disconnectedAt = Date.now();
+    h.setConnected(false);
+    queue.onDisconnect();
+    await Bun.sleep(120);
+
+    h.setConnected(true);
+    h.setSendFilter((frame) => frame.type !== "harness.tool");
+    queue.onReconnect();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    await aborted.promise;
+    const elapsedMs = Date.now() - disconnectedAt;
+    expect(elapsedMs).toBeLessThan(340);
+    expect(queue.status(agent, "inf_replay_fail1")).toMatchObject({
+      status: "interrupted",
+      result: null,
+      error: { code: "offline", failureClass: "unknown" },
+    });
+
+    for (const stage of ["unlock", "masks"] as const) {
+      const hs = createHarness();
+      const staleAborted = deferred<void>();
+      let staleSignal: AbortSignal | undefined;
+      const staleQueue = hs.createQueue(async (_principal, _turnArgs, io) => {
+        staleSignal = io.signal;
+        io.signal.addEventListener("abort", () => staleAborted.resolve(), { once: true });
+        await io.callTool("lookup", { stage }, `call_stale_${stage}`);
+        return sampleResult("never");
+      });
+      staleQueue.start(
+        agent,
+        startArgs({
+          requestId: `inf_stale_${stage}`,
+          hasTools: true,
+          tools: [{ name: "lookup", description: "Lookup", inputSchema: { type: "object" } }],
+          reconnectWindowMs: 70,
+        }),
+      );
+      await waitFor(() => hs.sent.some((f) => f.type === "harness.tool"));
+
+      const gate = deferred<void>();
+      const socket1 = { readyState: WebSocket.OPEN } as WebSocket;
+      const c = Object.create(RunnerClient.prototype) as Record<string, unknown>;
+      Object.assign(c, {
+        ws: socket1,
+        hadWelcome: false,
+        heartbeatMs: 30_000,
+        config: { name: "r" },
+        secrets: {
+          unlock: async () => {
+            if (stage === "unlock") await gate.promise;
+          },
+          lock: () => {},
+        },
+        jobs: { redeliver: () => {} },
+        inference: staleQueue,
+        saveAgents: () => {},
+        refreshMasks: async () => {
+          if (stage === "masks") await gate.promise;
+        },
+        saveConfig: () => {},
+        log: () => {},
+        recheckCli: () => {},
+        cliSent: "ok",
+        welcomeWaiters: [],
+      });
+
+      const onFrame = Reflect.get(c, "onFrame") as (frame: unknown, ws?: WebSocket) => Promise<void>;
+      const welcomePromise = onFrame.call(
+        c,
+        {
+          type: "welcome",
+          runnerId: "rnr_1",
+          name: "r",
+          heartbeatMs: 30_000,
+          storeKey: "k",
+          agents: [],
+        },
+        socket1,
+      );
+      await Bun.sleep(5);
+      hs.setConnected(false);
+      c.ws = null;
+      c.hadWelcome = false;
+      staleQueue.onDisconnect();
+      gate.resolve();
+      await welcomePromise;
+
+      expect(hs.sent.filter((f) => f.type === "harness.tool")).toHaveLength(1);
+      await staleAborted.promise;
+      expect(staleSignal?.aborted).toBe(true);
+      expect(staleQueue.status(agent, `inf_stale_${stage}`)).toMatchObject({
+        status: "interrupted",
+        error: { code: "offline", failureClass: "unknown" },
+      });
+    }
+  });
+
+  test("partitions journal by pairingKey and refuses to replay outcomes from another pairing", async () => {
+    const home = fresh("repair-home");
+    const sentA: RunnerFrame[] = [];
+    const sentB: RunnerFrame[] = [];
+    const keyA = "https://a.example|ws_1|rnr_1";
+    const keyB = "https://b.example|ws_2|rnr_2";
+
+    const queueA = new InferenceQueue({
+      home,
+      pairingKey: () => keyA,
+      send: (frame) => {
+        if (frame.type === "inference.done") return false;
+        sentA.push(frame);
+        return true;
+      },
+      isConnected: () => true,
+      runTurn: async () => sampleResult("workspace-a-secret-outcome"),
+    });
+    queueA.start(agent, startArgs({ requestId: "inf_pair_a_00001" }));
+    await waitFor(() => queueA.status(agent, "inf_pair_a_00001").status === "completed");
+    expect(existsSync(journalPathFor(home, keyA))).toBe(true);
+
+    const queueB = new InferenceQueue({
+      home,
+      pairingKey: () => keyB,
+      send: (frame) => {
+        sentB.push(frame);
+        return true;
+      },
+      isConnected: () => true,
+      runTurn: async () => sampleResult("workspace-b"),
+    });
+    queueB.onReconnect();
+    expect(sentB).toEqual([]);
+    expect(() => queueB.status(agent, "inf_pair_a_00001")).toThrow(RunnerError);
+
+    let liveKey = keyA;
+    const sentLive: RunnerFrame[] = [];
+    const liveQueue = new InferenceQueue({
+      home,
+      pairingKey: () => liveKey,
+      send: (frame) => {
+        sentLive.push(frame);
+        return true;
+      },
+      isConnected: () => true,
+      runTurn: async () => sampleResult("workspace-a-live"),
+    });
+    liveKey = keyB;
+    liveQueue.redeliver();
+    expect(sentLive).toEqual([]);
+  });
 });
 
 describe("Sector principal harness isolation and client dispatch", () => {
-  test("Harnesses.turn runs sector principal in isolated workdir with compute-only mode and rejects missing scope", async () => {
+  test("Harnesses.turn rejects sector principal when sandbox is off, isolates two sectors under live sandbox, and rejects missing scope", async () => {
     const home = fresh("harness-home");
+    const personHome = fresh("person-home");
     const workDir = fresh("harness-ws");
+    const binDir = fresh("harness-bin");
     const log = join(rootDir, `sector-claude-${++cliCounter}.jsonl`);
-    const bin = fakeCliBin(rootDir, `sector-claude-${cliCounter}`, { kind: "claude", log });
+    const envLog = join(rootDir, `sector-claude-env-${cliCounter}.jsonl`);
+    const rawBin = fakeCliBin(binDir, `sector-claude-raw-${cliCounter}`, { kind: "claude", log });
+    const bin = join(binDir, `sector-claude-${cliCounter}`);
+    writeFileSync(
+      bin,
+      `#!/bin/sh\nif [ "$1" = "-p" ]; then printf '%s\\n' "$CLAUDE_CONFIG_DIR" >> "${envLog}"; fi\nexec "${rawBin}" "$@"\n`,
+    );
+    chmodSync(bin, 0o755);
     const bins = { claude: bin, codex: "/bin/false" };
     const tools = { claude: true, codex: true, commands: false, browser: false };
     const access = new Access(() => ({
@@ -476,7 +862,14 @@ describe("Sector principal harness isolation and client dispatch", () => {
       paused: false,
     }));
     const cli = new CliWatch({ bins, installed: ["claude_code"] });
-    const harnesses = new Harnesses({
+    const policy = signedInPolicy(home, personHome);
+    const io = {
+      signal: new AbortController().signal,
+      emit: (_e: HarnessEvent) => {},
+      callTool: async (): Promise<ToolOutcome> => ({ content: "unused", isError: true }),
+    };
+
+    const offHarnesses = new Harnesses({
       home,
       access,
       bins,
@@ -484,43 +877,109 @@ describe("Sector principal harness isolation and client dispatch", () => {
       bridge,
       mcpCommand: testMcpCommand(),
       sandbox: sandboxOff(),
-      policy: defaultPolicyContext(home),
+      policy,
     });
-
-    const events: HarnessEvent[] = [];
-    const io = {
-      signal: new AbortController().signal,
-      emit: (e: HarnessEvent) => events.push(e),
-      callTool: async (): Promise<ToolOutcome> => ({ content: "unused", isError: true }),
-    };
-
-    const scope = scopeOf("sec_alpha");
-    const turnArgs: HarnessTurnArgs = {
-      runId: "run_sector_0001",
+    const scopeAlpha = scopeOf("sec_alpha");
+    const scopeBeta = scopeOf("sec_beta");
+    const turnArgsAlpha: HarnessTurnArgs = {
+      runId: "run_sector_alpha",
       executor: "claude_code",
-      system: "Sector system",
-      prompt: "Summarize cleanly",
+      system: "Sector alpha",
+      prompt: "Summarize alpha",
+      tools: [],
+    };
+    const turnArgsBeta: HarnessTurnArgs = {
+      runId: "run_sector_beta",
+      executor: "claude_code",
+      system: "Sector beta",
+      prompt: "Summarize beta",
       tools: [],
     };
 
-    const res = await harnesses.turn(sectorPrincipal(scope), turnArgs, io);
-    expect(res.text).toBe("Hi from Claude Code.");
+    let sandboxOffErr: unknown;
+    try {
+      await offHarnesses.turn(sectorPrincipal(scopeAlpha), turnArgsAlpha, io);
+    } catch (err) {
+      sandboxOffErr = err;
+    }
+    expect(sandboxOffErr).toBeInstanceOf(RunnerError);
+    expect((sandboxOffErr as RunnerError).code).toBe("sandbox_not_ready");
+
+    const capturedBoxes: WrapInput[] = [];
+    const liveSandbox: CommandSandbox = {
+      status: () => ({ state: "on", engine: "bubblewrap", reason: null }),
+      wrap: async (input) => {
+        capturedBoxes.push(input);
+        return { command: input.command, blocked: () => [], release: () => {} };
+      },
+      close: async () => {},
+    };
+    const harnesses = new Harnesses({
+      home,
+      access,
+      bins,
+      cli,
+      bridge,
+      mcpCommand: testMcpCommand(),
+      sandbox: liveSandbox,
+      policy,
+    });
+
+    const alphaPrincipal = sectorPrincipal(scopeAlpha);
+    const betaPrincipal = sectorPrincipal(scopeBeta);
+    const resAlpha = await harnesses.turn(alphaPrincipal, turnArgsAlpha, io);
+    const resBeta = await harnesses.turn(betaPrincipal, turnArgsBeta, io);
+    expect(resAlpha.text).toBe("Hi from Claude Code.");
+    expect(resBeta.text).toBe("Hi from Claude Code.");
 
     const harnessWork = join(home, "harness", "work");
-    const sectorWorkdir = join(harnessWork, ".sectors", scope.workspaceId, scope.sectorId, "sector");
-    expect(existsSync(sectorWorkdir)).toBe(true);
+    const alphaWorkdir = join(harnessWork, ".sectors", scopeAlpha.workspaceId, scopeAlpha.sectorId, "sector");
+    const betaWorkdir = join(harnessWork, ".sectors", scopeBeta.workspaceId, scopeBeta.sectorId, "sector");
+    expect(existsSync(alphaWorkdir)).toBe(true);
+    expect(existsSync(betaWorkdir)).toBe(true);
+    expect(alphaWorkdir).not.toBe(betaWorkdir);
     expect(existsSync(join(harnessWork, agentDir(agent)))).toBe(false);
     expect(readdirSync(harnessWork)).toEqual([".sectors"]);
 
-    const [seen] = fakeCliLog(log);
-    const argv = (seen?.args ?? []) as string[];
-    expect(argv.slice(argv.indexOf("--tools"), argv.indexOf("--tools") + 2)).toEqual(["--tools", ""]);
-    expect(argv).not.toContain("--allowedTools");
-    expect(seen?.tools).toEqual([]);
+    const alphaCliState = agentCliStateDir(policy, alphaPrincipal, "claude_code");
+    const betaCliState = agentCliStateDir(policy, betaPrincipal, "claude_code");
+    expect(alphaCliState).not.toBe(betaCliState);
+    expect(readFileSync(envLog, "utf8").trim().split("\n")).toEqual([alphaCliState, betaCliState]);
+
+    expect(capturedBoxes).toHaveLength(2);
+    const [boxAlpha, boxBeta] = capturedBoxes as [WrapInput, WrapInput];
+    for (const [ownWork, ownState, otherWork, otherState, box] of [
+      [alphaWorkdir, alphaCliState, betaWorkdir, betaCliState, boxAlpha],
+      [betaWorkdir, betaCliState, alphaWorkdir, alphaCliState, boxBeta],
+    ] as const) {
+      expect(box.fs.allowWrite).toContain(ownWork);
+      expect(box.fs.allowWrite).toContain(ownState);
+      expect(box.fs.allowWrite).not.toContain(otherWork);
+      expect(box.fs.allowWrite).not.toContain(otherState);
+      expect(box.fs.allowRead).not.toContain(otherWork);
+      expect(box.fs.allowRead).not.toContain(otherState);
+      for (const personal of [personHome, join(personHome, ".claude"), join(personHome, ".codex")]) {
+        expect(box.fs.allowRead).not.toContain(personal);
+        expect(box.fs.allowWrite).not.toContain(personal);
+        expect(box.fs.denyRead).toContain(personal);
+      }
+      expect(box.fs.allowRead).not.toContain(home);
+      expect(box.fs.allowWrite).not.toContain(home);
+      expect(box.fs.denyRead).toContain(home);
+    }
+
+    const seenLogs = fakeCliLog(log);
+    expect(seenLogs).toHaveLength(2);
+    for (const seen of seenLogs) {
+      const argv = (seen?.args ?? []) as string[];
+      expect(argv.slice(argv.indexOf("--tools"), argv.indexOf("--tools") + 2)).toEqual(["--tools", ""]);
+      expect(argv).not.toContain("--allowedTools");
+      expect(seen?.tools).toEqual([]);
+    }
 
     let missingScopeErr: unknown;
     try {
-      await harnesses.turn({ id: "sector:sec_alpha", handle: "sector", sector: true }, turnArgs, io);
+      await harnesses.turn({ id: "sector:sec_alpha", handle: "sector", sector: true }, turnArgsAlpha, io);
     } catch (err) {
       missingScopeErr = err;
     }
