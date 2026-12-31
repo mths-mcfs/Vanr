@@ -1,6 +1,6 @@
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { SectorExecutionProfile, SectorPatch } from "@vanr/contract";
+import type { Sector, SectorExecutionProfile, SectorPatch, SectorPolicy } from "@vanr/contract";
 import {
   Button,
   Callout,
@@ -15,12 +15,13 @@ import {
   Textarea,
   useToast,
 } from "@vanr/ui";
-import { type FormEvent, type ReactNode, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { useGo } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { type SectorTabProps, sectorChanged } from "./access.ts";
 import { useResources } from "./resources.ts";
+import { SectorBrowserPolicySection } from "./SectorBrowserPolicySection.tsx";
 import { SectorPolicyForm } from "./SectorPolicyForm.tsx";
 import { DESCRIPTION_MAX, isArchived, NAME_MAX, parseBudget } from "./shared.ts";
 import { SectorLink } from "./TabState.tsx";
@@ -58,10 +59,103 @@ export function SettingsView({ browserPolicy, ...props }: SectorTabProps & { bro
       <ExecutionProfileForm {...props} />
       {props.access.admin && (
         <>
-          <SectorPolicyForm {...props} />
-          {browserPolicy}
+          <AdminPolicyForms
+            key={`${props.workspaceId}/${props.sector.id}`}
+            browserPolicy={browserPolicy}
+            {...props}
+          />
           <DangerZone {...props} />
         </>
+      )}
+    </>
+  );
+}
+
+type CachedPolicy = { policy: SectorPolicy; updatedAtMs: number; propPolicy: SectorPolicy };
+
+function isPropNewer(sector: Pick<Sector, "policy" | "updatedAt">, latest: CachedPolicy): boolean {
+  const propMs = Date.parse(sector.updatedAt);
+  if (Number.isFinite(propMs) && Number.isFinite(latest.updatedAtMs) && propMs !== latest.updatedAtMs) {
+    return propMs > latest.updatedAtMs;
+  }
+  return sector.policy !== latest.propPolicy;
+}
+
+function AdminPolicyForms({ browserPolicy, ...props }: SectorTabProps & { browserPolicy?: ReactNode }) {
+  const [latestPolicy, setLatestPolicy] = useState<SectorPolicy | null>(null);
+  const latestRef = useRef<CachedPolicy | null>(null);
+  const propSectorRef = useRef({ policy: props.sector.policy, updatedAt: props.sector.updatedAt });
+  propSectorRef.current = { policy: props.sector.policy, updatedAt: props.sector.updatedAt };
+  const queueRef = useRef<Promise<void>>(Promise.resolve());
+  const inFlightRef = useRef(0);
+  const update = useApiMutation("updateSector", {
+    invalidates: () => sectorChanged(props.workspaceId, props.sector.id),
+  });
+
+  const clearStaleLatest = () => {
+    const latest = latestRef.current;
+    if (inFlightRef.current > 0 || latest === null || !isPropNewer(propSectorRef.current, latest)) return;
+    latestRef.current = null;
+    setLatestPolicy(null);
+  };
+
+  useEffect(() => {
+    if (inFlightRef.current > 0) return;
+    const latest = latestRef.current;
+    if (
+      latest !== null &&
+      isPropNewer({ policy: props.sector.policy, updatedAt: props.sector.updatedAt }, latest)
+    ) {
+      latestRef.current = null;
+      setLatestPolicy(null);
+    }
+  }, [props.sector.policy, props.sector.updatedAt]);
+
+  const savePolicy = (merge: (current: SectorPolicy) => SectorPolicy): Promise<void> => {
+    inFlightRef.current += 1;
+    const run = queueRef.current.then(async () => {
+      const propBefore = propSectorRef.current;
+      const latest = latestRef.current;
+      const base = latest !== null && !isPropNewer(propBefore, latest) ? latest.policy : propBefore.policy;
+      const saved = await update.mutateAsync({
+        workspaceId: props.workspaceId,
+        sectorId: props.sector.id,
+        body: { policy: merge(base) },
+      });
+      const nextLatest: CachedPolicy = {
+        policy: saved.policy,
+        updatedAtMs: Date.parse(saved.updatedAt),
+        propPolicy: propBefore.policy,
+      };
+      if (isPropNewer(propSectorRef.current, nextLatest)) {
+        latestRef.current = null;
+        setLatestPolicy(null);
+      } else {
+        latestRef.current = nextLatest;
+        setLatestPolicy(saved.policy);
+      }
+    });
+    queueRef.current = run.catch(() => {});
+    return run.finally(() => {
+      inFlightRef.current -= 1;
+      clearStaleLatest();
+    });
+  };
+
+  const sector = latestPolicy === null ? props.sector : { ...props.sector, policy: latestPolicy };
+
+  return (
+    <>
+      <SectorPolicyForm {...props} sector={sector} onSavePolicy={savePolicy} />
+      {browserPolicy === undefined ? (
+        <SectorBrowserPolicySection
+          workspaceId={props.workspaceId}
+          sector={sector}
+          canEdit={props.access.admin}
+          onSave={(browser) => savePolicy((current) => ({ ...current, browser }))}
+        />
+      ) : (
+        browserPolicy
       )}
     </>
   );
