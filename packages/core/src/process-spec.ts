@@ -1,6 +1,69 @@
 import { z } from "zod";
+import {
+  BindingResolutionError,
+  type BindingResolutionErrorCode,
+  type BindingScope,
+  type CollectedBinding,
+  collectBindings,
+  defineOwn,
+  FORBIDDEN_SEGMENTS,
+  hasEnumerableSymbol,
+  isBindingCandidate,
+  type JsonValue,
+  MAX_JSON_DEPTH,
+  MAX_PAYLOAD_JSON_CHARS,
+  PROCESS_ARTIFACT_KINDS,
+  PROCESS_CUSTOMER_RETURN_KINDS,
+  type ProcessArtifactKind,
+  type ProcessCustomerReturn,
+  type ProcessCustomerReturnKind,
+  type ProcessDeliverableDecl,
+  parseBindingPath,
+  payloadWithBindings,
+  processCustomerReturnSchema,
+  processDeliverableSchema,
+  processDeliverablesSchema,
+  type ResolvedCustomerReturn,
+  resolveCustomerReturn,
+  resolveInputBindings,
+  stepIdSchema,
+  type ValueBinding,
+  validateSpecBindings,
+  valueBindingSchema,
+} from "./process-bindings.ts";
+
+export {
+  BindingResolutionError,
+  type BindingResolutionErrorCode,
+  type BindingScope,
+  type CollectedBinding,
+  collectBindings,
+  FORBIDDEN_SEGMENTS,
+  isBindingCandidate,
+  type JsonValue,
+  MAX_JSON_DEPTH,
+  MAX_PAYLOAD_JSON_CHARS,
+  PROCESS_ARTIFACT_KINDS,
+  PROCESS_CUSTOMER_RETURN_KINDS,
+  type ProcessArtifactKind,
+  type ProcessCustomerReturn,
+  type ProcessCustomerReturnKind,
+  type ProcessDeliverableDecl,
+  parseBindingPath,
+  payloadWithBindings,
+  processCustomerReturnSchema,
+  processDeliverableSchema,
+  processDeliverablesSchema,
+  type ResolvedCustomerReturn,
+  resolveCustomerReturn,
+  resolveInputBindings,
+  type ValueBinding,
+  validateSpecBindings,
+  valueBindingSchema,
+};
 
 export const PROCESS_SPEC_VERSION = 1;
+export const PROCESS_SPEC_V2_VERSION = 2;
 
 export const STEP_KINDS = [
   "deterministic_code",
@@ -32,22 +95,10 @@ const MAX_EDGES = 1000;
 const DAY_MS = 24 * 3600_000;
 const MAX_WAIT_MS = 90 * DAY_MS;
 
-const stepId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
+const stepId = stepIdSchema;
 const refId = z.string().min(1).max(64);
 const eventName = z.string().regex(/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/);
-const MAX_JSON_DEPTH = 32;
-const MAX_PAYLOAD_JSON_CHARS = 256 * 1024;
-
-type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
-type Copied = { copy: JsonValue; height: number; size: number; lines: number };
 type MatchFieldValue = string | number | boolean;
-
-const hasEnumerableSymbol = (value: object) =>
-  Object.getOwnPropertySymbols(value).some((sym) => Object.prototype.propertyIsEnumerable.call(value, sym));
-
-function defineOwn<T>(target: Record<string, T>, key: string, value: T): void {
-  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
-}
 
 const matchFields = z.unknown().transform((value, ctx): Record<string, MatchFieldValue> => {
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {
@@ -82,89 +133,6 @@ const matchFields = z.unknown().transform((value, ctx): Record<string, MatchFiel
   return z.NEVER;
 });
 
-function copyJson(
-  value: unknown,
-  depth: number,
-  active: Set<object>,
-  done: Map<object, Copied>,
-): Copied | undefined {
-  if (value === null) return { copy: null, height: 0, size: 4, lines: 1 };
-  if (typeof value === "boolean") return { copy: value, height: 0, size: value ? 4 : 5, lines: 1 };
-  if (typeof value === "string") {
-    const size = JSON.stringify(value).length;
-    return size <= MAX_PAYLOAD_JSON_CHARS ? { copy: value, height: 0, size, lines: 1 } : undefined;
-  }
-  if (typeof value === "number")
-    return Number.isFinite(value)
-      ? { copy: value, height: 0, size: String(value).length, lines: 1 }
-      : undefined;
-  if (typeof value !== "object" || active.has(value)) return undefined;
-  const known = done.get(value);
-  if (known) return depth + known.height <= MAX_JSON_DEPTH ? known : undefined;
-  const proto = Object.getPrototypeOf(value);
-  if (
-    depth >= MAX_JSON_DEPTH ||
-    (!Array.isArray(value) && proto !== Object.prototype && proto !== null) ||
-    hasEnumerableSymbol(value)
-  )
-    return undefined;
-  active.add(value);
-  let height = 0;
-  let size = 2;
-  let lines = 1;
-  let copy: JsonValue;
-  if (Array.isArray(value)) {
-    const items: JsonValue[] = [];
-    if (value.length > 0) {
-      size = 3;
-      lines = 2;
-    }
-    for (let i = 0; i < value.length; i++) {
-      const child = Object.hasOwn(value, i) ? copyJson(value[i], depth + 1, active, done) : undefined;
-      if (child === undefined) return undefined;
-      items.push(child.copy);
-      height = Math.max(height, child.height);
-      lines += child.lines;
-      size += 2 * child.lines + child.size + 1 + (i > 0 ? 1 : 0);
-      if (size > MAX_PAYLOAD_JSON_CHARS) return undefined;
-    }
-    copy = items;
-  } else {
-    const keys = Object.keys(value);
-    if (depth === -1 && keys.some((key) => key.length < 1 || key.length > 64)) return undefined;
-    const fields: { [key: string]: JsonValue } = {};
-    if (keys.length > 0) {
-      size = 3;
-      lines = 2;
-    }
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i] as string;
-      const child = copyJson((value as Record<string, unknown>)[key], depth + 1, active, done);
-      if (child === undefined) return undefined;
-      defineOwn(fields, key, child.copy);
-      height = Math.max(height, child.height);
-      lines += child.lines;
-      size += 2 * child.lines + JSON.stringify(key).length + 2 + child.size + 1 + (i > 0 ? 1 : 0);
-      if (size > MAX_PAYLOAD_JSON_CHARS) return undefined;
-    }
-    copy = fields;
-  }
-  active.delete(value);
-  const result = { copy, height: height + 1, size, lines };
-  done.set(value, result);
-  return result;
-}
-const payload = z.unknown().transform((value, ctx): { [key: string]: JsonValue } => {
-  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-    const copy = copyJson(value, -1, new Set(), new Map())?.copy;
-    if (typeof copy === "object" && copy !== null && !Array.isArray(copy)) return copy;
-  }
-  ctx.addIssue({
-    code: "custom",
-    message: `Expected a plain JSON object with keys of 1 to 64 characters, no cycle, no hole, at most ${MAX_JSON_DEPTH} levels and ${MAX_PAYLOAD_JSON_CHARS} serialized bytes`,
-  });
-  return z.NEVER;
-});
 const timeoutMs = z.number().int().positive().max(MAX_WAIT_MS);
 
 const caps = z.strictObject({
@@ -270,7 +238,6 @@ export const processStepSchema = z.discriminatedUnion("kind", [
     kind: z.literal("agent_task"),
     config: z.strictObject({
       instructions: z.string().min(1).max(8000),
-      agentId: refId.optional(),
       tools: z.array(z.enum(SECTOR_WORKER_TOOLS)).max(SECTOR_WORKER_TOOLS.length).optional(),
       skills: z.array(z.string().trim().min(1).max(120)).max(10).optional(),
       maxTurns: z.number().int().min(1).max(8).optional(),
@@ -342,7 +309,7 @@ export const processStepSchema = z.discriminatedUnion("kind", [
         service: refId,
         action: z.string().min(1).max(100),
         effect: z.enum(["K0", "K1", "K2", "K3"]),
-        input: payload.optional(),
+        input: payloadWithBindings.optional(),
       }),
     })
     .superRefine((step, ctx) => {
@@ -363,7 +330,7 @@ export const processStepSchema = z.discriminatedUnion("kind", [
     config: z.strictObject({
       target: z.enum(["base_row", "wiki_page", "issue", "calendar_event", "memory"]),
       operation: z.enum(["create", "update", "delete"]),
-      input: payload.optional(),
+      input: payloadWithBindings.optional(),
     }),
   }),
 ]);
@@ -379,12 +346,13 @@ export type ProcessEdge = z.infer<typeof processEdgeSchema>;
 export const processTriggerSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("manual") }),
   z.strictObject({ kind: z.literal("routine") }),
+  z.strictObject({ kind: z.literal("desk") }),
   z.strictObject({ kind: z.literal("event"), event: eventName, match: matchFields.optional() }),
 ]);
 export type ProcessTrigger = z.infer<typeof processTriggerSchema>;
 
 export const processSpecSchema = z.strictObject({
-  version: z.literal(PROCESS_SPEC_VERSION),
+  version: z.union([z.literal(PROCESS_SPEC_VERSION), z.literal(PROCESS_SPEC_V2_VERSION)]),
   name: z.string().trim().min(1).max(200),
   description: z.string().max(4000).optional(),
   triggers: z.array(processTriggerSchema).min(1).max(20),
@@ -392,6 +360,8 @@ export const processSpecSchema = z.strictObject({
   steps: z.array(processStepSchema).max(MAX_STEPS),
   edges: z.array(processEdgeSchema).max(MAX_EDGES),
   caps: caps.optional(),
+  deliverables: processDeliverablesSchema.optional(),
+  customerReturn: processCustomerReturnSchema.optional(),
 });
 export type ProcessSpec = z.infer<typeof processSpecSchema>;
 
@@ -407,7 +377,10 @@ export type ProcessSpecIssueCode =
   | "cycle"
   | "unreachable"
   | "context_not_upstream"
-  | "cap_exceeds_process";
+  | "cap_exceeds_process"
+  | "desk_missing_customer_return"
+  | "binding_not_upstream"
+  | "binding_missing_context_step";
 
 export interface ProcessSpecIssue {
   code: ProcessSpecIssueCode;
@@ -515,6 +488,8 @@ function graphIssues(spec: ProcessSpec): ProcessSpecIssue[] {
             s.id,
           ]),
         );
+
+  issues.push(...validateSpecBindings(spec, ids, reached, upstream));
 
   const limit = spec.caps;
   for (const s of spec.steps) {
