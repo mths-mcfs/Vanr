@@ -90,6 +90,25 @@ const createMsgBody = z
     message: "Message body or at least one attachment is required",
     path: ["body"],
   }) satisfies z.ZodType<T.CreateDeskMessageInput>;
+const listConvsQuery = z.object({
+  platform: z.enum(DESK_PLATFORMS).optional(),
+  bridgeId: s(80).optional(),
+  status: z.enum(DESK_CONVERSATION_STATUSES).optional(),
+  assignedUserId: s(80).optional(),
+  mine: z
+    .enum(["true", "false"])
+    .transform((v) => v === "true")
+    .optional(),
+  unassigned: z
+    .enum(["true", "false"])
+    .transform((v) => v === "true")
+    .optional(),
+  sectorId: s(80).optional(),
+  pauseReason: z.enum(DESK_PAUSE_REASONS).optional(),
+  q: z.string().trim().max(200).optional(),
+  cursor: z.string().trim().min(1).max(256).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+});
 const listMsgsQuery = z.object({
   before: z.string().trim().min(1).max(80).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(100),
@@ -229,24 +248,7 @@ export function registerDesk(app: Hono<AppEnv>) {
 
   app.get(
     C,
-    mem(async (d, me, c) => {
-      const plat = c.req.query("platform");
-      const stat = c.req.query("status");
-      const lim = Number(c.req.query("limit") ?? Number.NaN);
-      const filter = {
-        ...(plat && (DESK_PLATFORMS as readonly string[]).includes(plat)
-          ? { platform: plat as T.DeskPlatform }
-          : {}),
-        ...(c.req.query("bridgeId") ? { bridgeId: c.req.query("bridgeId") } : {}),
-        ...(stat && (DESK_CONVERSATION_STATUSES as readonly string[]).includes(stat)
-          ? { status: stat as T.DeskConversationStatus }
-          : {}),
-        ...(c.req.query("assignedUserId") ? { assignedUserId: c.req.query("assignedUserId") } : {}),
-        ...(c.req.query("q") ? { q: c.req.query("q") } : {}),
-        ...(Number.isFinite(lim) ? { limit: lim } : {}),
-      };
-      return c.json({ conversations: await desk.listDeskConversations(d, me, filter) });
-    }),
+    mem(async (d, me, c) => c.json(await desk.listDeskConversations(d, me, readQuery(c, listConvsQuery)))),
   );
   app.get(
     `${C}/:conversationId`,

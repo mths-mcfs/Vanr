@@ -80,4 +80,26 @@ describe("Atendimento (pt-BR)", () => {
     await app.user.type(secretField, "curto");
     expect(rotateBtn.hasAttribute("disabled")).toBe(true);
   });
+
+  test("exibe atalhos operacionais e botão Carregar mais na fila paginada", async () => {
+    const server = newServer();
+    server.desk.queuePageLimit = 2;
+    const app = await renderApp({
+      path: `/workspace/${WS}/desk`,
+      signedInAs: "usr_ana",
+      languages: ["pt-BR"],
+      server,
+    });
+
+    const queue = await screen.findByRole("region", { name: "Fila de atendimento" });
+    await within(queue).findByText("Camila Ferreira");
+    expect(within(queue).getByRole("button", { name: "Minhas" })).toBeDefined();
+    expect(within(queue).getByRole("button", { name: "Sem responsável" })).toBeDefined();
+
+    const openEl = queue.querySelector('[data-section="open"]') as HTMLElement;
+    expect(within(openEl).queryByText("Marina Costa") === null).toBe(true);
+    await app.user.click(within(openEl).getByRole("button", { name: "Carregar mais" }));
+    expect(await within(openEl).findByText("Marina Costa")).toBeDefined();
+    expect(within(openEl).queryByRole("button", { name: "Carregar mais" }) === null).toBe(true);
+  });
 });

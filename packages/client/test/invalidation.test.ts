@@ -2363,6 +2363,22 @@ describe("incremental message cache patching", () => {
     };
     expect(keysForEvent(ev, "w")).toEqual([
       { method: "listDeskConversations", args: { workspaceId: "w" } },
+      { method: "listDeskConversationsPage", args: { workspaceId: "w" } },
+      { method: "getDeskConversation", args: { workspaceId: "w", conversationId: "ecv_1" } },
+      { method: "listDeskMessages", args: { workspaceId: "w", conversationId: "ecv_1" } },
+    ]);
+    expect(
+      keysForEvent(
+        {
+          type: "desk.message_created" as const,
+          payload: { conversationId: "ecv_1", messageId: "msg_1", bridgeId: "ebr_1" },
+          scope: { kind: "workspace" as const },
+        },
+        "w",
+      ),
+    ).toEqual([
+      { method: "listDeskConversations", args: { workspaceId: "w" } },
+      { method: "listDeskConversationsPage", args: { workspaceId: "w" } },
       { method: "getDeskConversation", args: { workspaceId: "w", conversationId: "ecv_1" } },
       { method: "listDeskMessages", args: { workspaceId: "w", conversationId: "ecv_1" } },
     ]);

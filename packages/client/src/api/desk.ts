@@ -7,6 +7,20 @@ import * as s from "../schema.ts";
 const B = "/api/v1/workspaces/:workspaceId/desk/bridges" as const;
 const C0 = "/api/v1/workspaces/:workspaceId/desk/conversations" as const;
 
+type DeskConversationsQuery = {
+  platform?: T.DeskPlatform;
+  bridgeId?: string;
+  status?: T.DeskConversationStatus;
+  assignedUserId?: string;
+  mine?: boolean;
+  unassigned?: boolean;
+  sectorId?: string;
+  pauseReason?: T.DeskPauseReason;
+  q?: string;
+  cursor?: string;
+  limit?: number;
+};
+
 export function deskAttachmentUrl(
   workspaceId: string,
   conversationId: string,
@@ -48,14 +62,16 @@ export const desk = {
     "/api/v1/workspaces/:workspaceId/desk/health",
     C.DeskHealthSummary,
   ).query<T.DeskHealthWindowQuery>(),
-  listDeskConversations: e("GET", C0, s.field("conversations", s.array(C.DeskConversation))).query<{
-    platform?: T.DeskPlatform;
-    bridgeId?: string;
-    status?: T.DeskConversationStatus;
-    assignedUserId?: string;
-    q?: string;
-    limit?: number;
-  }>(),
+  listDeskConversations: e(
+    "GET",
+    C0,
+    s.field("conversations", s.array(C.DeskConversation)),
+  ).query<DeskConversationsQuery>(),
+  listDeskConversationsPage: e(
+    "GET",
+    C0,
+    s.object({ conversations: s.array(C.DeskConversation), nextCursor: s.nullable(s.string) }),
+  ).query<DeskConversationsQuery>(),
   getDeskConversation: e("GET", `${C0}/:conversationId`, s.field("conversation", C.DeskConversation)),
   updateDeskConversation: e(
     "PATCH",

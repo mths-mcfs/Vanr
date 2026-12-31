@@ -45,6 +45,12 @@ const runEnded = (p: { agentId: string; runId?: string | undefined }, ctx: Inval
     k("getUsage"),
   ];
 };
+const deskConv = (p: { conversationId: string }, ctx: InvalidationContext) => [
+  ws(ctx)("listDeskConversations"),
+  ws(ctx)("listDeskConversationsPage"),
+  ws(ctx)("getDeskConversation", { conversationId: p.conversationId }),
+  ws(ctx)("listDeskMessages", { conversationId: p.conversationId }),
+];
 
 const STREAMED = "streamed run output: rendered as it arrives; nothing cached changes until the run ends";
 const PRESENCE = "presence: shown live and gone after ttlMs";
@@ -392,20 +398,8 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "desk.bridge_updated": {
     keys: (_p, ctx) => [ws(ctx)("listDeskBridges"), ws(ctx)("getDeskConversation")],
   },
-  "desk.conversation_updated": {
-    keys: (p, ctx) => [
-      ws(ctx)("listDeskConversations"),
-      ws(ctx)("getDeskConversation", { conversationId: p.conversationId }),
-      ws(ctx)("listDeskMessages", { conversationId: p.conversationId }),
-    ],
-  },
-  "desk.message_created": {
-    keys: (p, ctx) => [
-      ws(ctx)("listDeskMessages", { conversationId: p.conversationId }),
-      ws(ctx)("listDeskConversations"),
-      ws(ctx)("getDeskConversation", { conversationId: p.conversationId }),
-    ],
-  },
+  "desk.conversation_updated": { keys: deskConv },
+  "desk.message_created": { keys: deskConv },
 
   "sector.updated": {
     keys: (p, ctx) => {

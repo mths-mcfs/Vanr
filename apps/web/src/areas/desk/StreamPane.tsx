@@ -221,6 +221,7 @@ export function StreamPane({
 
   const invConv = () => [
     { method: "listDeskConversations" as const, args: { workspaceId } },
+    { method: "listDeskConversationsPage" as const, args: { workspaceId } },
     { method: "getDeskConversation" as const, args: { workspaceId, conversationId } },
   ];
   const updateConv = useApiMutation("updateDeskConversation", { invalidates: invConv });

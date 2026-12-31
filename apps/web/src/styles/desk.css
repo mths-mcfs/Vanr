@@ -13,13 +13,38 @@
 
   .desk-queue__tools {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--vr-space-2);
     margin-bottom: var(--vr-space-6);
   }
 
-  .desk-queue__tools + .vr-group-label {
+  .desk-queue__tools + .vr-group-label,
+  .desk-queue__tools + .desk-queue__section .vr-group-label {
     margin-top: 0;
+  }
+
+  .desk-queue__quick {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vr-space-1);
+  }
+
+  .desk-queue__section {
+    display: grid;
+    gap: var(--vr-space-2);
+  }
+
+  .desk-queue__load-more {
+    display: flex;
+    justify-content: flex-start;
+    padding: var(--vr-space-1) 4px 0;
+  }
+
+  .desk-side__load-more {
+    display: flex;
+    justify-content: center;
+    padding: var(--vr-space-2) 0 var(--vr-space-1);
   }
 
   .desk-queue__search {

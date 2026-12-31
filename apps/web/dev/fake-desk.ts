@@ -6,6 +6,7 @@ import {
   DESK_PLATFORMS,
   DESK_PROVIDERS,
 } from "@vanr/contract";
+import { listFakeDeskConversations } from "./fake-desk-queue.ts";
 import type { FilesHost, FilesReply } from "./fake-files.ts";
 
 type Scope = { workspaceId: string; user: T.User; role: T.Role };
@@ -39,6 +40,7 @@ export class FakeDesk {
   conversations: StoredConversation[] = [];
   messages: StoredMessage[] = [];
   pageLimit = 50;
+  queuePageLimit = 50;
   secretsByBridge = new Map<string, StoredSecrets>();
   sectorMembers: T.SectorMember[] = [];
 
@@ -49,6 +51,7 @@ export class FakeDesk {
     this.conversations = [];
     this.messages = [];
     this.pageLimit = 50;
+    this.queuePageLimit = 50;
     this.secretsByBridge.clear();
     this.sectorMembers = [];
   }
@@ -515,28 +518,17 @@ export class FakeDesk {
         this.host.emit(s.workspaceId, { type: "desk.bridge_updated", bridgeId: b.id });
         return ok(200, secretsReply(b, returnedWh, nextVer));
       }, true),
-      listDeskConversations: within((s, p) => {
-        const q = str(p.q)?.trim().toLowerCase();
-        const conversations = this.conversations
-          .filter(
-            (c) =>
-              c.workspaceId === s.workspaceId &&
-              (!str(p.platform) || c.platform === str(p.platform)) &&
-              (!str(p.bridgeId) || c.bridgeId === str(p.bridgeId)) &&
-              (!str(p.status) || c.status === str(p.status)) &&
-              (!q ||
-                [c.contactName, c.contactHandle, c.subject, c.lastMessagePreview]
-                  .filter(Boolean)
-                  .join(" ")
-                  .toLowerCase()
-                  .includes(q)),
-          )
-          .sort(
-            (a, b) => Date.parse(b.lastMessageAt ?? b.updatedAt) - Date.parse(a.lastMessageAt ?? a.updatedAt),
-          )
-          .map(strip);
-        return ok(200, { conversations });
-      }),
+      listDeskConversations: within((s, p) =>
+        listFakeDeskConversations({
+          workspaceId: s.workspaceId,
+          userId: s.user.id,
+          params: p,
+          bridges: this.bridges,
+          conversations: this.conversations,
+          queuePageLimit: this.queuePageLimit,
+          strip,
+        }),
+      ),
       getDeskConversation: within((s, p) => {
         const c = byC(s, p.conversationId);
         if (!c) return fail(404, "not_found", "Conversation not found");

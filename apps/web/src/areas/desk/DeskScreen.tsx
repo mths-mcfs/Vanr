@@ -1,6 +1,13 @@
 import { useParams } from "@tanstack/react-router";
 import { useApiQuery } from "@vanr/client/react";
-import { can, DESK_PLATFORMS, type DeskConversation, type DeskPlatform } from "@vanr/contract";
+import {
+  can,
+  DESK_PAUSE_REASONS,
+  DESK_PLATFORMS,
+  type DeskConversation,
+  type DeskPauseReason,
+  type DeskPlatform,
+} from "@vanr/contract";
 import {
   Button,
   EmptyState,
@@ -17,97 +24,166 @@ import {
   Row,
   Screen,
   Skeleton,
+  useToast,
 } from "@vanr/ui";
 import { Activity, ArrowLeft, ListFilter } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
-import { AppLink, useSearch } from "../../app/navigation.tsx";
-import { ScreenError, useDocumentTitle } from "../../app/screens.tsx";
+import { AppLink, useGo, useSearch } from "../../app/navigation.tsx";
+import { ScreenError, useDocumentTitle, useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import { useSession } from "../../session/react.tsx";
 import { DeskHealthPanel } from "./DeskHealthPanel.tsx";
 import { PlatformIcon } from "./PlatformIcon.tsx";
 import { StreamPane } from "./StreamPane.tsx";
+import { type QueueFilters, useDeskQueue } from "./useDeskQueue.ts";
 
 const ALL = "all";
 
-const ViewSearch = z.object({ view: z.enum(["resolved", "health"]).optional() });
-type View = z.infer<typeof ViewSearch>;
-const OPEN_VIEW: View = {};
+const QueueSearch = z.object({
+  view: z.enum(["resolved", "health"]).optional().catch(undefined),
+  platform: z.enum(DESK_PLATFORMS).optional().catch(undefined),
+  bridgeId: z.string().min(1).max(80).optional().catch(undefined),
+  assignee: z.enum(["mine", "unassigned"]).optional().catch(undefined),
+  sectorId: z.string().min(1).max(80).optional().catch(undefined),
+  pauseReason: z.enum(DESK_PAUSE_REASONS).optional().catch(undefined),
+  q: z.string().max(200).optional().catch(undefined),
+});
+type QueueSearchState = z.infer<typeof QueueSearch>;
+const EMPTY_SEARCH: QueueSearchState = {};
 
-type Filters = { platform: typeof ALL | DeskPlatform; bridgeId: string; search: string };
+function cleanSearch(state: QueueSearchState): Record<string, string | undefined> {
+  const next: Record<string, string | undefined> = {};
+  if (state.view) next.view = state.view;
+  if (state.platform) next.platform = state.platform;
+  if (state.bridgeId) next.bridgeId = state.bridgeId;
+  if (state.assignee) next.assignee = state.assignee;
+  if (state.sectorId) next.sectorId = state.sectorId;
+  if (state.pauseReason) next.pauseReason = state.pauseReason;
+  if (state.q && state.q.trim() !== "") next.q = state.q;
+  return next;
+}
 
-function useQueue(workspaceId: string, resolved: boolean, canConfigure: boolean, f: Filters) {
-  const query = {
-    ...(f.platform !== ALL && { platform: f.platform }),
-    ...(canConfigure && f.bridgeId !== ALL && { bridgeId: f.bridgeId }),
-    ...(f.search.trim() !== "" && { q: f.search.trim() }),
-  };
-  const waiting = useApiQuery(
-    "listDeskConversations",
-    { workspaceId, query: { status: "pending", ...query } },
-    { enabled: !resolved },
-  );
-  const open = useApiQuery(
-    "listDeskConversations",
-    { workspaceId, query: { status: "open", ...query } },
-    { enabled: !resolved },
-  );
-  const done = useApiQuery(
-    "listDeskConversations",
-    { workspaceId, query: { status: "resolved", ...query } },
-    { enabled: resolved },
-  );
-  const parts = resolved ? [done] : [waiting, open];
-  return {
-    pending: parts.some((q) => q.isPending),
-    error: parts.find((q) => q.isError)?.error,
-    retry: () => {
-      for (const q of parts) if (q.isError) void q.refetch();
-    },
-    waiting: resolved ? [] : (waiting.data ?? []),
-    rest: resolved ? (done.data ?? []) : (open.data ?? []),
-  };
+function linkSearchProp(state: Record<string, string | undefined>) {
+  return Object.keys(state).length > 0 ? { search: state } : {};
 }
 
 export function DeskScreen() {
   const t = useMessages("desk");
+  const describe = useErrorMessage("desk");
+  const toast = useToast();
+  const go = useGo();
   const { me } = useSession();
   const p: Record<string, unknown> = useParams({ strict: false });
   const workspaceId = typeof p.workspaceId === "string" ? p.workspaceId : "";
   const conversationId = typeof p.conversationId === "string" ? p.conversationId : undefined;
   const role = me?.workspaces.find((w) => w.id === workspaceId)?.role ?? "member";
   const canConfigure = can(role, "configure");
-  const { view } = useSearch(ViewSearch, OPEN_VIEW);
+  const urlSearch = useSearch(QueueSearch, EMPTY_SEARCH);
+  const view = urlSearch.view;
   const resolved = view === "resolved";
   const healthView = view === "health";
 
-  const [filters, setFilters] = useState<Filters>({ platform: ALL, bridgeId: ALL, search: "" });
+  const [searchDraft, setSearchDraft] = useState(urlSearch.q ?? "");
+  const prevUrlQRef = useRef(urlSearch.q);
+  const prevWorkspaceRef = useRef(workspaceId);
+  const pendingQsRef = useRef<(string | undefined)[]>([]);
+  useEffect(() => {
+    if (prevWorkspaceRef.current !== workspaceId) {
+      prevWorkspaceRef.current = workspaceId;
+      prevUrlQRef.current = urlSearch.q;
+      pendingQsRef.current.length = 0;
+      setSearchDraft(urlSearch.q ?? "");
+      return;
+    }
+    if (urlSearch.q === prevUrlQRef.current) return;
+    prevUrlQRef.current = urlSearch.q;
+    const idx = pendingQsRef.current.lastIndexOf(urlSearch.q);
+    if (idx !== -1) {
+      pendingQsRef.current.splice(0, idx + 1);
+      return;
+    }
+    pendingQsRef.current.length = 0;
+    setSearchDraft(urlSearch.q ?? "");
+  }, [workspaceId, urlSearch.q]);
+
+  const updateFilters = (patch: Partial<QueueFilters>) => {
+    const hasQ = "q" in patch;
+    const nextQ = hasQ ? patch.q : searchDraft === "" ? undefined : searchDraft;
+    const next = cleanSearch({ ...urlSearch, ...patch, q: nextQ });
+    void go("desk", { workspaceId }, { search: next, replace: true });
+  };
+
+  const handleSearchChange = (value: string) => {
+    setSearchDraft(value);
+    const normalized = value.trim() === "" ? undefined : value;
+    pendingQsRef.current.push(normalized);
+    updateFilters({ q: normalized });
+  };
+
+  const filters: QueueFilters = {
+    platform: urlSearch.platform,
+    bridgeId: urlSearch.bridgeId,
+    assignee: urlSearch.assignee,
+    sectorId: urlSearch.sectorId,
+    pauseReason: urlSearch.pauseReason,
+    q: searchDraft === "" ? undefined : searchDraft,
+  };
+  const convSearch = cleanSearch({
+    view,
+    platform: urlSearch.platform,
+    bridgeId: urlSearch.bridgeId,
+    assignee: urlSearch.assignee,
+    sectorId: urlSearch.sectorId,
+    pauseReason: urlSearch.pauseReason,
+    q: searchDraft === "" ? undefined : searchDraft,
+  });
+
   const bridges = useApiQuery("listDeskBridges", { workspaceId }, { enabled: canConfigure }).data;
-  const queue = useQueue(workspaceId, resolved, canConfigure, filters);
-  const filtered = filters.platform !== ALL || filters.bridgeId !== ALL || filters.search.trim() !== "";
+  const sectors = useApiQuery(
+    "listSectors",
+    { workspaceId, query: {} },
+    { enabled: !healthView && !conversationId },
+  ).data;
+  const queue = useDeskQueue(workspaceId, resolved, canConfigure, !healthView, filters, (err) => {
+    toast.push({ tone: "danger", title: describe(err) });
+  });
+  const filtered = Boolean(
+    filters.platform ||
+      (canConfigure && filters.bridgeId) ||
+      filters.assignee ||
+      filters.sectorId ||
+      filters.pauseReason ||
+      (filters.q && filters.q.trim() !== ""),
+  );
 
   if (conversationId)
     return (
       <div className="desk" data-conversation="open">
         <h1 className="vr-visually-hidden">{t("title")}</h1>
         <section className="desk-side" aria-label={t("queue.label")}>
-          {queue.waiting.length > 0 && (
+          {queue.waiting.rows.length > 0 && (
             <SideList
               label={t("queue.waiting")}
-              rows={queue.waiting}
+              rows={queue.waiting.rows}
+              nextCursor={queue.waiting.nextCursor}
+              loadingMore={queue.waiting.loadingMore}
+              onLoadMore={queue.waiting.loadMore}
               waiting
               workspaceId={workspaceId}
-              view={view}
+              search={convSearch}
             />
           )}
-          {queue.rest.length > 0 && (
+          {queue.rest.rows.length > 0 && (
             <SideList
               label={t(resolved ? "queue.resolved" : "queue.open")}
-              rows={queue.rest}
+              rows={queue.rest.rows}
+              nextCursor={queue.rest.nextCursor}
+              loadingMore={queue.rest.loadingMore}
+              onLoadMore={queue.rest.loadMore}
               workspaceId={workspaceId}
-              view={view}
+              search={convSearch}
             />
           )}
         </section>
@@ -139,7 +215,11 @@ export function DeskScreen() {
       </div>
     );
 
-  const empty = queue.waiting.length === 0 && queue.rest.length === 0;
+  const empty = queue.waiting.rows.length === 0 && queue.rest.rows.length === 0;
+  const mineActive = filters.assignee === "mine";
+  const unassignedActive = filters.assignee === "unassigned";
+  const openSearch = cleanSearch({ ...urlSearch, view: undefined, q: filters.q });
+  const resolvedSearch = cleanSearch({ ...urlSearch, view: "resolved", q: filters.q });
   return (
     <div className="desk">
       <QueueTitle />
@@ -147,7 +227,12 @@ export function DeskScreen() {
         <Screen>
           <div className="desk-queue__tools">
             {resolved && (
-              <AppLink className="desk-queue__back" route="desk" params={{ workspaceId }}>
+              <AppLink
+                className="desk-queue__back"
+                route="desk"
+                params={{ workspaceId }}
+                {...linkSearchProp(openSearch)}
+              >
                 <Icon icon={ArrowLeft} size="sm" />
                 {t("queue.backToOpen")}
               </AppLink>
@@ -157,13 +242,32 @@ export function DeskScreen() {
               className="desk-queue__search"
               aria-label={t("queue.search")}
               placeholder={t("queue.search")}
-              value={filters.search}
-              onChange={(e) => setFilters((f) => ({ ...f, search: e.target.value }))}
+              value={searchDraft}
+              onChange={(e) => handleSearchChange(e.target.value)}
             />
+            <div className="desk-queue__quick">
+              <Button
+                size="sm"
+                variant={mineActive ? "secondary" : "quiet"}
+                aria-pressed={mineActive}
+                onClick={() => updateFilters({ assignee: mineActive ? undefined : "mine" })}
+              >
+                {t("queue.mine")}
+              </Button>
+              <Button
+                size="sm"
+                variant={unassignedActive ? "secondary" : "quiet"}
+                aria-pressed={unassignedActive}
+                onClick={() => updateFilters({ assignee: unassignedActive ? undefined : "unassigned" })}
+              >
+                {t("queue.unassigned")}
+              </Button>
+            </div>
             <FilterMenu
               filters={filters}
-              setFilters={setFilters}
+              updateFilters={updateFilters}
               bridges={canConfigure ? bridges : undefined}
+              sectors={sectors}
             />
             <AppLink
               className="desk-queue__health-link"
@@ -207,19 +311,30 @@ export function DeskScreen() {
             />
           ) : (
             <>
-              {queue.waiting.length > 0 && (
-                <Group list label={t("queue.waiting")}>
-                  {queue.waiting.map((c) => (
-                    <ConversationRow key={c.id} c={c} waiting workspaceId={workspaceId} view={view} />
-                  ))}
-                </Group>
+              {queue.waiting.rows.length > 0 && (
+                <QueueSection
+                  section="waiting"
+                  label={t("queue.waiting")}
+                  rows={queue.waiting.rows}
+                  nextCursor={queue.waiting.nextCursor}
+                  loadingMore={queue.waiting.loadingMore}
+                  onLoadMore={queue.waiting.loadMore}
+                  waiting
+                  workspaceId={workspaceId}
+                  search={convSearch}
+                />
               )}
-              {queue.rest.length > 0 && (
-                <Group list label={t(resolved ? "queue.resolved" : "queue.open")}>
-                  {queue.rest.map((c) => (
-                    <ConversationRow key={c.id} c={c} workspaceId={workspaceId} view={view} />
-                  ))}
-                </Group>
+              {queue.rest.rows.length > 0 && (
+                <QueueSection
+                  section={resolved ? "resolved" : "open"}
+                  label={t(resolved ? "queue.resolved" : "queue.open")}
+                  rows={queue.rest.rows}
+                  nextCursor={queue.rest.nextCursor}
+                  loadingMore={queue.rest.loadingMore}
+                  onLoadMore={queue.rest.loadMore}
+                  workspaceId={workspaceId}
+                  search={convSearch}
+                />
               )}
             </>
           )}
@@ -227,7 +342,7 @@ export function DeskScreen() {
             <Group className="desk-queue__more">
               <Row
                 title={t("queue.resolved")}
-                link={<AppLink route="desk" params={{ workspaceId }} search={{ view: "resolved" }} exact />}
+                link={<AppLink route="desk" params={{ workspaceId }} search={resolvedSearch} exact />}
               />
             </Group>
           )}
@@ -263,16 +378,56 @@ function Unread({ count }: { count: number }) {
   );
 }
 
+function QueueSection({
+  section,
+  label,
+  rows,
+  nextCursor,
+  loadingMore,
+  onLoadMore,
+  waiting = false,
+  workspaceId,
+  search,
+}: {
+  section: "waiting" | "open" | "resolved";
+  label: string;
+  rows: readonly DeskConversation[];
+  nextCursor: string | null;
+  loadingMore: boolean;
+  onLoadMore: () => Promise<void>;
+  waiting?: boolean;
+  workspaceId: string;
+  search: Record<string, string | undefined>;
+}) {
+  const t = useMessages("desk");
+  return (
+    <div className="desk-queue__section" data-section={section}>
+      <Group list label={label}>
+        {rows.map((c) => (
+          <ConversationRow key={c.id} c={c} waiting={waiting} workspaceId={workspaceId} search={search} />
+        ))}
+      </Group>
+      {nextCursor !== null && (
+        <div className="desk-queue__load-more">
+          <Button variant="quiet" size="sm" loading={loadingMore} onClick={() => void onLoadMore()}>
+            {t("queue.loadMore")}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ConversationRow({
   c,
   waiting = false,
   workspaceId,
-  view,
+  search,
 }: {
   c: DeskConversation;
   waiting?: boolean;
   workspaceId: string;
-  view: View["view"];
+  search: Record<string, string | undefined>;
 }) {
   const t = useMessages("desk");
   const ago = useRelativeTime();
@@ -298,7 +453,7 @@ function ConversationRow({
         <AppLink
           route="deskConversation"
           params={{ workspaceId, conversationId: c.id }}
-          {...(view && { search: { view } })}
+          {...linkSearchProp(search)}
         />
       }
     />
@@ -308,16 +463,23 @@ function ConversationRow({
 function SideList({
   label,
   rows,
+  nextCursor,
+  loadingMore,
+  onLoadMore,
   waiting = false,
   workspaceId,
-  view,
+  search,
 }: {
   label: string;
   rows: readonly DeskConversation[];
+  nextCursor: string | null;
+  loadingMore: boolean;
+  onLoadMore: () => Promise<void>;
   waiting?: boolean;
   workspaceId: string;
-  view: View["view"];
+  search: Record<string, string | undefined>;
 }) {
+  const t = useMessages("desk");
   const ago = useRelativeTime();
   return (
     <>
@@ -331,7 +493,7 @@ function SideList({
                 className="desk-side__row"
                 route="deskConversation"
                 params={{ workspaceId, conversationId: c.id }}
-                {...(view && { search: { view } })}
+                {...linkSearchProp(search)}
                 data-unread={c.unreadCount > 0 || undefined}
               >
                 <Channel platform={c.platform} />
@@ -349,24 +511,36 @@ function SideList({
           );
         })}
       </ul>
+      {nextCursor !== null && (
+        <div className="desk-side__load-more">
+          <Button variant="quiet" size="sm" loading={loadingMore} onClick={() => void onLoadMore()}>
+            {t("queue.loadMore")}
+          </Button>
+        </div>
+      )}
     </>
   );
 }
 
 function FilterMenu({
   filters,
-  setFilters,
+  updateFilters,
   bridges,
+  sectors,
 }: {
-  filters: Filters;
-  setFilters: (update: (f: Filters) => Filters) => void;
+  filters: QueueFilters;
+  updateFilters: (patch: Partial<QueueFilters>) => void;
   bridges: readonly { id: string; label: string }[] | undefined;
+  sectors: readonly { id: string; name: string }[] | undefined;
 }) {
   const t = useMessages("desk");
   const bridge = bridges?.find((b) => b.id === filters.bridgeId);
+  const sector = sectors?.find((s) => s.id === filters.sectorId);
   const summary = [
-    filters.platform !== ALL ? t(`platform.${filters.platform}`) : null,
+    filters.platform ? t(`platform.${filters.platform}`) : null,
     bridge ? bridge.label : null,
+    sector ? sector.name : null,
+    filters.pauseReason ? t(`pauseReason.${filters.pauseReason}`) : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -384,8 +558,8 @@ function FilterMenu({
       <MenuContent align="end">
         <MenuLabel>{t("queue.platform")}</MenuLabel>
         <MenuRadioGroup
-          value={filters.platform}
-          onValueChange={(v) => setFilters((f) => ({ ...f, platform: v as Filters["platform"] }))}
+          value={filters.platform ?? ALL}
+          onValueChange={(v) => updateFilters({ platform: v === ALL ? undefined : (v as DeskPlatform) })}
         >
           <MenuRadioItem value={ALL}>{t("queue.allPlatforms")}</MenuRadioItem>
           {DESK_PLATFORMS.map((each) => (
@@ -399,8 +573,8 @@ function FilterMenu({
             <MenuSeparator />
             <MenuLabel>{t("queue.bridge")}</MenuLabel>
             <MenuRadioGroup
-              value={filters.bridgeId}
-              onValueChange={(v) => setFilters((f) => ({ ...f, bridgeId: v }))}
+              value={filters.bridgeId ?? ALL}
+              onValueChange={(v) => updateFilters({ bridgeId: v === ALL ? undefined : v })}
             >
               <MenuRadioItem value={ALL}>{t("queue.allBridges")}</MenuRadioItem>
               {bridges.map((b) => (
@@ -411,6 +585,38 @@ function FilterMenu({
             </MenuRadioGroup>
           </>
         )}
+        {sectors && sectors.length > 0 && (
+          <>
+            <MenuSeparator />
+            <MenuLabel>{t("queue.sector")}</MenuLabel>
+            <MenuRadioGroup
+              value={filters.sectorId ?? ALL}
+              onValueChange={(v) => updateFilters({ sectorId: v === ALL ? undefined : v })}
+            >
+              <MenuRadioItem value={ALL}>{t("queue.allSectors")}</MenuRadioItem>
+              {sectors.map((s) => (
+                <MenuRadioItem key={s.id} value={s.id}>
+                  {s.name}
+                </MenuRadioItem>
+              ))}
+            </MenuRadioGroup>
+          </>
+        )}
+        <MenuSeparator />
+        <MenuLabel>{t("queue.pauseReason")}</MenuLabel>
+        <MenuRadioGroup
+          value={filters.pauseReason ?? ALL}
+          onValueChange={(v) =>
+            updateFilters({ pauseReason: v === ALL ? undefined : (v as DeskPauseReason) })
+          }
+        >
+          <MenuRadioItem value={ALL}>{t("queue.allPauseReasons")}</MenuRadioItem>
+          {DESK_PAUSE_REASONS.map((each) => (
+            <MenuRadioItem key={each} value={each}>
+              {t(`pauseReason.${each}`)}
+            </MenuRadioItem>
+          ))}
+        </MenuRadioGroup>
       </MenuContent>
     </Menu>
   );

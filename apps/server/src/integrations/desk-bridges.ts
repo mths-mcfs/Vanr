@@ -5,7 +5,7 @@ import { injectionNotice, injectionSignals } from "@vanr/core/injection";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { createSealer, type Sealer } from "@vanr/engine/seal";
-import { and, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import {
   canAccessDeskConversation,
@@ -45,6 +45,7 @@ import {
   setFromMeSendingLeaseMs,
 } from "../desk/from-me";
 import { notifyDeskDeliveryFailed, notifyDeskEffectBlocked } from "../desk/notify";
+import { listDeskConversations, toDeskConversation } from "../desk/queue";
 import { nudgeDeskBridgeTurns, nudgeDeskTurnWorker } from "../desk/turn-worker";
 import { reconcileDeskTurnsOnBridgeUpdateInTx, registerDefaultDeskTurnHooks } from "../desk/turns";
 import { badRequest, conflict, HttpError, notFound } from "../http";
@@ -140,7 +141,7 @@ export interface DeskWebhookHeaders {
   unauthAdmitted?: boolean;
 }
 
-export { MAX_ALLOWLIST_ENTRIES, MAX_BLOCKLIST_ENTRIES };
+export { listDeskConversations, MAX_ALLOWLIST_ENTRIES, MAX_BLOCKLIST_ENTRIES, toDeskConversation };
 export const MAX_DESK_WEBHOOK_BODY = 256 * 1024;
 const MAX_RESP_BYTES = 16 * 1024;
 const OUT_TIMEOUT = 15_000;
@@ -434,32 +435,6 @@ export function toDeskBridge(deps: AppDeps, row: BridgeRow, sec?: Secrets): T.De
     webhookSecretConfigured: Boolean(wh),
     verifyTokenConfigured: Boolean(vh),
     apiTokenConfigured: Boolean(s.apiToken),
-    createdAt: createdAt.toISOString(),
-    updatedAt: updatedAt.toISOString(),
-  };
-}
-
-export function toDeskConversation(row: ConvRow): T.DeskConversation {
-  const {
-    workspaceId: _w,
-    inboundSeq: _is,
-    bindingRevision: _br,
-    automationGeneration: _ag,
-    pauseSlaNotifiedAt: _psn,
-    pausedAt,
-    pauseExpiresAt,
-    pauseSlaAt,
-    lastMessageAt,
-    createdAt,
-    updatedAt,
-    ...rest
-  } = row;
-  return {
-    ...rest,
-    pausedAt: pausedAt?.toISOString() ?? null,
-    pauseExpiresAt: pauseExpiresAt?.toISOString() ?? null,
-    pauseSlaAt: pauseSlaAt?.toISOString() ?? null,
-    lastMessageAt: lastMessageAt?.toISOString() ?? null,
     createdAt: createdAt.toISOString(),
     updatedAt: updatedAt.toISOString(),
   };
@@ -2125,42 +2100,6 @@ export async function receiveDeskWebhook(
     if (rem <= 0) inFlight.delete(bridge.id);
     else inFlight.set(bridge.id, rem);
   }
-}
-
-export async function listDeskConversations(
-  deps: AppDeps,
-  me: WorkspaceMember,
-  f: {
-    platform?: T.DeskPlatform;
-    bridgeId?: string;
-    status?: T.DeskConversationStatus;
-    assignedUserId?: string;
-    q?: string;
-    limit?: number;
-  },
-): Promise<T.DeskConversation[]> {
-  const conds = [visibleDeskConversationsSql(me)];
-  if (f.platform) conds.push(eq(convs.platform, f.platform));
-  if (f.bridgeId) conds.push(eq(convs.bridgeId, f.bridgeId));
-  if (f.status) conds.push(eq(convs.status, f.status));
-  if (f.assignedUserId) conds.push(eq(convs.assignedUserId, f.assignedUserId));
-  if (f.q?.trim()) {
-    const pat = `%${f.q.trim().replace(/[%_\\]/g, "\\$&")}%`;
-    const search = or(
-      ilike(convs.contactName, pat),
-      ilike(convs.contactHandle, pat),
-      ilike(convs.subject, pat),
-      ilike(convs.lastMessagePreview, pat),
-    );
-    if (search) conds.push(search);
-  }
-  const rows = await deps.db
-    .select()
-    .from(convs)
-    .where(and(...conds))
-    .orderBy(desc(convs.lastMessageAt), desc(convs.createdAt))
-    .limit(Math.min(Math.max(f.limit ?? 50, 1), 200));
-  return rows.map(toDeskConversation);
 }
 
 export async function updateDeskConversation(
