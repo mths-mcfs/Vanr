@@ -10,6 +10,8 @@ import {
   runnerOfService,
   validateProcessSpec,
 } from "@vanr/core/process-spec";
+import { log } from "../logger";
+import { errorText } from "./motor-ports";
 import { classifyConnectorAction, stricter } from "./simulate";
 
 export interface BuilderContext {
@@ -36,11 +38,19 @@ export type BuilderCompleter = (input: {
   caller: BuilderCaller | null;
 }) => Promise<string>;
 
+export type BuilderFallbackReason = "no_completer" | "model_error" | "invalid_json" | "invalid_spec";
+
+export interface BuilderFallback {
+  reason: BuilderFallbackReason;
+  error?: string;
+}
+
 export interface BuilderResult {
   spec: ProcessSpec;
   issues: ProcessSpecIssue[];
   summary: string;
   source: "model" | "rules";
+  fallback?: BuilderFallback;
 }
 
 const PT_HINTS =
@@ -63,6 +73,7 @@ export async function draftProcess(input: {
   const description = input.description.trim();
   const language = input.language ?? detectLanguage(description);
   const context = input.context ?? {};
+  let fallback: BuilderFallback = { reason: "no_completer" };
   if (input.completer) {
     try {
       const text = await input.completer({
@@ -73,8 +84,8 @@ export async function draftProcess(input: {
         caller: input.caller ?? null,
       });
       const read = readModelSpec(text);
-      if (read) {
-        const fromModel = reclassified(read);
+      if (read.ok) {
+        const fromModel = reclassified(read.spec);
         const result = validateProcessSpec(fromModel);
         const spec = result.ok ? result.spec : fromModel;
         return {
@@ -84,7 +95,15 @@ export async function draftProcess(input: {
           source: "model",
         };
       }
-    } catch {}
+      fallback = { reason: read.reason, error: read.error };
+    } catch (err) {
+      fallback = { reason: "model_error", error: errorText(err) };
+    }
+    log.warn("process.builder_fallback", {
+      reason: fallback.reason,
+      error: fallback.error,
+      ...(input.caller ? { workspaceId: input.caller.workspaceId, sectorId: input.caller.sectorId } : {}),
+    });
   }
   const spec = reclassified(ruleDraft(description, language, context, input.name));
   const result = validateProcessSpec(spec);
@@ -94,6 +113,7 @@ export async function draftProcess(input: {
     issues: [...(result.ok ? [] : result.issues), ...contextIssues(final, language)],
     summary: summarize(final, language),
     source: "rules",
+    fallback,
   };
 }
 
@@ -174,14 +194,26 @@ const grantedFolder = (context: BuilderContext, runnerId: string, folder: unknow
   typeof folder === "string" &&
   !!context.runners?.some((r) => r.id === runnerId && r.folders.includes(folder));
 
-function readModelSpec(text: string): ProcessSpec | null {
+type ModelSpecRead =
+  | { ok: true; spec: ProcessSpec }
+  | { ok: false; reason: "invalid_json" | "invalid_spec"; error: string };
+
+function readModelSpec(text: string): ModelSpecRead {
   const trimmed = text.trim();
+  const body = (FENCE.exec(trimmed)?.[1] ?? trimmed).trim();
+  let raw: unknown;
   try {
-    const parsed = processSpecSchema.safeParse(JSON.parse((FENCE.exec(trimmed)?.[1] ?? trimmed).trim()));
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
+    raw = JSON.parse(body);
+  } catch (err) {
+    return { ok: false, reason: "invalid_json", error: errorText(err) };
   }
+  const parsed = processSpecSchema.safeParse(raw);
+  if (parsed.success) return { ok: true, spec: parsed.data };
+  const summary = parsed.error.issues
+    .slice(0, 5)
+    .map((i) => (i.path.length > 0 ? `${i.path.join(".")}: ${i.message}` : i.message))
+    .join("; ");
+  return { ok: false, reason: "invalid_spec", error: errorText(summary || parsed.error.message) };
 }
 
 const strip = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
@@ -234,7 +266,6 @@ function durationMs(text: string): number | null {
   const m = DURATION.exec(strip(text));
   if (!m) return null;
   const n = /^\d+$/.test(m[1] as string) ? Number(m[1]) : (NUMBER_WORDS[m[1] as string] ?? 1);
-  // 0 duration is rejected because `wait_duration.durationMs` must be positive.
   if (!(n > 0)) return null;
   const unit = (m[2] as string).replace(/s$/, "");
   const ms = UNIT_MS[unit] ?? UNIT_MS[unit.replace(/s$/, "")];

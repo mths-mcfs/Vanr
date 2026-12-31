@@ -14,6 +14,10 @@ export default {
   "list.search": "Find a sector",
   "list.noMatch": "No sector matches the search.",
   "list.paused": "paused",
+  "list.summary.failed": { one: "{count} failed", other: "{count} failed" },
+  "list.summary.pending": { one: "{count} waiting", other: "{count} waiting" },
+  "list.summary.pendingMore": "{count}+ waiting",
+  "list.summary.budget": "{spent} of {cap}",
   "list.archived": "Archived",
   "list.empty.admin": "No sectors yet. Create one for each part of the business: support, sales, finance.",
   "list.empty.member": "No sectors yet. An admin of the workspace creates them.",
@@ -143,6 +147,7 @@ export default {
   "knowledge.wiki": "Open the wiki",
   "knowledge.title": "Knowledge",
   "knowledge.failed": "The sector's pages could not be loaded",
+  "knowledge.basesFailed": "The sector's bases could not be loaded",
   "knowledge.empty":
     "No pages belong to this sector yet. Write its policies in the wiki and set this sector on each page.",
   "knowledge.updated": "revised {when}",

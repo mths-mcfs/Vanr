@@ -217,6 +217,7 @@ export class FakeSectors {
       kind: "database",
       page: { slug: "paper-suppliers", title: "Paper suppliers" },
       rowCount: 42,
+      sectorId: null,
       tableId: "tbl_stock",
       title: "Paper stock",
       updatedAt: AT,
@@ -363,6 +364,63 @@ export class FakeSectors {
         const archived = params.archived === "1";
         const rows = this.sectors.filter((row) => archived || row.archivedAt === null);
         return reply(200, { sectors: rows.map((row) => this.shown(scope, row)) });
+      }),
+      listSectorSummaries: within((scope, params) => {
+        if (params.window !== undefined && params.window !== "7d" && params.window !== "30d") {
+          return fail(400, "invalid_request", "Invalid window");
+        }
+        const window: T.CoverageWindow = params.window === "30d" ? "30d" : "7d";
+        const money = can(scope.role, "view_usage");
+        const nowMs = Date.parse(AT);
+        const sinceMs = nowMs - (window === "30d" ? 30 : 7) * 86_400_000;
+        const rows = this.sectors
+          .filter((row) => row.archivedAt === null && this.access(scope, row.id).member)
+          .sort((a, b) => a.name.localeCompare(b.name));
+        const summaries = rows.map((row) => {
+          const sectorRuns = this.runs.filter((item) => item.sectorId === row.id && item.mode === "live");
+          const activeRuns = sectorRuns.filter(
+            (item) =>
+              item.status === "queued" ||
+              item.status === "running" ||
+              item.status === "waiting" ||
+              item.status === "paused",
+          ).length;
+          const inWindow = (item: T.ProcessRun) => {
+            if (item.finishedAt === null) return false;
+            const ms = Date.parse(item.finishedAt);
+            return ms > sinceMs && ms <= nowMs;
+          };
+          const succeeded = sectorRuns.filter((item) => item.status === "succeeded" && inWindow(item)).length;
+          const failed = sectorRuns.filter((item) => item.status === "failed" && inWindow(item)).length;
+          const rawOpen = this.decisions.filter(
+            (item) => item.sectorId === row.id && item.status === "pending",
+          ).length;
+          const cov = this.coverage.get(`${row.id}/${window}`) ?? {
+            automatic: 0,
+            blocked: 0,
+            gaps: 0,
+            total: 0,
+          };
+          const budget = this.budgets.get(row.id);
+          return {
+            sectorId: row.id,
+            name: row.name,
+            slug: row.slug,
+            status: row.status,
+            pausedReason: row.pausedReason,
+            activeRuns,
+            succeeded,
+            failed,
+            pendingDecisions: Math.min(rawOpen, 100),
+            pendingDecisionsMore: rawOpen > 100,
+            coverage: { ...cov, sectorId: row.id, window },
+            ...(money && {
+              spendUsd: budget?.spentUsd ?? 0,
+              capUsd: budget ? budget.limitUsd : row.budgetPerMonthUsd,
+            }),
+          };
+        });
+        return reply(200, { summaries });
       }),
       createSector: within((scope, params) => {
         if (!can(scope.role, "configure")) return fail(403, "forbidden", "Forbidden");

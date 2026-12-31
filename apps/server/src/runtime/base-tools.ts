@@ -373,6 +373,7 @@ const queryBase = define({
                 computed: dbRows.computed,
                 version: dbRows.version,
                 calcVersion: dbRows.calcVersion,
+                untrusted: dbRows.untrusted,
                 createdBy: dbRows.createdBy,
                 editedBy: dbRows.editedBy,
                 createdAt: dbRows.createdAt,

@@ -8,7 +8,7 @@ import { z } from "zod";
 
 export { RUNNER_VERSION } from "@vanr/product";
 
-const HOME_ENV = `${PRODUCT.slug.toUpperCase()}_RUNNER_HOME`;
+export const HOME_ENV = `${PRODUCT.slug.toUpperCase()}_RUNNER_HOME`;
 
 export interface AcpConfig {
   command: string;

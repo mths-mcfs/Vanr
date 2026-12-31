@@ -247,20 +247,7 @@ export default function BiQueryPanel({
   const baseChoices = useMemo(() => {
     const list = basesQuery.data ?? [];
     if (list.some((b) => b.id === currentBase.id)) return list;
-    return [
-      {
-        id: currentBase.id,
-        title: currentBase.title,
-        icon: currentBase.icon,
-        kind: currentBase.kind,
-        tableId: currentBase.tableId,
-        page: currentBase.page,
-        rowCount: currentBase.rowCount,
-        createdBy: currentBase.createdBy,
-        updatedAt: currentBase.updatedAt,
-      },
-      ...list,
-    ];
+    return [currentBase, ...list];
   }, [basesQuery.data, currentBase]);
 
   const [primaryId, setPrimaryId] = useState(currentBase.id);

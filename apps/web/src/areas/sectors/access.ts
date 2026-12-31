@@ -91,10 +91,15 @@ export const isForbidden = (error: unknown) => isApiError(error) && error.status
 export function useMoney(): (usd: number) => string {
   const { locale } = useLocale();
   return useCallback(
-    (usd: number) =>
-      new Intl.NumberFormat(locale, { style: "currency", currency: "USD", maximumFractionDigits: 2 }).format(
-        usd,
-      ),
+    (usd: number) => {
+      const cents = Number.isInteger(usd) ? 0 : 2;
+      return new Intl.NumberFormat(locale, {
+        style: "currency",
+        currency: "USD",
+        minimumFractionDigits: cents,
+        maximumFractionDigits: cents,
+      }).format(usd);
+    },
     [locale],
   );
 }

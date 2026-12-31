@@ -25,6 +25,7 @@ export type FakeBase = {
   rows: FakeRow[];
   linked?: boolean;
   pageId?: string | null;
+  sectorId?: string | null;
   sourceFileId?: string | null;
 };
 
@@ -313,6 +314,7 @@ export class FakeBases {
       kind: base.linked ? "linked" : "database",
       page: null,
       rowCount: base.linked ? 0 : base.rows.length,
+      sectorId: base.sectorId ?? null,
       tableId: base.linked ? null : base.table.id,
       title: base.title,
       updatedAt: base.updatedAt,

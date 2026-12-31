@@ -46,6 +46,10 @@ export const nullValue = primitive("null", (v): v is null => v === null);
 /** Raw bytes decoded from a binary frame (never JSON). */
 export const bytes = primitive("bytes", (v): v is Uint8Array => v instanceof Uint8Array);
 export const unknown: Schema<unknown> = { expected: "any value", check: (v) => ok(v) };
+export const never: Schema<never> = {
+  expected: "never",
+  check: (_v, path) => fail(path, "never"),
+};
 
 type Literal = string | number | boolean;
 

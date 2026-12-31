@@ -263,13 +263,53 @@ export class FakeProcesses {
     }
     if (verb === "GET" && path === "/processes") {
       route("listProcesses");
-      return ok({
-        processes: this.processes.filter(
+      const since7d = Date.parse(now) - 7 * 86_400_000;
+      const processes = this.processes
+        .filter(
           (each) =>
             (query.sectorId === undefined || each.sectorId === query.sectorId) &&
             (query.archived === "1" || each.status !== "archived"),
-        ),
-      });
+        )
+        .map((each) => {
+          const published =
+            each.version === null
+              ? undefined
+              : this.versions.find((v) => v.processId === each.id && v.n === each.version);
+          const publishedTriggers =
+            published !== undefined && Array.isArray(published.spec.triggers)
+              ? published.spec.triggers
+              : null;
+          const liveRuns = this.runs
+            .filter((r) => r.processId === each.id && r.mode === "live")
+            .sort(
+              (a, b) =>
+                Date.parse(b.createdAt) - Date.parse(a.createdAt) || (b.id > a.id ? 1 : b.id < a.id ? -1 : 0),
+            );
+          const latest = liveRuns[0];
+          return {
+            ...each,
+            publishedTriggers,
+            lastRunSummary: {
+              lastRun:
+                latest === undefined
+                  ? null
+                  : {
+                      id: latest.id,
+                      status: latest.status,
+                      createdAt: latest.createdAt,
+                      finishedAt: latest.finishedAt,
+                    },
+              failedCount7d: liveRuns.filter(
+                (r) => r.status === "failed" && Date.parse(r.finishedAt ?? r.createdAt) >= since7d,
+              ).length,
+              waitingCount: liveRuns.filter((r) => r.status === "waiting").length,
+              waitingDecisionCount: liveRuns.filter(
+                (r) => r.status === "waiting" && r.wait?.kind === "decision",
+              ).length,
+            },
+          };
+        });
+      return ok({ processes });
     }
     if (verb === "POST" && path === "/processes") {
       route("createProcess");

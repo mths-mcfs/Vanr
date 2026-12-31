@@ -74,3 +74,50 @@ export interface KnowledgeCoverage {
   total: number;
   window: CoverageWindow;
 }
+
+export interface DecisionBriefOption {
+  choice: string;
+  consequence?: string | null;
+  label: string;
+  recommended?: boolean;
+}
+
+export interface DecisionBriefEvidence {
+  excerpt?: string | null;
+  href?: string | null;
+  kind: string;
+  label: string;
+  refId?: string | null;
+}
+
+export interface DecisionBrief {
+  evidence: DecisionBriefEvidence[];
+  ifIgnored: string;
+  options: DecisionBriefOption[];
+  question: string;
+  recommendation: string | null;
+  whyNow: string;
+}
+
+export type DecisionOutcomeStatus = "ambiguous" | "canceled" | "failed" | "pending" | "succeeded";
+
+export interface DecisionOutcomeRecord {
+  id: string;
+  createdAt: string;
+  decisionItemId: string;
+  detail: string | null;
+  effectKind: string;
+  recordedAt: string;
+  status: DecisionOutcomeStatus;
+  targetId: string | null;
+  targetKind: string | null;
+}
+
+export interface ActionableDecisionsSummary {
+  byKind: Partial<Record<DecisionKind, number>>;
+  bySector: { count: number; sectorId: string | null }[];
+  groupCount: number;
+  overdue: number;
+  total: number;
+  updatedAt: string;
+}

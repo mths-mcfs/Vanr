@@ -1468,6 +1468,11 @@
       "path": "/api/v1/workspaces/:workspaceId/sectors/:sectorId/members"
     },
     { "name": "listSectors", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/sectors" },
+    {
+      "name": "listSectorSummaries",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/sectors/summary"
+    },
     { "name": "listSkills", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/skills" },
     {
       "name": "listStorageMigrationStatus",

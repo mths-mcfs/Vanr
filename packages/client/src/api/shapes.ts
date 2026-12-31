@@ -237,6 +237,23 @@ export const SectorBudgetStatus = s.object({
 });
 export type SectorBudgetStatus = Infer<typeof SectorBudgetStatus>;
 
+export const SectorActivitySummary = s.object({
+  sectorId: s.string,
+  name: s.string,
+  slug: s.string,
+  status: C.SectorStatus,
+  pausedReason: s.nullable(s.string),
+  activeRuns: s.number,
+  succeeded: s.number,
+  failed: s.number,
+  pendingDecisions: s.number,
+  pendingDecisionsMore: s.boolean,
+  coverage: C.KnowledgeCoverage,
+  spendUsd: s.optional(s.number),
+  capUsd: s.optional(s.nullable(s.number)),
+});
+export type SectorActivitySummary = Infer<typeof SectorActivitySummary>;
+
 export const ProcessSpecIssue = s.object({
   code: s.string,
   message: s.string,

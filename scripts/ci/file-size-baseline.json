@@ -108,7 +108,6 @@
   "packages/core/src/bases/view.ts": 971,
   "packages/core/src/command-policy.ts": 1174,
   "packages/core/src/formula/functions.ts": 1011,
-  "packages/core/src/runner-protocol.ts": 807,
   "packages/core/src/wiki/links.ts": 1176,
   "packages/core/src/wiki/milkdown.ts": 1141,
   "packages/core/src/wiki/provenance.ts": 2751,

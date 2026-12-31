@@ -13,6 +13,7 @@ import { acpConfigSchema, configPath, RUNNER_VERSION, readConfig, runnerHome, wr
 import { runMcpStdio } from "./mcp";
 import { PairingError, pair } from "./pair";
 import { openSandbox } from "./sandbox";
+import { installService, renderServiceManifest, serviceStatus, uninstallService } from "./service";
 import { rollbackUpdate, runningBundle, UpdateError, update } from "./update";
 
 const BIN = PRODUCT.runnerName;
@@ -31,6 +32,7 @@ const HELP = `${BIN} ${RUNNER_VERSION}
 
   ${BIN} pair --server <url> [--name <name>] [--dir <folder>] [--no-exec] [--new]
   ${BIN} start
+  ${BIN} service install [--print] | uninstall | status
   ${BIN} status
   ${BIN} folders list | allow <path> [--agent <handle>] | remove <path> [--agent <handle>]
   ${BIN} tools list | enable <${MANAGEABLE_TOOLS.join("|")}> | disable <tool>
@@ -149,6 +151,37 @@ export async function main(argv: string[]): Promise<number> {
       const s = (await openSandbox({ disabled: !cfg.sandbox })).status();
       console.log(`${s.state}${s.engine ? ` (${s.engine})` : ""}${s.reason ? `: ${s.reason}` : ""}`);
       return 0;
+    }
+    case "service": {
+      const [sub, ...rest] = args;
+      const serviceOpts = { runnerHome: home, runnerName: BIN, command: selfCommand("start") };
+      try {
+        if (sub === "install") {
+          if (has(rest, "--print")) {
+            console.log(renderServiceManifest(serviceOpts).content);
+            return 0;
+          }
+          const manifest = installService(serviceOpts);
+          console.log(`Installed and started ${manifest.name} (${manifest.path}).`);
+          return 0;
+        }
+        if (sub === "uninstall") {
+          const result = uninstallService(serviceOpts);
+          console.log(result.removed ? `Uninstalled ${result.name}.` : `${result.name} was not installed.`);
+          return 0;
+        }
+        if (sub === "status") {
+          const s = serviceStatus(serviceOpts);
+          const extra = s.enabled === undefined ? "" : s.enabled ? ", enabled" : ", disabled";
+          console.log(`${s.state} (${s.platform}: ${s.name} at ${s.path}${extra})`);
+          return 0;
+        }
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+      console.error(HELP);
+      return 1;
     }
     case "mcp":
       return runMcpStdio();

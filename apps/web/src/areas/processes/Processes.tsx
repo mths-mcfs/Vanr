@@ -1,5 +1,7 @@
+import type { ResultOf } from "@vanr/client";
 import { useApiQuery } from "@vanr/client/react";
-import type { Process, ProcessRun } from "@vanr/contract";
+import type { ProcessRun } from "@vanr/contract";
+import { processTriggerSchema } from "@vanr/core/process-spec";
 import { Button, Group, Input, Row, type RowValueTone, Screen, Select, SelectItem } from "@vanr/ui";
 import { Plus } from "lucide-react";
 import { useId, useState } from "react";
@@ -14,6 +16,8 @@ import { type ProcessTrigger, readSpec } from "./spec.ts";
 
 const SHELVES = ["live", "archived"] as const;
 type Shelf = (typeof SHELVES)[number];
+type ProcessListItem = ResultOf<"listProcesses">[number];
+const triggersSchema = z.array(processTriggerSchema);
 const SEARCH_FROM = 8;
 const RECENT_RUNS = 5;
 
@@ -42,7 +46,6 @@ function ProcessesView({ workspaceId }: { workspaceId: string }) {
   const toList = () => void go("processes", { workspaceId });
 
   if (search.new === "1") {
-    // Whether the person may make one is known once the sectors and their leads are read.
     if (sectors.query.isPending || !access.settled)
       return (
         <>
@@ -50,7 +53,6 @@ function ProcessesView({ workspaceId }: { workspaceId: string }) {
           <ScreenLoading />
         </>
       );
-    // Anyone who may not make a process and opens the form's address gets the list.
     if (mayCreate) return <NewProcess workspaceId={workspaceId} preset={search.sector} onCancel={toList} />;
   }
   return (
@@ -103,7 +105,6 @@ function ProcessList({
     );
   }
 
-  // The server lists the archived ones with the rest when asked for them; the shelf shows one kind.
   const onShelf = list.data.filter((process) => (shelf === "archived") === (process.status === "archived"));
   const searchable = onShelf.length >= SEARCH_FROM || text !== "";
   const needle = searchable ? text.trim().toLocaleLowerCase() : "";
@@ -181,8 +182,11 @@ function ProcessList({
   );
 }
 
-function bySector(processes: readonly Process[], order: readonly string[]): [string, Process[]][] {
-  const groups = new Map<string, Process[]>(order.map((sectorId) => [sectorId, []]));
+function bySector(
+  processes: readonly ProcessListItem[],
+  order: readonly string[],
+): [string, ProcessListItem[]][] {
+  const groups = new Map<string, ProcessListItem[]>(order.map((sectorId) => [sectorId, []]));
   for (const process of processes) {
     const group = groups.get(process.sectorId);
     if (group === undefined) groups.set(process.sectorId, [process]);
@@ -191,21 +195,22 @@ function bySector(processes: readonly Process[], order: readonly string[]): [str
   return [...groups].filter(([, each]) => each.length > 0);
 }
 
-function ProcessRow({ workspaceId, process }: { workspaceId: string; process: Process }) {
+function ProcessRow({ workspaceId, process }: { workspaceId: string; process: ProcessListItem }) {
   const published = process.version;
+  const needVersion = process.publishedTriggers === undefined && published !== null;
+  const needRuns = process.lastRunSummary === undefined && published !== null;
   const version = useApiQuery(
     "getProcessVersion",
-    published === null ? undefined : { workspaceId, processId: process.id, n: String(published) },
-    { enabled: published !== null },
+    needVersion ? { workspaceId, processId: process.id, n: String(published) } : undefined,
+    { enabled: needVersion },
   );
   const runs = useApiQuery(
     "listProcessRuns",
-    published === null ? undefined : { workspaceId, processId: process.id, query: { limit: RECENT_RUNS } },
-    { enabled: published !== null },
+    needRuns ? { workspaceId, processId: process.id, query: { limit: RECENT_RUNS } } : undefined,
+    { enabled: needRuns },
   );
   const detail = useWhenItRuns(process, version.data?.spec);
   const state = useStanding(process, runs.data?.runs);
-  // The link is named by the process alone; when it runs and how it stands describe it.
   const id = useId();
   const described = [detail !== "" && `${id}-detail`, state !== undefined && `${id}-value`].filter(Boolean);
   return (
@@ -228,33 +233,48 @@ function ProcessRow({ workspaceId, process }: { workspaceId: string; process: Pr
   );
 }
 
-function useWhenItRuns(process: Process, published: unknown): string {
+function useWhenItRuns(process: ProcessListItem, published: unknown): string {
   const t = useMessages("processes");
   if (process.status === "paused" && process.pausedReason !== null && process.pausedReason.trim() !== "")
     return process.pausedReason;
   const trigger = (each: ProcessTrigger) =>
     each.kind === "event" ? t("row.when.event", { event: each.event }) : t(`row.when.${each.kind}`);
-  const spec = readSpec(process.version === null ? process.draftSpec : published);
-  return (spec?.triggers ?? []).map(trigger).join(" · ");
+  if (process.version === null) return (readSpec(process.draftSpec)?.triggers ?? []).map(trigger).join(" · ");
+  if (process.publishedTriggers !== undefined) {
+    const parsed = triggersSchema.safeParse(process.publishedTriggers);
+    return (parsed.success ? parsed.data : []).map(trigger).join(" · ");
+  }
+  return (readSpec(published)?.triggers ?? []).map(trigger).join(" · ");
 }
 
 function useStanding(
-  process: Process,
+  process: ProcessListItem,
   runs: readonly ProcessRun[] | undefined,
 ): { text: string; tone: RowValueTone } | undefined {
   const t = useMessages("processes");
   const when = useRelativeTime();
   const muted = (text: string) => ({ text, tone: "muted" as const });
-  const live = runs?.filter((run) => run.mode === "live");
-  if (live?.some((run) => run.status === "waiting" && run.wait?.kind === "decision"))
-    return { text: t("row.last.decision"), tone: "decision" };
+  const summary =
+    process.lastRunSummary !== undefined
+      ? {
+          hasDecision: process.lastRunSummary.waitingDecisionCount > 0,
+          lastRun: process.lastRunSummary.lastRun,
+        }
+      : runs === undefined
+        ? undefined
+        : {
+            hasDecision: runs.some(
+              (run) => run.mode === "live" && run.status === "waiting" && run.wait?.kind === "decision",
+            ),
+            lastRun: runs.find((run) => run.mode === "live") ?? null,
+          };
+  if (summary?.hasDecision) return { text: t("row.last.decision"), tone: "decision" };
   if (process.status === "paused") return muted(t("row.state.paused"));
   if (process.version === null) return muted(t("row.state.draft"));
-  if (live === undefined) return undefined;
-  const last = live[0];
-  if (last === undefined) return muted(t("row.last.none"));
-  const at = when(last.finishedAt ?? last.createdAt);
-  switch (last.status) {
+  if (summary === undefined) return undefined;
+  if (summary.lastRun === null) return muted(t("row.last.none"));
+  const at = when(summary.lastRun.finishedAt ?? summary.lastRun.createdAt);
+  switch (summary.lastRun.status) {
     case "queued":
     case "running":
       return muted(t("row.last.running"));

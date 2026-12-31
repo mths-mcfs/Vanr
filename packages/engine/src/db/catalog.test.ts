@@ -36,6 +36,7 @@ import searchTitleTrgmGistIdx from "./fixtures/catalog-search-title-trgm-gist-id
 import secureBrowserP1 from "./fixtures/catalog-secure-browser-p1.json";
 import secureRunnerP1 from "./fixtures/catalog-secure-runner-p1.json";
 import singletonPrincipalCutover from "./fixtures/catalog-singleton-principal-cutover.json";
+import untrustedProvenanceAndArtifacts from "./fixtures/catalog-untrusted-provenance-and-artifacts.json";
 import wikiAnnotations from "./fixtures/catalog-wiki-annotations.json";
 import wikiNotionMeta from "./fixtures/catalog-wiki-notion-meta.json";
 import { MIGRATIONS_DIR, openDb } from "./index";
@@ -1954,6 +1955,7 @@ const additions: MigrationDelta[] = [
   deskCredentialHealth,
   deskIntents,
   deskFacts,
+  untrustedProvenanceAndArtifacts,
 ];
 
 const sections = [

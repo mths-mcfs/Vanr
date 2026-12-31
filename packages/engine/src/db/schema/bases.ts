@@ -1,6 +1,16 @@
 import type { BasePropDef, BaseViewConfig } from "@vanr/contract";
 import { sql } from "drizzle-orm";
-import { foreignKey, index, integer, jsonb, pgTable, text, unique, uniqueIndex } from "drizzle-orm/pg-core";
+import {
+  boolean,
+  foreignKey,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  unique,
+  uniqueIndex,
+} from "drizzle-orm/pg-core";
 import { createdAt, ts, updatedAt } from "./columns";
 import type { Actor } from "./content";
 import type { Props } from "./json";
@@ -85,6 +95,7 @@ export const dbRows = pgTable(
     body: text("body"),
     version: integer("version").notNull().default(1),
     calcVersion: integer("calc_version").notNull().default(1),
+    untrusted: boolean("untrusted").notNull().default(false),
     createdBy: jsonb("created_by").$type<Actor>().notNull(),
     editedBy: jsonb("edited_by").$type<Actor>().notNull(),
     createdAt: createdAt(),
@@ -94,6 +105,7 @@ export const dbRows = pgTable(
     index("db_rows_table_pos_idx").on(t.tableId, sql`${t.position} collate "C"`, t.id),
     index("db_rows_props_gin").using("gin", t.props.op("jsonb_path_ops")),
     index("db_rows_calc_idx").on(t.tableId, t.calcVersion),
+    index("db_rows_untrusted_idx").on(t.tableId).where(sql`untrusted = true`),
   ],
 );
 
