@@ -566,6 +566,7 @@ export async function finishRun(host: RuntimeHost, live: Live, end: FinishEnd): 
     effectiveMessageId = resolved.messageId;
     effectiveErrorCode = resolved.errorCode;
   }
+  live.status = effectiveStatus;
   try {
     await completeFinishSteps(
       host,

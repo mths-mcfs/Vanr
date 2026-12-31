@@ -182,7 +182,11 @@ interface AttemptState {
   requestClosed: boolean;
 }
 
-const toFailure = (state: AttemptState, rec: FailureRecord, canceled = false): InferenceFailure => ({
+const toFailure = (
+  state: Pick<AttemptState, "requestId" | "paidFallbackBlocked">,
+  rec: FailureRecord,
+  canceled = false,
+): InferenceFailure => ({
   ok: false,
   requestId: state.requestId,
   failureClass: rec.failureClass,
@@ -248,30 +252,14 @@ export class InferenceService implements AgentLoopPort {
     const [pHarness, oHarness, pApi, oApi] = [[], [], [], []] as [AiLane[], AiLane[], AiLane[], AiLane[]];
     for (const { account: a } of allowed) {
       const model = input.preferredModel ?? a.model ?? input.sectorProfile?.model ?? null;
+      const base = { mode, accountId: a.id, model, priority: 0 };
       if (a.kind === "runner_harness" && a.runnerId && a.executor) {
         seenHarness.add(`${a.runnerId}:${a.executor}`);
-        const l: AiLane = {
-          kind: "harness",
-          mode,
-          accountId: a.id,
-          runnerId: a.runnerId,
-          executor: a.executor,
-          model,
-          effort: null,
-          priority: 0,
-        };
-        (input.sectorProfile?.runnerId === a.runnerId ? pHarness : oHarness).push(l);
+        const target = input.sectorProfile?.runnerId === a.runnerId ? pHarness : oHarness;
+        target.push({ ...base, kind: "harness", runnerId: a.runnerId, executor: a.executor, effort: null });
       } else if (a.kind === "api_credential" && a.credentialId) {
-        const l: AiLane = {
-          kind: "api",
-          mode,
-          accountId: a.id,
-          credentialId: a.credentialId,
-          model,
-          effort,
-          priority: 0,
-        };
-        (input.sectorProfile?.credentialId === a.credentialId ? pApi : oApi).push(l);
+        const target = input.sectorProfile?.credentialId === a.credentialId ? pApi : oApi;
+        target.push({ ...base, kind: "api", credentialId: a.credentialId, effort });
       }
     }
     const legacyHarness: AiLane[] = [];
@@ -299,19 +287,14 @@ export class InferenceService implements AgentLoopPort {
             pHarness.length + oHarness.length === 0
           )
             personalPlanBlocked = true;
-          const m =
-            input.preferredModel ??
-            (legacy.kind === "remote" ? legacy.model : agent.harnessModel) ??
-            input.sectorProfile?.model ??
-            null;
-          const aid = legacy.kind === "remote" ? (legacy.accountId ?? null) : null;
+          const legacyModel = legacy.kind === "remote" ? legacy.model : agent.harnessModel;
           legacyHarness.push({
             kind: "harness",
             mode,
-            accountId: aid,
+            accountId: legacy.kind === "remote" ? (legacy.accountId ?? null) : null,
             runnerId: legacy.runner?.id ?? null,
             executor: legacy.executor,
-            model: m,
+            model: input.preferredModel ?? legacyModel ?? input.sectorProfile?.model ?? null,
             effort: null,
             priority: 0,
           });
@@ -355,18 +338,16 @@ export class InferenceService implements AgentLoopPort {
     const { session } = opened;
     const cancel = async (): Promise<InferenceFailure> => {
       await session.cancelCurrent();
-      const f = session.lastFailure();
-      if (f) return f;
-      return {
-        ok: false,
-        requestId: session.requestId,
+      const err: FailureRecord = {
         failureClass: "unknown",
         errorCode: "canceled",
         errorMessage: "Canceled",
-        paidFallbackBlocked: false,
-        canceled: true,
         error: new RunCanceled(),
       };
+      return (
+        session.lastFailure() ??
+        toFailure({ requestId: session.requestId, paidFallbackBlocked: false }, err, true)
+      );
     };
     for (;;) {
       const { current, attemptNumber } = session;
@@ -380,17 +361,13 @@ export class InferenceService implements AgentLoopPort {
         return { ok: true, value, requestId: session.requestId, attemptNumber, lane: current.lane };
       } catch (err) {
         if (await session.failover(err, input.signal)) continue;
-        const f = session.lastFailure();
-        if (f) return f;
-        return {
-          ok: false,
-          requestId: session.requestId,
-          failureClass: "unknown",
-          errorCode: "failed",
-          errorMessage: msgOf(err),
-          paidFallbackBlocked: session.paidFallbackBlocked,
-          error: err,
-        };
+        return (
+          session.lastFailure() ??
+          toFailure(
+            { requestId: session.requestId, paidFallbackBlocked: session.paidFallbackBlocked },
+            { failureClass: "unknown", errorCode: "failed", errorMessage: msgOf(err), error: err },
+          )
+        );
       }
     }
   }
@@ -518,19 +495,26 @@ export class InferenceService implements AgentLoopPort {
           await closeFailedReq(closed);
           return null;
         }
-        const next = await svc.selectNextEligibleLane(state, lanes, session.current.laneIndex + 1, signal);
-        if (!next || signal?.aborted) {
-          if (signal?.aborted) lastClosedFailure = await cancelReq(err);
-          else {
-            const finalRec = state.lastFailure ?? rec;
-            lastClosedFailure = toFailure(state, finalRec);
-            await closeFailedReq(finalRec);
+        try {
+          const next = await svc.selectNextEligibleLane(state, lanes, session.current.laneIndex + 1, signal);
+          if (!next || signal?.aborted) {
+            if (signal?.aborted) lastClosedFailure = await cancelReq(err);
+            else {
+              const finalRec = state.lastFailure ?? rec;
+              lastClosedFailure = toFailure(state, finalRec);
+              await closeFailedReq(finalRec);
+            }
+            return null;
           }
-          return null;
+          await svc.startAttempt(state, next);
+          session.current = next;
+          return next;
+        } catch (initErr) {
+          await svc
+            .finishRequest(state, "failed", "unknown", "attempt_init_error", msgOf(initErr), null)
+            .catch(() => {});
+          throw initErr;
         }
-        session.current = next;
-        await svc.startAttempt(state, next);
-        return next;
       },
       closeCompleted: () => closeIfOpen("completed", null, null, null),
       closeFailed: (fc, code, msg) => closeIfOpen("failed", fc, code, msg),
@@ -605,7 +589,7 @@ export class InferenceService implements AgentLoopPort {
     let executor = lane.executor ?? null;
     let credentialId = lane.credentialId ?? null;
     const { workspaceId, route, actorUserId } = state;
-    if (lane.accountId) {
+    if (lane.accountId !== undefined && lane.accountId !== null) {
       const access = await canUseAiExecutionAccount(db, {
         workspaceId,
         accountId: lane.accountId,
@@ -642,11 +626,13 @@ export class InferenceService implements AgentLoopPort {
       accountId = account.id;
       isSharedAccount = account.sharing === "workspace";
     }
-    if (state.mode === "server_managed_loop" && lane.kind === "harness") {
-      const m = "Harness lanes do not support server_managed_loop tool turns";
-      return refuse(accountId, "mode_unsupported", m);
-    }
-    if (lane.kind !== "harness") {
+    if (state.mode === "server_managed_loop" && lane.kind === "harness")
+      return refuse(
+        accountId,
+        "mode_unsupported",
+        "Harness lanes do not support server_managed_loop tool turns",
+      );
+    if (lane.kind !== "harness")
       return {
         lane,
         laneIndex,
@@ -657,7 +643,6 @@ export class InferenceService implements AgentLoopPort {
         credentialId,
         remote: null,
       };
-    }
     state.attemptedHarness = true;
     const fail = (code: UnavailableCode, message: string, rid: string | null, errCode = `harness.${code}`) =>
       onFailure({
@@ -746,7 +731,6 @@ export class InferenceService implements AgentLoopPort {
       }
     }
     state.attemptNumber += 1;
-    state.currentAttemptId = id;
     await this.host.deps.db.insert(inferenceAttempts).values({
       id,
       workspaceId: state.workspaceId,
@@ -761,6 +745,7 @@ export class InferenceService implements AgentLoopPort {
       startedAt: at,
       createdAt: at,
     });
+    state.currentAttemptId = id;
     return state.attemptNumber;
   }
 
@@ -773,8 +758,10 @@ export class InferenceService implements AgentLoopPort {
   ): Promise<void> {
     const attemptId = state.currentAttemptId;
     if (!attemptId) return;
-    const set = { status, ...errPatch(fc, code, msg), finishedAt: this.host.deps.now() };
-    await this.host.deps.db.update(inferenceAttempts).set(set).where(eq(inferenceAttempts.id, attemptId));
+    await this.host.deps.db
+      .update(inferenceAttempts)
+      .set({ status, ...errPatch(fc, code, msg), finishedAt: this.host.deps.now() })
+      .where(eq(inferenceAttempts.id, attemptId));
     if (state.currentAttemptId === attemptId) state.currentAttemptId = null;
   }
 
@@ -788,10 +775,9 @@ export class InferenceService implements AgentLoopPort {
   ): Promise<void> {
     if (state.requestClosed) return;
     const at = this.host.deps.now();
-    const set = { status, selectedAccountId, ...errPatch(fc, code, msg), finishedAt: at, updatedAt: at };
     await this.host.deps.db
       .update(inferenceRequests)
-      .set(set)
+      .set({ status, selectedAccountId, ...errPatch(fc, code, msg), finishedAt: at, updatedAt: at })
       .where(eq(inferenceRequests.id, state.requestId));
     state.requestClosed = true;
   }

@@ -12,6 +12,7 @@ import { admitIssueWork, releaseSessions, syncSessions } from "../issue-sessions
 import { runWithLogContext } from "../log-context";
 import { log } from "../logger";
 import { type MessageRow, postMessage, toMessage } from "../messages";
+import { RunnerCallError } from "../runners/hub";
 import { canUsePlan, isPrivateOwnerDm } from "../runners/plans";
 import { sectorIn, sectorUses } from "../sectors";
 import { budgetNotices } from "./budget";
@@ -355,12 +356,24 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
       const msg = status === "canceled" ? "Canceled" : (f?.errorMessage ?? null);
       await inferenceSession.closeIfOpen(status, f?.failureClass ?? null, code, msg).catch(() => {});
     };
-    const closeStored = (o: StoredTerminalOutcome) => {
-      const s = o.status === "done" ? "completed" : o.status;
-      const fc = o.status === "failed" ? "unknown" : null;
-      const code = o.status === "done" ? null : (o.errorCode ?? o.status);
-      const msg = o.status === "done" ? null : (o.error ?? o.status);
-      return inferenceSession?.closeIfOpen(s, fc, code, msg).catch(() => {}) ?? Promise.resolve();
+    const closeFromOutcome = async () => {
+      const session = inferenceSession;
+      if (!session) return;
+      const stored = await readStoredTerminalOutcome();
+      const close = (s: "completed" | "failed" | "canceled", code: string | null, msg: string | null) =>
+        session.closeIfOpen(s, s === "failed" ? "unknown" : null, code, msg).catch(() => {});
+      if (stored) {
+        const s = stored.status === "done" ? "completed" : stored.status;
+        return close(
+          s,
+          s === "completed" ? null : (stored.errorCode ?? s),
+          s === "completed" ? null : (stored.error ?? s),
+        );
+      }
+      if (!live.finishCompleted || live.outcomeUnresolved)
+        return close("failed", "outcome_unresolved", "Run terminal outcome remained unresolved");
+      const s = live.status === "done" ? "completed" : live.status === "canceled" ? "canceled" : "failed";
+      await close(s, s === "completed" ? null : (live.errorCode ?? s), null);
     };
     try {
       if (!(await host.agentActive(live.agent.id))) {
@@ -559,7 +572,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
           wouldDo: simulateCallback ? simulatedWouldDo : undefined,
           committed: true,
         });
-        await closeStored(storedOutcome);
+        await closeFromOutcome();
         return;
       }
       const committedMsgId = storedOutcome !== null ? storedOutcome.finalMessageId : null;
@@ -575,7 +588,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         wouldDo: simulateCallback ? simulatedWouldDo : undefined,
         committed: storedOutcome !== null,
       });
-      await closeInference("completed");
+      await closeFromOutcome();
       if (live.finishCompleted && !progressOf(live).budgetNoticed) {
         progressOf(live).budgetNoticed = true;
         await budgetNotices(host, live.agent, live.channel.id, personOf(live.trigger));
@@ -617,9 +630,8 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
             );
           }
         };
-        const closeOutcome = () => closeStored(outcome);
         if (finishAttempted) {
-          await closeOutcome();
+          await closeFromOutcome();
           log.error("runtime.post_commit_cleanup_failed", { runId: live.runId, err: caught });
           deferIfUnfinished();
           return true;
@@ -627,13 +639,13 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         finishAttempted = true;
         try {
           await finishRun(host, live, finishEnd);
-          await closeOutcome();
+          await closeFromOutcome();
           if (outcome.status === "done" && live.finishCompleted && !progressOf(live).budgetNoticed) {
             progressOf(live).budgetNoticed = true;
             await budgetNotices(host, live.agent, live.channel.id, personOf(live.trigger));
           }
         } catch (cleanupErr) {
-          await closeOutcome();
+          await closeFromOutcome();
           log.error("runtime.post_commit_cleanup_failed", { runId: live.runId, err: cleanupErr });
           deferIfUnfinished();
         }
@@ -661,7 +673,10 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
       const reason: unknown = live.controller.signal.reason;
       const err = reason instanceof TimeLimit ? reason : caught;
       const canceled =
-        !(err instanceof TimeLimit) && (err instanceof RunCanceled || live.controller.signal.aborted);
+        !(err instanceof TimeLimit) &&
+        (err instanceof RunCanceled ||
+          live.controller.signal.aborted ||
+          (err instanceof RunnerCallError && err.code === "canceled"));
       await closeInference(canceled || archived ? "canceled" : "failed", err);
       clearInterval(beat);
       if (deadline) clearTimeout(deadline);
@@ -718,57 +733,51 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         });
         return;
       }
-      const budgetOut = err instanceof BudgetExhausted && err.scope !== "routine_run";
-      const channelOut = budgetOut && err.scope === "channel";
-      const sectorOut = budgetOut && err.scope === "sector";
-      const assignmentOut = budgetOut && err.scope === "assignment";
-      const sessionOut = budgetOut && err.scope === "issue_session";
-      const code =
+      const budgetCopy: Record<string, [string, string, string]> = {
+        assignment: [
+          "assignment_budget_exhausted",
+          "I stopped: this assignment's budget ran out.",
+          "run.assignmentBudgetExhausted",
+        ],
+        issue_session: [
+          "session_budget",
+          "I stopped: this issue's spending cap per session ran out.",
+          "run.sessionBudgetExhausted",
+        ],
+        channel: [
+          "channel_budget_exhausted",
+          "I stopped: this channel's monthly budget ran out.",
+          "run.channelBudgetExhausted",
+        ],
+        sector: [
+          "budget_exhausted",
+          "I stopped: this sector is paused or its monthly budget ran out.",
+          "run.sectorStopped",
+        ],
+        routine_run: ["routine_budget", "I couldn't finish this (routine_budget).", "run.failed"],
+      };
+      const copy =
         err instanceof BudgetExhausted
-          ? err.scope === "assignment"
-            ? "assignment_budget_exhausted"
-            : err.scope === "issue_session"
-              ? "session_budget"
-              : err.scope === "routine_run"
-                ? "routine_budget"
-                : err.scope === "channel"
-                  ? "channel_budget_exhausted"
-                  : "budget_exhausted"
-          : err instanceof StepLimit
-            ? "step_limit"
-            : err instanceof TimeLimit
-              ? "time_limit"
-              : err instanceof ModelError
-                ? err.code
-                : "internal";
+          ? (budgetCopy[err.scope] ?? [
+              "budget_exhausted",
+              "I stopped: my monthly budget ran out.",
+              "run.budgetExhausted",
+            ])
+          : null;
+      const code = copy
+        ? copy[0]
+        : err instanceof StepLimit
+          ? "step_limit"
+          : err instanceof TimeLimit
+            ? "time_limit"
+            : err instanceof ModelError
+              ? err.code
+              : "internal";
       if (code === "internal") log.error("runtime.run_failed", { runId: live.runId, err });
       const errorText = storableText(err instanceof Error ? err.message : String(err));
       await post(
-        assignmentOut
-          ? "I stopped: this assignment's budget ran out."
-          : sessionOut
-            ? "I stopped: this issue's spending cap per session ran out."
-            : channelOut
-              ? "I stopped: this channel's monthly budget ran out."
-              : sectorOut
-                ? "I stopped: this sector is paused or its monthly budget ran out."
-                : budgetOut
-                  ? "I stopped: my monthly budget ran out."
-                  : `I couldn't finish this (${code}).`,
-        {
-          bodyTemplate: assignmentOut
-            ? "run.assignmentBudgetExhausted"
-            : sessionOut
-              ? "run.sessionBudgetExhausted"
-              : channelOut
-                ? "run.channelBudgetExhausted"
-                : sectorOut
-                  ? "run.sectorStopped"
-                  : budgetOut
-                    ? "run.budgetExhausted"
-                    : "run.failed",
-          templateVars: { code },
-        },
+        copy?.[1] ?? `I couldn't finish this (${code}).`,
+        { bodyTemplate: copy?.[2] ?? "run.failed", templateVars: { code } },
         { status: "failed", error: errorText, errorCode: code },
       ).catch(() => null);
       if (await finishCommittedIfNeeded()) return;

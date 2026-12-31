@@ -137,8 +137,6 @@ const REFUSED_BEFORE_START: ReadonlySet<RunnerErrorCode> = new Set([
   "sandbox_not_ready",
   "person_driving",
   "page_changed",
-  "plan_limit",
-  "not_logged_in",
 ]);
 
 export class RunnerCallError extends Error {
@@ -179,6 +177,7 @@ interface CallOptions {
   onHarnessTool?: HarnessToolHandler;
   signal?: AbortSignal;
   authorized?: () => boolean;
+  beforeSend?: () => Promise<void>;
   terminal?: TerminalBinding;
   sector?: AuthorizedSectorScope;
   idempotencyKey?: string;
@@ -399,6 +398,11 @@ export class RunnerHub {
     try {
       if (opts.signal?.aborted) throw canceled();
       if (!authorized()) throw new RunnerCallError("canceled", "Canceled: the access it ran under changed");
+      if (opts.beforeSend) {
+        await opts.beforeSend();
+        if (opts.signal?.aborted) throw canceled();
+        if (!authorized()) throw new RunnerCallError("canceled", "Canceled: the access it ran under changed");
+      }
       slot.claim();
       return await new Promise<T>((resolve, reject) => {
         // On abort, tell the runner to stop and drop the pending entry immediately.

@@ -169,6 +169,7 @@ export function remoteProvider(
     harness: Extract<RunHarness, { kind: "remote" }>;
     invoke: ToolInvoker;
     inferenceOnly?: boolean;
+    beforeSend?: () => Promise<void>;
   },
 ): ModelProvider {
   const { harness } = input;
@@ -245,6 +246,7 @@ export function remoteProvider(
             timeoutMs: HARNESS_TURN_SECONDS * 1000 + 60_000,
             signal: req.signal,
             authorized,
+            ...(input.beforeSend ? { beforeSend: input.beforeSend } : {}),
             onHarnessEvent: (event) => {
               started = true;
               push({ type: "text", text: event.text });

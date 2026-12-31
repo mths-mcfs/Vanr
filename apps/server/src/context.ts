@@ -1,4 +1,4 @@
-import type { ActiveRun, Message, MessageMeta, Role } from "@vanr/contract";
+import type { ActiveRun, ExecutionPurpose, Message, MessageMeta, Role } from "@vanr/contract";
 import type { BudgetScope, UsageLedger, UsageSource } from "@vanr/core/usage";
 import type { BlobStore } from "@vanr/engine/blobs";
 import type { Db } from "@vanr/engine/db";
@@ -89,6 +89,7 @@ export interface CompleteInput {
   channelId?: string | null;
   processRunId?: string;
   sectorId?: string;
+  purpose?: ExecutionPurpose;
 }
 
 export interface SectorCompleteInput {
@@ -102,6 +103,7 @@ export interface SectorCompleteInput {
   model?: string | null;
   maxTokens?: number;
   source: UsageSource;
+  purpose?: ExecutionPurpose;
   scopes?: readonly BudgetScope[];
   processRunId?: string;
   debateId?: string | null;
@@ -130,12 +132,14 @@ interface ModelTurnBase {
   what: string;
   maxTokens?: number;
   source: UsageSource;
+  purpose?: ExecutionPurpose;
   scopes?: readonly BudgetScope[];
   sourceChannelId?: string | null;
   timeoutMs?: number;
   signal?: AbortSignal;
   model?: string | null;
   processRunId?: string;
+  invokeTool?: (name: string, input: unknown) => Promise<{ content: string; isError: boolean }>;
 }
 
 export interface AgentModelTurnInput extends ModelTurnBase {

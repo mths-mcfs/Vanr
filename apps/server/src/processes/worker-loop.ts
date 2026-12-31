@@ -936,6 +936,33 @@ export async function runSectorWorker(
   let turns = 0;
   let costUsd = 0;
   let lastRunId: string | null = null;
+  const toolControl: { current: Exclude<ControlState, { kind: "ok" }> | null } = { current: null };
+  const execTool = async (name: string, input: unknown): Promise<{ content: string; isError: boolean }> => {
+    const tool = allowedTools.get(name as SectorWorkerTool);
+    if (!tool) return { content: `Tool "${name}" is not available to this sector worker.`, isError: true };
+    const parsed = tool.input.safeParse(input ?? {});
+    if (!parsed.success)
+      return { content: `Invalid tool input: ${z.prettifyError(parsed.error)}`, isError: true };
+    try {
+      return {
+        content: short(await tool.run(toolRuntime, parsed.data), WORKER_TOOL_RESULT_MAX_CHARS),
+        isError: false,
+      };
+    } catch (err) {
+      return {
+        content: short(redactSecrets(err instanceof Error ? err.message : String(err)), 2_000),
+        isError: true,
+      };
+    }
+  };
+  const invokeTool = async (name: string, input: unknown) => {
+    const ctrlTool = await checkLiveControl(deps, opts.stepCtx, opts.signal);
+    if (ctrlTool.kind !== "ok") {
+      toolControl.current = ctrlTool;
+      return { content: `Step ${ctrlTool.kind}`, isError: true };
+    }
+    return execTool(name, input);
+  };
 
   for (let t = 0; t < maxTurns; t++) {
     const ctrl = await checkLiveControl(deps, opts.stepCtx, opts.signal);
@@ -959,6 +986,7 @@ export async function runSectorWorker(
       }),
       messages,
       tools: specs,
+      ...(specs.length > 0 ? { invokeTool } : {}),
       what: opts.what,
       model: opts.model ?? null,
       ...(opts.maxTokens ? { maxTokens: opts.maxTokens } : {}),
@@ -969,6 +997,12 @@ export async function runSectorWorker(
     turns++;
     costUsd += turn.costUsd;
     if (turn.runId) lastRunId = turn.runId;
+
+    if (toolControl.current) {
+      return toolControl.current.kind === "canceled"
+        ? { kind: "canceled", turns, costUsd, risk: currentRisk() }
+        : { kind: "paused", reason: toolControl.current.reason, turns, costUsd, risk: currentRisk() };
+    }
 
     if (!turn.ok) {
       if (turn.code === "canceled" || opts.signal.aborted) {
@@ -1022,43 +1056,7 @@ export async function runSectorWorker(
         if (ctrlTool.kind === "paused") {
           return { kind: "paused", reason: ctrlTool.reason, turns, costUsd, risk: currentRisk() };
         }
-        const tool = allowedTools.get(call.name as SectorWorkerTool);
-        if (!tool) {
-          results.push({
-            type: "tool_result",
-            toolUseId: call.id,
-            content: `Tool "${call.name}" is not available to this sector worker.`,
-            isError: true,
-          });
-          continue;
-        }
-        const parsed = tool.input.safeParse(call.input ?? {});
-        if (!parsed.success) {
-          results.push({
-            type: "tool_result",
-            toolUseId: call.id,
-            content: `Invalid tool input: ${z.prettifyError(parsed.error)}`,
-            isError: true,
-          });
-          continue;
-        }
-        try {
-          const out = await tool.run(toolRuntime, parsed.data);
-          results.push({
-            type: "tool_result",
-            toolUseId: call.id,
-            content: short(out, WORKER_TOOL_RESULT_MAX_CHARS),
-            isError: false,
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          results.push({
-            type: "tool_result",
-            toolUseId: call.id,
-            content: short(redactSecrets(msg), 2_000),
-            isError: true,
-          });
-        }
+        results.push({ type: "tool_result", toolUseId: call.id, ...(await execTool(call.name, call.input)) });
       }
       messages.push({ role: "user", content: results });
       continue;

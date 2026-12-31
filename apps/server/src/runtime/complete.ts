@@ -38,7 +38,7 @@ import {
   type ResolvedLane,
   type RunInferenceSession,
 } from "./inference-service";
-import { HarnessError, remoteProvider } from "./remote-harness";
+import { HarnessError, remoteProvider, type ToolInvoker } from "./remote-harness";
 import {
   ask,
   BudgetExhausted,
@@ -101,6 +101,8 @@ function toCompleteResult(res: ModelTurnResult): CompleteResult {
   };
 }
 
+const CANCELED_RESULT = { ok: false, code: "canceled", error: "Canceled", costUsd: 0 } as const;
+
 const toErrResult = (code: "budget" | "routine_budget", scope: BudgetScope["kind"], error: string) =>
   ({ ok: false, code, scope, error, costUsd: 0 }) as const;
 
@@ -121,7 +123,7 @@ export async function complete(host: RuntimeHost, input: CompleteInput): Promise
   const promptBytes = promptBytesOf(input.system, input.prompt, input.images);
   const res = await runAgentTurn(
     host,
-    { ...input, messages: userMessages(input.prompt, input.images), tools: [] },
+    { ...input, purpose: input.purpose, messages: userMessages(input.prompt, input.images), tools: [] },
     promptBytes,
   );
   return toCompleteResult(res);
@@ -139,9 +141,7 @@ async function runAgentTurn(
   return runWithLogContext(
     { workspaceId: input.agent.workspaceId, processRunId: input.processRunId },
     async () => {
-      if (input.signal?.aborted) {
-        return { ok: false, code: "canceled", error: "Canceled", costUsd: 0 };
-      }
+      if (input.signal?.aborted) return CANCELED_RESULT;
       const { db } = host.deps;
       const { agent } = input;
       const [current] = await db
@@ -180,15 +180,18 @@ async function runAgentTurn(
         channelId !== null &&
         sectorRow !== undefined &&
         isPrivateOwnerDm(sectorRow, agent.id, input.initiatedBy);
-      const purpose: ExecutionPurpose = agent.isPrimary
-        ? "principal"
-        : input.debateId
-          ? "debate"
-          : input.processRunId
-            ? "process"
-            : "utility";
+      const purpose: ExecutionPurpose =
+        input.purpose ??
+        (agent.isPrimary
+          ? "principal"
+          : input.debateId
+            ? "debate"
+            : input.processRunId
+              ? "process"
+              : "utility");
       const tools = input.tools ?? [];
-      const mode: ExecutionMode = tools.length > 0 ? "server_managed_loop" : "completion";
+      const mode: ExecutionMode =
+        tools.length === 0 ? "completion" : input.invokeTool ? "harness_managed_loop" : "server_managed_loop";
       const inference = createInferenceService(host);
       const route = await inference.resolveRoute({
         workspaceId: agent.workspaceId,
@@ -236,24 +239,29 @@ async function runAgentTurn(
               handle: agent.handle,
               inferenceOnly: agent.isPrimary,
               tools,
+              invoke: input.invokeTool,
               revalidate,
             });
           }
           const effort = resolved.lane.effort ?? undefined;
-          const effectiveModel = input.model ?? resolved.lane.model ?? agent.model;
-          const target = resolved.credentialId
-            ? { workspaceId: agent.workspaceId, credentialId: resolved.credentialId }
-            : input.model
-              ? await utilityPayer(db, agent)
-              : agent;
+          const isUtility = Boolean(input.model);
+          const target =
+            resolved.credentialId && (resolved.accountId || !isUtility)
+              ? { workspaceId: agent.workspaceId, credentialId: resolved.credentialId }
+              : isUtility
+                ? await utilityPayer(db, agent)
+                : agent;
+          const lookupModel = isUtility ? undefined : (resolved.lane.model ?? agent.model);
           const provider = await host.opts.providerFor({
             ...target,
-            model: effectiveModel,
+            ...(lookupModel !== undefined ? { model: lookupModel } : {}),
             ...(effort ? { effort } : {}),
           });
           if ("error" in provider)
             throw new BoundedResultError({ ok: false, code: "failed", error: provider.error, costUsd: 0 });
-          const model = input.model ? utilityModelFor(provider, input.model) : effectiveModel;
+          const model = input.model
+            ? utilityModelFor(provider, input.model)
+            : (resolved.lane.model ?? agent.model);
           const out = await executeBoundedTurn(host, {
             ...common,
             payer: { agent },
@@ -280,7 +288,9 @@ const dispatchInference = (
 ) =>
   mode === "server_managed_loop"
     ? inference.runServerManagedLoop<ModelTurnResult>(input)
-    : inference.complete<ModelTurnResult>(input);
+    : mode === "harness_managed_loop"
+      ? inference.runHarnessManagedLoop<ModelTurnResult>(input)
+      : inference.complete<ModelTurnResult>(input);
 
 export async function completeForSector(
   host: RuntimeHost,
@@ -301,9 +311,7 @@ async function runSectorTurn(
   promptBytesOverride?: number,
 ): Promise<ModelTurnResult> {
   return runWithLogContext({ workspaceId: input.workspaceId, processRunId: input.processRunId }, async () => {
-    if (input.signal?.aborted) {
-      return { ok: false, code: "canceled", error: "Canceled", costUsd: 0 };
-    }
+    if (input.signal?.aborted) return CANCELED_RESULT;
     const { db } = host.deps;
     const sector = await sectorIn(db, input.workspaceId, input.sectorId);
     if (!sector || sector.archivedAt)
@@ -320,9 +328,11 @@ async function runSectorTurn(
     const maxTokens = input.maxTokens ?? profile.maxTokens ?? 4000;
     const scopes = [await workspaceBudgetScope(db, sector.workspaceId), ...(input.scopes ?? [])];
     const purpose: ExecutionPurpose =
-      input.source === "debate" || input.debateId ? "debate" : input.processRunId ? "process" : "sector";
+      input.purpose ??
+      (input.source === "debate" || input.debateId ? "debate" : input.processRunId ? "process" : "sector");
     const tools = input.tools ?? [];
-    const mode: ExecutionMode = tools.length > 0 ? "server_managed_loop" : "completion";
+    const mode: ExecutionMode =
+      tools.length === 0 ? "completion" : input.invokeTool ? "harness_managed_loop" : "server_managed_loop";
     const inference = createInferenceService(host);
     const route = await inference.resolveRoute({
       workspaceId: sector.workspaceId,
@@ -371,6 +381,7 @@ async function runSectorTurn(
             payer,
             remote: resolved.remote,
             handle: sector.slug,
+            invoke: input.invokeTool,
             revalidate,
           });
         }
@@ -453,11 +464,12 @@ async function executeHarnessCompletion(
     handle: string;
     inferenceOnly?: boolean;
     tools?: ToolSpec[];
+    invoke?: ToolInvoker;
     purpose?: ExecutionPurpose;
     revalidate?: () => Promise<void>;
   },
 ): Promise<ModelTurnResult> {
-  if ((req.tools?.length ?? 0) > 0) {
+  if ((req.tools?.length ?? 0) > 0 && !req.invoke) {
     throw new RefusedBeforeDispatchError(
       "mode_unsupported",
       "Harness lanes do not support server_managed_loop tool turns",
@@ -512,14 +524,16 @@ async function executeHarnessCompletion(
         ...(sectorAuth?.ok ? { sector: sectorAuth.scope } : {}),
         harness: req.remote,
         inferenceOnly: req.payer.agent === null ? true : req.inferenceOnly,
-        invoke: async () => ({ content: "Tools are disabled in completion mode", isError: true }),
+        invoke:
+          req.invoke ?? (async () => ({ content: "Tools are disabled in completion mode", isError: true })),
+        ...(req.revalidate ? { beforeSend: req.revalidate } : {}),
       });
       await req.revalidate?.();
       const turn = await ask(provider, {
         model: req.remote.model ?? DEFAULT_MODEL,
         system: req.system,
         messages: req.messages,
-        tools: [],
+        tools: req.tools ?? [],
         maxTokens: req.maxTokens,
         signal,
       });
@@ -595,9 +609,7 @@ async function executeBoundedTurn(
     revalidate?: () => Promise<void>;
   },
 ): Promise<ModelTurnResult> {
-  if (req.signal?.aborted) {
-    return { ok: false, code: "canceled", error: "Canceled", costUsd: 0 };
-  }
+  if (req.signal?.aborted) return CANCELED_RESULT;
   const { db } = host.deps;
   const promptBytes =
     req.promptBytes ??

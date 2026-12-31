@@ -421,6 +421,7 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
       harness: h,
       inferenceOnly: live.agent.isPrimary,
       invoke,
+      beforeSend: () => params.inferenceSession?.revalidateCurrent() ?? Promise.resolve(),
     });
   if (remote) provider = makeRemote(remote);
   const isCancelErr = (e: unknown) =>
@@ -511,10 +512,10 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
       throw new BudgetExhausted(held.scope.kind);
     }
     const session = params.inferenceSession;
-    if (turn > 0) await session?.beginNextAttempt();
     const reservation = held?.reservation ?? null;
     let canceledWithBilled = false;
     try {
+      if (turn > 0) await session?.beginNextAttempt();
       await session?.revalidateCurrent();
       if (!provider) throw new ModelError("network", "No provider for the turn");
       for await (const ev of provider.stream({

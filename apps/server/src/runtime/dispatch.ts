@@ -104,7 +104,9 @@ export async function routeMessage(
   const byId = new Map<string, AgentRow>(
     [...mentioned, ...inChannel.map((m) => m.agent)].map((a) => [a.id, a]),
   );
-  const talkers = new Map((await withPlanOwners(db, [...byId.values()])).map((a) => [a.id, a]));
+  const talkers = new Map(
+    (await withPlanOwners(db, [...byId.values()], { sectorId: channel.sectorId })).map((a) => [a.id, a]),
+  );
   const talker = (a: AgentRow) => talkers.get(a.id) ?? { ...a, planOwnerUserId: null };
   const routed = route({
     authorUserId: post.authorId,
@@ -250,7 +252,8 @@ export async function runFor(
     .from(agents)
     .where(eq(agents.id, agent.id));
   if (!current || current.archivedAt) return { ok: false, code: "archived" };
-  const planOwner = (await withPlanOwner(host.deps.db, agent)).planOwnerUserId;
+  const planOwner = (await withPlanOwner(host.deps.db, agent, { sectorId: channel.sectorId }))
+    .planOwnerUserId;
   if (planOwner !== null && planOwner !== personOf(trigger)) return { ok: false, code: "personal_plan" };
   if (stale()) return { ok: false, code: "fenced" };
   const threadId = trigger.threadId ?? (trigger.meta.spawnsThread ? trigger.id : null);

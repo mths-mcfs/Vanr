@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { AiRoute } from "@vanr/contract";
 import {
   ACP_HARNESS_FEATURE,
+  MAX_INFLIGHT,
   SECTOR_HARNESS_FEATURE,
   SECTOR_PRINCIPAL_FEATURE,
   SECTOR_SCOPE_FEATURE,
@@ -13,8 +14,9 @@ import { emptyUsage, ModelError, type ModelProvider } from "@vanr/engine/models/
 import { and, eq } from "drizzle-orm";
 import type { AgentRow } from "../agents";
 import { openDm } from "../channels";
-import type { AppDeps } from "../context";
+import type { AppDeps, ModelTurnInput, SectorCompleteInput } from "../context";
 import { createWorkspace, joinWorkspace } from "../members";
+import { runSectorWorker } from "../processes/worker-loop";
 import {
   createAiExecutionAccount,
   grantAiExecutionAccount,
@@ -27,6 +29,7 @@ import { isPrivateOwnerDm, runHarnessFor, withPlanOwner } from "../runners/plans
 import { postgresLedger } from "../usage-ledger";
 import { checkSectorPlanBudget, recordPlanCall, reserveCall } from "./budget";
 import { complete, completeForSector, modelTurn } from "./complete";
+import { routeMessage, runFor } from "./dispatch";
 import { createInferenceService } from "./inference-service";
 import { HarnessError, remoteProvider } from "./remote-harness";
 import { type Live, RunCanceled, type RuntimeHost } from "./state";
@@ -110,6 +113,7 @@ async function seedRunner(
     online?: boolean;
     paused?: boolean;
     features?: string[];
+    claudeLogin?: "subscription" | "none";
   } = {},
 ) {
   const id = `rnr_inf_${++seq}`;
@@ -125,7 +129,7 @@ async function seedRunner(
     executors: ["claude_code", "codex", "antigravity"],
     access: fullAccess,
     cli: {
-      claude_code: { login: "subscription", plan: null, version: "1.0.0" },
+      claude_code: { login: opts.claudeLogin ?? "subscription", plan: null, version: "1.0.0" },
       codex: { login: "subscription", plan: null, version: "1.0.0" },
       antigravity: { login: "subscription", plan: null, version: "1.0.0" },
     },
@@ -439,70 +443,176 @@ describe("zero API key end-to-end via authorized harness accounts", () => {
 });
 
 describe("3-state failover, 3 execution modes, and paid fallback gating", () => {
-  test.each([
-    ["plan_limit", "refused"],
-    ["no_slot", "not_started"],
-    ["not_logged_in", "refused"],
-  ] as const)("pre-start %s fails over to next eligible harness lane", async (code, expectedClass) => {
-    const r1 = await seedRunner(ana.id, errorTurnHandler(code, `prestart ${code}`));
-    const r2 = await seedRunner(ana.id, okTurnHandler(`recovered-${code}`));
-    const a1 = await seedWorkspaceHarnessAccount({ runnerId: r1.id, purposes: ["utility"] });
-    const a2 = await seedWorkspaceHarnessAccount({ runnerId: r2.id, purposes: ["utility"] });
+  test("pre-start no_slot (wire), preflight not_logged_in, and explicit pre-start plan_limit fail over to lane 2", async () => {
+    const rNoSlot = await seedRunner(ana.id, errorTurnHandler("no_slot", "busy"));
+    const rNotLogged = await seedRunner(ana.id, okTurnHandler("never"), { claudeLogin: "none" });
+    const rPlan = await seedRunner(ana.id, okTurnHandler("never"));
+    const rBackup = await seedRunner(ana.id, okTurnHandler("recovered"));
+    const aNoSlot = await seedWorkspaceHarnessAccount({ runnerId: rNoSlot.id, purposes: ["utility"] });
+    const aNotLogged = await seedWorkspaceHarnessAccount({ runnerId: rNotLogged.id, purposes: ["utility"] });
+    const aPlan = await seedWorkspaceHarnessAccount({ runnerId: rPlan.id, purposes: ["utility"] });
+    const aBackup = await seedWorkspaceHarnessAccount({ runnerId: rBackup.id, purposes: ["utility"] });
     const host = makeHost();
     const svc = createInferenceService(host);
-    const route: AiRoute = {
-      allowPaidFallback: false,
-      purpose: "utility",
-      sectorId: null,
-      lanes: [
-        { kind: "harness", accountId: a1.account.id, runnerId: r1.id, executor: "claude_code", priority: 1 },
-        { kind: "harness", accountId: a2.account.id, runnerId: r2.id, executor: "claude_code", priority: 2 },
-      ],
-    };
-    const res = await svc.complete({
-      workspaceId: wsId,
-      route,
-      actorUserId: ana.id,
-      runLane: async (resolved) => {
-        if (!resolved.remote) throw new Error("expected remote");
-        const provider = remoteProvider(host.deps, {
-          runId: newId("run"),
-          agent: { id: principal.id, handle: principal.handle },
+    for (const [acct, rid, expectedClass, throwPrestart] of [
+      [aNoSlot, rNoSlot.id, "not_started", false],
+      [aNotLogged, rNotLogged.id, "refused", false],
+      [aPlan, rPlan.id, "refused", true],
+    ] as const) {
+      const res = await svc.complete({
+        workspaceId: wsId,
+        route: {
+          allowPaidFallback: false,
+          purpose: "utility",
           sectorId: null,
-          harness: resolved.remote,
-          invoke: async () => ({ content: "", isError: false }),
+          lanes: [
+            {
+              kind: "harness",
+              accountId: acct.account.id,
+              runnerId: rid,
+              executor: "claude_code",
+              priority: 1,
+            },
+            {
+              kind: "harness",
+              accountId: aBackup.account.id,
+              runnerId: rBackup.id,
+              executor: "claude_code",
+              priority: 2,
+            },
+          ],
+        },
+        actorUserId: ana.id,
+        runLane: async (resolved) => {
+          if (throwPrestart && resolved.laneIndex === 0)
+            throw new HarnessError("plan_limit", "prestart quota", "claude_code", rid, {
+              reached: false,
+              failureClass: "refused",
+            });
+          if (!resolved.remote) throw new Error("expected remote");
+          const provider = remoteProvider(host.deps, {
+            runId: newId("run"),
+            agent: { id: principal.id, handle: principal.handle },
+            sectorId: null,
+            harness: resolved.remote,
+            invoke: async () => ({ content: "", isError: false }),
+          });
+          let text = "";
+          for await (const ev of provider.stream({
+            model: "opus",
+            system: "s",
+            messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+            tools: [],
+            maxTokens: 100,
+            signal: new AbortController().signal,
+          })) {
+            if (ev.type === "turn")
+              text = ev.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("");
+          }
+          return text;
+        },
+      });
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.value).toBe("recovered");
+        expect(res.attemptNumber).toBe(2);
+        const attempts = await opened.db
+          .select()
+          .from(schema.inferenceAttempts)
+          .where(eq(schema.inferenceAttempts.requestId, res.requestId))
+          .orderBy(schema.inferenceAttempts.attemptNumber);
+        expect(attempts).toHaveLength(2);
+        expect(attempts[0]).toMatchObject({
+          attemptNumber: 1,
+          status: "failed",
+          failureClass: expectedClass,
         });
-        let text = "";
-        for await (const ev of provider.stream({
-          model: "opus",
-          system: "s",
-          messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-          tools: [],
-          maxTokens: 100,
-          signal: new AbortController().signal,
-        })) {
-          if (ev.type === "turn")
-            text = ev.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("");
-        }
-        return text;
-      },
-    });
-    expect(res.ok).toBe(true);
-    if (res.ok) {
-      expect(res.value).toBe(`recovered-${code}`);
-      expect(res.attemptNumber).toBe(2);
-      const attempts = await opened.db
-        .select()
-        .from(schema.inferenceAttempts)
-        .where(eq(schema.inferenceAttempts.requestId, res.requestId))
-        .orderBy(schema.inferenceAttempts.attemptNumber);
-      expect(attempts).toHaveLength(2);
-      expect(attempts[0]).toMatchObject({ attemptNumber: 1, status: "failed", failureClass: expectedClass });
-      expect(attempts[1]).toMatchObject({ attemptNumber: 2, status: "completed", accountId: a2.account.id });
+        expect(attempts[1]).toMatchObject({
+          attemptNumber: 2,
+          status: "completed",
+          accountId: aBackup.account.id,
+        });
+      }
     }
-    await revokeAiExecutionGrant(opened.db, { workspaceId: wsId, actorUserId: ana.id, grantId: a1.grant.id });
-    await revokeAiExecutionGrant(opened.db, { workspaceId: wsId, actorUserId: ana.id, grantId: a2.grant.id });
+    for (const g of [aNoSlot.grant, aNotLogged.grant, aPlan.grant, aBackup.grant])
+      await revokeAiExecutionGrant(opened.db, { workspaceId: wsId, actorUserId: ana.id, grantId: g.id });
   });
+
+  test.each(["plan_limit", "not_logged_in"] as const)(
+    "wire-returned %s after delivery fails closed (unknown) with zero failover",
+    async (code) => {
+      const r1 = await seedRunner(ana.id, errorTurnHandler(code, `ambiguous ${code}`));
+      const r2 = await seedRunner(ana.id, okTurnHandler("should-never-run"));
+      const a1 = await seedWorkspaceHarnessAccount({ runnerId: r1.id, purposes: ["utility"] });
+      const a2 = await seedWorkspaceHarnessAccount({ runnerId: r2.id, purposes: ["utility"] });
+      const host = makeHost();
+      let lane2Calls = 0;
+      const res = await createInferenceService(host).complete({
+        workspaceId: wsId,
+        route: {
+          allowPaidFallback: true,
+          purpose: "utility",
+          sectorId: null,
+          lanes: [
+            {
+              kind: "harness",
+              accountId: a1.account.id,
+              runnerId: r1.id,
+              executor: "claude_code",
+              priority: 1,
+            },
+            {
+              kind: "harness",
+              accountId: a2.account.id,
+              runnerId: r2.id,
+              executor: "claude_code",
+              priority: 2,
+            },
+            { kind: "api", priority: 3 },
+          ],
+        },
+        actorUserId: ana.id,
+        runLane: async (resolved) => {
+          if (resolved.laneIndex > 0) {
+            lane2Calls++;
+            return "unexpected";
+          }
+          if (!resolved.remote) throw new Error("expected remote");
+          const provider = remoteProvider(host.deps, {
+            runId: newId("run"),
+            agent: { id: principal.id, handle: principal.handle },
+            sectorId: null,
+            harness: resolved.remote,
+            invoke: async () => ({ content: "", isError: false }),
+          });
+          for await (const _ev of provider.stream({
+            model: "opus",
+            system: "s",
+            messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+            tools: [],
+            maxTokens: 100,
+            signal: new AbortController().signal,
+          })) {
+          }
+          return "ok";
+        },
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.failureClass).toBe("unknown");
+      expect(lane2Calls).toBe(0);
+      expect(r2.sent).toHaveLength(0);
+      await revokeAiExecutionGrant(opened.db, {
+        workspaceId: wsId,
+        actorUserId: ana.id,
+        grantId: a1.grant.id,
+      });
+      await revokeAiExecutionGrant(opened.db, {
+        workspaceId: wsId,
+        actorUserId: ana.id,
+        grantId: a2.grant.id,
+      });
+    },
+  );
 
   test("unknown failure (mid-turn socket drop, post-event plan_limit, or reached error) always fails closed without trying lane 2", async () => {
     const rDrop = await seedRunner(ana.id, (_frame, socket) => {
@@ -1720,4 +1830,432 @@ describe("R1 blocker regressions", () => {
       grantId: offlineAcct.grant.id,
     });
   }, 15_000);
+});
+
+describe("R2 blocker regressions", () => {
+  test("9th queued call is refused via beforeSend when grant is revoked during slot wait", async () => {
+    const held: { id: string; socket: RunnerSocket }[] = [];
+    const r = await seedRunner(ana.id, (frame, socket) => {
+      held.push({ id: frame.id, socket });
+    });
+    const acct = await seedWorkspaceHarnessAccount({ runnerId: r.id, purposes: ["utility"] });
+    const host = makeHost();
+    const session9 = await createInferenceService(host).openRunSession({
+      workspaceId: wsId,
+      mode: "completion",
+      actorUserId: ana.id,
+      route: {
+        allowPaidFallback: false,
+        purpose: "utility",
+        sectorId: null,
+        lanes: [
+          {
+            kind: "harness",
+            accountId: acct.account.id,
+            runnerId: r.id,
+            executor: "claude_code",
+            priority: 1,
+          },
+        ],
+      },
+    });
+    const baseArgs = {
+      runId: newId("run"),
+      executor: "claude_code" as const,
+      system: "s",
+      prompt: "p",
+      tools: [],
+      timeoutSeconds: 60,
+      network: { mode: "off" as const, domains: [] },
+    };
+    const active = Array.from({ length: MAX_INFLIGHT }, () =>
+      hub.call(r.id, "harness.turn", baseArgs, { agent: { id: principal.id, handle: principal.handle } }),
+    );
+    while (held.length < MAX_INFLIGHT) await Bun.sleep(1);
+    const ninth = hub.call(r.id, "harness.turn", baseArgs, {
+      agent: { id: principal.id, handle: principal.handle },
+      beforeSend: () => session9.revalidateCurrent(),
+    });
+    await Bun.sleep(5);
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: acct.grant.id,
+    });
+    const first = held.shift();
+    if (!first) throw new Error("missing held frame");
+    hub.onResult(first.socket, {
+      id: first.id,
+      ok: true,
+      data: { text: "ok", usage: { inputTokens: 1, outputTokens: 1, cachedTokens: 0 }, model: "opus" },
+    });
+    await expect(ninth).rejects.toThrow(/no_active_grant/);
+    expect(r.sent.filter((f) => f.op === "harness.turn")).toHaveLength(MAX_INFLIGHT);
+    for (const h of held)
+      hub.onResult(h.socket, {
+        id: h.id,
+        ok: true,
+        data: { text: "ok", usage: { inputTokens: 1, outputTokens: 1, cachedTokens: 0 }, model: "opus" },
+      });
+    await Promise.all(active);
+    await session9.closeFailed("refused", "no_active_grant", "revoked");
+  });
+
+  test("routeMessage and runFor admit non-owner member when Principal has sector-scoped grant", async () => {
+    const r = await seedRunner(ana.id, okTurnHandler("ok"));
+    const sectorId = await seedSector();
+    const chId = newId("ch");
+    await opened.db.insert(schema.channels).values({
+      id: chId,
+      workspaceId: wsId,
+      sectorId,
+      name: `disp-${++seq}`,
+      kind: "channel",
+      visibility: "public",
+      createdBy: ana.id,
+    });
+    await opened.db
+      .insert(schema.channelMemberships)
+      .values([
+        { channelId: chId, memberType: "agent", memberId: principal.id },
+        { channelId: groupChannelId, memberType: "agent", memberId: principal.id },
+      ])
+      .onConflictDoNothing();
+    const [ch] = await opened.db.select().from(schema.channels).where(eq(schema.channels.id, chId));
+    const [groupCh] = await opened.db
+      .select()
+      .from(schema.channels)
+      .where(eq(schema.channels.id, groupChannelId));
+    if (!ch || !groupCh) throw new Error("missing channels");
+    const acct = await seedWorkspaceHarnessAccount({ runnerId: r.id, sectorId, purposes: ["principal"] });
+    const harnessAgent: AgentRow = {
+      ...principal,
+      harnessKind: "claude_code",
+      environmentId: r.id,
+      harnessFallback: false,
+    };
+    const [prev] = await opened.db
+      .select({ h: schema.agents.harnessKind, e: schema.agents.environmentId })
+      .from(schema.agents)
+      .where(eq(schema.agents.id, principal.id));
+    await opened.db
+      .update(schema.agents)
+      .set({ harnessKind: "claude_code", environmentId: r.id })
+      .where(eq(schema.agents.id, principal.id));
+    try {
+      const host = makeHost();
+      host.startRun = async () => "run_disp";
+      const post = { authorId: bob.id, body: `@${principal.handle} hi`, threadId: null, meta: {} };
+      const routedSec = await routeMessage(host.deps, ch, post);
+      expect(routedSec?.routed.targets.some((t) => t.id === principal.id)).toBe(true);
+      expect(routedSec?.routed.blocked).toHaveLength(0);
+      const routedGrp = await routeMessage(host.deps, groupCh, post);
+      expect(routedGrp?.routed.blocked.some((b) => b.reason === "personal_plan")).toBe(true);
+      const trigger = {
+        id: newId("msg"),
+        workspaceId: wsId,
+        channelId: ch.id,
+        authorKind: "person",
+        authorId: bob.id,
+        body: post.body,
+        threadId: null,
+        meta: {},
+      } as never;
+      expect(await runFor(host, { agent: harnessAgent, channel: ch, trigger })).toMatchObject({
+        ok: true,
+        runId: "run_disp",
+      });
+      const grpTrigger = { ...(trigger as object), channelId: groupCh.id } as never;
+      expect(await runFor(host, { agent: harnessAgent, channel: groupCh, trigger: grpTrigger })).toEqual({
+        ok: false,
+        code: "personal_plan",
+      });
+    } finally {
+      await opened.db
+        .update(schema.agents)
+        .set({ harnessKind: prev?.h ?? "model", environmentId: prev?.e ?? null })
+        .where(eq(schema.agents.id, principal.id));
+      await revokeAiExecutionGrant(opened.db, {
+        workspaceId: wsId,
+        actorUserId: ana.id,
+        grantId: acct.grant.id,
+      });
+    }
+  });
+
+  test("runSectorWorker with query_base completes via harness_managed_loop and raises Flag A on untrusted row", async () => {
+    const sectorId = await seedSector();
+    const baseId = `db_r2_${++seq}`;
+    const tblId = `tbl_r2_${seq}`;
+    const rowId = `row_r2_${seq}`;
+    const actor = { type: "person" as const, id: ana.id };
+    await opened.db
+      .insert(schema.dbDatabases)
+      .values({ id: baseId, workspaceId: wsId, sectorId, title: `Base ${seq}`, createdBy: actor });
+    await opened.db.insert(schema.dbTables).values({
+      id: tblId,
+      workspaceId: wsId,
+      databaseId: baseId,
+      name: "Items",
+      titlePropId: "title",
+      defs: [{ id: "title", name: "Name", type: "text" }],
+    });
+    await opened.db.insert(schema.dbRows).values({
+      id: rowId,
+      workspaceId: wsId,
+      tableId: tblId,
+      position: "a0",
+      props: { title: "Untrusted payload" },
+      untrusted: true,
+      createdBy: actor,
+      editedBy: actor,
+    });
+    const procId = newId("prc");
+    const procRunId = newId("prun");
+    const spec = { version: 1, name: "W", triggers: [{ kind: "manual" }], entry: "s", steps: [], edges: [] };
+    await opened.db
+      .insert(schema.processes)
+      .values({ id: procId, workspaceId: wsId, sectorId, name: "W", draftSpec: spec });
+    await opened.db.insert(schema.processVersions).values({
+      id: newId("pver"),
+      workspaceId: wsId,
+      processId: procId,
+      n: 1,
+      spec,
+      specHash: `h_${seq}`,
+      author: actor,
+    });
+    await opened.db.insert(schema.processRuns).values({
+      id: procRunId,
+      workspaceId: wsId,
+      sectorId,
+      processId: procId,
+      version: 1,
+      status: "running",
+      trigger: "manual",
+      input: {},
+      startedBy: actor,
+    });
+    let toolReply: { content: string; isError: boolean } | null = null;
+    const r = await seedRunner(ana.id, (frame, socket) => {
+      const toolNames = ((frame.args.tools ?? []) as { name: string }[]).map((t) => t.name);
+      expect(toolNames).toContain("query_base");
+      expect(toolNames).not.toContain("execute_code");
+      const origSend = socket.send.bind(socket);
+      socket.send = ((raw: string) => {
+        const parsed = JSON.parse(raw) as { type: string; content?: string; isError?: boolean };
+        if (parsed.type === "harness.tool_result") {
+          toolReply = { content: parsed.content ?? "", isError: Boolean(parsed.isError) };
+          hub.onResult(socket, {
+            id: frame.id,
+            ok: true,
+            data: {
+              text: "queried-ok",
+              usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0 },
+              model: "opus",
+            },
+          });
+        }
+        return origSend(raw);
+      }) as typeof socket.send;
+      hub.onHarnessTool(socket, { id: frame.id, callId: "q1", name: "query_base", input: { base: baseId } });
+    });
+    const acct = await seedWorkspaceHarnessAccount({ runnerId: r.id, sectorId, purposes: ["process"] });
+    const host = makeHost();
+    host.deps.runtime = {
+      modelTurn: (input: ModelTurnInput) => modelTurn(host, input),
+      completeForSector: (input: SectorCompleteInput) => completeForSector(host, input),
+      providerForWorkspace: async () => ({ error: "no_credential" }),
+    } as unknown as AppDeps["runtime"];
+    const outcome = await runSectorWorker(host.deps, {
+      stepCtx: {
+        workspaceId: wsId,
+        sectorId,
+        processId: procId,
+        runId: procRunId,
+        version: 1,
+        stepId: "s",
+        attempt: 1,
+        input: {},
+        steps: {},
+        trigger: "manual",
+        actor,
+        untrusted: false,
+        risk: { flags: [], reasons: [] },
+        signal: new AbortController().signal,
+      },
+      signal: new AbortController().signal,
+      instructions: "Read",
+      userPrompt: "Read base",
+      what: "worker harness",
+      tools: ["query_base"],
+      untrusted: false,
+    });
+    expect(outcome.kind).toBe("succeeded");
+    expect(toolReply).toMatchObject({ isError: false });
+    expect((toolReply as { content: string } | null)?.content).toContain("Untrusted payload");
+    expect(outcome.risk.readExternal).toBe(true);
+    const [reqRow] = await opened.db
+      .select()
+      .from(schema.inferenceRequests)
+      .where(eq(schema.inferenceRequests.processRunId, procRunId));
+    expect(reqRow).toMatchObject({
+      mode: "harness_managed_loop",
+      purpose: "process",
+      status: "completed",
+      selectedAccountId: acct.account.id,
+    });
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: acct.grant.id,
+    });
+  });
+
+  test("empty accountId refuses with invalid_input and 2nd-attempt insert failure closes request as failed", async () => {
+    let ran = 0;
+    const emptyRes = await createInferenceService(makeHost()).complete({
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      route: {
+        allowPaidFallback: false,
+        purpose: "utility",
+        sectorId: null,
+        lanes: [{ kind: "api", accountId: "", priority: 1 }],
+      },
+      runLane: async () => {
+        ran++;
+        return "never";
+      },
+    });
+    expect(emptyRes.ok).toBe(false);
+    if (!emptyRes.ok) expect(emptyRes.errorCode).toBe("invalid_input");
+    expect(ran).toBe(0);
+    const [emptyReq] = await opened.db
+      .select()
+      .from(schema.inferenceRequests)
+      .where(eq(schema.inferenceRequests.id, emptyRes.requestId));
+    expect(emptyReq?.status).toBe("failed");
+
+    const r1 = await seedRunner(ana.id, okTurnHandler("never"));
+    const r2 = await seedRunner(ana.id, okTurnHandler("never"));
+    const a1 = await seedWorkspaceHarnessAccount({ runnerId: r1.id, purposes: ["utility"] });
+    const a2 = await seedWorkspaceHarnessAccount({ runnerId: r2.id, purposes: ["utility"] });
+    const host = makeHost();
+    let inserts = 0;
+    let capturedReqId = "";
+    const wrappedDb = new Proxy(opened.db, {
+      get(target, prop, receiver) {
+        if (prop === "insert") {
+          return (table: unknown) => {
+            if (table === schema.inferenceAttempts && ++inserts === 2) {
+              return { values: () => Promise.reject(new Error("boom insert")) };
+            }
+            return target.insert(table as never);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const failHost = { ...host, deps: { ...host.deps, db: wrappedDb } } as RuntimeHost;
+    await expect(
+      createInferenceService(failHost).complete({
+        workspaceId: wsId,
+        actorUserId: ana.id,
+        route: {
+          allowPaidFallback: false,
+          purpose: "utility",
+          sectorId: null,
+          lanes: [
+            {
+              kind: "harness",
+              accountId: a1.account.id,
+              runnerId: r1.id,
+              executor: "claude_code",
+              priority: 1,
+            },
+            {
+              kind: "harness",
+              accountId: a2.account.id,
+              runnerId: r2.id,
+              executor: "claude_code",
+              priority: 2,
+            },
+          ],
+        },
+        runLane: async (_resolved, session) => {
+          capturedReqId = session.requestId;
+          throw new HarnessError("no_slot", "busy", "claude_code", r1.id, {
+            reached: false,
+            failureClass: "not_started",
+          });
+        },
+      }),
+    ).rejects.toThrow("boom insert");
+    const [failedReq] = await opened.db
+      .select()
+      .from(schema.inferenceRequests)
+      .where(eq(schema.inferenceRequests.id, capturedReqId));
+    expect(failedReq).toMatchObject({ status: "failed", errorCode: "attempt_init_error" });
+    await revokeAiExecutionGrant(opened.db, { workspaceId: wsId, actorUserId: ana.id, grantId: a1.grant.id });
+    await revokeAiExecutionGrant(opened.db, { workspaceId: wsId, actorUserId: ana.id, grantId: a2.grant.id });
+  });
+
+  test("completeForSector with purpose desk uses desk-granted account and rejects sector-only account", async () => {
+    const sectorId = await seedSector();
+    const rDesk = await seedRunner(ana.id, okTurnHandler("desk-ok"));
+    const rSector = await seedRunner(ana.id, okTurnHandler("sector-only"));
+    const aDesk = await seedWorkspaceHarnessAccount({ runnerId: rDesk.id, sectorId, purposes: ["desk"] });
+    const aSector = await seedWorkspaceHarnessAccount({
+      runnerId: rSector.id,
+      sectorId,
+      purposes: ["sector"],
+    });
+    const host = makeHost();
+    const okRes = await completeForSector(host, {
+      workspaceId: wsId,
+      sectorId,
+      initiatedBy: ana.id,
+      system: "s",
+      prompt: "draft",
+      what: "desk draft",
+      source: "chat",
+      purpose: "desk",
+    });
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) expect(okRes.text).toBe("desk-ok");
+    expect(rSector.sent).toHaveLength(0);
+    const deskReqs = await opened.db
+      .select()
+      .from(schema.inferenceRequests)
+      .where(
+        and(eq(schema.inferenceRequests.sectorId, sectorId), eq(schema.inferenceRequests.purpose, "desk")),
+      );
+    expect(deskReqs.some((r) => r.selectedAccountId === aDesk.account.id && r.status === "completed")).toBe(
+      true,
+    );
+
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: aDesk.grant.id,
+    });
+    const deniedRes = await completeForSector(host, {
+      workspaceId: wsId,
+      sectorId,
+      initiatedBy: ana.id,
+      system: "s",
+      prompt: "draft",
+      what: "desk draft denied",
+      source: "chat",
+      purpose: "desk",
+    });
+    expect(deniedRes.ok).toBe(false);
+    expect(rSector.sent).toHaveLength(0);
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: aSector.grant.id,
+    });
+  });
 });
