@@ -1,8 +1,9 @@
 // Server-derived sector scopes for runner requests; never construct from untrusted input or model arguments.
-import type { SectorPolicy } from "@vanr/contract";
+import type { ExecutionPurpose, SectorPolicy } from "@vanr/contract";
 import { MAX_SECTOR_FOLDERS, MAX_SECTOR_SECRETS, type SectorScope } from "@vanr/core/runner-protocol";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, type Column, eq, inArray, isNull } from "drizzle-orm";
+import { type AiAccountAccessRefusal, canUseAiExecutionAccount } from "./ai-accounts";
 
 declare const checked: unique symbol;
 
@@ -57,6 +58,69 @@ export async function authorizeSectorPrincipal(
   if (input.folder !== undefined && !res.scope.frame.folders.includes(input.folder))
     return { ok: false, reason: "no_folder_grant" };
   return res;
+}
+
+export async function authorizeSectorInferenceScope(
+  db: Db,
+  input: {
+    workspaceId: string;
+    sectorId: string;
+    runnerId: string;
+    accountId?: string | null;
+    purpose?: ExecutionPurpose;
+    actorUserId?: string | null;
+  },
+): Promise<
+  | { ok: true; scope: AuthorizedSectorScope }
+  | { ok: false; reason: SectorScopeRefusal | AiAccountAccessRefusal }
+> {
+  if (!input.accountId) {
+    return authorizeSectorPrincipal(db, {
+      workspaceId: input.workspaceId,
+      sectorId: input.sectorId,
+      runnerId: input.runnerId,
+    });
+  }
+  const { runners, sectors } = schema;
+  const [sector] = await db
+    .select({ status: sectors.status, archivedAt: sectors.archivedAt })
+    .from(sectors)
+    .where(and(eq(sectors.id, input.sectorId), eq(sectors.workspaceId, input.workspaceId)));
+  if (!sector) return { ok: false, reason: "not_found" };
+  if (sector.archivedAt) return { ok: false, reason: "archived" };
+  if (sector.status !== "active") return { ok: false, reason: "paused" };
+  const [runner] = await db
+    .select({ id: runners.id })
+    .from(runners)
+    .where(
+      and(
+        eq(runners.id, input.runnerId),
+        eq(runners.workspaceId, input.workspaceId),
+        isNull(runners.revokedAt),
+        isNull(runners.removedAt),
+      ),
+    );
+  if (!runner) return { ok: false, reason: "runner_gone" };
+  const access = await canUseAiExecutionAccount(db, {
+    workspaceId: input.workspaceId,
+    accountId: input.accountId,
+    purpose: input.purpose ?? "sector",
+    sectorId: input.sectorId,
+    actorUserId: input.actorUserId ?? null,
+  });
+  if (!access.ok) return { ok: false, reason: access.reason };
+  if (access.account.kind !== "runner_harness" || access.account.runnerId !== input.runnerId)
+    return { ok: false, reason: "no_runner_grant" };
+  const frame: SectorScope = {
+    workspaceId: input.workspaceId,
+    sectorId: input.sectorId,
+    secretAllowlist: [],
+    folders: [],
+  };
+  return {
+    ok: true,
+    scope: { frame, agentId: null, runnerId: input.runnerId } as AuthorizedSectorScope,
+  };
 }
 
 async function authorize(

@@ -1,4 +1,4 @@
-import type { HandledStatus, Message, MessageMeta } from "@vanr/contract";
+import type { AiLane, ExecutionPurpose, HandledStatus, Message, MessageMeta } from "@vanr/contract";
 import { storableText } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
 import { COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
@@ -12,13 +12,20 @@ import { admitIssueWork, releaseSessions, syncSessions } from "../issue-sessions
 import { runWithLogContext } from "../log-context";
 import { log } from "../logger";
 import { type MessageRow, postMessage, toMessage } from "../messages";
-import { canUsePlan, EXECUTOR_NAME, runHarnessFor } from "../runners/plans";
+import { RunnerCallError } from "../runners/hub";
+import { canUsePlan, isPrivateOwnerDm } from "../runners/plans";
+import { sectorIn, sectorUses } from "../sectors";
 import { budgetNotices } from "./budget";
 import { compactMessages } from "./compaction";
 import { enqueueUnresolvedFinish, finishRun } from "./finish";
+import {
+  classifyInferenceError,
+  createInferenceService,
+  type RunInferenceSession,
+} from "./inference-service";
 import { saveDraft } from "./intake";
 import { buildSystemPrompt, loadHistory } from "./prompt";
-import { HarnessError, harnessNotice } from "./remote-harness";
+import { HarnessError, harnessNotice, isPrincipalBlockedRunnerTool } from "./remote-harness";
 import {
   ACTIVE_STATUSES,
   BudgetExhausted,
@@ -341,6 +348,33 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
     };
 
     let archived = false;
+    let inferenceSession: RunInferenceSession | null = null;
+    const closeInference = async (status: "completed" | "failed" | "canceled", err?: unknown) => {
+      if (!inferenceSession) return;
+      const f = status === "failed" ? classifyInferenceError(err) : null;
+      const code = status === "canceled" ? "canceled" : (f?.errorCode ?? null);
+      const msg = status === "canceled" ? "Canceled" : (f?.errorMessage ?? null);
+      await inferenceSession.closeIfOpen(status, f?.failureClass ?? null, code, msg).catch(() => {});
+    };
+    const closeFromOutcome = async () => {
+      const session = inferenceSession;
+      if (!session) return;
+      const stored = await readStoredTerminalOutcome();
+      const close = (s: "completed" | "failed" | "canceled", code: string | null, msg: string | null) =>
+        session.closeIfOpen(s, s === "failed" ? "unknown" : null, code, msg).catch(() => {});
+      if (stored) {
+        const s = stored.status === "done" ? "completed" : stored.status;
+        return close(
+          s,
+          s === "completed" ? null : (stored.errorCode ?? s),
+          s === "completed" ? null : (stored.error ?? s),
+        );
+      }
+      if (!live.finishCompleted || live.outcomeUnresolved)
+        return close("failed", "outcome_unresolved", "Run terminal outcome remained unresolved");
+      const s = live.status === "done" ? "completed" : live.status === "canceled" ? "canceled" : "failed";
+      await close(s, s === "completed" ? null : (live.errorCode ?? s), null);
+    };
     try {
       if (!(await host.agentActive(live.agent.id))) {
         archived = true;
@@ -352,38 +386,88 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         live.controller.abort(expired);
         throw expired;
       }
-      const modelProvider = async (): Promise<ModelProvider> => {
-        const p = await host.opts.providerFor(live.agent);
+      const requester = personOf(live.trigger);
+      const isPrivateDm = isPrivateOwnerDm(live.channel, live.agent.id, requester);
+      const sectorRow = live.channel.sectorId
+        ? await sectorIn(db, live.workspaceId, live.channel.sectorId)
+        : null;
+      const sectorProfile = sectorRow?.executionProfile ?? null;
+      const modelProvider = async (lane?: AiLane): Promise<ModelProvider> => {
+        const effort = lane?.effort ?? sectorProfile?.effort ?? undefined;
+        const credentialId = lane?.credentialId ?? live.agent.credentialId;
+        if (
+          sectorRow &&
+          !lane?.accountId &&
+          credentialId !== null &&
+          credentialId === sectorProfile?.credentialId &&
+          !(await sectorUses(db, sectorRow, "credential", credentialId))
+        )
+          throw new ModelError("auth", `${sectorRow.name} is not granted its profile credential`);
+        const p = await host.opts.providerFor({
+          workspaceId: live.workspaceId,
+          credentialId,
+          model: lane?.model ?? live.agent.model,
+          ...(effort ? { effort } : {}),
+        });
         if ("error" in p) throw new ModelError("auth", p.error);
         return p;
       };
-      let harness = await runHarnessFor(host.deps, live.agent, personOf(live.trigger));
-      if (harness.kind === "unavailable" && harness.code !== "personal_plan" && live.agent.harnessFallback)
-        harness = { kind: "model" };
-      if (harness.kind === "unavailable")
-        throw new HarnessError(
-          harness.code,
-          `${EXECUTOR_NAME[harness.executor]} is not available (${harness.code})`,
-          harness.executor,
-          harness.runner?.id ?? null,
-        );
-      const remote = harness.kind === "remote" ? harness : null;
-      const provider: ModelProvider | null = remote ? null : await modelProvider();
+      const purpose: ExecutionPurpose = live.agent.isPrimary
+        ? "principal"
+        : live.channel.sectorId
+          ? "sector"
+          : "utility";
+      const inference = createInferenceService(host);
+      const route = await inference.resolveRoute({
+        workspaceId: live.workspaceId,
+        purpose,
+        sectorId: live.channel.sectorId ?? null,
+        actorUserId: requester,
+        mode: "server_managed_loop",
+        isPrivateDm,
+        agent: live.agent,
+        sectorProfile,
+      });
+      const loopMode = route.lanes[0]?.kind === "harness" ? "harness_managed_loop" : "server_managed_loop";
+      inferenceSession = await inference.openRunSession({
+        workspaceId: live.workspaceId,
+        route,
+        mode: loopMode,
+        actorUserId: requester,
+        agent: live.agent,
+        runId: live.runId,
+        isPrivateDm,
+        signal: live.controller.signal,
+      });
+      const remote = inferenceSession.current.remote;
+      const activeModel = remote
+        ? (remote.model ?? live.agent.model)
+        : (inferenceSession.current.lane.model ?? live.agent.model);
+      const provider = remote ? null : await modelProvider(inferenceSession.current.lane);
       testModel = provider?.kind === "fake";
       if (remote) {
-        const plan = remote.runner;
+        if (live.agent.isPrimary) live.runner = null;
+        const plan = remote.isSharedAccount ? null : remote.runner;
         live.plan = plan;
-        const others = live.inbox.filter((m) => !canUsePlan(personOf(m), plan));
-        if (others.length) {
-          const ids = new Set(others.map((m) => m.id));
-          live.inbox = live.inbox.filter((m) => !ids.has(m.id));
-          live.handles = live.handles.filter((id) => !ids.has(id));
-          live.after.push(...others);
-          await releaseSessions(host.deps, live.runId, [...ids]);
+        if (plan) {
+          const isPlanOk = (m: MessageRow) =>
+            canUsePlan(personOf(m), plan, {
+              isPrimary: live.agent.isPrimary,
+              isPrivateDm: isPrivateOwnerDm(live.channel, live.agent.id, personOf(m)),
+            });
+          const others = live.inbox.filter((m) => !isPlanOk(m));
+          if (others.length) {
+            const ids = new Set(others.map((m) => m.id));
+            live.inbox = live.inbox.filter((m) => !ids.has(m.id));
+            live.handles = live.handles.filter((id) => !ids.has(id));
+            live.after.push(...others);
+            await releaseSessions(host.deps, live.runId, [...ids]);
+          }
         }
         usageModel = remote.model ? `${remote.executor}:${remote.model}` : remote.executor;
+      } else usageModel = activeModel;
+      if (usageModel !== live.agent.model)
         await db.update(runs).set({ model: usageModel }).where(eq(runs.id, live.runId));
-      }
       const system = await buildSystemPrompt(host, live);
       const offered = await toolsFor(host.deps, live.agent, {
         channel: live.channel,
@@ -394,7 +478,8 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
       const tools = offered.filter(
         (t) =>
           (!t.builtin || claudeApi || (remote !== null && t.builtin !== COMPUTER_TOOLSET)) &&
-          !(draftFor && t.name === "ask_user"),
+          !(draftFor && t.name === "ask_user") &&
+          !(live.agent.isPrimary && remote !== null && isPrincipalBlockedRunnerTool(t.name, t.builtin)),
       );
       const baseSpecs = toolSpecs(tools);
       const pinned = await pinnedTools(db, live.agent.id, host.deps.now(), {
@@ -409,6 +494,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         baseSpecs,
         pinned,
         provider,
+        activeModel,
       );
       const persistCompactionArchive = createCompactionArchiver(host, live);
       let historyEntries = await loadHistory(host, live);
@@ -432,6 +518,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         remote,
         provider,
         modelProvider,
+        inferenceSession,
         initialBudget,
         historyEntries,
         persistCompactionArchive,
@@ -463,10 +550,10 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
           lastReplyMessageId = messageId;
         },
       });
-      finalText = turnResult.finalText;
-      const deferred = deferUnheard(live);
-      await releaseSessions(host.deps, live.runId, deferred);
-      if (!turnResult.finished && live.limits) throw new StepLimit(maxTurns);
+      const { finished, finalText: nextFinal } = turnResult;
+      finalText = nextFinal;
+      await releaseSessions(host.deps, live.runId, deferUnheard(live));
+      if (!finished && live.limits) throw new StepLimit(maxTurns);
 
       clearInterval(beat);
       if (deadline) clearTimeout(deadline);
@@ -485,6 +572,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
           wouldDo: simulateCallback ? simulatedWouldDo : undefined,
           committed: true,
         });
+        await closeFromOutcome();
         return;
       }
       const committedMsgId = storedOutcome !== null ? storedOutcome.finalMessageId : null;
@@ -500,6 +588,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         wouldDo: simulateCallback ? simulatedWouldDo : undefined,
         committed: storedOutcome !== null,
       });
+      await closeFromOutcome();
       if (live.finishCompleted && !progressOf(live).budgetNoticed) {
         progressOf(live).budgetNoticed = true;
         await budgetNotices(host, live.agent, live.channel.id, personOf(live.trigger));
@@ -542,6 +631,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
           }
         };
         if (finishAttempted) {
+          await closeFromOutcome();
           log.error("runtime.post_commit_cleanup_failed", { runId: live.runId, err: caught });
           deferIfUnfinished();
           return true;
@@ -549,11 +639,13 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         finishAttempted = true;
         try {
           await finishRun(host, live, finishEnd);
+          await closeFromOutcome();
           if (outcome.status === "done" && live.finishCompleted && !progressOf(live).budgetNoticed) {
             progressOf(live).budgetNoticed = true;
             await budgetNotices(host, live.agent, live.channel.id, personOf(live.trigger));
           }
         } catch (cleanupErr) {
+          await closeFromOutcome();
           log.error("runtime.post_commit_cleanup_failed", { runId: live.runId, err: cleanupErr });
           deferIfUnfinished();
         }
@@ -581,7 +673,11 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
       const reason: unknown = live.controller.signal.reason;
       const err = reason instanceof TimeLimit ? reason : caught;
       const canceled =
-        !(err instanceof TimeLimit) && (err instanceof RunCanceled || live.controller.signal.aborted);
+        !(err instanceof TimeLimit) &&
+        (err instanceof RunCanceled ||
+          live.controller.signal.aborted ||
+          (err instanceof RunnerCallError && err.code === "canceled"));
+      await closeInference(canceled || archived ? "canceled" : "failed", err);
       clearInterval(beat);
       if (deadline) clearTimeout(deadline);
       if ((canceled || err instanceof TimeLimit) && !archived)
@@ -637,57 +733,51 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         });
         return;
       }
-      const budgetOut = err instanceof BudgetExhausted && err.scope !== "routine_run";
-      const channelOut = budgetOut && err.scope === "channel";
-      const sectorOut = budgetOut && err.scope === "sector";
-      const assignmentOut = budgetOut && err.scope === "assignment";
-      const sessionOut = budgetOut && err.scope === "issue_session";
-      const code =
+      const budgetCopy: Record<string, [string, string, string]> = {
+        assignment: [
+          "assignment_budget_exhausted",
+          "I stopped: this assignment's budget ran out.",
+          "run.assignmentBudgetExhausted",
+        ],
+        issue_session: [
+          "session_budget",
+          "I stopped: this issue's spending cap per session ran out.",
+          "run.sessionBudgetExhausted",
+        ],
+        channel: [
+          "channel_budget_exhausted",
+          "I stopped: this channel's monthly budget ran out.",
+          "run.channelBudgetExhausted",
+        ],
+        sector: [
+          "budget_exhausted",
+          "I stopped: this sector is paused or its monthly budget ran out.",
+          "run.sectorStopped",
+        ],
+        routine_run: ["routine_budget", "I couldn't finish this (routine_budget).", "run.failed"],
+      };
+      const copy =
         err instanceof BudgetExhausted
-          ? err.scope === "assignment"
-            ? "assignment_budget_exhausted"
-            : err.scope === "issue_session"
-              ? "session_budget"
-              : err.scope === "routine_run"
-                ? "routine_budget"
-                : err.scope === "channel"
-                  ? "channel_budget_exhausted"
-                  : "budget_exhausted"
-          : err instanceof StepLimit
-            ? "step_limit"
-            : err instanceof TimeLimit
-              ? "time_limit"
-              : err instanceof ModelError
-                ? err.code
-                : "internal";
+          ? (budgetCopy[err.scope] ?? [
+              "budget_exhausted",
+              "I stopped: my monthly budget ran out.",
+              "run.budgetExhausted",
+            ])
+          : null;
+      const code = copy
+        ? copy[0]
+        : err instanceof StepLimit
+          ? "step_limit"
+          : err instanceof TimeLimit
+            ? "time_limit"
+            : err instanceof ModelError
+              ? err.code
+              : "internal";
       if (code === "internal") log.error("runtime.run_failed", { runId: live.runId, err });
       const errorText = storableText(err instanceof Error ? err.message : String(err));
       await post(
-        assignmentOut
-          ? "I stopped: this assignment's budget ran out."
-          : sessionOut
-            ? "I stopped: this issue's spending cap per session ran out."
-            : channelOut
-              ? "I stopped: this channel's monthly budget ran out."
-              : sectorOut
-                ? "I stopped: this sector is paused or its monthly budget ran out."
-                : budgetOut
-                  ? "I stopped: my monthly budget ran out."
-                  : `I couldn't finish this (${code}).`,
-        {
-          bodyTemplate: assignmentOut
-            ? "run.assignmentBudgetExhausted"
-            : sessionOut
-              ? "run.sessionBudgetExhausted"
-              : channelOut
-                ? "run.channelBudgetExhausted"
-                : sectorOut
-                  ? "run.sectorStopped"
-                  : budgetOut
-                    ? "run.budgetExhausted"
-                    : "run.failed",
-          templateVars: { code },
-        },
+        copy?.[1] ?? `I couldn't finish this (${code}).`,
+        { bodyTemplate: copy?.[2] ?? "run.failed", templateVars: { code } },
         { status: "failed", error: errorText, errorCode: code },
       ).catch(() => null);
       if (await finishCommittedIfNeeded()) return;
@@ -700,6 +790,8 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         errorCode: code,
         wouldDo: simulateCallback ? simulatedWouldDo : undefined,
       });
+    } finally {
+      await closeInference("failed", new Error("Run exited without closing inference session"));
     }
   });
 }

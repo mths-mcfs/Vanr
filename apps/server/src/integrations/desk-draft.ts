@@ -243,6 +243,7 @@ export async function runDeskDraft(
     model: deskModelOf(preComplete.bridge, preComplete.sector),
     maxTokens: 1200,
     source: "chat",
+    purpose: "desk",
   });
   if (!done.ok) return done;
   const postComplete = await verifyLiveBinding();

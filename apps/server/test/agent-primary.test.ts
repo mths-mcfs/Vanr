@@ -261,7 +261,7 @@ const onPostgres = (name: string) => (TEST_POSTGRES_URL ? name : `${name} (skipp
 
 describe("the Principal Agent's harness", () => {
   test(
-    "is always the model, even with a personal-plan harness left on its row",
+    "evaluates harness availability without a hardcoded isPrimary veto",
     async () => {
       const server = await startTestServer();
       try {
@@ -269,8 +269,14 @@ describe("the Principal Agent's harness", () => {
         const { workspaceId } = await seedWorkspace(server, ana, "Harness");
         const principal = await principalIn(server, workspaceId);
         const onPlan = { ...principal, harnessKind: "claude_code" as const, harnessModel: "opus" };
-        expect(await runHarnessFor(server.deps, onPlan, ana.user.id)).toEqual({ kind: "model" });
-        expect(await runHarnessFor(server.deps, onPlan, null)).toEqual({ kind: "model" });
+        expect(await runHarnessFor(server.deps, onPlan, ana.user.id)).toMatchObject({
+          kind: "unavailable",
+          code: "no_environment",
+        });
+        expect(await runHarnessFor(server.deps, onPlan, null)).toMatchObject({
+          kind: "unavailable",
+          code: "no_environment",
+        });
         expect((await runHarnessFor(server.deps, { ...onPlan, isPrimary: false }, ana.user.id)).kind).toBe(
           "unavailable",
         );

@@ -1,4 +1,4 @@
-import type { Message, MessageMeta } from "@vanr/contract";
+import type { AiLane, Message, MessageMeta } from "@vanr/contract";
 import { untrustedSources } from "@vanr/core/memory";
 import { storableText } from "@vanr/core/props";
 import { TERMINAL_MAX } from "@vanr/core/terminal";
@@ -22,9 +22,9 @@ import { UNDO_WINDOW_MS } from "../control";
 import { syncSessions } from "../issue-sessions";
 import { log } from "../logger";
 import { metrics } from "../metrics";
-import type { runHarnessFor } from "../runners/plans";
+import { RunnerCallError } from "../runners/hub";
 import { matchRule } from "../standing-rules";
-import { channelBudgetCheck, recordPlanCall, scopesOf, settleCall } from "./budget";
+import { channelBudgetCheck, checkSectorPlanBudget, recordPlanCall, scopesOf, settleCall } from "./budget";
 import {
   type ArchivedToolScope,
   archiveCompactedSpanWithRetry,
@@ -41,6 +41,12 @@ import {
   createReviewHandler,
   recordDecision,
 } from "./control-waits";
+import {
+  classifyInferenceError,
+  isFailureRetryable,
+  type RemoteRunHarness,
+  type RunInferenceSession,
+} from "./inference-service";
 import { asModelMessage, personName } from "./prompt";
 import { HarnessError, remoteProvider, type ToolInvoker } from "./remote-harness";
 import {
@@ -60,8 +66,6 @@ import { withLoading } from "./tool-loading";
 import { type CardOptions, cut, type RoutineMode, runTool, type ToolContext } from "./tools";
 
 const { reversibleActions } = schema;
-
-type RemoteHarness = Extract<Awaited<ReturnType<typeof runHarnessFor>>, { kind: "remote" }>;
 
 const openAiTool = (s: ToolSpec) => ({
   type: "function",
@@ -115,8 +119,9 @@ export async function budgetTurnFor(
   baseSpecs: ToolSpec[],
   pinned: string[],
   p: ModelProvider | null,
+  model = live.agent.model,
 ) {
-  const w = p?.contextWindowOf?.(live.agent.model) ?? contextWindowOf(live.agent.model);
+  const w = p?.contextWindowOf?.(model) ?? contextWindowOf(model);
   const turnMaxTokens = turnMaxTokensFor(w);
   const useClaude = p?.kind === "anthropic" || p?.kind === "fake";
   const usable = Math.floor(w * 0.85);
@@ -135,7 +140,7 @@ export async function budgetTurnFor(
     turnMaxTokens,
     specs: turnSpecs,
     historyBudget: await computeHistoryBudget({
-      model: live.agent.model,
+      model,
       contextWindow: w,
       maxOutputTokens: turnMaxTokens,
       system,
@@ -190,9 +195,10 @@ interface RunTurnParams {
   tools: Parameters<typeof runTool>[1];
   baseSpecs: ToolSpec[];
   pinned: string[];
-  remote: RemoteHarness | null;
+  remote: RemoteRunHarness | null;
   provider: ModelProvider | null;
-  modelProvider: () => Promise<ModelProvider>;
+  modelProvider: (lane?: AiLane) => Promise<ModelProvider>;
+  inferenceSession?: RunInferenceSession | null;
   initialBudget: Awaited<ReturnType<typeof budgetTurnFor>>;
   historyEntries: CompactionEntry[];
   persistCompactionArchive: (compacted: CompactResult) => Promise<unknown>;
@@ -221,6 +227,9 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
   let remote = params.remote;
   let provider = params.provider;
   let usageModel = params.usageModel;
+  let activeModel = remote
+    ? (remote.model ?? live.agent.model)
+    : (params.inferenceSession?.current.lane.model ?? live.agent.model);
   let usage = params.usage;
   let cost = params.cost;
   let partial = params.partial;
@@ -230,7 +239,6 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
   let turnNow = 0;
   let turnText = "";
   let typing = false;
-  let usedTools = false;
   let currentCall: {
     toolUseId: string;
     tool: string;
@@ -327,7 +335,6 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
     commentary: string | null,
     skip?: string,
   ) => {
-    usedTools = true;
     await params.step("tool_call", {
       toolUseId: call.id,
       name: call.name,
@@ -406,20 +413,23 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
     toolQueue = next.catch(() => {});
     return next;
   };
-  if (remote)
-    provider = remoteProvider(host.deps, {
+  const makeRemote = (h: RemoteRunHarness) =>
+    remoteProvider(host.deps, {
       runId: live.runId,
       agent: { id: live.agent.id, handle: live.agent.handle },
       sectorId: live.channel.sectorId ?? null,
-      harness: remote,
+      harness: h,
+      inferenceOnly: live.agent.isPrimary,
       invoke,
+      beforeSend: () => params.inferenceSession?.revalidateCurrent() ?? Promise.resolve(),
     });
-
-  const aiOutcome = (err: unknown) =>
-    !(live.controller.signal.reason instanceof TimeLimit) &&
-    (err instanceof RunCanceled || live.controller.signal.aborted)
-      ? "canceled"
-      : "error";
+  if (remote) provider = makeRemote(remote);
+  const isCancelErr = (e: unknown) =>
+    live.controller.signal.aborted ||
+    e instanceof RunCanceled ||
+    (e instanceof RunnerCallError && e.code === "canceled");
+  const aiOutcome = (e: unknown) =>
+    !(live.controller.signal.reason instanceof TimeLimit) && isCancelErr(e) ? "canceled" : "error";
   const advisorFor = (p: ModelProvider | null) =>
     !remote && p?.kind === "anthropic" ? advisorOf(live.agent) : undefined;
   let advisor = advisorFor(provider);
@@ -437,10 +447,7 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
         ...(untrustedSource ? { untrusted: true, untrustedSources: [untrustedSource] } : {}),
       });
     }
-    const compacted = await compactMessages({
-      entries: historyEntries,
-      budgetTokens: historyBudget,
-    });
+    const compacted = await compactMessages({ entries: historyEntries, budgetTokens: historyBudget });
     if (compacted.compacted) {
       historyEntries = compacted.entries;
       await persistCompactionArchive(compacted);
@@ -468,13 +475,28 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
       live.controller.abort(expired);
       throw expired;
     }
+    const runScopes = await scopesOf(host, live);
+    if (remote) {
+      const sectorBudget = await checkSectorPlanBudget(host, {
+        workspaceId: live.workspaceId,
+        sectorId: live.channel.sectorId ?? null,
+        channelId: live.channel.id,
+        scopes: runScopes,
+      });
+      if (!sectorBudget.ok) {
+        await params.inferenceSession?.closeFailed("unknown", "budget_exhausted", "Sector stopped");
+        metrics.recordAiCall({ outcome: "budget" });
+        throw new BudgetExhausted("sector");
+      }
+    }
     const held = remote
       ? null
       : await host.reserveCall({
           agent: live.agent,
+          model: activeModel,
           priceBook: provider?.priceBook,
           channelId: live.channel.id,
-          scopes: await scopesOf(host, live),
+          scopes: runScopes,
           promptBytes:
             utf8Bytes(system) + utf8Bytes(JSON.stringify(history)) + utf8Bytes(JSON.stringify(callSpecs)),
           maxTokens: callMaxTokens,
@@ -489,11 +511,15 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
       if (held.scope.kind === "agent") await host.budgetCheck(live.agent, true, provider?.priceBook);
       throw new BudgetExhausted(held.scope.kind);
     }
+    const session = params.inferenceSession;
     const reservation = held?.reservation ?? null;
+    let canceledWithBilled = false;
     try {
+      if (turn > 0) await session?.beginNextAttempt();
+      await session?.revalidateCurrent();
       if (!provider) throw new ModelError("network", "No provider for the turn");
       for await (const ev of provider.stream({
-        model: live.agent.model,
+        model: activeModel,
         system,
         messages: history,
         tools: callSpecs,
@@ -516,30 +542,57 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
       }
     } catch (err) {
       failed = err;
-      if (reservation && !billedUsage(err)) await host.deps.ledger.release(reservation);
-      const untouched = !usedTools && !turnText.trim() && !live.controller.signal.aborted;
-      if (err instanceof HarnessError && remote && live.agent.harnessFallback && untouched) {
-        metrics.recordAiCall({ outcome: "error" });
-        remote = null;
-        live.plan = null;
-        usageModel = live.agent.model;
-        params.onMetaUpdate(usageModel);
-        provider = await params.modelProvider();
-        params.onMetaUpdate(usageModel, provider.kind === "fake");
-        advisor = advisorFor(provider);
-        ({ effectiveWindow, turnMaxTokens, specs, historyBudget } = await budgetTurnFor(
-          host,
-          live,
-          system,
-          systemTokens,
-          baseSpecs,
-          pinned,
-          provider,
-        ));
-        turn--;
-        continue;
+      const hasBilled = Boolean(reservation && billedUsage(err));
+      if (reservation && !hasBilled) await host.deps.ledger.release(reservation);
+      if (isCancelErr(err)) {
+        if (!hasBilled) {
+          await session?.cancelCurrent();
+          metrics.recordAiCall({ outcome: aiOutcome(err) });
+          throw err;
+        }
+        canceledWithBilled = true;
+      } else if (
+        err instanceof HarnessError &&
+        remote &&
+        !err.reached &&
+        isFailureRetryable(err.failureClass) &&
+        session
+      ) {
+        const next = await session.failover(err, live.controller.signal);
+        if (next) {
+          metrics.recordAiCall({ outcome: "error" });
+          remote = next.remote;
+          live.plan = next.remote && !next.isSharedAccount ? next.remote.runner : null;
+          if (live.agent.isPrimary && next.remote) live.runner = null;
+          activeModel = next.remote
+            ? (next.remote.model ?? live.agent.model)
+            : (next.lane.model ?? live.agent.model);
+          usageModel = next.remote
+            ? next.remote.model
+              ? `${next.remote.executor}:${next.remote.model}`
+              : next.remote.executor
+            : activeModel;
+          params.onMetaUpdate(usageModel);
+          provider = next.remote ? makeRemote(next.remote) : await params.modelProvider(next.lane);
+          if (!next.remote) params.onMetaUpdate(usageModel, provider.kind === "fake");
+          advisor = advisorFor(provider);
+          ({ effectiveWindow, turnMaxTokens, specs, historyBudget } = await budgetTurnFor(
+            host,
+            live,
+            system,
+            systemTokens,
+            baseSpecs,
+            pinned,
+            provider,
+            activeModel,
+          ));
+          turn--;
+          continue;
+        }
       }
-      if (!reservation || !billedUsage(err)) {
+      if (!hasBilled) {
+        const info = classifyInferenceError(err);
+        await session?.closeFailed(info.failureClass, info.errorCode, info.errorMessage);
         metrics.recordAiCall({ outcome: aiOutcome(err) });
         throw err;
       }
@@ -559,9 +612,12 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
         : "chat";
     const call = {
       agent: live.agent,
+      model: remote ? usageModel : activeModel,
       userId: personOf(live.trigger),
       runId: live.runId,
       channelId: live.channel.id,
+      sectorId: live.channel.sectorId ?? null,
+      scopes: runScopes,
       source,
       usage: spent,
       keySource: provider?.keySource,
@@ -571,11 +627,18 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
     const callCost = reservation
       ? await settleCall(host, reservation, call)
       : await recordPlanCall(host, call, usageModel);
-    metrics.recordAiCall({ outcome: result ? "ok" : aiOutcome(failed), costUsd: callCost });
+    metrics.recordAiCall({
+      outcome: result ? "ok" : canceledWithBilled ? "canceled" : aiOutcome(failed),
+      costUsd: callCost,
+    });
     cost += callCost;
     params.onUsageUpdate(usage, cost);
     await params.persistUsage();
-    if (!result) throw failed;
+    if (!result) {
+      if (canceledWithBilled) await session?.cancelCurrent();
+      throw failed;
+    }
+    await params.inferenceSession?.completeCurrent();
     const text = result.content
       .flatMap((c) => (c.type === "text" ? [c.text] : []))
       .join("")
@@ -661,14 +724,8 @@ export async function runTurns(params: RunTurnParams): Promise<{ finished: boole
         };
         outputs.push(toolResultBlock);
       }
-      const newToolUntrustedSources = [
-        ...new Set(
-          live.risk.reasons
-            .slice(riskBeforeTools)
-            .filter((r) => r.flag === "A")
-            .map((r) => r.source),
-        ),
-      ];
+      const newReasons = live.risk.reasons.slice(riskBeforeTools).filter((r) => r.flag === "A");
+      const newToolUntrustedSources = [...new Set(newReasons.map((r) => r.source))];
       const dedupedResultScopes = dedupeToolScopes(resultToolScopes);
       const uniqueResultSourceIds = [...resultSourceMessageIds];
       historyEntries.push({

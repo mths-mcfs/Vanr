@@ -14,6 +14,8 @@ import { type AgentRow, agentBudgetScope, monthKey, seesSpend } from "../agents"
 import { canReadChannel, channelBudgetScope, channelSpendScope } from "../channels";
 import { sessionScopesOfRun } from "../issue-sessions";
 import { log } from "../logger";
+import { sectorIn, sectorScope, sectorStopped } from "../sectors";
+import { sectorMonth } from "../usage-ledger";
 import {
   type CallPayer,
   capsOf,
@@ -44,6 +46,51 @@ export async function releasing<T>(
     await host.deps.ledger.release(reservation);
     throw err;
   }
+}
+
+async function resolveSectorId(
+  host: RuntimeHost,
+  req: { sectorId?: string | null; channelId?: string | null; scopes?: readonly BudgetScope[] },
+): Promise<string | null> {
+  if (req.sectorId) return req.sectorId;
+  const fromScope = req.scopes?.find((s) => s.kind === "sector")?.id;
+  if (fromScope) return fromScope;
+  if (!req.channelId) return null;
+  const [row] = await host.deps.db
+    .select({ sectorId: channels.sectorId })
+    .from(channels)
+    .where(eq(channels.id, req.channelId));
+  return row?.sectorId ?? null;
+}
+
+export async function checkSectorPlanBudget(
+  host: RuntimeHost,
+  req: {
+    workspaceId: string;
+    sectorId?: string | null;
+    channelId?: string | null;
+    scopes?: readonly BudgetScope[];
+  },
+): Promise<{ ok: true; sectorId: string | null } | { ok: false; scope: BudgetScope }> {
+  const sectorId = await resolveSectorId(host, req);
+  if (!sectorId) return { ok: true, sectorId: null };
+  const sector = await sectorIn(host.deps.db, req.workspaceId, sectorId);
+  if (!sector || sectorStopped(sector)) {
+    return {
+      ok: false,
+      scope: { kind: "sector", id: sectorId, limitUsd: sector?.budgetPerMonthUsd ?? 0, period: "month" },
+    };
+  }
+  if (sector.budgetPerMonthUsd !== null) {
+    const { spent, reserved } = await sectorMonth(host.deps.db, sectorId, host.deps.now());
+    if (spent + reserved >= Math.round(sector.budgetPerMonthUsd * 1_000_000)) {
+      return {
+        ok: false,
+        scope: { kind: "sector", id: sectorId, limitUsd: sector.budgetPerMonthUsd, period: "month" },
+      };
+    }
+  }
+  return { ok: true, sectorId };
 }
 
 export async function reserveCall(
@@ -82,16 +129,7 @@ export async function reserveCall(
         maxTokens: req.advisor.maxTokens,
         at,
       });
-  const sectorId =
-    req.sectorId ??
-    (req.channelId && !req.scopes?.some((s) => s.kind === "sector")
-      ? ((
-          await host.deps.db
-            .select({ sectorId: channels.sectorId })
-            .from(channels)
-            .where(eq(channels.id, req.channelId))
-        )[0]?.sectorId ?? null)
-      : null);
+  const sectorId = await resolveSectorId(host, req);
   const res = await host.deps.ledger.reserve({
     workspaceId: workspaceOf(req),
     scopes,
@@ -110,6 +148,7 @@ export async function settleCall(
     userId: string | null;
     runId: string;
     channelId: string | null;
+    sectorId?: string | null;
     source: UsageSource;
     usage: Usage;
     keySource: ModelProvider["keySource"];
@@ -125,6 +164,7 @@ export async function settleCall(
     runId: call.runId,
     channelId: call.channelId,
     assignmentId: call.assignmentId ?? null,
+    sectorId: call.sectorId ?? null,
     source: call.source,
     model: modelOf(call),
     usage: call.usage,
@@ -137,9 +177,16 @@ export async function settleCall(
 
 export async function recordPlanCall(
   host: RuntimeHost,
-  call: Parameters<typeof settleCall>[2],
+  call: Parameters<typeof settleCall>[2] & { scopes?: readonly BudgetScope[] },
   model: string,
 ): Promise<number> {
+  const sectorId = await resolveSectorId(host, call);
+  const capScopes: BudgetScope[] = [...(call.scopes ?? [])];
+  if (sectorId && !capScopes.some((s) => s.kind === "sector")) {
+    const sector = await sectorIn(host.deps.db, workspaceOf(call), sectorId);
+    const scope = sector ? sectorScope(sector) : null;
+    if (scope) capScopes.push(scope);
+  }
   const { costUsd } = await host.deps.ledger.record(
     {
       workspaceId: workspaceOf(call),
@@ -148,13 +195,14 @@ export async function recordPlanCall(
       runId: call.runId,
       channelId: call.channelId,
       assignmentId: call.assignmentId ?? null,
+      sectorId,
       source: call.source,
       model,
       usage: call.usage,
       keySource: "plan",
       at: host.deps.now(),
     },
-    [],
+    capScopes,
   );
   return costUsd;
 }

@@ -36,7 +36,10 @@ export const turnMaxTokensFor = (w: number) =>
 
 export type ProviderLookup = (
   agent: Pick<AgentRow, "workspaceId" | "credentialId"> &
-    Partial<Pick<AgentRow, "model">> & { expectNoWorkspacePrimary?: boolean },
+    Partial<Pick<AgentRow, "model">> & {
+      expectNoWorkspacePrimary?: boolean;
+      effort?: "low" | "medium" | "high";
+    },
 ) => Promise<ModelProvider | ProviderUnavailable>;
 
 export type CallPayer = { agent: AgentRow } | { agent: null; workspaceId: string; model: string };

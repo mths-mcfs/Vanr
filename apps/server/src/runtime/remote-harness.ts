@@ -1,6 +1,13 @@
-import type { MessageMeta } from "@vanr/contract";
+import type { InferenceFailureClass, MessageMeta } from "@vanr/contract";
 import { HARNESS_PROMPT_MAX, HARNESS_SYSTEM_MAX, type HarnessTurnResult } from "@vanr/core/runner-protocol";
-import type { ModelEvent, ModelMessage, ModelProvider, ModelRequest } from "@vanr/engine/models/types";
+import { COMPUTER_TOOL, COMPUTER_TOOLSET } from "@vanr/engine/models/computer";
+import type {
+  ModelEvent,
+  ModelMessage,
+  ModelProvider,
+  ModelRequest,
+  ToolSpec,
+} from "@vanr/engine/models/types";
 import { z } from "zod";
 import type { AppDeps } from "../context";
 import { RunnerCallError } from "../runners/hub";
@@ -12,18 +19,73 @@ import {
   type RunHarness,
   type UnavailableCode,
 } from "../runners/plans";
+import type { AuthorizedSectorScope } from "../runners/sector-scope";
 
 const HARNESS_TURN_SECONDS = 6 * 3600;
 
+const PRINCIPAL_BLOCKED_RUNNER_TOOLS: ReadonlySet<string> = new Set([
+  "execute_code",
+  "code_eval",
+  "runner_code_mode",
+  "read_file",
+  "write_file",
+  "list_files",
+  "export_file",
+  "import_file",
+  "environment_status",
+  "environment_start",
+  "environment_stop",
+  "request_secret",
+  COMPUTER_TOOL,
+]);
+
+export function isPrincipalBlockedRunnerTool(name: string, builtin?: ToolSpec["builtin"]): boolean {
+  return (
+    builtin === COMPUTER_TOOLSET ||
+    PRINCIPAL_BLOCKED_RUNNER_TOOLS.has(name) ||
+    name.startsWith("browser_") ||
+    name.startsWith("runner_")
+  );
+}
+
+export function stripRunnerToolsForPrincipal(tools: readonly ToolSpec[]): ToolSpec[] {
+  return tools.filter((tool) => !isPrincipalBlockedRunnerTool(tool.name, tool.builtin));
+}
+
+export function classifyHarnessFailure(code: UnavailableCode, reached: boolean): InferenceFailureClass {
+  if (reached) return "unknown";
+  switch (code) {
+    case "offline":
+    case "paused":
+    case "no_slot":
+    case "no_environment":
+    case "runner_old":
+    case "not_installed":
+      return "not_started";
+    case "tool_off":
+    case "plan_limit":
+    case "not_logged_in":
+    case "personal_plan":
+      return "refused";
+    default:
+      return "unknown";
+  }
+}
+
 export class HarnessError extends Error {
+  readonly reached: boolean;
+  readonly failureClass: InferenceFailureClass;
   constructor(
     readonly code: UnavailableCode,
     message: string,
     readonly executor: Executor,
     readonly runnerId: string | null,
+    opts?: { reached?: boolean; failureClass?: InferenceFailureClass },
   ) {
     super(message);
     this.name = "HarnessError";
+    this.reached = opts?.reached ?? opts?.failureClass === "unknown";
+    this.failureClass = opts?.failureClass ?? classifyHarnessFailure(code, this.reached);
   }
 }
 
@@ -72,15 +134,21 @@ export function transcript(messages: ModelMessage[], max = HARNESS_PROMPT_MAX): 
 const CODE_FROM_RUNNER: Partial<Record<string, UnavailableCode>> = {
   offline: "offline",
   paused: "paused",
+  no_slot: "no_slot",
   not_allowed: "tool_off",
   not_logged_in: "not_logged_in",
   plan_limit: "plan_limit",
   unsupported: "runner_old",
 };
 
-function harnessError(err: unknown, executor: Executor, runnerId: string): unknown {
+function harnessError(err: unknown, executor: Executor, runnerId: string, started = false): unknown {
   if (!(err instanceof RunnerCallError) || err.code === "canceled") return err;
-  return new HarnessError(CODE_FROM_RUNNER[err.code] ?? "harness_failed", err.message, executor, runnerId);
+  const code = CODE_FROM_RUNNER[err.code] ?? "harness_failed";
+  const reached = err.reached || started;
+  return new HarnessError(code, err.message, executor, runnerId, {
+    reached,
+    failureClass: classifyHarnessFailure(code, reached),
+  });
 }
 
 const tokens = z.number().int().nonnegative();
@@ -95,18 +163,23 @@ export function remoteProvider(
   deps: AppDeps,
   input: {
     runId: string;
-    agent: { id: string; handle: string };
+    agent: { id: string; handle: string } | null;
     sectorId: string | null;
+    sector?: AuthorizedSectorScope;
     harness: Extract<RunHarness, { kind: "remote" }>;
     invoke: ToolInvoker;
+    inferenceOnly?: boolean;
+    beforeSend?: () => Promise<void>;
   },
 ): ModelProvider {
   const { harness } = input;
+  const inferenceOnly = input.inferenceOnly === true || input.agent === null;
   return {
     kind: "anthropic",
     async *stream(req: ModelRequest): AsyncIterable<ModelEvent> {
       const queue: ModelEvent[] = [];
       let wake: (() => void) | null = null;
+      let started = false;
       const end: { finished: boolean; result: HarnessTurnResult | null; failure: unknown } = {
         finished: false,
         result: null,
@@ -129,15 +202,30 @@ export function remoteProvider(
           `${EXECUTOR_NAME[harness.executor]} requires a newer runner (${requiredFeature})`,
           harness.executor,
           harness.runner.id,
+          { reached: false, failureClass: "not_started" },
         );
       }
-      // Read authorization before policy check so mid-check revokes still cancel the turn.
-      const authorized = deps.runners.authorization(harness.runner.id, input.agent.id);
-      const network = await networkPolicyFor(deps, {
-        workspaceId: harness.runner.workspaceId,
-        agentId: input.agent.id,
-        sectorId: input.sectorId,
-      });
+      if (!input.agent && !input.sector) {
+        throw new HarnessError(
+          "tool_off",
+          "Sector harness calls require an authorized sector scope",
+          harness.executor,
+          harness.runner.id,
+          { reached: false, failureClass: "refused" },
+        );
+      }
+      const authorized = input.agent
+        ? deps.runners.authorization(harness.runner.id, input.agent.id)
+        : deps.runners.authorization(harness.runner.id);
+      const network =
+        inferenceOnly || !input.agent
+          ? { mode: "off" as const, domains: [] }
+          : await networkPolicyFor(deps, {
+              workspaceId: harness.runner.workspaceId,
+              agentId: input.agent.id,
+              sectorId: input.sectorId,
+            });
+      const tools = inferenceOnly ? stripRunnerToolsForPrincipal(req.tools) : req.tools;
       void deps.runners
         .call<"harness.turn", unknown>(
           harness.runner.id,
@@ -148,17 +236,28 @@ export function remoteProvider(
             ...(harness.model ? { model: harness.model } : {}),
             system: req.system.slice(0, HARNESS_SYSTEM_MAX),
             prompt: transcript(req.messages),
-            tools: req.tools,
+            tools,
             timeoutSeconds: HARNESS_TURN_SECONDS,
             network,
           },
           {
             agent: input.agent,
+            ...(input.sector ? { sector: input.sector } : {}),
             timeoutMs: HARNESS_TURN_SECONDS * 1000 + 60_000,
             signal: req.signal,
             authorized,
-            onHarnessEvent: (event) => push({ type: "text", text: event.text }),
-            onHarnessTool: input.invoke,
+            ...(input.beforeSend ? { beforeSend: input.beforeSend } : {}),
+            onHarnessEvent: (event) => {
+              started = true;
+              push({ type: "text", text: event.text });
+            },
+            onHarnessTool: async (name, toolInput) => {
+              started = true;
+              if (inferenceOnly && isPrincipalBlockedRunnerTool(name)) {
+                return { content: "Runner tools are disabled in inference-only mode", isError: true };
+              }
+              return input.invoke(name, toolInput);
+            },
           },
         )
         .then(
@@ -171,10 +270,11 @@ export function remoteProvider(
                 "The runner answered the turn in a shape it doesn't have",
                 harness.executor,
                 harness.runner.id,
+                { reached: true, failureClass: "unknown" },
               );
           },
           (err) => {
-            end.failure = harnessError(err, harness.executor, harness.runner.id);
+            end.failure = harnessError(err, harness.executor, harness.runner.id, started);
           },
         )
         .finally(() => {
@@ -203,6 +303,7 @@ export function remoteProvider(
           "The runner answered nothing",
           harness.executor,
           harness.runner.id,
+          { reached: true, failureClass: "unknown" },
         );
       yield {
         type: "turn",
@@ -223,6 +324,7 @@ export function remoteProvider(
 const NOTICE_TEXT: Partial<Record<UnavailableCode, string>> = {
   offline: "is offline right now",
   paused: "is paused right now",
+  no_slot: "has no free execution slot right now",
   personal_plan: "runs on the personal plan of whoever paired the runner and only answers that person",
   not_logged_in: "is not logged in to a plan on the runner",
   plan_limit: "hit the plan's usage limit; try again later",

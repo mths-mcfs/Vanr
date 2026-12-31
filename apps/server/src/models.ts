@@ -284,6 +284,9 @@ export function createProviderLookup(
   const evictEntry = (id: string) => {
     evictGen++;
     byCredential.delete(id);
+    for (const key of byCredential.keys()) {
+      if (key.startsWith(`${id}:`)) byCredential.delete(key);
+    }
   };
   const maxEntries = opts.maxEntries ?? CREDENTIAL_CACHE_MAX;
   const cachedProvider = (
@@ -343,9 +346,10 @@ export function createProviderLookup(
         if (agent.model !== undefined && !customModels.some((m) => m.id === agent.model)) {
           return { error: "unsupported_provider" };
         }
+        const effortKey = agent.effort ?? "";
         const provider = cachedProvider(
-          cred.id,
-          `${cred.secret}:${JSON.stringify(cred.extra)}`,
+          `${cred.id}:${effortKey}`,
+          `${cred.secret}:${JSON.stringify(cred.extra)}:${effortKey}`,
           startGen,
           () =>
             customProvider({
@@ -353,6 +357,7 @@ export function createProviderLookup(
               apiKey: deps.sealer.open(cred.secret),
               models: customModels,
               fetch: customFetch,
+              ...(agent.effort ? { reasoning: agent.effort } : {}),
             }),
         );
         if (!provider) return { error: "no_credential" };
@@ -360,13 +365,22 @@ export function createProviderLookup(
       }
       const nativeKind = cred.provider;
       if (!runsNative(nativeKind)) return { error: "unsupported_provider" };
-      const provider = cachedProvider(cred.id, cred.secret, startGen, () => {
-        const key = deps.sealer.open(cred.secret);
-        if (!key.trim()) return null;
-        return nativeKind === "anthropic"
-          ? anthropicProvider(key)
-          : piProvider(nativeKind, key, { baseUrl: opts.baseUrls?.[nativeKind] });
-      });
+      const effortKey = agent.effort ?? "";
+      const provider = cachedProvider(
+        `${cred.id}:${effortKey}`,
+        `${cred.secret}:${effortKey}`,
+        startGen,
+        () => {
+          const key = deps.sealer.open(cred.secret);
+          if (!key.trim()) return null;
+          return nativeKind === "anthropic"
+            ? anthropicProvider(key)
+            : piProvider(nativeKind, key, {
+                baseUrl: opts.baseUrls?.[nativeKind],
+                ...(agent.effort ? { reasoning: agent.effort } : {}),
+              });
+        },
+      );
       if (!provider) return { error: "no_credential" };
       return { ...provider, keySource: "workspace" };
     }

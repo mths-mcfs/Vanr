@@ -1,4 +1,3 @@
-// Ephemeral sector workers (`agent_task`) and `fan_out`: read-only tools, Flag A/B tainting.
 import { effectiveFilter, type Filter, type Sort } from "@vanr/core/bases/view";
 import { RiskTracker } from "@vanr/core/effects";
 import { resolveProp } from "@vanr/core/formula/index";
@@ -29,6 +28,13 @@ import {
   type WorkerAdmitter,
 } from "./motor";
 import { MAX_STEP_OUTPUT_BYTES, sizeWithin } from "./simulate";
+import {
+  flagUntrustedBase,
+  flagUntrustedStepInputs,
+  flagUntrustedWiki,
+  untrustedStepRisk,
+  wikiTrustColumns,
+} from "./untrusted-trust";
 
 const {
   dbDatabases,
@@ -65,7 +71,6 @@ const isPlain = (v: unknown): v is Record<string, unknown> =>
   !Array.isArray(v) &&
   (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
 
-/** Trims UTF-8 strictly <= `maxBytes` without splitting surrogate pairs. */
 export function trimToUtf8Bytes(s: string, maxBytes: number): string {
   if (Buffer.byteLength(s) <= maxBytes) return s;
   if (maxBytes <= 0) return "";
@@ -113,7 +118,6 @@ export interface SectorConnectorReadRequest {
   action: string;
   input: Record<string, unknown>;
   risk: RiskTracker;
-  /** Fires post-gate, pre-call so Flag A is raised even if the call throws. */
   onDispatched: (source: string) => void;
 }
 
@@ -168,7 +172,6 @@ export interface WorkerProgress {
   risk?: StepRiskProvenance;
 }
 
-/** True when an attempt crashed after persisting `inFlight: true` (fail closed). */
 export function isInterruptedPaidStep(checkpoint: Record<string, unknown> | null | undefined): boolean {
   if (!checkpoint || !isPlain(checkpoint)) return false;
   const progress = checkpoint._progress;
@@ -346,7 +349,6 @@ const subtaskSchema = z
   })
   .strict();
 
-/** Parses planner JSON; caps to `maxItems`, rejects dup/empty IDs, intersects `allowedSkills`. */
 export function parseOrchestratePlan(
   rawText: string,
   maxItems: number,
@@ -494,7 +496,7 @@ const searchWikiWorkerTool: SectorWorkerToolDef<{ query: string; limit: number }
     const pattern = `%${escapeLike(input.query)}%`;
     const pages = await db
       .select({
-        id: knowledgePages.id,
+        ...wikiTrustColumns,
         slug: knowledgePages.slug,
         title: knowledgePages.title,
         body: knowledgePages.body,
@@ -504,7 +506,6 @@ const searchWikiWorkerTool: SectorWorkerToolDef<{ query: string; limit: number }
         and(
           eq(knowledgePages.workspaceId, rt.stepCtx.workspaceId),
           isNull(knowledgePages.deletedAt),
-          // Strictly pages without an access list (never restricted pages).
           isNull(knowledgePages.access),
           or(isNull(knowledgePages.sectorId), eq(knowledgePages.sectorId, rt.stepCtx.sectorId)),
           or(
@@ -517,6 +518,7 @@ const searchWikiWorkerTool: SectorWorkerToolDef<{ query: string; limit: number }
       .orderBy(desc(knowledgePages.updatedAt))
       .limit(input.limit);
     if (pages.length === 0) return "No wiki pages found.";
+    await flagUntrustedWiki(db, rt.stepCtx.workspaceId, pages, rt.markExternal);
     return pages
       .map((p) => `${p.slug} · "${redactSecrets(p.title)}" · ${short(redactSecrets(excerptOf(p.body)), 200)}`)
       .join("\n");
@@ -532,6 +534,7 @@ const readWikiPageWorkerTool: SectorWorkerToolDef<{ slug: string }> = {
     const { db } = rt.deps;
     const [page] = await db
       .select({
+        ...wikiTrustColumns,
         slug: knowledgePages.slug,
         title: knowledgePages.title,
         body: knowledgePages.body,
@@ -549,6 +552,7 @@ const readWikiPageWorkerTool: SectorWorkerToolDef<{ slug: string }> = {
       )
       .limit(1);
     if (!page) throw new ToolInputError(`Page "${input.slug}" not found.`);
+    await flagUntrustedWiki(db, rt.stepCtx.workspaceId, [page], rt.markExternal);
     return `# ${redactSecrets(page.title)} (${page.slug}, version ${page.version})\n\n${short(redactSecrets(page.body), 8_000)}`;
   },
 };
@@ -612,7 +616,6 @@ const queryBaseWorkerTool: SectorWorkerToolDef<{
         views.find((v) => v.id === input.view || v.name.toLowerCase() === input.view?.toLowerCase()) ?? null;
       if (!view) throw new ToolInputError(`View "${input.view}" not found.`);
     }
-    // Own table only (never linked views to other Bases).
     const [table] = await db
       .select()
       .from(dbTables)
@@ -626,7 +629,6 @@ const queryBaseWorkerTool: SectorWorkerToolDef<{
       .orderBy(asc(dbTables.createdAt))
       .limit(1);
     if (!table) throw new ToolInputError(`Base "${input.base}" has no readable table.`);
-    // Exclude relations, formulas, and rollups reading other Bases.
     const own = table.defs.filter((d) => !readsOtherBases(d));
     const isOwn = (ref: string) => own.some((d) => d.id === ref || d.name === ref);
     let filter: Filter | null = input.filter === undefined ? null : toFilter(table, input.filter);
@@ -642,13 +644,13 @@ const queryBaseWorkerTool: SectorWorkerToolDef<{
     if (referencedCols.some((ref) => !isOwn(ref))) {
       throw new ToolInputError("Cannot filter or sort by a column that reads another Base.");
     }
-    // Pure read-only queryRows (never calls refreshVolatile).
     const page = await queryRows(
       db,
       table,
       { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
       { now: now().getTime(), me: rt.stepCtx.actor ?? { type: "person", id: "" } },
     );
+    await flagUntrustedBase(db, workspaceId, exact.title, page.rows, rt.markExternal);
     const lines = page.rows.map((row) => {
       const values: Record<string, unknown> = {};
       for (const d of own) {
@@ -928,11 +930,39 @@ export async function runSectorWorker(
       riskTracker.raise({ flag: "A", source });
     },
   };
+  await flagUntrustedStepInputs(deps.db, opts.stepCtx, toolRuntime.markExternal);
 
   const messages: ModelMessage[] = [{ role: "user", content: [{ type: "text", text: opts.userPrompt }] }];
   let turns = 0;
   let costUsd = 0;
   let lastRunId: string | null = null;
+  const toolControl: { current: Exclude<ControlState, { kind: "ok" }> | null } = { current: null };
+  const execTool = async (name: string, input: unknown): Promise<{ content: string; isError: boolean }> => {
+    const tool = allowedTools.get(name as SectorWorkerTool);
+    if (!tool) return { content: `Tool "${name}" is not available to this sector worker.`, isError: true };
+    const parsed = tool.input.safeParse(input ?? {});
+    if (!parsed.success)
+      return { content: `Invalid tool input: ${z.prettifyError(parsed.error)}`, isError: true };
+    try {
+      return {
+        content: short(await tool.run(toolRuntime, parsed.data), WORKER_TOOL_RESULT_MAX_CHARS),
+        isError: false,
+      };
+    } catch (err) {
+      return {
+        content: short(redactSecrets(err instanceof Error ? err.message : String(err)), 2_000),
+        isError: true,
+      };
+    }
+  };
+  const invokeTool = async (name: string, input: unknown) => {
+    const ctrlTool = await checkLiveControl(deps, opts.stepCtx, opts.signal);
+    if (ctrlTool.kind !== "ok") {
+      toolControl.current = ctrlTool;
+      return { content: `Step ${ctrlTool.kind}`, isError: true };
+    }
+    return execTool(name, input);
+  };
 
   for (let t = 0; t < maxTurns; t++) {
     const ctrl = await checkLiveControl(deps, opts.stepCtx, opts.signal);
@@ -956,6 +986,7 @@ export async function runSectorWorker(
       }),
       messages,
       tools: specs,
+      ...(specs.length > 0 ? { invokeTool } : {}),
       what: opts.what,
       model: opts.model ?? null,
       ...(opts.maxTokens ? { maxTokens: opts.maxTokens } : {}),
@@ -967,11 +998,16 @@ export async function runSectorWorker(
     costUsd += turn.costUsd;
     if (turn.runId) lastRunId = turn.runId;
 
+    if (toolControl.current) {
+      return toolControl.current.kind === "canceled"
+        ? { kind: "canceled", turns, costUsd, risk: currentRisk() }
+        : { kind: "paused", reason: toolControl.current.reason, turns, costUsd, risk: currentRisk() };
+    }
+
     if (!turn.ok) {
       if (turn.code === "canceled" || opts.signal.aborted) {
         return { kind: "canceled", turns, costUsd, risk: currentRisk() };
       }
-      // Distinguish mid-step sector pause from budget exhaustion on sector rejection.
       if (turn.code === "budget" && turn.scope === "sector") {
         const recheck = await checkLiveControl(deps, opts.stepCtx, opts.signal);
         if (recheck.kind === "paused") {
@@ -1020,43 +1056,7 @@ export async function runSectorWorker(
         if (ctrlTool.kind === "paused") {
           return { kind: "paused", reason: ctrlTool.reason, turns, costUsd, risk: currentRisk() };
         }
-        const tool = allowedTools.get(call.name as SectorWorkerTool);
-        if (!tool) {
-          results.push({
-            type: "tool_result",
-            toolUseId: call.id,
-            content: `Tool "${call.name}" is not available to this sector worker.`,
-            isError: true,
-          });
-          continue;
-        }
-        const parsed = tool.input.safeParse(call.input ?? {});
-        if (!parsed.success) {
-          results.push({
-            type: "tool_result",
-            toolUseId: call.id,
-            content: `Invalid tool input: ${z.prettifyError(parsed.error)}`,
-            isError: true,
-          });
-          continue;
-        }
-        try {
-          const out = await tool.run(toolRuntime, parsed.data);
-          results.push({
-            type: "tool_result",
-            toolUseId: call.id,
-            content: short(out, WORKER_TOOL_RESULT_MAX_CHARS),
-            isError: false,
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          results.push({
-            type: "tool_result",
-            toolUseId: call.id,
-            content: short(redactSecrets(msg), 2_000),
-            isError: true,
-          });
-        }
+        results.push({ type: "tool_result", toolUseId: call.id, ...(await execTool(call.name, call.input)) });
       }
       messages.push({ role: "user", content: results });
       continue;
@@ -1234,7 +1234,6 @@ function checkpointItem(item: FanOutItemResult): FanOutItemResult {
 export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput): Promise<StepResult> {
   const { stepCtx } = opts;
 
-  // Fail closed when re-entering an attempt that crashed with a paid call in flight.
   if (isInterruptedPaidStep(opts.checkpoint)) {
     throw new StepError(
       "process.interrupted_paid_step",
@@ -1253,11 +1252,10 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
   };
 
   let totalCostUsd = progress.recordedCostUsd;
-  let accumulatedRisk: StepRiskProvenance = mergeRisk({ readPrivate: true }, progress.risk);
-  const initialUntrusted = stepCtx.untrusted || stepCtx.risk.flags.includes("A");
-  if (initialUntrusted) {
-    accumulatedRisk = mergeRisk(accumulatedRisk, { readExternal: true });
-  }
+  const inputRisk = await untrustedStepRisk(deps.db, stepCtx);
+  let accumulatedRisk = mergeRisk(mergeRisk({ readPrivate: true }, progress.risk), inputRisk);
+  const initialUntrusted = stepCtx.untrusted || stepCtx.risk.flags.includes("A") || Boolean(inputRisk);
+  if (initialUntrusted) accumulatedRisk = mergeRisk(accumulatedRisk, { readExternal: true });
 
   let persistedInFlight = false;
   let saveChain = Promise.resolve();
@@ -1323,7 +1321,6 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
           await enqueueSave(false);
           throw new StepPaused(ctrl.reason, totalCostUsd);
         }
-        // Mark inFlight before making the paid planner turn.
         await enqueueSave(true);
         let planTurn:
           | { control: Exclude<ControlState, { kind: "ok" }> }
@@ -1547,7 +1544,6 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
 
     const poolSize = Math.min(perStepPool, Math.max(1, pending.length));
     const pool = Array.from({ length: poolSize }, () => runner());
-    // Drain all in-flight workers before releasing permits or returning.
     const settled = await Promise.allSettled(pool);
     await saveChain;
 
