@@ -4,22 +4,24 @@ import { effectiveFilter, type Filter, type Sort } from "@vanr/core/bases/view";
 import { resolveProp } from "@vanr/core/formula/index";
 import { injectionNotice } from "@vanr/core/injection";
 import { isStorable, type PropDef } from "@vanr/core/props";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import type { ModelContent, ModelMessage, ToolSpec } from "@vanr/engine/models/types";
 import { and, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { workspaceBudgetScope } from "../../agents";
+import { canReadDatabase } from "../../bases/access";
 import {
   type DatabaseRow,
   linkedTitlesWithTrust,
   namesOf,
-  normalizeRowProps,
   rowCounts,
   type TableRow,
+  type Tx,
 } from "../../bases/core";
-import { redactRowComputed, unreadableDerivedPropIds } from "../../bases/derived-access";
+import { unreadableDerivedPropIds } from "../../bases/derived-access";
+import { hasPendingLinkedDirty } from "../../bases/links";
 import { queryRows } from "../../bases/query";
-import { untrustedBaseReads } from "../../bases/trust";
+import { prepareBaseDisplayRows, untrustedBaseReads } from "../../bases/trust";
 import { canSeeFile, contentOf, textOf, versionOf, visibleFilesSql } from "../../drive/drive";
 import { HttpError } from "../../http";
 import { pluginProvisionedSkillIds } from "../../plugins/skills";
@@ -101,33 +103,25 @@ function propOf(table: TableRow, ref: string): PropDef {
 }
 
 async function filterReachableLinked(
+  db: Db | Tx,
   ctx: ToolContext,
   r: Requester,
   linked: Record<string, BaseLinkedRow>,
 ): Promise<Record<string, BaseLinkedRow>> {
-  const dbIds = [
-    ...new Set(
-      Object.values(linked)
-        .map((entry) => entry.databaseId)
-        .filter(Boolean),
-    ),
-  ];
+  const dbIds = [...new Set(Object.values(linked).map((e) => e.databaseId))];
   if (dbIds.length === 0) return linked;
-  const targetDbs = await ctx.deps.db
+  const targetDbs = await db
     .select()
     .from(dbDatabases)
     .where(and(eq(dbDatabases.workspaceId, ctx.workspaceId), inArray(dbDatabases.id, dbIds)));
   const byId = new Map<string, DatabaseRow>(targetDbs.map((d) => [d.id, d]));
+  const viewer = coordinatorViewer(ctx, r);
   const allowed = new Set<string>();
   for (const id of dbIds) {
-    const dbRow = byId.get(id);
-    if (dbRow && (await reachesBase(ctx, r, dbRow))) allowed.add(id);
+    const dbRow = id ? byId.get(id) : undefined;
+    if (ctx.agent.archivedAt === null && dbRow && (await canReadDatabase(db, viewer, dbRow))) allowed.add(id);
   }
-  const out: Record<string, BaseLinkedRow> = {};
-  for (const [rowId, entry] of Object.entries(linked)) {
-    if (allowed.has(entry.databaseId)) out[rowId] = entry;
-  }
-  return out;
+  return Object.fromEntries(Object.entries(linked).filter(([, entry]) => allowed.has(entry.databaseId)));
 }
 
 interface SubagentTool<I = unknown> {
@@ -437,35 +431,47 @@ const queryBaseTool: SubagentTool<{
       sorts ??= view.config.sorts;
     }
     const v = coordinatorViewer(ctx, r);
-    const [names, hiddenProps] = await Promise.all([
-      namesOf(db, ctx.workspaceId),
-      unreadableDerivedPropIds(db, table, v),
-    ]);
     const q = { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null };
-    const page = await domain(
-      queryRows(db, table, q, { now: nowDate.getTime(), me: personOf(r), hiddenProps }),
-    );
-    const lt = await linkedTitlesWithTrust(db, table, page.rows, v);
-    const linked = await filterReachableLinked(ctx, r, lt.linked);
-    const untrustedLinkedBases = [...lt.untrustedRowIds].flatMap((id) =>
-      linked[id]?.databaseId ? [linked[id].databaseId] : [],
-    );
-    const reads = untrustedBaseReads(base.id, page.rows, untrustedLinkedBases);
-    for (const reason of reads) ctx.risk.raise(reason);
-    const stale = table.calcDoneVersion < table.calcVersion;
-    const displayRows = page.rows.map((row) =>
-      redactRowComputed(
-        stale && row.calcVersion < table.calcVersion
-          ? { ...row, props: normalizeRowProps(table.defs, row.props) }
-          : row,
-        hiddenProps,
-        table,
+    const snap = await domain(
+      db.transaction(
+        async (tx) => {
+          const [snapTable] = await tx.select().from(dbTables).where(eq(dbTables.id, table.id));
+          const activeTable = snapTable ?? table;
+          const names = await namesOf(tx, ctx.workspaceId);
+          const hiddenProps = await unreadableDerivedPropIds(tx, activeTable, v);
+          const hasPendingDirty = await hasPendingLinkedDirty(tx, activeTable, ctx.signal);
+          const page = await queryRows(tx, activeTable, q, {
+            now: nowDate.getTime(),
+            me: personOf(r),
+            hiddenProps,
+          });
+          const lt = await linkedTitlesWithTrust(tx, activeTable, page.rows, v);
+          const linked = await filterReachableLinked(tx, ctx, r, lt.linked);
+          return { table: activeTable, names, hiddenProps, hasPendingDirty, page, lt, linked };
+        },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
       ),
     );
-    const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.${reads.length ? " [untrusted content present]" : ""}`;
+    const untrustedLinkedBases = [...snap.lt.untrustedRowIds].flatMap((id) =>
+      snap.linked[id]?.databaseId ? [snap.linked[id].databaseId] : [],
+    );
+    const reads = untrustedBaseReads(base.id, snap.page.rows, untrustedLinkedBases);
+    for (const reason of reads) ctx.risk.raise(reason);
+    const displayRows = prepareBaseDisplayRows(
+      snap.table,
+      snap.page.rows,
+      snap.hiddenProps,
+      snap.linked,
+      snap.lt.readableTableIds,
+      snap.hasPendingDirty,
+      true,
+    );
+    const head = `${snap.page.total} rows match${snap.page.nextCursor ? ` (next cursor: ${snap.page.nextCursor})` : ""}.${reads.length ? " [untrusted content present]" : ""}`;
     return [
       head,
-      ...displayRows.map((row) => formatBaseRowLine(table, row, names, linked, mask, lt.untrustedRowIds)),
+      ...displayRows.map((row) =>
+        formatBaseRowLine(snap.table, row, snap.names, snap.linked, mask, snap.lt.untrustedRowIds),
+      ),
     ].join("\n");
   },
 };

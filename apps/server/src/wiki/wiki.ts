@@ -45,9 +45,9 @@ import {
 } from "./access";
 import { logChange } from "./changes";
 import { checkLinks, inboundFor, namesOf, normalizeTags, reresolveLinks, syncLinks } from "./links";
-import { recordPageUpdated, resolveNewPageTrust, resolveNextPageTrust, templateTrust } from "./trust";
+import * as wikiTrust from "./trust";
 
-export { recordPageUpdated };
+export { recordPageUpdated } from "./trust";
 
 const {
   domainEvents,
@@ -394,6 +394,7 @@ export interface ReaderProjection {
   favorites: Set<string>;
   readableParents: Set<string>;
   visibleCoverFiles: Set<string>;
+  untrustedReasons: Map<string, string | null>;
 }
 
 export function projectCover(
@@ -409,12 +410,13 @@ export function projectCover(
 export async function projectForReader(
   db: Db | Tx,
   reader: Reader,
-  rows: readonly { id: string; parentId: string | null; cover: WikiCover | null }[],
+  rows: readonly wikiTrust.ProjectableWikiRow[],
 ): Promise<ReaderProjection> {
   const favorites = new Set<string>();
   const readableParents = new Set<string>();
   const visibleCoverFiles = new Set<string>();
-  if (rows.length === 0) return { favorites, readableParents, visibleCoverFiles };
+  if (rows.length === 0)
+    return { favorites, readableParents, visibleCoverFiles, untrustedReasons: new Map() };
   const pageIds = rows.map((r) => r.id);
   const parentIds = [...new Set(rows.flatMap((r) => (r.parentId ? [r.parentId] : [])))];
   const coverFileIds = [...new Set(rows.flatMap((r) => (r.cover?.kind === "file" ? [r.cover.fileId] : [])))];
@@ -477,14 +479,16 @@ export async function projectForReader(
     }
   };
 
-  await Promise.all([favTask(), parentTask(), coverTask()]);
-  return { favorites, readableParents, visibleCoverFiles };
+  const [, , , untrustedReasons] = await Promise.all([
+    favTask(),
+    parentTask(),
+    coverTask(),
+    wikiTrust.projectUntrustedReasons(db, reader, rows),
+  ]);
+  return { favorites, readableParents, visibleCoverFiles, untrustedReasons };
 }
 
-export function toSummary(
-  row: WikiRow,
-  projection?: { favorited?: boolean; parentId?: string | null; cover?: WikiCover | null },
-): WikiPageSummary {
+export function toSummary(row: WikiRow, projection?: wikiTrust.SummaryProjection): WikiPageSummary {
   return {
     id: row.id,
     slug: row.slug,
@@ -513,7 +517,7 @@ export function toSummary(
     isTemplate: row.isTemplate,
     favorited: projection?.favorited ?? false,
     untrusted: row.untrusted,
-    untrustedReason: row.untrustedReason ?? null,
+    untrustedReason: row.untrusted ? (projection?.untrustedReason ?? null) : null,
   };
 }
 
@@ -699,7 +703,7 @@ export async function listPageSummaries(
       isTemplate: row.isTemplate,
       favorited: proj.favorites.has(row.id),
       untrusted: row.untrusted,
-      untrustedReason: row.untrustedReason ?? null,
+      untrustedReason: proj.untrustedReasons.get(row.id) ?? null,
     }));
   });
 }
@@ -1115,6 +1119,7 @@ export async function toPage(db: Db, row: WikiRow, me: WorkspaceMember | null): 
       favorited: projection.favorites.has(row.id),
       parentId: row.parentId && projection.readableParents.has(row.parentId) ? row.parentId : null,
       cover: projectCover(row.cover, projection.visibleCoverFiles),
+      untrustedReason: projection.untrustedReasons.get(row.id) ?? null,
     }),
     body: row.body,
     authors,
@@ -1326,7 +1331,7 @@ export async function createPageFromRoute(
     let resolvedBody = input.body;
     let resolvedIcon = checkedIcon;
     let resolvedCover = input.cover;
-    let inheritedTrust: ReturnType<typeof templateTrust>;
+    let inheritedTrust: ReturnType<typeof wikiTrust.templateTrust>;
 
     if (input.fromTemplateId) {
       const [tmpl] = await tx
@@ -1369,7 +1374,7 @@ export async function createPageFromRoute(
       if (resolvedBody === undefined) {
         resolvedBody = tmpl.body;
         checkLinks(resolvedBody);
-        inheritedTrust = templateTrust(tmpl);
+        inheritedTrust = wikiTrust.templateTrust(tmpl);
       }
       if (resolvedIcon === undefined) resolvedIcon = tmpl.icon;
       if (resolvedCover === undefined) {
@@ -1417,7 +1422,7 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
   checkCoverShape(input.cover);
   const docStatus = input.doc?.docStatus ?? "draft";
   const officialVersion = docStatus === "official" ? 1 : null;
-  const trust = resolveNewPageTrust({ ...input, docStatus });
+  const trust = wikiTrust.resolveNewPageTrust({ ...input, docStatus });
   const [created] = await tx
     .insert(knowledgePages)
     .values({
@@ -1467,7 +1472,7 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
   await syncLinks(tx, created);
   await reresolveLinks(tx, created.workspaceId, namesOf(created));
   await logChange(tx, { page: created, action: "create", author: input.author, at });
-  await recordPageUpdated(tx, created, "created", input.author);
+  await wikiTrust.recordPageUpdated(tx, created, "created", input.author);
   return created;
 }
 
@@ -1812,7 +1817,7 @@ export async function writeVersion(
       props,
       docStatus: nextDocStatus,
       officialVersion: nextOfficialVersion,
-      ...resolveNextPageTrust(row, { ...input, nextDocStatus }),
+      ...wikiTrust.resolveNextPageTrust(row, { ...input, nextDocStatus }),
       updatedBy: input.author,
       updatedAt: at,
       ...(input.folder !== undefined ? { folder: normalizeFolder(input.folder) } : {}),
@@ -1862,7 +1867,13 @@ export async function writeVersion(
       at,
       detail: String(next),
     });
-  await recordPageUpdated(tx, updated, input.event?.action ?? "updated", input.author, input.event?.extra);
+  await wikiTrust.recordPageUpdated(
+    tx,
+    updated,
+    input.event?.action ?? "updated",
+    input.author,
+    input.event?.extra,
+  );
   return { saved: true, row: updated };
 }
 
@@ -2451,7 +2462,7 @@ export async function applyTemplate(
         icon: nextIcon,
         cover: nextCover,
         note: `applied template "${tmpl.title}"`,
-        ...templateTrust(tmpl),
+        ...wikiTrust.templateTrust(tmpl),
       },
       at,
     );

@@ -1,10 +1,13 @@
-import type { ActorRef, RiskReason, TrustPromotion, WikiDocStatus } from "@vanr/contract";
+import type { ActorRef, RiskReason, TrustPromotion, WikiCover, WikiDocStatus } from "@vanr/contract";
 import type { RunRisk } from "@vanr/core/effects";
 import { untrustedSources } from "@vanr/core/memory";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
+import { z } from "zod";
+import { type BaseViewer, readableDatabasesSql } from "../bases/access";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
+import { readablePagesSql, type WikiViewer } from "./access";
 import {
   afterWrite,
   bypassesLock,
@@ -19,12 +22,20 @@ import {
   writeTx,
 } from "./wiki";
 
-const { knowledgePages } = schema;
+const { dbDatabases, knowledgePages, pageRevisions } = schema;
 
 type WikiRow = typeof schema.knowledgePages.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 export const MAX_UNTRUSTED_REASON = 500;
+const UNTRUSTED_REF_RE = /\b(wiki|base):([A-Za-z0-9_-]+)/g;
+
+export const promoteTrustInputSchema = z
+  .object({
+    parentVersion: z.number().int().min(1).max(2_147_483_647),
+    note: z.string().trim().max(1000).optional(),
+  })
+  .strict();
 
 export function normalizeUntrustedReason(reason?: string | null): string | null {
   if (!reason) return null;
@@ -41,11 +52,90 @@ export function wikiUntrustedFromRisk(
   return { untrusted: true, untrustedReason };
 }
 
+export type ProjectableWikiRow = {
+  id: string;
+  parentId: string | null;
+  cover: WikiCover | null;
+  untrusted?: boolean;
+  untrustedReason?: string | null;
+};
+
+export type SummaryProjection = {
+  favorited?: boolean;
+  parentId?: string | null;
+  cover?: WikiCover | null;
+  untrustedReason?: string | null;
+};
+
+export async function projectUntrustedReasons(
+  db: Db | Tx,
+  viewer: WikiViewer | { workspaceId: string; system: true },
+  rows: readonly { id: string; untrusted?: boolean; untrustedReason?: string | null }[],
+): Promise<Map<string, string | null>> {
+  const out = new Map<string, string | null>();
+  if ("system" in viewer) {
+    for (const row of rows) out.set(row.id, row.untrusted ? (row.untrustedReason ?? null) : null);
+    return out;
+  }
+  const wikiSlugs = new Set<string>();
+  const baseIds = new Set<string>();
+  for (const row of rows) {
+    if (!row.untrusted || !row.untrustedReason) {
+      out.set(row.id, null);
+      continue;
+    }
+    for (const m of row.untrustedReason.matchAll(UNTRUSTED_REF_RE)) {
+      if (m[1] === "wiki" && m[2]) wikiSlugs.add(m[2]);
+      else if (m[1] === "base" && m[2]) baseIds.add(m[2]);
+    }
+  }
+  const readableWiki = new Set<string>();
+  if (wikiSlugs.size) {
+    const found = await db
+      .select({ slug: knowledgePages.slug })
+      .from(knowledgePages)
+      .where(
+        and(
+          eq(knowledgePages.workspaceId, viewer.workspaceId),
+          isNull(knowledgePages.deletedAt),
+          inArray(knowledgePages.slug, [...wikiSlugs]),
+          readablePagesSql(viewer),
+        ),
+      );
+    for (const f of found) readableWiki.add(f.slug);
+  }
+  const readableBases = new Set<string>();
+  if (baseIds.size && (viewer.userId || viewer.agentId)) {
+    const baseViewer: BaseViewer = {
+      workspaceId: viewer.workspaceId,
+      ...(viewer.userId ? { userId: viewer.userId } : {}),
+      ...(viewer.agentId ? { agentId: viewer.agentId } : {}),
+    };
+    const found = await db
+      .select({ id: dbDatabases.id })
+      .from(dbDatabases)
+      .where(and(inArray(dbDatabases.id, [...baseIds]), readableDatabasesSql(baseViewer)));
+    for (const f of found) readableBases.add(f.id);
+  }
+  for (const row of rows) {
+    if (!row.untrusted || !row.untrustedReason) continue;
+    out.set(
+      row.id,
+      row.untrustedReason.replace(UNTRUSTED_REF_RE, (full, kind: string, ref: string) => {
+        if (kind === "wiki") return readableWiki.has(ref) ? full : "restricted wiki page";
+        return readableBases.has(ref) ? full : "restricted base";
+      }),
+    );
+  }
+  return out;
+}
+
 export function wikiUntrustedReadReasons(
-  page: Pick<WikiRow, "slug" | "untrusted" | "untrustedReason">,
+  page: Pick<WikiRow, "slug" | "untrusted">,
+  projectedReason?: string | null,
 ): RiskReason[] {
   if (!page.untrusted) return [];
-  const reason = page.untrustedReason?.trim();
+  const reason = projectedReason?.trim();
   return [{ flag: "A", source: reason ? `wiki:${page.slug} (${reason})` : `wiki:${page.slug}` }];
 }
 
@@ -112,7 +202,7 @@ export async function recordPageUpdated(
     subjectId: page.id,
     actor: { type: actor.type, id: actor.id },
     untrusted: page.untrusted,
-    source: page.untrusted ? page.untrustedReason : null,
+    source: page.untrusted ? (page.untrustedReason ?? `wiki:${page.slug}`) : null,
     payload: {
       ...extra,
       pageId: page.id,
@@ -155,7 +245,7 @@ export async function promoteWikiPageTrust(
   deps: AppDeps,
   me: WorkspaceMember,
   slug: string,
-  input: { note?: string } = {},
+  input: { parentVersion: number; note?: string },
 ): Promise<WikiRow> {
   const who: ActorRef = { type: "person", id: me.userId };
   const initial = await pageBySlug(deps.db, viewerOf(me), slug);
@@ -167,13 +257,33 @@ export async function promoteWikiPageTrust(
     await requireReader(tx, page, who);
     if (page.locked && !(await bypassesLock(tx, page.workspaceId, who))) throw pageLocked();
     if (isGovernedStatus(page)) await requirePageGovernor(tx, page, who);
+    if (page.version !== input.parentVersion) {
+      throw new HttpError(409, "wiki.stale_draft", "Someone saved a newer version", {
+        currentVersion: page.version,
+      });
+    }
     if (!page.untrusted) return { row: page, changed: false };
+    const next = page.version + 1;
     const [updated] = await tx
       .update(knowledgePages)
-      .set({ untrusted: false, untrustedReason: null, updatedBy: who, updatedAt: at })
+      .set({ version: next, untrusted: false, untrustedReason: null, updatedBy: who, updatedAt: at })
       .where(eq(knowledgePages.id, page.id))
       .returning();
     if (!updated) throw notFound("Page not found");
+    await tx.insert(pageRevisions).values({
+      pageId: page.id,
+      version: next,
+      title: page.title,
+      body: page.body,
+      props: page.props,
+      docKind: page.docKind,
+      sectorId: page.sectorId,
+      policySpec: page.policySpec,
+      promotionMeta: null,
+      author: who,
+      note: note ? `trust promoted: ${note}` : "trust promoted",
+      createdAt: at,
+    });
     const promotion: TrustPromotion = {
       promotedByUserId: me.userId,
       promotedAt: at.toISOString(),

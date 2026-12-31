@@ -276,6 +276,7 @@ export async function linkedTitlesWithTrust(
   linked: Record<string, BaseLinkedRow>;
   untrustedBaseIds: string[];
   untrustedRowIds: Set<string>;
+  readableTableIds: Set<string>;
 }> {
   const want = new Map<string, Set<string>>();
   for (const rel of table.defs) {
@@ -290,6 +291,7 @@ export async function linkedTitlesWithTrust(
   const linked: Record<string, BaseLinkedRow> = {};
   const untrustedBases = new Set<string>();
   const untrustedRowIds = new Set<string>();
+  const readableTableIds = new Set<string>();
   for (const [tableId, idSet] of want) {
     const ids = [...idSet];
     if (!ids.length) continue;
@@ -305,6 +307,7 @@ export async function linkedTitlesWithTrust(
         ),
       );
     if (!t) continue;
+    readableTableIds.add(tableId);
     for (let i = 0; i < ids.length; i += LOOKUP_CHUNK) {
       const found = await db
         .select({
@@ -329,7 +332,7 @@ export async function linkedTitlesWithTrust(
       }
     }
   }
-  return { linked, untrustedBaseIds: [...untrustedBases], untrustedRowIds };
+  return { linked, untrustedBaseIds: [...untrustedBases], untrustedRowIds, readableTableIds };
 }
 
 export async function linkedTitles(

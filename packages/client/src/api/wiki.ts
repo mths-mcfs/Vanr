@@ -250,7 +250,7 @@ export const wiki = {
     "POST",
     "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/promote-trust",
     C.WikiPage,
-  ).body<{ note?: string }>(),
+  ).body<{ parentVersion: number; note?: string }>(),
   listWikiWatchers: e("GET", WATCHERS, s.field("watchers", s.array(C.KnowledgeWatcher))).query<{
     pageId?: string;
     databaseId?: string;

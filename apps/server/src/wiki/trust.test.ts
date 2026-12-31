@@ -2,17 +2,20 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { TrustPromotion } from "@vanr/contract";
 import { gate, RiskTracker } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
+import { newId } from "@vanr/engine/ids";
 import { and, desc, eq } from "drizzle-orm";
+import { basesApi } from "../../test/bases-api";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { memberOf, seedWorkspace } from "../../test/seed";
 import { seedAgent, toolRun } from "../../test/tool-run";
 import { wikiApi } from "../../test/wiki-api";
 import { officialPolicies } from "../ci/evaluator";
+import { CONTENT_UNDOERS } from "../content-undo";
 import type { RunningServer } from "../server";
 import { promotePage, wikiTxWriter } from "./official";
-import { createPage, savePage } from "./wiki";
+import { applyTemplate, createPage, createPageFromRoute, savePage } from "./wiki";
 
-const { domainEvents, knowledgePages } = schema;
+const { dbDatabases, domainEvents, knowledgePages, pageRevisions, searchChunks, sectors } = schema;
 
 let server: RunningServer;
 let n = 0;
@@ -247,7 +250,7 @@ describe("wiki untrusted provenance, Flag A reads, and human promotion", () => {
       const denied = await f.outsider.browser.json(
         `${W(f.workspaceId)}/wiki/pages/${encodeURIComponent(draft.slug)}/promote-trust`,
         "POST",
-        { note: "nope" },
+        { parentVersion: draft.version, note: "nope" },
       );
       expect(denied.status).toBe(404);
 
@@ -255,7 +258,7 @@ describe("wiki untrusted provenance, Flag A reads, and human promotion", () => {
       const lockedRes = await f.member.browser.json(
         `${W(f.workspaceId)}/wiki/pages/${encodeURIComponent(draft.slug)}/promote-trust`,
         "POST",
-        {},
+        { parentVersion: draft.version },
       );
       expect(lockedRes.status).toBe(403);
       await f.wiki.lockWikiPage(f.workspaceId, draft.slug, false);
@@ -263,22 +266,95 @@ describe("wiki untrusted provenance, Flag A reads, and human promotion", () => {
       const bad = await f.member.browser.json(
         `${W(f.workspaceId)}/wiki/pages/${encodeURIComponent(draft.slug)}/promote-trust`,
         "POST",
-        { unknownKey: 1 },
+        { parentVersion: draft.version, unknownKey: 1 },
       );
       expect(bad.status).toBe(400);
+
+      const missingVersion = await f.member.browser.json(
+        `${W(f.workspaceId)}/wiki/pages/${encodeURIComponent(draft.slug)}/promote-trust`,
+        "POST",
+        { note: "missing" },
+      );
+      expect(missingVersion.status).toBe(400);
+
+      const staleRes = await f.member.browser.json(
+        `${W(f.workspaceId)}/wiki/pages/${encodeURIComponent(draft.slug)}/promote-trust`,
+        "POST",
+        { parentVersion: draft.version + 99 },
+      );
+      expect(staleRes.status).toBe(409);
 
       const promotedRes = await f.member.browser.json(
         `${W(f.workspaceId)}/wiki/pages/${encodeURIComponent(draft.slug)}/promote-trust`,
         "POST",
-        { note: "reviewed with legal" },
+        { parentVersion: draft.version, note: "reviewed with legal" },
       );
       expect(promotedRes.status).toBe(200);
       const promoted = (await promotedRes.json()) as {
+        version: number;
         untrusted?: boolean;
         untrustedReason?: string | null;
       };
       expect(promoted.untrusted).toBe(false);
       expect(promoted.untrustedReason).toBeNull();
+      expect(promoted.version).toBe(draft.version + 1);
+
+      const retryStale = await f.member.browser.json(
+        `${W(f.workspaceId)}/wiki/pages/${encodeURIComponent(draft.slug)}/promote-trust`,
+        "POST",
+        { parentVersion: draft.version },
+      );
+      expect(retryStale.status).toBe(409);
+
+      const [rev] = await server.deps.db
+        .select()
+        .from(pageRevisions)
+        .where(and(eq(pageRevisions.pageId, draft.id), eq(pageRevisions.version, promoted.version)));
+      expect(rev?.note).toBe("trust promoted: reviewed with legal");
+
+      await expect(
+        CONTENT_UNDOERS.wiki_written.undo(
+          server.deps,
+          {
+            id: newId("act"),
+            workspaceId: f.workspaceId,
+            agentId: f.agent.id,
+            runId: null,
+            messageId: null,
+            requesterUserId: f.member.user.id,
+            kind: "wiki_written",
+            target: { type: "wiki", id: draft.id, slug: draft.slug, title: draft.title },
+            params: {},
+            createdAt: server.deps.now(),
+            revertibleUntil: null,
+            revertedAt: null,
+            reverterUserId: null,
+          },
+          f.member.user.id,
+        ),
+      ).rejects.toMatchObject({ status: 409, code: "action.changed_since" });
+
+      await expect(
+        CONTENT_UNDOERS.wiki_updated.undo(
+          server.deps,
+          {
+            id: newId("act"),
+            workspaceId: f.workspaceId,
+            agentId: f.agent.id,
+            runId: null,
+            messageId: null,
+            requesterUserId: f.member.user.id,
+            kind: "wiki_updated",
+            target: { type: "wiki", id: draft.id, slug: draft.slug, title: draft.title },
+            params: { fromVersion: 0, toVersion: draft.version },
+            createdAt: server.deps.now(),
+            revertibleUntil: null,
+            revertedAt: null,
+            reverterUserId: null,
+          },
+          f.member.user.id,
+        ),
+      ).rejects.toMatchObject({ status: 409, code: "action.changed_since" });
 
       const [evt] = await server.deps.db
         .select()
@@ -365,6 +441,190 @@ describe("wiki untrusted provenance, Flag A reads, and human promotion", () => {
         actor: { type: "agent", id: f.agent.id },
       });
       expect(tampered.some((p) => p.id === draft.id)).toBe(false);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "link_to_wiki, update_wiki_page, propose_wiki_edit, template inheritance, and untrustedReason redaction protect provenance",
+    async () => {
+      const f = await setupWorkspace();
+      const actor = { type: "agent" as const, id: f.agent.id };
+
+      const trustedSrc = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `TrustedHost ${++n}`,
+        body: "Clean doc",
+        author: { type: "person", id: f.admin.user.id },
+      });
+      const untrustedTarget = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `UntrustedTarget ${++n}`,
+        body: "Untrusted target body",
+        author: actor,
+        untrusted: true,
+        untrustedReason: null,
+      });
+      const [nullReasonEvt] = await server.deps.db
+        .select()
+        .from(domainEvents)
+        .where(
+          and(eq(domainEvents.subjectId, untrustedTarget.id), eq(domainEvents.type, "wiki.page_updated")),
+        )
+        .orderBy(desc(domainEvents.occurredAt));
+      expect(nullReasonEvt?.source).toBe(`wiki:${untrustedTarget.slug}`);
+
+      const run = await toolRun(server, {
+        workspaceId: f.workspaceId,
+        agent: f.agent,
+        channelId: f.general,
+        asker: f.admin,
+      });
+
+      const linkRisk = new RiskTracker();
+      const linkOut = await run.call(
+        "link_to_wiki",
+        { from: trustedSrc.slug, to: untrustedTarget.slug },
+        { risk: linkRisk },
+      );
+      expect(linkOut.isError).toBe(false);
+      expect(linkRisk.flags.has("A")).toBe(true);
+      const linkedPage = await f.wiki.getWikiPage(f.workspaceId, trustedSrc.slug);
+      expect(linkedPage.untrusted).toBe(true);
+
+      const updRisk = new RiskTracker();
+      const updOut = await run.call(
+        "update_wiki_page",
+        { slug: untrustedTarget.slug, parent_version: untrustedTarget.version, mode: "append", text: "More" },
+        { risk: updRisk },
+      );
+      expect(updOut.isError).toBe(false);
+      expect(updRisk.flags.has("A")).toBe(true);
+
+      const propRisk = new RiskTracker();
+      const propOut = await run.call(
+        "propose_wiki_edit",
+        {
+          slug: untrustedTarget.slug,
+          parent_version: untrustedTarget.version + 1,
+          edits: [{ old_str: "Untrusted target body", new_str: "Revised body" }],
+        },
+        { risk: propRisk },
+      );
+      expect(propOut.isError).toBe(false);
+      expect(propRisk.flags.has("A")).toBe(true);
+
+      const tmpl = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `UntrustedTemplate ${++n}`,
+        body: "Template content",
+        author: actor,
+        isTemplate: true,
+        untrusted: true,
+        untrustedReason: "email:vendor/1",
+      });
+      const adminMember = {
+        workspaceId: f.workspaceId,
+        userId: f.admin.user.id,
+        role: "owner" as const,
+        handle: "ana",
+      };
+      const fromTmpl = await createPageFromRoute(
+        server.deps,
+        adminMember,
+        {
+          title: `FromTmpl ${++n}`,
+          doc: {},
+          fromTemplateId: tmpl.id,
+        },
+        async () => {},
+      );
+      expect(fromTmpl.untrusted).toBe(true);
+      expect(fromTmpl.untrustedReason).toBe("email:vendor/1");
+
+      const emptyTarget = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `EmptyTarget ${++n}`,
+        body: "",
+        author: { type: "person", id: f.admin.user.id },
+      });
+      const applied = await applyTemplate(server.deps, emptyTarget, adminMember, { templateId: tmpl.id });
+      expect(applied.untrusted).toBe(true);
+      expect(applied.untrustedReason).toBe("email:vendor/1");
+
+      const secretPage = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `PrivateRef ${++n}`,
+        body: "Restricted wiki body",
+        author: { type: "person", id: f.admin.user.id },
+        access: { kind: "private", principals: [`user:${f.admin.user.id}`] },
+      });
+      const secId = newId("sec");
+      await server.deps.db
+        .insert(sectors)
+        .values({ id: secId, workspaceId: f.workspaceId, name: "SecRef", slug: `secref-${++n}` });
+      const bApi = basesApi(f.admin.browser);
+      const secBase = await bApi.create(f.workspaceId, { title: `SecBase-${++n}` });
+      await server.deps.db.update(dbDatabases).set({ sectorId: secId }).where(eq(dbDatabases.id, secBase.id));
+
+      const rawReason = `wiki:${secretPage.slug}; base:${secBase.id}; email:inbox/9`;
+      const sharedPage = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `SharedLeakProbe ${++n}`,
+        body: "UniqueLeakProbeBody551",
+        author: actor,
+        untrusted: true,
+        untrustedReason: rawReason,
+      });
+
+      const outsiderWiki = wikiApi(f.outsider.browser);
+      const outPage = await outsiderWiki.getWikiPage(f.workspaceId, sharedPage.slug);
+      expect(outPage.untrustedReason).toBe("restricted wiki page; restricted base; email:inbox/9");
+      const outList = await outsiderWiki.listWikiPages(f.workspaceId);
+      expect(outList.find((p) => p.slug === sharedPage.slug)?.untrustedReason).toBe(
+        "restricted wiki page; restricted base; email:inbox/9",
+      );
+      const outSearchRes = await f.outsider.browser.json(
+        `${W(f.workspaceId)}/wiki/search?q=UniqueLeakProbeBody551`,
+        "GET",
+      );
+      expect(outSearchRes.status).toBe(200);
+      const outSearch = (await outSearchRes.json()) as {
+        pages: { slug: string; untrustedReason?: string | null }[];
+      };
+      expect(outSearch.pages.find((p) => p.slug === sharedPage.slug)?.untrustedReason).toBe(
+        "restricted wiki page; restricted base; email:inbox/9",
+      );
+
+      const adminPage = await f.wiki.getWikiPage(f.workspaceId, sharedPage.slug);
+      expect(adminPage.untrustedReason).toBe(rawReason);
+
+      const outsiderRun = await toolRun(server, {
+        workspaceId: f.workspaceId,
+        agent: f.agent,
+        channelId: f.general,
+        asker: f.outsider,
+      });
+      const outRisk = new RiskTracker();
+      const outOpen = await outsiderRun.call("open_wiki_page", { slug: sharedPage.slug }, { risk: outRisk });
+      expect(outOpen.isError).toBe(false);
+      expect(outOpen.content).not.toContain(secretPage.slug);
+      expect(outOpen.content).not.toContain(secBase.id);
+      expect(outOpen.content).toContain("restricted wiki page");
+      expect(outOpen.content).toContain("restricted base");
+      expect(outOpen.content).toContain("email:inbox/9");
+      expect(
+        outRisk.reasons.some(
+          (r) =>
+            r.source === `wiki:${sharedPage.slug} (restricted wiki page; restricted base; email:inbox/9)`,
+        ),
+      ).toBe(true);
+
+      const [chunk] = await server.deps.db
+        .select()
+        .from(searchChunks)
+        .where(and(eq(searchChunks.sourceKind, "wiki"), eq(searchChunks.sourceId, sharedPage.id)));
+      expect(chunk?.untrusted).toBe(`wiki:${sharedPage.slug}`);
     },
     SERVER_TEST_MS,
   );

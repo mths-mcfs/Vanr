@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { BasePropDef, TrustPromotion } from "@vanr/contract";
 import { gate, RiskTracker } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
@@ -12,9 +12,20 @@ import { seedAgent, toolRun } from "../../test/tool-run";
 import { liveBaseFacts } from "../ci/evaluator";
 import { define } from "../runtime/tools";
 import type { RunningServer } from "../server";
-import { bulkRows, createRow, createRowTx, deleteRows, rewriteRows, updateRow } from "./write";
+import * as basesRealtime from "./realtime";
+import { BASE_UNDOERS } from "./undo";
+import {
+  bulkRows,
+  createDatabase,
+  createRow,
+  createRowTx,
+  deleteRows,
+  importRows,
+  rewriteRows,
+  updateRow,
+} from "./write";
 
-const { dbRows, dbTables, domainEvents, sectors, sectorMembers } = schema;
+const { dbCalcDirty, dbRows, dbTables, domainEvents, sectors, sectorMembers } = schema;
 
 let server: RunningServer;
 let n = 0;
@@ -217,11 +228,6 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
         actor: { type: "person", id: f.admin.user.id },
       });
 
-      await server.deps.db
-        .update(dbTables)
-        .set({ calcDay: "2020-01-01" })
-        .where(eq(dbTables.id, freshHostTable.id));
-
       const extTool = externalSendTool();
       const run = await toolRun(server, {
         workspaceId: f.workspaceId,
@@ -250,9 +256,15 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
         },
         {
           label: "query_base linked relation pureRead memory",
-          runCall: (risk: RiskTracker) =>
-            run.call("query_base", { base: hostBase.id }, { risk, pureRead: true }),
+          runCall: async (risk: RiskTracker) => {
+            await server.deps.db
+              .update(dbTables)
+              .set({ calcDay: "2020-01-01" })
+              .where(eq(dbTables.id, freshHostTable.id));
+            return run.call("query_base", { base: hostBase.id }, { risk, pureRead: true });
+          },
           expectedSource: `base:${targetBase.id}`,
+          expectedText: "[freshness: volatile formulas computed in memory",
         },
         {
           label: "search workspace db_row",
@@ -265,6 +277,7 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
         const risk = new RiskTracker();
         const out = await tc.runCall(risk);
         expect(out.isError, tc.label).toBe(false);
+        if (tc.expectedText) expect(out.content, tc.label).toContain(tc.expectedText);
         expect(risk.flags.has("A"), tc.label).toBe(true);
         expect(
           risk.reasons.some((r) => r.flag === "A" && r.source === tc.expectedSource),
@@ -368,25 +381,107 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
       const denied = await f.outsider.browser.json(
         `${W(f.workspaceId)}/bases/${f.base.id}/rows/${row.id}/promote-trust`,
         "POST",
-        { note: "trying to bypass" },
+        { parentVersion: row.version, note: "trying to bypass" },
       );
       expect(denied.status).toBe(404);
 
       const invalid = await f.member.browser.json(
         `${W(f.workspaceId)}/bases/${f.base.id}/rows/${row.id}/promote-trust`,
         "POST",
-        { extraField: true },
+        { parentVersion: row.version, extraField: true },
       );
       expect(invalid.status).toBe(400);
+
+      const missingVersion = await f.member.browser.json(
+        `${W(f.workspaceId)}/bases/${f.base.id}/rows/${row.id}/promote-trust`,
+        "POST",
+        { note: "no version" },
+      );
+      expect(missingVersion.status).toBe(400);
+
+      const staleVersion = await f.member.browser.json(
+        `${W(f.workspaceId)}/bases/${f.base.id}/rows/${row.id}/promote-trust`,
+        "POST",
+        { parentVersion: row.version + 99 },
+      );
+      expect(staleVersion.status).toBe(409);
 
       const promotedRes = await f.member.browser.json(
         `${W(f.workspaceId)}/bases/${f.base.id}/rows/${row.id}/promote-trust`,
         "POST",
-        { note: "verified with invoice" },
+        { parentVersion: row.version, note: "verified with invoice" },
       );
       expect(promotedRes.status).toBe(200);
-      const promoted = (await promotedRes.json()) as { untrusted?: boolean; version: number };
+      const promoted = (await promotedRes.json()) as {
+        untrusted?: boolean;
+        version: number;
+        editedAt: string;
+        editedBy: { type: string; id: string };
+      };
       expect(promoted.untrusted).toBe(false);
+      expect(promoted.version).toBe(row.version + 1);
+      expect(promoted.editedAt).toBe(row.editedAt.toISOString());
+      expect(promoted.editedBy).toEqual(row.editedBy);
+
+      const retryStale = await f.member.browser.json(
+        `${W(f.workspaceId)}/bases/${f.base.id}/rows/${row.id}/promote-trust`,
+        "POST",
+        { parentVersion: row.version },
+      );
+      expect(retryStale.status).toBe(409);
+
+      await expect(
+        BASE_UNDOERS.base_rows_upserted.undo(
+          server.deps,
+          {
+            id: newId("act"),
+            workspaceId: f.workspaceId,
+            agentId: f.agent.id,
+            runId: null,
+            messageId: null,
+            requesterUserId: f.member.user.id,
+            kind: "base_rows_upserted",
+            target: { type: "base", id: f.base.id, title: f.base.title },
+            params: { tableId: f.table.id, created: [row.id], updated: [] },
+            createdAt: server.deps.now(),
+            revertibleUntil: null,
+            revertedAt: null,
+            reverterUserId: null,
+          },
+          f.member.user.id,
+        ),
+      ).rejects.toMatchObject({ status: 409, code: "action.changed_since" });
+
+      const revokedRow = await createRow(server.deps, f.table, {
+        props: { [f.table.titlePropId]: "RevokedMidPromote", prop_amt: 99 },
+        actor: { type: "agent", id: f.agent.id },
+        untrusted: true,
+      });
+      const spy = spyOn(basesRealtime, "publishRows").mockImplementationOnce(async () => {
+        await server.deps.db
+          .delete(sectorMembers)
+          .where(
+            and(
+              eq(sectorMembers.workspaceId, f.workspaceId),
+              eq(sectorMembers.sectorId, sectorId),
+              eq(sectorMembers.userId, f.member.user.id),
+            ),
+          );
+      });
+      try {
+        const revokedRes = await f.member.browser.json(
+          `${W(f.workspaceId)}/bases/${f.base.id}/rows/${revokedRow.id}/promote-trust`,
+          "POST",
+          { parentVersion: revokedRow.version },
+        );
+        expect(revokedRes.status).toBe(404);
+      } finally {
+        spy.mockRestore();
+        await server.deps.db
+          .insert(sectorMembers)
+          .values({ workspaceId: f.workspaceId, sectorId, userId: f.member.user.id })
+          .onConflictDoNothing();
+      }
 
       const [stored] = await server.deps.db.select().from(dbRows).where(eq(dbRows.id, row.id));
       expect(stored?.untrusted).toBe(false);
@@ -440,7 +535,7 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
       const promoOpen = await f.admin.browser.json(
         `${W(f.workspaceId)}/bases/${openBase.id}/rows/${openRow.id}/promote-trust`,
         "POST",
-        {},
+        { parentVersion: openRow.version },
       );
       expect(promoOpen.status).toBe(200);
 
@@ -485,7 +580,7 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
       const promo = await f.admin.browser.json(
         `${W(f.workspaceId)}/bases/${f.base.id}/rows/${untrusted.id}/promote-trust`,
         "POST",
-        {},
+        { parentVersion: untrusted.version },
       );
       expect(promo.status).toBe(200);
 
@@ -500,6 +595,205 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
         ],
       });
       expect(after).toEqual({ total_amt: 1000, row_count: 2 });
+
+      const allUntrustedBase = await f.api.create(f.workspaceId, { title: `AllUntrusted-${++n}` });
+      const [auTable] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.databaseId, allUntrustedBase.id));
+      if (!auTable) throw new Error("missing all-untrusted table");
+      const savedAu = await f.api.saveSchema(f.workspaceId, allUntrustedBase.id, auTable.id, {
+        defs: [...auTable.defs, { id: "prop_amt", name: "Amount", type: "number" }],
+        parentVersion: auTable.schemaVersion,
+      });
+      const [freshAu] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, savedAu.id));
+      if (!freshAu) throw new Error("missing fresh all-untrusted table");
+      await createRow(server.deps, freshAu, {
+        props: { [freshAu.titlePropId]: "OnlyUntrusted", prop_amt: 50 },
+        actor: { type: "agent", id: f.agent.id },
+        untrusted: true,
+      });
+      const auFacts = await facts({
+        workspaceId: f.workspaceId,
+        sectorIds: [],
+        actor: { type: "agent", id: f.agent.id },
+        at: server.deps.now(),
+        queries: [
+          { name: "cnt", databaseId: allUntrustedBase.id, tableId: freshAu.id, agg: "count" },
+          { name: "sum", databaseId: allUntrustedBase.id, tableId: freshAu.id, agg: "sum", y: "prop_amt" },
+          { name: "avg", databaseId: allUntrustedBase.id, tableId: freshAu.id, agg: "avg", y: "prop_amt" },
+          { name: "min", databaseId: allUntrustedBase.id, tableId: freshAu.id, agg: "min", y: "prop_amt" },
+          { name: "max", databaseId: allUntrustedBase.id, tableId: freshAu.id, agg: "max", y: "prop_amt" },
+        ],
+      });
+      expect(auFacts).toEqual({ cnt: 0, sum: 0 });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "rewriteRows.remove, createDatabase, and importRows propagate untrusted; conflict and deleted-target rollups fail closed",
+    async () => {
+      const f = await setupWorkspace();
+      const actor = { type: "agent" as const, id: f.agent.id };
+      const titleProp = f.table.titlePropId;
+
+      const trustedForRemove = await createRow(server.deps, f.table, {
+        props: { [titleProp]: "RemoveMe", prop_amt: 1 },
+        actor: { type: "person", id: f.admin.user.id },
+      });
+      await rewriteRows(
+        server.deps,
+        f.table,
+        actor,
+        async (ops) => {
+          await ops.remove([trustedForRemove.id]);
+        },
+        undefined,
+        f.base.id,
+        { untrusted: true },
+      );
+      const [rmEvt] = await server.deps.db
+        .select()
+        .from(domainEvents)
+        .where(
+          and(eq(domainEvents.subjectId, trustedForRemove.id), eq(domainEvents.type, "base.row_deleted")),
+        );
+      expect(rmEvt?.untrusted).toBe(true);
+
+      const createdDb = await createDatabase(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `UntrustedCreated-${++n}`,
+        actor,
+        titlePropId: "p_title",
+        defs: [{ id: "p_title", name: "Name", type: "text" }],
+        rows: [{ p_title: "Seeded" }],
+        untrusted: true,
+      });
+      const [createdTable] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.databaseId, createdDb.id));
+      if (!createdTable) throw new Error("missing created table");
+      const [createdRow] = await server.deps.db
+        .select()
+        .from(dbRows)
+        .where(eq(dbRows.tableId, createdTable.id));
+      expect(createdRow?.untrusted).toBe(true);
+      const [createImpEvt] = await server.deps.db
+        .select()
+        .from(domainEvents)
+        .where(and(eq(domainEvents.subjectId, createdTable.id), eq(domainEvents.type, "base.rows_imported")));
+      expect(createImpEvt?.untrusted).toBe(true);
+
+      await importRows(server.deps, f.table, {
+        defs: null,
+        rows: (t) => [{ [t.titlePropId]: "ImportedUntrusted", prop_amt: 5 }],
+        actor,
+        untrusted: true,
+      });
+      const [impRow] = await server.deps.db
+        .select()
+        .from(dbRows)
+        .where(
+          and(
+            eq(dbRows.tableId, f.table.id),
+            eq(dbRows.props, { [titleProp]: "ImportedUntrusted", prop_amt: 5 }),
+          ),
+        );
+      expect(impRow?.untrusted).toBe(true);
+      const [impEvt] = await server.deps.db
+        .select()
+        .from(domainEvents)
+        .where(and(eq(domainEvents.subjectId, f.table.id), eq(domainEvents.type, "base.rows_imported")));
+      expect(impEvt?.untrusted).toBe(true);
+
+      const targetBase = await f.api.create(f.workspaceId, { title: `RollupTarget-${++n}` });
+      const [rawTarget] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.databaseId, targetBase.id));
+      if (!rawTarget) throw new Error("missing target");
+      await f.api.saveSchema(f.workspaceId, targetBase.id, rawTarget.id, {
+        defs: [...rawTarget.defs, { id: "p_hrs", name: "Hours", type: "number" }],
+        parentVersion: rawTarget.schemaVersion,
+      });
+      const [targetTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, rawTarget.id));
+      if (!targetTable) throw new Error("missing fresh target");
+      const targetRow = await createRow(server.deps, targetTable, {
+        props: { [targetTable.titlePropId]: "ExtTask", p_hrs: 7 },
+        actor,
+        untrusted: true,
+      });
+
+      const hostBase = await f.api.create(f.workspaceId, { title: `RollupHost-${++n}` });
+      const [rawHost] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.databaseId, hostBase.id));
+      if (!rawHost) throw new Error("missing host");
+      await f.api.saveSchema(f.workspaceId, hostBase.id, rawHost.id, {
+        defs: [
+          ...rawHost.defs,
+          { id: "p_tasks", name: "Tasks", type: "relation", relation: { tableId: targetTable.id } },
+          {
+            id: "p_sum",
+            name: "HoursSum",
+            type: "rollup",
+            rollup: { relationPropId: "p_tasks", targetPropId: "p_hrs", fn: "sum" },
+          },
+        ],
+        parentVersion: rawHost.schemaVersion,
+      });
+      const [hostTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, rawHost.id));
+      if (!hostTable) throw new Error("missing fresh host");
+      const hostRow = await createRow(server.deps, hostTable, {
+        props: { [hostTable.titlePropId]: "Parent", p_tasks: [targetRow.id] },
+        actor: { type: "person", id: f.admin.user.id },
+      });
+      await updateRow(server.deps, hostTable, hostRow.id, {
+        props: { [hostTable.titlePropId]: "ParentV2" },
+        actor: { type: "person", id: f.admin.user.id },
+      });
+
+      const run = await toolRun(server, {
+        workspaceId: f.workspaceId,
+        agent: f.agent,
+        channelId: f.general,
+        asker: f.admin,
+      });
+      const conflictRisk = new RiskTracker();
+      const conflictOut = await run.call(
+        "upsert_base_rows",
+        {
+          base: hostBase.id,
+          rows: [{ id: hostRow.id, parentVersion: hostRow.version, values: { Name: "StaleWrite" } }],
+        },
+        { risk: conflictRisk },
+      );
+      expect(conflictOut.isError).toBe(true);
+      expect(conflictRisk.flags.has("A")).toBe(true);
+      expect(conflictRisk.reasons.some((r) => r.source === `base:${targetBase.id}`)).toBe(true);
+      expect(conflictOut.content).toContain('"linkedUntrusted":true');
+
+      await server.deps.db.delete(dbRows).where(eq(dbRows.id, targetRow.id));
+      await server.deps.db.insert(dbCalcDirty).values({
+        id: newId("dcd"),
+        workspaceId: f.workspaceId,
+        tableId: targetTable.id,
+        rowIds: [targetRow.id],
+      });
+      const normalOut = await run.call("query_base", { base: hostBase.id });
+      expect(normalOut.isError).toBe(false);
+      expect(normalOut.content).not.toContain("HoursSum");
+
+      const cappedOut = await run.call(
+        "query_base",
+        { base: hostBase.id },
+        { pureRead: true, pureReadRecomputeMaxRows: 0 },
+      );
+      expect(cappedOut.isError).toBe(false);
+      expect(cappedOut.content).not.toContain("HoursSum");
     },
     SERVER_TEST_MS,
   );

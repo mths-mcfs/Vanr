@@ -481,10 +481,24 @@ export function registerBases(app: Hono<AppEnv>) {
     const me = requireMember(c);
     const deps = c.get("deps");
     const viewer = viewerOfMember(me);
-    const input = await readBody(c, z.object({ note: z.string().trim().max(1000).optional() }).strict());
-    const saved = await promoteBaseRowTrust(deps, me, idOf(c, "baseId"), idOf(c, "rowId"), input);
-    const [safe] = await redactRowsSnapshot(deps.db, saved.table.id, [saved.row], viewer);
-    return c.json(toRow(safe ?? saved.row, saved.table.databaseId));
+    const baseId = idOf(c, "baseId");
+    const rowId = idOf(c, "rowId");
+    const input = await readBody(
+      c,
+      z
+        .object({ parentVersion: z.number().int().min(1), note: z.string().trim().max(1000).optional() })
+        .strict(),
+    );
+    await promoteBaseRowTrust(deps, me, baseId, rowId, input);
+    const body = await deps.db.transaction(
+      async (tx) => {
+        const { row, table } = await rowIn(tx, viewer, baseId, rowId);
+        const hiddenProps = await unreadableDerivedPropIds(tx, table, viewer);
+        return toRow(redactRowComputed(row, hiddenProps, table), table.databaseId);
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+    return c.json(body);
   });
 
   app.delete(`${B}/:baseId/rows/:rowId`, async (c) => {

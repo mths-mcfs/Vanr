@@ -98,7 +98,7 @@ export const bases = {
     "POST",
     "/api/v1/workspaces/:workspaceId/bases/:baseId/rows/:rowId/promote-trust",
     C.BaseRow,
-  ).body<{ note?: string }>(),
+  ).body<{ parentVersion: number; note?: string }>(),
   deleteBaseRow: e("DELETE", "/api/v1/workspaces/:workspaceId/bases/:baseId/rows/:rowId", NOTHING),
   createBaseView: e("POST", "/api/v1/workspaces/:workspaceId/bases/:baseId/views", C.BaseView).body<{
     tableId: string;

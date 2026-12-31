@@ -573,13 +573,7 @@ function wikiPageChunks(page: typeof knowledgePages.$inferSelect | undefined): C
     updatedAt: page.updatedAt.toISOString(),
     createdAt: page.createdAt.toISOString(),
     facets: { has: textFacets(page.body), is: page.pinned ? ["pinned"] : [] },
-    ...(page.untrusted
-      ? {
-          untrusted: page.untrustedReason
-            ? `wiki:${page.slug} (${page.untrustedReason})`
-            : `wiki:${page.slug}`,
-        }
-      : {}),
+    ...(page.untrusted ? { untrusted: `wiki:${page.slug}` } : {}),
   };
   // Strip opaque inline mentions before chunking so search never leaks raw IDs.
   const searchableBody = stripWikiMentions(page.body);

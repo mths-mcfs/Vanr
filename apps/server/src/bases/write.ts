@@ -60,7 +60,7 @@ import {
   publishBaseRecalc,
   publishRows,
 } from "./realtime";
-import { resolveRowUntrusted } from "./trust";
+import { makeImportWriteCtx, resolveRowUntrusted } from "./trust";
 import { pruneConfig, validateViewConfig } from "./view-config";
 
 const {
@@ -185,6 +185,7 @@ export interface CreateDatabaseInput {
   titleName?: string;
   sourceFileId?: string;
   rows?: Props[];
+  untrusted?: boolean;
 }
 
 export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) {
@@ -218,7 +219,7 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
   ];
   const at = deps.now();
   const w = input.rows?.length
-    ? { actor: input.actor, names: await namesOf(db, input.workspaceId), at }
+    ? await makeImportWriteCtx(db, input.workspaceId, input.actor, at, input.untrusted)
     : null;
   const sectorId = input.sectorId ?? null;
   const { row, table, inserted } = await writeTx(db, async (tx) => {
@@ -794,6 +795,7 @@ export async function deleteRowsTx(
   rowIds: string[],
   actor: ActorRef,
   processRunId?: string,
+  untrusted?: boolean,
 ): Promise<RowRow[]> {
   if (!rowIds.length) return [];
   const gone = await tx
@@ -817,6 +819,7 @@ export async function deleteRowsTx(
     gone.map((row) => ({ row })),
     actor,
     processRunId,
+    untrusted,
   );
   return gone;
 }
@@ -980,7 +983,7 @@ export async function rewriteRows(
         return row;
       },
       remove: async (rowIds) => {
-        const rows = await deleteRowsTx(tx, fresh, rowIds, actor);
+        const rows = await deleteRowsTx(tx, fresh, rowIds, actor, w.processRunId, w.untrusted);
         gone.push(...rows.map((r) => r.id));
         return rows;
       },
@@ -1431,11 +1434,11 @@ async function afterSchema(
 export async function importRows(
   deps: AppDeps,
   table: TableRow,
-  input: { defs: PropDef[] | null; rows: (table: TableRow) => Props[]; actor: ActorRef },
+  input: { defs: PropDef[] | null; rows: (table: TableRow) => Props[]; actor: ActorRef; untrusted?: boolean },
   viewer?: BaseViewer,
   databaseId?: string,
 ): Promise<{ table: TableRow; created: number }> {
-  const w = { actor: input.actor, names: await namesOf(deps.db, table.workspaceId), at: deps.now() };
+  const w = await makeImportWriteCtx(deps.db, table.workspaceId, input.actor, deps.now(), input.untrusted);
   const done = await lockedTx(
     deps,
     async (q) => (input.defs ? reachOfSources(q, table.databaseId, [table.id]) : []),
