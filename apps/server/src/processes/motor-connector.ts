@@ -6,10 +6,10 @@ import type { AppDeps } from "../context";
 import { effectKeyOf, effectUnknown, fromKey, gateEffect, keyOutput, writeSuccess } from "./motor-effects";
 import { effectContextFor } from "./motor-policies";
 import {
-  EffectNotSent,
   type EffectProgress,
   errorText,
   isApprovedPluginStep,
+  isRetryableNotSent,
   type KindResult,
   type MotorConfig,
   missing,
@@ -103,9 +103,7 @@ export async function connectorEffect(
   } catch (err) {
     if (notSent(err)) {
       await db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
-      const retryable =
-        (err instanceof EffectNotSent ? err.retryable : true) &&
-        !(row.decisionItemId && step.config.service.startsWith("plugin:"));
+      const retryable = isRetryableNotSent(err) && !isApprovedPluginStep(step, row);
       throw new StepError("process.effect_failed", errorText(err), retryable);
     }
     await db
