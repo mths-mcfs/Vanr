@@ -19,6 +19,13 @@ import {
   lockBridgeSectorShare,
   lockWorkspaceKeyShare,
 } from "./access";
+import {
+  DESK_DECISION_RELAY_APPLIED,
+  DESK_DECISION_RELAY_EFFECT_KIND,
+  type DeskDecisionRelaySkipReason,
+  deskDecisionRelayDedupeKey,
+  skipDeskDecisionRelayInTx,
+} from "./decision-relay-outcomes";
 import { approveDeskSendEffect, DESK_SEND_MESSAGE_TOOL } from "./effects";
 import {
   applyConversationPauseInTx,
@@ -28,6 +35,16 @@ import {
 } from "./escalation";
 import { recordOutboundAskedQuestionsInTx } from "./facts";
 import { cancelConversationTurnsInTx, getDeskWorkerLifecycle } from "./turn-lifecycle";
+
+export {
+  DESK_DECISION_RELAY_APPLIED,
+  DESK_DECISION_RELAY_EFFECT_KIND,
+  DESK_DECISION_RELAY_SKIPPED,
+  type DeskDecisionRelayOutcome,
+  type DeskDecisionRelaySkipReason,
+  listDeskDecisionRelayOutcomes,
+  readDeskDecisionRelayOutcome,
+} from "./decision-relay-outcomes";
 
 const {
   domainEvents,
@@ -64,6 +81,7 @@ function parseRelayEvent(event: BusEvent): {
   conversationId: string;
   bridgeId: string | null;
   destinationEpoch: number | null;
+  destinationEpochInvalid: boolean;
   resolvedByUserId: string;
   replyText: string;
   resumeAi: boolean;
@@ -87,24 +105,16 @@ function parseRelayEvent(event: BusEvent): {
     return null;
   }
   const rawEpoch = event.payload.destinationEpoch;
-  if (
+  const destinationEpochInvalid =
     rawEpoch !== undefined &&
     rawEpoch !== null &&
-    (typeof rawEpoch !== "number" || !Number.isInteger(rawEpoch))
-  ) {
-    log.info("desk.decision_relay_skipped", {
-      eventId: event.id,
-      decisionId,
-      conversationId,
-      reason: "destination_epoch_invalid",
-    });
-    return null;
-  }
+    (typeof rawEpoch !== "number" || !Number.isInteger(rawEpoch));
   return {
     decisionId,
     conversationId,
     bridgeId: nonEmptyString(event.payload.bridgeId),
-    destinationEpoch: typeof rawEpoch === "number" ? rawEpoch : null,
+    destinationEpoch: !destinationEpochInvalid && typeof rawEpoch === "number" ? rawEpoch : null,
+    destinationEpochInvalid,
     resolvedByUserId,
     replyText: readReplyText(event.payload.replyCustomer),
     resumeAi: event.payload.resumeAi === true,
@@ -142,10 +152,38 @@ export function deskDecisionRelay(
         return;
       }
       if (!input.replyText && !input.resumeAi) return;
-
       const result: RelayResult = await deps.db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as typeof deps.db;
+        const now = deps.now();
+        const skip = async (
+          reason: DeskDecisionRelaySkipReason,
+          sectorId: string | null,
+          conversationId: string,
+          bridgeId: string | null,
+          destinationEpoch: number | null,
+          extra?: Record<string, unknown>,
+        ): Promise<RelayResult> => {
+          await skipDeskDecisionRelayInTx(tx, {
+            workspaceId: event.workspaceId,
+            sectorId,
+            decisionId: input.decisionId,
+            conversationId,
+            bridgeId,
+            destinationEpoch,
+            sourceEventId: event.id,
+            resolvedByUserId: input.resolvedByUserId,
+            replyText: input.replyText,
+            resumeAi: input.resumeAi,
+            reason,
+            now,
+            extra,
+          });
+          return { kind: "skipped" };
+        };
         await lockWorkspaceKeyShare(tx, event.workspaceId);
+        if (input.destinationEpochInvalid) {
+          return skip("destination_epoch_invalid", null, input.conversationId, input.bridgeId, null);
+        }
 
         const [convRef] = await tx
           .select({ id: convs.id, bridgeId: convs.bridgeId })
@@ -153,24 +191,18 @@ export function deskDecisionRelay(
           .where(and(eq(convs.workspaceId, event.workspaceId), eq(convs.id, input.conversationId)))
           .limit(1);
         if (!convRef) {
-          log.info("desk.decision_relay_skipped", {
-            eventId: event.id,
-            decisionId: input.decisionId,
-            conversationId: input.conversationId,
-            reason: "conversation_not_found",
-          });
-          return { kind: "skipped" };
+          return skip(
+            "conversation_not_found",
+            null,
+            input.conversationId,
+            input.bridgeId,
+            input.destinationEpoch,
+          );
         }
         if (input.bridgeId && convRef.bridgeId !== input.bridgeId) {
-          log.info("desk.decision_relay_skipped", {
-            eventId: event.id,
-            decisionId: input.decisionId,
-            conversationId: convRef.id,
-            bridgeId: convRef.bridgeId,
+          return skip("bridge_mismatch", null, convRef.id, convRef.bridgeId, input.destinationEpoch, {
             expectedBridgeId: input.bridgeId,
-            reason: "bridge_mismatch",
           });
-          return { kind: "skipped" };
         }
 
         const lockedSectorId = await lockBridgeSectorShare(tx, event.workspaceId, convRef.bridgeId);
@@ -180,14 +212,13 @@ export function deskDecisionRelay(
           .where(and(eq(bridges.workspaceId, event.workspaceId), eq(bridges.id, convRef.bridgeId)))
           .for("share");
         if (!bridge || bridge.sectorId !== lockedSectorId) {
-          log.info("desk.decision_relay_skipped", {
-            eventId: event.id,
-            decisionId: input.decisionId,
-            conversationId: convRef.id,
-            bridgeId: convRef.bridgeId,
-            reason: bridge ? "bridge_sector_changed" : "bridge_not_found",
-          });
-          return { kind: "skipped" };
+          return skip(
+            bridge ? "bridge_sector_changed" : "bridge_not_found",
+            null,
+            convRef.id,
+            convRef.bridgeId,
+            input.destinationEpoch,
+          );
         }
 
         let replySkipReason: string | null = null;
@@ -223,24 +254,18 @@ export function deskDecisionRelay(
           .limit(1)
           .for("no key update");
         if (!conv) {
-          log.info("desk.decision_relay_skipped", {
-            eventId: event.id,
-            decisionId: input.decisionId,
-            conversationId: input.conversationId,
-            reason: "conversation_not_found",
-          });
-          return { kind: "skipped" };
+          return skip(
+            "conversation_not_found",
+            null,
+            input.conversationId,
+            bridge.id,
+            input.destinationEpoch,
+          );
         }
         if (conv.bridgeId !== bridge.id || (input.bridgeId && conv.bridgeId !== input.bridgeId)) {
-          log.info("desk.decision_relay_skipped", {
-            eventId: event.id,
-            decisionId: input.decisionId,
-            conversationId: conv.id,
-            bridgeId: conv.bridgeId,
+          return skip("bridge_mismatch", null, conv.id, conv.bridgeId, input.destinationEpoch, {
             expectedBridgeId: input.bridgeId ?? bridge.id,
-            reason: "bridge_mismatch",
           });
-          return { kind: "skipped" };
         }
 
         const epochMismatch =
@@ -249,17 +274,18 @@ export function deskDecisionRelay(
             (bridge.destinationEpoch !== input.destinationEpoch ||
               conv.destinationEpoch !== input.destinationEpoch));
         if (epochMismatch) {
-          log.info("desk.decision_relay_skipped", {
-            eventId: event.id,
-            decisionId: input.decisionId,
-            conversationId: conv.id,
-            bridgeId: bridge.id,
-            bridgeEpoch: bridge.destinationEpoch,
-            conversationEpoch: conv.destinationEpoch,
-            eventDestinationEpoch: input.destinationEpoch,
-            reason: "destination_epoch_mismatch",
-          });
-          return { kind: "skipped" };
+          return skip(
+            "destination_epoch_mismatch",
+            bridge.sectorId,
+            conv.id,
+            bridge.id,
+            conv.destinationEpoch,
+            {
+              bridgeEpoch: bridge.destinationEpoch,
+              conversationEpoch: conv.destinationEpoch,
+              eventDestinationEpoch: input.destinationEpoch,
+            },
+          );
         }
 
         const allowed = await canAccessDeskConversation(
@@ -270,25 +296,18 @@ export function deskDecisionRelay(
           { lock: "share", lockedSectorId },
         );
         if (!allowed) {
-          log.info("desk.decision_relay_skipped", {
-            eventId: event.id,
-            decisionId: input.decisionId,
-            conversationId: conv.id,
-            bridgeId: bridge.id,
+          return skip("access_denied", bridge.sectorId, conv.id, bridge.id, conv.destinationEpoch, {
             userId: input.resolvedByUserId,
-            reason: "access_denied",
           });
-          return { kind: "skipped" };
         }
 
-        const now = deps.now();
         const [claimed] = await tx
           .insert(domainEvents)
           .values({
             id: newId("evt"),
             workspaceId: event.workspaceId,
             sectorId: bridge.sectorId,
-            type: "desk.decision_relay_applied",
+            type: DESK_DECISION_RELAY_APPLIED,
             subjectKind: "decision_item",
             subjectId: input.decisionId,
             payload: {
@@ -300,8 +319,8 @@ export function deskDecisionRelay(
             },
             actor: { type: "person", id: input.resolvedByUserId },
             untrusted: false,
-            source: "desk.decision_relay",
-            dedupeKey: `desk_decision_relay:${input.decisionId}`,
+            source: DESK_DECISION_RELAY_EFFECT_KIND,
+            dedupeKey: deskDecisionRelayDedupeKey(input.decisionId),
             status: "delivered",
             deliveredAt: now,
             occurredAt: now,

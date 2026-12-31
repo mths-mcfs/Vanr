@@ -27,6 +27,12 @@ export type WorkspaceReadinessIssue =
   | "no_primary_credential"
   | "incompatible_principal_model";
 
+export type WorkspaceAiRouteKind = "api_key" | "platform" | "harness" | "test" | "none";
+
+export interface WorkspaceAiRouteCheck {
+  hasHarnessRoute?: (workspaceId: string) => Promise<boolean> | boolean;
+}
+
 export interface WorkspaceReadiness {
   mailProvider: "file" | "resend" | null;
   aiReady: boolean;
@@ -34,6 +40,10 @@ export interface WorkspaceReadiness {
   hasPrimaryCredential: boolean | null;
   principalModelCompatible: boolean;
   issue: WorkspaceReadinessIssue | null;
+}
+
+export interface WorkspaceReadinessDetail extends WorkspaceReadiness {
+  aiRouteKind: WorkspaceAiRouteKind;
 }
 
 export function defaultModelForTarget(target: AnsweringTarget): string {
@@ -154,7 +164,11 @@ export async function createCredentialAndPromote(
   return created;
 }
 
-export async function workspaceReadiness(deps: AppDeps, me: WorkspaceMember): Promise<WorkspaceReadiness> {
+export async function resolveWorkspaceReadiness(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  opts?: WorkspaceAiRouteCheck,
+): Promise<WorkspaceReadinessDetail> {
   const { workspaceId } = me;
   const principal = await principalOf(deps.db, workspaceId);
   const [ws] = await deps.db
@@ -177,6 +191,11 @@ export async function workspaceReadiness(deps: AppDeps, me: WorkspaceMember): Pr
       (!resolution.effectiveId && resolution.primaryRevoked && platformKeyAvailable(deps)));
   const target: AnsweringTarget = blocked ? { kind: "none" } : await answeringTarget(deps, payer);
   const principalOnModel = !principal || principal.harnessKind === "model";
+  const harnessRouteReady =
+    principalOnModel &&
+    target.kind === "none" &&
+    payer.credentialId === null &&
+    Boolean(await opts?.hasHarnessRoute?.(workspaceId));
   const customMatchesUnderAny =
     target.kind === "any" &&
     principal !== null &&
@@ -185,12 +204,12 @@ export async function workspaceReadiness(deps: AppDeps, me: WorkspaceMember): Pr
     resolution.cred.provider === "custom" &&
     (resolution.cred.extra.customModels ?? []).some((item) => item.id === principal.model);
   const principalModelCompatible =
-    !principalOnModel || !principal
+    !principalOnModel || !principal || harnessRouteReady
       ? true
       : target.kind !== "none" && (modelRunsOnTarget(target, principal.model) || customMatchesUnderAny);
   const canManageCredentials = can(me.role, "manage_credentials");
   let rawIssue: WorkspaceReadinessIssue | null = null;
-  if (principalOnModel) {
+  if (principalOnModel && !harnessRouteReady) {
     if (target.kind === "none") {
       rawIssue =
         !payer.credentialId && activeCredentialExists && !primaryCredentialActive
@@ -202,6 +221,19 @@ export async function workspaceReadiness(deps: AppDeps, me: WorkspaceMember): Pr
   }
   const issue: WorkspaceReadinessIssue | null =
     rawIssue === "no_primary_credential" && !canManageCredentials ? "no_credential" : rawIssue;
+  const aiRouteKind: WorkspaceAiRouteKind = !principalOnModel
+    ? "harness"
+    : forcedFake
+      ? "test"
+      : target.kind !== "none"
+        ? resolution.cred && resolution.cred.revokedAt === null
+          ? "api_key"
+          : platformKeyAvailable(deps)
+            ? "platform"
+            : "test"
+        : harnessRouteReady
+          ? "harness"
+          : "none";
   return {
     mailProvider: can(me.role, "configure") ? deps.config.mail.provider : null,
     aiReady: issue === null,
@@ -209,5 +241,15 @@ export async function workspaceReadiness(deps: AppDeps, me: WorkspaceMember): Pr
     hasPrimaryCredential: canManageCredentials ? primaryCredentialActive : null,
     principalModelCompatible,
     issue,
+    aiRouteKind,
   };
+}
+
+export async function workspaceReadiness(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  opts?: WorkspaceAiRouteCheck,
+): Promise<WorkspaceReadiness> {
+  const { aiRouteKind: _aiRouteKind, ...readiness } = await resolveWorkspaceReadiness(deps, me, opts);
+  return readiness;
 }
