@@ -29,13 +29,36 @@ export class RunnerError extends Error {
 
 export const LIMITS = { folders: 100, agentsPerFolder: 100, path: 1024 } as const;
 
-export type Principal = AgentRef & { scope?: SectorScope; sector?: true };
+export const PROFILE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+export const LEASE_OWNER_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
 
-export const sectorPrincipal = (scope: SectorScope): Principal => ({
+export function validateProfileId(raw: unknown): string {
+  if (typeof raw !== "string" || !PROFILE_ID_RE.test(raw)) {
+    throw new RunnerError("bad_request", "Invalid browser profileId");
+  }
+  return raw;
+}
+
+export function validateLeaseOwner(raw: unknown): string {
+  if (typeof raw !== "string" || !LEASE_OWNER_RE.test(raw)) {
+    throw new RunnerError("bad_request", "Invalid browser leaseOwner");
+  }
+  return raw;
+}
+
+export type Principal = AgentRef & {
+  scope?: SectorScope;
+  sector?: true;
+  profileId?: string;
+  leaseOwner?: string;
+};
+
+export const sectorPrincipal = (scope: SectorScope, profileId?: string): Principal => ({
   id: `sector:${scope.sectorId}`,
   handle: "sector",
   scope,
   sector: true,
+  ...(profileId !== undefined ? { profileId: validateProfileId(profileId) } : {}),
 });
 
 /** No "-" in name, so sector cannot collide with <handle>-<id> agent folders. */

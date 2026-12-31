@@ -1,5 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { join } from "node:path";
+import type { ChildProcess } from "node:child_process";
 import {
   ACTION_NEEDS,
   actionAllowed,
@@ -18,11 +17,27 @@ import type {
   RunnerFrame,
   RunnerOp,
 } from "@vanr/core/runner-protocol";
-import { z } from "zod";
-import { type Access, agentDir, type Principal, RunnerError, scopeKey } from "./access";
-import type { BrowserDriver } from "./browser";
+import type { z } from "zod";
+import { type Access, type Principal, RunnerError, scopeKey } from "./access";
+import type { BrowserCapabilities, BrowserDriver } from "./browser";
+import { assertHeadedDisplay } from "./browser-display";
+import {
+  assertSessionMode,
+  BrowserPool,
+  type BrowserPoolConfig,
+  browserCapabilities,
+  buildChromeFlags,
+  ensureProfileDir,
+  type HeadedMode,
+  type HumanTimeoutEvent,
+  resolveHeadedMode,
+  resolveProfileRequest,
+  sameScope,
+  spawnChrome,
+  terminateChrome,
+} from "./browser-profiles";
 import { Cdp, CdpTimeout, sleep, within } from "./cdp-connection";
-import { ensureDir } from "./config";
+import { CDP_EVENTS, inputEvent } from "./cdp-schemas";
 import { FrameGate } from "./frame-gate";
 import { type NetBlock, type NetGuard, startNetGuard } from "./net-guard";
 import { readableFile } from "./ops";
@@ -190,6 +205,8 @@ let readSeq = 0;
 let groupSeq = 0;
 
 interface Session {
+  key?: string;
+  headed?: boolean;
   agent: Principal;
   watchOnly?: boolean;
   proc: ChildProcess;
@@ -319,53 +336,6 @@ const forModel = (url: string): string => {
   }
 };
 
-const modifiers = z.number().int().min(0).max(15).optional();
-const inputEvent = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("mouse"),
-    action: z.enum(["move", "down", "up"]),
-    x: z.number(),
-    y: z.number(),
-    button: z.enum(["left", "right", "middle"]).optional(),
-    buttons: z.number().int().min(0).max(7).optional(),
-    clickCount: z.number().int().min(1).max(3).optional(),
-    modifiers,
-  }),
-  z.object({
-    type: z.literal("wheel"),
-    x: z.number(),
-    y: z.number(),
-    dx: z.number().default(0),
-    dy: z.number(),
-    modifiers,
-  }),
-  z.object({
-    type: z.literal("key"),
-    action: z.enum(["down", "up"]),
-    key: z.string().max(40),
-    code: z.string().max(40).optional(),
-    text: z.string().max(4).optional(),
-    modifiers,
-  }),
-  z.object({
-    type: z.literal("touch"),
-    action: z.enum(["start", "move", "end", "cancel"]),
-    points: z
-      .array(z.object({ x: z.number(), y: z.number(), id: z.number().int().min(0).max(31).optional() }))
-      .max(5)
-      .default([]),
-    modifiers,
-  }),
-  z.object({
-    type: z.literal("dialog"),
-    id: z.string().min(1).max(64),
-    accept: z.boolean(),
-    promptText: z.string().max(2000).optional(),
-  }),
-  z.object({ type: z.literal("text"), text: z.string().max(2000) }),
-  z.object({ type: z.literal("navigate"), url: z.string().max(4000) }),
-]);
-
 const hostOf = (url: string) => {
   try {
     return new URL(url).host || url;
@@ -393,54 +363,16 @@ const REF = /^@?(\d+)$/;
 const missing = (selector: string | undefined) =>
   new RunnerError("not_found", `No element ${selector} on the page; call browser_read again`);
 
-const targetInfo = z.object({ targetId: z.string(), type: z.string(), url: z.string(), title: z.string() });
-const maybeString = z.string().optional().catch(undefined);
-
-const CDP_EVENTS = {
-  "Fetch.requestPaused": z.object({
-    requestId: z.string(),
-    request: z.object({ url: z.string() }),
-    frameId: z.string().optional(),
-  }),
-  "Page.javascriptDialogOpening": z.object({
-    type: maybeString,
-    url: maybeString,
-    message: maybeString,
-    defaultPrompt: maybeString,
-  }),
-  "Target.attachedToTarget": z.object({
-    sessionId: z.string(),
-    targetInfo,
-    waitingForDebugger: z.boolean().optional().catch(undefined),
-  }),
-  "Target.detachedFromTarget": z.object({ sessionId: z.string() }),
-  "Target.targetDestroyed": z.object({ targetId: z.string() }),
-  "Target.targetInfoChanged": z.object({ targetInfo: targetInfo.omit({ type: true }) }),
-  "Page.frameNavigated": z.object({ frame: z.object({ id: z.string(), parentId: z.string().optional() }) }),
-  "Page.screencastFrame": z.object({
-    sessionId: z.number(),
-    data: z.string(),
-    metadata: z.object({ deviceWidth: z.number(), deviceHeight: z.number() }),
-  }),
-} as const;
-
-const personDriving = () => new RunnerError("person_driving", "A person has control of this browser");
-
-function sameScope(open: Principal, asked: Principal) {
-  if (scopeKey(open.scope) !== scopeKey(asked.scope))
-    throw new RunnerError("not_allowed", "Your browser is open for another sector; close it there first");
-}
-
-export interface CdpBrowserOptions {
+export interface CdpBrowserOptions extends BrowserPoolConfig {
   chrome: string;
   home: string;
   access: Access;
   secrets: SecretStore;
-  headless?: boolean;
   noSandbox?: boolean;
   resolve?: (host: string) => Promise<string[]>;
   insecureTls?: boolean;
   opTimeoutMs?: number;
+  onHumanTimeout?: (event: HumanTimeoutEvent) => void;
   onBlocked?: (agentId: string, load: BlockedLoad) => void;
   backlog?: () => number;
 }
@@ -450,67 +382,85 @@ export class CdpBrowser implements BrowserDriver {
   private readonly starting = new Map<string, Promise<Session>>();
   private readonly launching = new Map<string, Principal>();
   private readonly watching = new Set<string>();
+  private pool?: BrowserPool;
   private closing = false;
 
-  constructor(private readonly opts: CdpBrowserOptions) {}
+  constructor(private readonly opts: CdpBrowserOptions) {
+    this.pool = new BrowserPool(opts);
+  }
+
+  private getPool(): BrowserPool {
+    if (!this.pool) this.pool = new BrowserPool(this.opts);
+    return this.pool;
+  }
+
+  capabilities(): BrowserCapabilities {
+    return browserCapabilities(this.opts?.displayDeps, this.getPool().maxConcurrentBrowsers);
+  }
 
   async handle(
     op: RunnerOp,
-    agent: Principal,
+    rawAgent: Principal,
     args: unknown,
     send: (frame: RunnerFrame) => boolean,
     signal?: AbortSignal,
   ): Promise<unknown> {
     if (signal?.aborted) throw canceled();
-    // One browser per agent, scoped to the opener; other scopes cannot drive or close it.
-    let open = this.sessions.get(agent.id)?.agent ?? this.launching.get(agent.id);
-    // Watch-only browser (no person driving) yields to a sector agent action.
+    const { agent, key, profileId, leaseOwner } = resolveProfileRequest(rawAgent, args);
+    const pool = this.getPool();
+    let open = this.sessions.get(key)?.agent ?? this.launching?.get(key);
     if (
+      profileId === undefined &&
       (op === "browser.open" || op === "browser.act") &&
       open &&
       scopeKey(open.scope) !== scopeKey(agent.scope)
     ) {
-      if (this.watchedOnly(agent.id)) {
-        await this.closeSession(agent.id, "closed", signal);
-        open = this.sessions.get(agent.id)?.agent ?? this.launching.get(agent.id);
+      if (this.watchedOnly(key)) {
+        await this.closeSession(key, "closed", signal);
+        open = this.sessions.get(key)?.agent ?? this.launching?.get(key);
       }
     }
     if (open) sameScope(open, agent);
+    const owner = leaseOwner ?? agent.id;
     switch (op) {
       case "browser.close": {
         const by = (args as OpArgs<"browser.close">).driver;
-        if (by === "agent" && this.sessions.get(agent.id)?.policy.driver === "person") throw personDriving();
-        await this.closeSession(agent.id, "closed", signal);
+        if (by === "agent")
+          pool.preflightAgentAccess(key, profileId, owner, this.sessions.get(key)?.policy.driver);
+        await this.closeSession(key, "closed", signal);
         return { closed: true };
       }
       case "live_view.stop": {
-        const s = this.sessions.get(agent.id);
+        const s = this.sessions.get(key);
         const { view } = args as OpArgs<"live_view.stop">;
         if (s?.stream && (view === undefined || view >= s.view)) await this.stopStream(s, "stopped");
         return { streaming: !!s?.stream };
       }
       case "browser.policy": {
-        const s = this.sessions.get(agent.id);
+        const s = this.sessions.get(key);
         if (s) this.setPolicy(s, (args as OpArgs<"browser.policy">).policy);
         return { applied: !!s };
       }
       case "live_view.input": {
-        const s = this.sessions.get(agent.id);
+        const s = this.sessions.get(key);
         return s
           ? underSignal(s, signal, this.page(s).sessionId, () =>
-              this.input(agent, args as OpArgs<"live_view.input">),
+              this.input(key, args as OpArgs<"live_view.input">),
             )
-          : this.input(agent, args as OpArgs<"live_view.input">);
+          : this.input(key, args as OpArgs<"live_view.input">);
       }
       case "live_view.start": {
         const a = args as OpArgs<"live_view.start">;
-        const watch = !agent.scope && !this.sessions.has(agent.id) && !this.starting.has(agent.id);
-        if (watch) this.watching.add(agent.id);
+        if (leaseOwner !== undefined) pool.assertLease(key, profileId, leaseOwner);
+        const mode = resolveHeadedMode(pool.defaultHeaded, args);
+        const watch =
+          profileId === undefined && !agent.scope && !this.sessions.has(key) && !this.starting?.has(key);
+        if (watch) this.watching?.add(key);
         let s: Session;
         try {
-          s = await this.session(agent, send, a.policy);
+          s = await this.session(agent, send, a.policy, key, profileId, leaseOwner ?? null, mode);
         } finally {
-          if (watch) this.watching.delete(agent.id);
+          if (watch) this.watching?.delete(key);
         }
         if (watch) s.watchOnly = true;
         if (signal?.aborted) throw canceled();
@@ -520,18 +470,18 @@ export class CdpBrowser implements BrowserDriver {
       }
       case "browser.inspect": {
         const a = args as OpArgs<"browser.inspect">;
-        const s = this.sessions.get(agent.id);
+        const s = this.sessions.get(key);
         if (!s) throw new RunnerError("not_found", "Your browser is not open; call browser_navigate first");
+        pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
         const run = s.lock.then(async () => {
-          if (s.policy.driver === "person") throw personDriving();
-          const r = await underSignal(
+          pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
+          return underSignal(
             s,
             signal,
             this.page(s).sessionId,
             () => this.holding(s, () => this.inspect(s, a)),
             this.opts.opTimeoutMs ?? OP_TIMEOUT_MS,
           );
-          return r;
         });
         s.lock = run.catch(() => {});
         return run;
@@ -539,15 +489,18 @@ export class CdpBrowser implements BrowserDriver {
       case "browser.open":
       case "browser.act": {
         const a = args as OpArgs<"browser.open"> | OpArgs<"browser.act">;
+        pool.preflightAgentAccess(key, profileId, owner, this.sessions.get(key)?.policy.driver);
+        const mode = resolveHeadedMode(pool.defaultHeaded, args);
         const policy: BrowserPolicy = { ...a.policy, driver: "agent" };
-        const s = await this.session(agent, send, policy);
+        const s = await this.session(agent, send, policy, key, profileId, owner, mode);
+        pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
+        pool.claimLease(key, profileId, owner);
         const run = s.lock.then(async () => {
           if (signal?.aborted) throw canceled();
-          if (s.policy.driver === "person") throw personDriving();
+          pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
           s.agent = agent;
           s.watchOnly = false;
           this.setPolicy(s, policy);
-
           const work = () =>
             this.holding(s, async () => {
               s.op = policy;
@@ -569,10 +522,9 @@ export class CdpBrowser implements BrowserDriver {
           );
           const out = await this.forAgent(s, await this.withEvidence(s, r));
           if (!refs) return out;
-          // Refs take effect only once the result frame reaches the socket (ON_SENT).
           const seq = ++readSeq;
           const commit = () => {
-            if (signal?.aborted || this.sessions.get(agent.id) !== s || seq < s.refsSeq) return;
+            if (signal?.aborted || this.sessions.get(key) !== s || seq < s.refsSeq) return;
             s.refs = refs;
             s.refsSeq = seq;
           };
@@ -664,37 +616,57 @@ export class CdpBrowser implements BrowserDriver {
     agent: Principal,
     send: (frame: RunnerFrame) => boolean,
     policy: BrowserPolicy,
+    key: string,
+    profileId: string | undefined,
+    leaseOwner: string | null,
+    mode: HeadedMode,
   ): Promise<Session> {
     if (this.closing) throw canceled();
-    const live = this.sessions.get(agent.id);
+    const pool = this.getPool();
+    const live = this.sessions.get(key);
     if (live && !live.cdp.closed) {
       sameScope(live.agent, agent);
+      assertSessionMode(live.headed, mode);
       live.send = send;
       return live;
     }
-    let start = this.starting.get(agent.id);
+    if (live?.cdp.closed) {
+      this.sessions.delete(key);
+      pool.release(key);
+    }
+    let start = this.starting.get(key);
     if (!start) {
-      start = this.launch(agent, send, policy).finally(() => {
-        this.starting.delete(agent.id);
-        this.launching.delete(agent.id);
-      });
-      this.starting.set(agent.id, start);
-      this.launching.set(agent.id, agent);
+      if (mode.headed) assertHeadedDisplay(this.opts.displayDeps);
+      pool.reserveLaunch(key, profileId, leaseOwner, this.sessions, this.starting);
+      start = this.launch(key, agent, send, policy, profileId, mode.headed)
+        .catch((err) => {
+          pool.release(key);
+          throw err;
+        })
+        .finally(() => {
+          this.starting.delete(key);
+          this.launching.delete(key);
+        });
+      this.starting.set(key, start);
+      this.launching.set(key, agent);
     }
     const s = await start;
     if (this.closing) throw canceled();
     sameScope(s.agent, agent);
+    assertSessionMode(s.headed, mode);
     s.send = send;
     return s;
   }
 
   private async launch(
+    key: string,
     agent: Principal,
     send: (frame: RunnerFrame) => boolean,
     policy: BrowserPolicy,
+    profileId: string | undefined,
+    headed: boolean,
   ): Promise<Session> {
-    const profile = join(this.opts.home, "browser", agentDir(agent));
-    ensureDir(profile);
+    const profile = ensureProfileDir(this.opts.home, agent, profileId);
     let ref: Session | null = null;
     const guard = await startNetGuard({
       ranges: () => (ref ? policyOf(ref) : policy).privateRanges,
@@ -703,56 +675,23 @@ export class CdpBrowser implements BrowserDriver {
         if (ref) this.netBlocked(ref, b);
       },
     });
-    const flags = [
-      this.opts.headless === false ? "" : "--headless=new",
-      "--remote-debugging-port=0",
-      `--user-data-dir=${profile}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-dev-shm-usage",
-      "--hide-scrollbars",
-      "--mute-audio",
-      `--window-size=${VIEWPORT.width},${VIEWPORT.height}`,
-      // Route all traffic incl. localhost via proxy; disable Chrome DNS, UDP WebRTC, QUIC.
-      `--proxy-server=http://127.0.0.1:${guard.port}`,
-      "--proxy-bypass-list=<-loopback>",
-      "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
-      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-      "--disable-quic",
-      ...(this.opts.insecureTls ? ["--ignore-certificate-errors"] : []),
-      ...(this.opts.noSandbox || process.getuid?.() === 0 ? ["--no-sandbox"] : []),
-      "about:blank",
-    ].filter(Boolean);
-    const proc = spawn(this.opts.chrome, flags, { stdio: ["ignore", "ignore", "pipe"] });
+    const flags = buildChromeFlags({
+      profile,
+      headed,
+      viewport: VIEWPORT,
+      proxyPort: guard.port,
+      insecureTls: this.opts.insecureTls,
+      noSandbox: this.opts.noSandbox,
+    });
+    let proc: ChildProcess | null = null;
     let cdp: Cdp | null = null;
     try {
-      const url = await new Promise<string>((resolve, reject) => {
-        let buf = "";
-        const timer = setTimeout(
-          () => reject(new RunnerError("browser_not_running", "The browser did not start")),
-          LAUNCH_TIMEOUT_MS,
-        );
-        proc.stderr?.on("data", (chunk: Buffer) => {
-          buf += chunk.toString();
-          const m = /DevTools listening on (ws:\/\/\S+)/.exec(buf);
-          if (m?.[1]) {
-            clearTimeout(timer);
-            resolve(m[1]);
-          }
-        });
-        proc.on("exit", () => {
-          clearTimeout(timer);
-          const fatal = /FATAL:[^\]]*\]\s*([^\n]{0,200})/.exec(buf)?.[1];
-          reject(
-            new RunnerError(
-              "browser_not_running",
-              `The browser closed while starting${fatal ? `: ${fatal}` : ""}`,
-            ),
-          );
-        });
-      });
-      cdp = await Cdp.connect(url);
+      const launched = await spawnChrome(this.opts.chrome, flags, LAUNCH_TIMEOUT_MS);
+      proc = launched.proc;
+      cdp = await Cdp.connect(launched.wsUrl);
       const s: Session = {
+        key,
+        headed,
         agent,
         proc,
         cdp,
@@ -781,16 +720,16 @@ export class CdpBrowser implements BrowserDriver {
       ref = s;
       proc.on("exit", () => {
         guard.close();
-        if (this.sessions.get(agent.id) !== s) return;
-        this.sessions.delete(agent.id);
+        if (this.sessions.get(key) !== s) return;
+        this.sessions.delete(key);
+        this.getPool().release(key);
         const st = s.stream;
         s.stream = null;
         st?.gate.stop();
-        if (st) s.send({ type: "live_view.stream_ended", agentId: agent.id, reason: "error" });
+        if (st) s.send({ type: "live_view.stream_ended", agentId: s.agent.id, reason: "error" });
       });
       cdp.on((method, params, sessionId) => this.onEvent(s, method, params, sessionId));
       await cdp.send("Target.setDiscoverTargets", { discover: true });
-      // New tabs and cross-origin iframes start paused until Fetch attaches.
       await cdp.send("Target.setAutoAttach", {
         autoAttach: true,
         waitForDebuggerOnStart: true,
@@ -798,13 +737,14 @@ export class CdpBrowser implements BrowserDriver {
         filter: [{ type: "page" }, { exclude: true }],
       });
       await this.firstPage(s);
-      this.sessions.set(agent.id, s);
+      if (this.closing) throw canceled();
+      this.sessions.set(key, s);
+      if (s.policy.driver === "person") this.syncHumanTimer(s);
       return s;
     } catch (err) {
-      // Partial launch outside sessions would leak Chrome and hold the profile lock.
       cdp?.close();
       guard.close();
-      proc.kill("SIGKILL");
+      proc?.kill("SIGKILL");
       throw err;
     }
   }
@@ -855,7 +795,7 @@ export class CdpBrowser implements BrowserDriver {
         s.pages.push(page);
       }
       if (waiting) await s.cdp.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
-      if (page && this.sessions.get(s.agent.id) === s) await this.activate(s, s.pages.indexOf(page));
+      if (page && this.sessions.get(s.key ?? s.agent.id) === s) await this.activate(s, s.pages.indexOf(page));
     } catch {
       s.frames.delete(sessionId);
       await s.cdp.send("Target.closeTarget", { targetId: info.targetId }).catch(() => {});
@@ -937,7 +877,7 @@ export class CdpBrowser implements BrowserDriver {
   }
 
   private showDialog(s: Session) {
-    if (this.sessions.get(s.agent.id) !== s) return;
+    if (this.sessions.get(s.key ?? s.agent.id) !== s) return;
     const d = s.asking[0];
     const dialog = d
       ? {
@@ -965,15 +905,31 @@ export class CdpBrowser implements BrowserDriver {
     s.dialogs.push({ type, message: message.slice(0, 300) });
   }
 
-  // Handing back with an open dialog auto-answers it so the page cannot stall.
   private setPolicy(s: Session, policy: BrowserPolicy) {
     s.policy = policy;
+    this.syncHumanTimer(s);
     if (s.asking.length === 0 || policy.driver === "person") return;
     const left = s.asking;
     s.asking = [];
     this.showDialog(s);
     for (const d of left)
       this.answerForAgent(s, d.type, sensitiveCategory(d.host) ? "" : d.message, d.sessionId);
+  }
+
+  private syncHumanTimer(s: Session) {
+    const key = s.key ?? s.agent.id;
+    this.getPool().syncHumanTimer(key, s, s.policy.driver, () => {
+      void this.handleHumanTimeout(key, s);
+    });
+  }
+
+  private async handleHumanTimeout(key: string, s: Session) {
+    if (this.sessions.get(key) !== s || s.policy.driver !== "person") return;
+    const event = this.getPool().timeoutEvent(key, s.agent);
+    await this.closeSession(key, "closed");
+    try {
+      this.opts?.onHumanTimeout?.(event);
+    } catch {}
   }
 
   private onEvent(
@@ -1066,28 +1022,27 @@ export class CdpBrowser implements BrowserDriver {
     if (wasStreaming) await this.startStream(s, wasStreaming.fps, true);
   }
 
-  private watchedOnly(agentId: string): boolean {
-    const s = this.sessions.get(agentId);
+  private watchedOnly(key: string): boolean {
+    const s = this.sessions.get(key);
     if (s) return s.watchOnly === true && s.policy.driver !== "person";
-    return this.starting.has(agentId) && this.watching.has(agentId);
+    return (this.starting?.has(key) ?? false) && (this.watching?.has(key) ?? false);
   }
 
-  private async closeSession(agentId: string, reason: "closed" | "error", signal?: AbortSignal) {
-    await this.starting.get(agentId)?.catch(() => {});
+  private async closeSession(key: string, reason: "closed" | "error", signal?: AbortSignal) {
+    await this.starting?.get(key)?.catch(() => {});
     if (signal?.aborted) throw canceled();
-    const s = this.sessions.get(agentId);
+    const s = this.sessions.get(key);
     if (!s) return;
-    this.sessions.delete(agentId);
+    this.sessions.delete(key);
+    this.getPool().release(key);
     const st = s.stream;
     s.stream = null;
     st?.gate.stop();
-    if (st) s.send({ type: "live_view.stream_ended", agentId, reason });
-    await s.cdp.send("Browser.close").catch(() => {});
+    if (st) s.send({ type: "live_view.stream_ended", agentId: s.agent.id, reason });
+    await s.cdp.send("Browser.close", {}, undefined, STOP_WAIT_MS).catch(() => {});
     s.cdp.close();
     s.guard.close();
-    const killer = setTimeout(() => s.proc.kill("SIGKILL"), 2000);
-    s.proc.once("exit", () => clearTimeout(killer));
-    s.proc.kill("SIGTERM");
+    terminateChrome(s.proc);
   }
 
   private top(s: Session, page = this.page(s)): At {
@@ -2180,8 +2135,8 @@ export class CdpBrowser implements BrowserDriver {
     s.send({ type: "live_view.stream_ended", agentId: s.agent.id, reason });
   }
 
-  private async input(agent: Principal, args: OpArgs<"live_view.input">) {
-    const s = this.sessions.get(agent.id);
+  private async input(key: string, args: OpArgs<"live_view.input">) {
+    const s = this.sessions.get(key);
     if (!s) throw new RunnerError("browser_not_running", "The browser is not open");
     if (s.policy.driver !== "person") return { applied: 0 };
     const sid = this.page(s).sessionId;

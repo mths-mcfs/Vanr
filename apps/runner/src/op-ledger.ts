@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { RunnerError } from "./access";
+import { RunnerError, validateProfileId } from "./access";
 import { ensureDir, writePrivate } from "./config";
 
 export const LEDGER_KEEP_MS = 7 * 24 * 3600_000;
@@ -21,6 +21,7 @@ export interface LedgerKey {
   agentId: string;
   op: string;
   key: string;
+  profileId?: string;
 }
 
 export interface LedgerRun {
@@ -80,7 +81,13 @@ export class OpLedger {
     run: (r: LedgerRun) => Promise<unknown>,
   ): Promise<unknown> {
     if (signal.aborted) throw canceled();
-    const id = sha(JSON.stringify([at.scope, at.agentId, at.op, at.key]));
+    const id = sha(
+      JSON.stringify(
+        at.profileId === undefined
+          ? [at.scope, at.agentId, at.op, at.key]
+          : [at.scope, at.agentId, at.op, at.key, validateProfileId(at.profileId)],
+      ),
+    );
     const argsHash = sha(JSON.stringify(args));
     const reused = () =>
       new RunnerError("bad_request", "This idempotency key was already used for another request");
