@@ -30,6 +30,7 @@ export default {
   "row.when.manual": "Iniciado à mão",
   "row.when.routine": "Por uma rotina",
   "row.when.event": "Quando acontece {event}",
+  "row.when.desk": "Pelo Atendimento",
   "row.state.draft": "rascunho",
   "row.state.paused": "pausado",
   "row.last.decision": "espera você",

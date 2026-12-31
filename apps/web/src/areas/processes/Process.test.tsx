@@ -250,29 +250,34 @@ describe("a step's model", () => {
     expect(JSON.parse(code()).steps[0].model).toEqual({ effort: "medium" });
   });
 
-  test("an older spec that names an agent opens, keeps it, and never offers it", async () => {
-    const { app } = await openEditor((fake) => {
+  test("an older spec that names an agent is rejected as unreadable and opens in code view with a schema issue", async () => {
+    const legacy = (() => {
       const [first, ...rest] = invoiceSpec().steps;
       if (first?.kind !== "agent_task") throw new Error("the invoice spec changed");
-      const invoices = fake.processes.find((each) => each.id === "prc_invoices");
-      if (invoices === undefined) throw new Error("no invoices process");
-      invoices.draftSpec = {
+      return {
         ...invoiceSpec(),
         steps: [{ ...first, config: { ...first.config, agentId: "agt_scout" } }, ...rest],
       };
+    })();
+    const { app } = await openEditor((fake) => {
+      const invoices = fake.processes.find((each) => each.id === "prc_invoices");
+      if (invoices === undefined) throw new Error("no invoices process");
+      invoices.draftSpec = legacy;
     });
-    const check = await openStep(app, "Check the invoice");
-    expect(check.getByRole("textbox", { name: "Instructions" })).toHaveProperty(
-      "value",
-      "Match the invoice to the order.",
+    expect(
+      await screen.findByText(
+        "The saved draft is not a process the editor can read. It is open in the code view: fix it there.",
+      ),
+    ).toBeDefined();
+    expect(mode("Code").getAttribute("aria-pressed")).toBe("true");
+    await waitFor(() => {
+      codeView();
+    });
+    await setCode(JSON.stringify(legacy, null, 2));
+    expect((await screen.findByRole("list", { name: "Problems in the code" })).textContent).toContain(
+      "steps › 0 › config",
     );
-    expect(check.queryByText("agt_scout") === null).toBe(true);
-    await back(app);
-    await openCode(app);
-    expect(JSON.parse(code()).steps[0].config).toEqual({
-      instructions: "Match the invoice to the order.",
-      agentId: "agt_scout",
-    });
+    expect(app.address()).toBe(EDITOR);
   });
 });
 

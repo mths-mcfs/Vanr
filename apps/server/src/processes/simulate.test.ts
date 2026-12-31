@@ -981,3 +981,358 @@ describe("fan_out in walk and simulateProcess (S8, S13)", () => {
     expect(sim.wouldDo).toEqual([{ tool: "slack.post", title: "notify", effect: "K2", decision: "ask" }]);
   });
 });
+
+describe("value bindings in a dry run", () => {
+  const calc = {
+    id: "calc",
+    title: "Calc",
+    kind: "deterministic_code",
+    config: { source: JSON.stringify({ amount: "$.input.cents", contact: { email: "$.input.email" } }) },
+  };
+  const boundInput = {
+    to: { fromStep: "calc", path: "contact.email" },
+    amount: { fromStep: "calc", path: "amount" },
+    subject: { fromInput: "subject" },
+    note: { fromInput: "note", default: "No note" },
+    apiKey: { fromInput: "credentials.value" },
+  };
+  const effects = {
+    connector_action: {
+      kind: "connector_action",
+      config: { service: "slack", action: "post", effect: "K2", input: boundInput },
+      tool: "slack.post",
+      effect: "K2",
+    },
+    mutate_workspace: {
+      kind: "mutate_workspace",
+      config: { target: "issue", operation: "create", input: boundInput },
+      tool: "workspace.issue.create",
+      effect: "K1",
+    },
+  } as const;
+  const kinds = ["connector_action", "mutate_workspace"] as const;
+  const launchInput = {
+    cents: 80,
+    email: "ana@example.com",
+    subject: "Order 7",
+    credentials: { value: "hunter2-raw" },
+  };
+  const bound = (kind: (typeof kinds)[number]) =>
+    valid({
+      version: 2,
+      name: "Bound",
+      triggers: [{ kind: "manual" }],
+      entry: "calc",
+      steps: [
+        calc,
+        {
+          id: "act",
+          title: "Act",
+          kind: effects[kind].kind,
+          config: effects[kind].config,
+          context: { steps: ["calc"] },
+        },
+      ],
+      edges: [{ from: "calc", to: "act" }],
+    });
+  const toolPolicy = (tool: string) => ({
+    ...policy,
+    spec: { ...policy.spec, appliesTo: { tools: [tool] } },
+  });
+
+  test.each(kinds)("%s previews resolved values and recipients with secrets redacted", (kind) => {
+    const sim = simulateProcess({ spec: bound(kind), input: launchInput, allowedServices: ["slack"] });
+    expect(sim.status).toBe("succeeded");
+    expect(sim.output.act).toMatchObject({
+      simulated: true,
+      outcome: "done",
+      preview: { title: "Act", recipients: ["ana@example.com"] },
+    });
+    const { body } = (sim.output.act as { preview: { body: string } }).preview;
+    expect(JSON.parse(body.slice(body.indexOf("Input: ") + "Input: ".length))).toEqual({
+      to: "ana@example.com",
+      amount: 80,
+      subject: "Order 7",
+      note: "No note",
+      apiKey: "[redacted]",
+    });
+    expect(JSON.stringify(sim.output.act)).not.toContain("hunter2-raw");
+    expect(sim.wouldDo).toEqual([
+      { tool: effects[kind].tool, title: "Act", effect: effects[kind].effect, decision: "allow" },
+    ]);
+  });
+
+  test.each(kinds)("%s missing a required binding fails without reaching wouldDo", (kind) => {
+    const { subject: _subject, ...missing } = launchInput;
+    const sim = simulateProcess({ spec: bound(kind), input: missing, allowedServices: ["slack"] });
+    expect(sim.status).toBe("failed");
+    expect(sim.steps.at(-1)).toMatchObject({
+      stepId: "act",
+      status: "failed",
+      error: 'Binding at path "subject" resolved to undefined',
+    });
+    expect(sim.wouldDo).toEqual([]);
+  });
+
+  test.each(kinds)("a tool policy judges the number %s takes from a binding", (kind) => {
+    const run = (cents: number) =>
+      simulateProcess({
+        spec: bound(kind),
+        input: { ...launchInput, cents },
+        allowedServices: ["slack"],
+        toolPolicies: [toolPolicy(effects[kind].tool)],
+      });
+    expect(run(80).status).toBe("succeeded");
+    const over = run(500);
+    expect(over.steps.at(-1)?.error).toContain("Up to 100");
+    expect(over.wouldDo).toEqual([]);
+  });
+
+  const gated = (from: Record<string, unknown>) =>
+    valid({
+      version: 2,
+      name: "Gated",
+      triggers: [{ kind: "manual" }],
+      entry: "calc",
+      steps: [
+        calc,
+        { id: "ci", title: "CI", kind: "business_ci", config: { action: "Pay", policyPageIds: ["pg_cap"] } },
+        {
+          id: "late",
+          title: "Late",
+          kind: "deterministic_code",
+          config: { source: JSON.stringify({ amount: "$.input.cents" }) },
+        },
+        {
+          id: "pay",
+          title: "Pay",
+          kind: "connector_action",
+          config: { service: "slack", action: "post", effect: "K2", input: { amount: from } },
+          context: { steps: ["calc", "late"] },
+        },
+      ],
+      edges: [
+        { from: "calc", to: "ci" },
+        { from: "ci", to: "late" },
+        { from: "late", to: "pay" },
+      ],
+    });
+  const ciOf = (from: Record<string, unknown>, input: Record<string, unknown>) =>
+    simulateProcess({ spec: gated(from), input, policies: [policy], allowedServices: ["slack"] }).steps.find(
+      (s) => s.stepId === "ci",
+    );
+
+  test("business_ci judges numbers the gated effect binds, over a launch input of the same name", () => {
+    const from = { fromInput: "invoice.total" };
+    expect(ciOf(from, { cents: 1, amount: 500, invoice: { total: 80 } })?.outcome).toBe("approved");
+    expect(ciOf(from, { cents: 1, amount: 1, invoice: { total: 500 } })?.outcome).toBe("blocked");
+    expect(ciOf({ fromStep: "calc", path: "amount" }, { cents: 500 })?.outcome).toBe("blocked");
+  });
+
+  test("business_ci never approves on a binding whose step has not run, even with a default", () => {
+    for (const extra of [{}, { default: 1 }])
+      expect(ciOf({ fromStep: "late", path: "amount", ...extra }, { cents: 80 })?.outcome).toBe(
+        "gap_evidence",
+      );
+  });
+
+  test("business_ci never approves a pending root binding based on launch input facts", () => {
+    const spec = valid({
+      version: 2,
+      name: "Pending root binding",
+      triggers: [{ kind: "manual" }],
+      entry: "ci",
+      steps: [
+        { id: "ci", title: "CI", kind: "business_ci", config: { action: "Pay", policyPageIds: ["pg_cap"] } },
+        {
+          id: "late",
+          title: "Late",
+          kind: "deterministic_code",
+          config: { source: JSON.stringify({ payload: { amount: 500 } }) },
+        },
+        {
+          id: "pay",
+          title: "Pay",
+          kind: "connector_action",
+          config: {
+            service: "slack",
+            action: "post",
+            effect: "K2",
+            input: { fromStep: "late", path: "payload" },
+          },
+          context: { steps: ["late"] },
+        },
+      ],
+      edges: [
+        { from: "ci", to: "late" },
+        { from: "late", to: "pay" },
+      ],
+    });
+    const sim = simulateProcess({
+      spec,
+      input: { amount: 10 },
+      policies: [policy],
+      allowedServices: ["slack"],
+    });
+    expect(sim.status).toBe("failed");
+    expect(sim.steps.find((s) => s.stepId === "ci")?.outcome).toBe("gap_evidence");
+    expect(sim.wouldDo).toEqual([]);
+  });
+
+  test("business_ci still blocks a known sibling violation when another field is pending", () => {
+    const prep = {
+      id: "prep",
+      title: "Prep",
+      kind: "deterministic_code",
+      config: { source: JSON.stringify({ total: 500 }) },
+    };
+    for (const amountField of [500, { fromStep: "prep", path: "total" }]) {
+      const spec = valid({
+        version: 2,
+        name: "Partial sibling block",
+        triggers: [{ kind: "manual" }],
+        entry: "prep",
+        steps: [
+          prep,
+          {
+            id: "ci",
+            title: "CI",
+            kind: "business_ci",
+            config: { action: "Pay", policyPageIds: ["pg_cap"] },
+          },
+          {
+            id: "late",
+            title: "Late",
+            kind: "deterministic_code",
+            config: { source: JSON.stringify({ text: "hello" }) },
+          },
+          {
+            id: "pay",
+            title: "Pay",
+            kind: "connector_action",
+            config: {
+              service: "slack",
+              action: "post",
+              effect: "K2",
+              input: { amount: amountField, body: { fromStep: "late", path: "text" } },
+            },
+            context: { steps: ["prep", "late"] },
+          },
+          {
+            id: "fallback",
+            title: "Fallback",
+            kind: "mutate_workspace",
+            config: { target: "memory", operation: "create", input: { note: "gap" } },
+          },
+        ],
+        edges: [
+          { from: "prep", to: "ci" },
+          { from: "ci", to: "late" },
+          { from: "late", to: "pay" },
+          { from: "ci", to: "fallback", when: "gap_evidence" },
+        ],
+      });
+      const sim = simulateProcess({
+        spec,
+        input: { amount: 10 },
+        policies: [policy],
+        allowedServices: ["slack"],
+      });
+      expect(sim.status).toBe("failed");
+      expect(sim.steps.find((s) => s.stepId === "ci")?.outcome).toBe("blocked");
+      expect(sim.wouldDo).toEqual([]);
+    }
+  });
+
+  test("business_ci enforces aggregate resolved payload size while keeping sibling blocks", () => {
+    const big = "x".repeat(60_000);
+    const makeSpec = (amount: number) =>
+      valid({
+        version: 2,
+        name: "Aggregate size check",
+        triggers: [{ kind: "manual" }],
+        entry: "ci",
+        steps: [
+          {
+            id: "ci",
+            title: "CI",
+            kind: "business_ci",
+            config: { action: "Pay", policyPageIds: ["pg_cap"] },
+          },
+          {
+            id: "note",
+            title: "Note",
+            kind: "mutate_workspace",
+            config: { target: "memory", operation: "create", input: { note: "before pay" } },
+          },
+          {
+            id: "pay",
+            title: "Pay",
+            kind: "connector_action",
+            config: {
+              service: "slack",
+              action: "post",
+              effect: "K2",
+              input: {
+                amount,
+                f1: { fromInput: "big" },
+                f2: { fromInput: "big" },
+                f3: { fromInput: "big" },
+                f4: { fromInput: "big" },
+                f5: { fromInput: "big" },
+              },
+            },
+          },
+        ],
+        edges: [
+          { from: "ci", to: "note" },
+          { from: "note", to: "pay" },
+        ],
+      });
+    const oversized = simulateProcess({
+      spec: makeSpec(10),
+      input: { big },
+      policies: [policy],
+      allowedServices: ["slack"],
+    });
+    expect(oversized.status).toBe("failed");
+    expect(oversized.steps.find((s) => s.stepId === "ci")?.outcome).toBe("gap_evidence");
+    expect(oversized.wouldDo).toEqual([]);
+
+    const blocked = simulateProcess({
+      spec: makeSpec(500),
+      input: { big },
+      policies: [policy],
+      allowedServices: ["slack"],
+    });
+    expect(blocked.status).toBe("failed");
+    expect(blocked.steps.find((s) => s.stepId === "ci")?.outcome).toBe("blocked");
+    expect(blocked.wouldDo).toEqual([]);
+  });
+
+  test("version 1 specs preserve literal payloads with fromInput keys in simulation", () => {
+    const legacyInput = {
+      metadata: { fromInput: "region", label: "old" },
+      exact: { fromInput: "region" },
+    };
+    const spec = valid({
+      version: 1,
+      name: "Legacy v1",
+      triggers: [{ kind: "manual" }],
+      entry: "act",
+      steps: [
+        {
+          id: "act",
+          title: "Act",
+          kind: "connector_action",
+          config: { service: "slack", action: "post", effect: "K2", input: legacyInput },
+        },
+      ],
+      edges: [],
+    });
+    const sim = simulateProcess({ spec, input: { region: "north" }, allowedServices: ["slack"] });
+    expect(sim.status).toBe("succeeded");
+    const { body } = (sim.output.act as { preview: { body: string } }).preview;
+    expect(JSON.parse(body.slice(body.indexOf("Input: ") + "Input: ".length))).toEqual(legacyInput);
+  });
+});

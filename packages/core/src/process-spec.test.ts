@@ -182,7 +182,7 @@ describe("process spec validation", () => {
     expect(codes({ ...discount, steps: [...discount.steps, bad] })).toEqual(["schema"]);
     const noTimeout = { id: "w", kind: "wait_event", title: "W", config: { event: "issue.created" } };
     expect(codes({ ...discount, steps: [...discount.steps, noTimeout] })).toEqual(["schema"]);
-    expect(codes({ ...discount, version: 2 })).toEqual(["schema"]);
+    expect(codes({ ...discount, version: 3 })).toEqual(["schema"]);
   });
 
   test("connector and workspace payloads hold only JSON values", () => {

@@ -1,5 +1,11 @@
 import { type GateCall, gate, type Preview, payloadHash, type RiskTracker } from "@vanr/core/effects";
-import type { ProcessSpec, ProcessStep } from "@vanr/core/process-spec";
+import {
+  BindingResolutionError,
+  type ProcessSpec,
+  type ProcessStep,
+  resolveInputBindings,
+  specUsesBindings,
+} from "@vanr/core/process-spec";
 import { schema } from "@vanr/engine/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
@@ -22,7 +28,7 @@ import {
 } from "./motor-ports";
 import { decisionOf, suspendStep } from "./motor-read";
 import type { Tx } from "./service";
-import { type EffectContext, effectCall, policyVerdict } from "./simulate";
+import { type EffectContext, effectCall, isPlain, policyVerdict } from "./simulate";
 
 const { effectKeys, processRuns, processRunSteps } = schema;
 export const effectKeyOf = (run: RunRow, step: ProcessStep) => `process:${run.id}:${step.id}`;
@@ -144,11 +150,46 @@ export const effectUnknown = () =>
     "process.effect_unknown",
     "The action may have gone out: check it before running the process again",
   );
+
+export async function resolveAndPersistStepInput(
+  deps: AppDeps,
+  spec: Pick<ProcessSpec, "version">,
+  step: EffectStep,
+  row: StepRow,
+  ctx: StepContext,
+): Promise<Record<string, unknown>> {
+  if (!specUsesBindings(spec)) return step.config.input ?? {};
+  return deps.db.transaction(async (tx) => {
+    const [cur] = await tx
+      .select({ input: processRunSteps.input, status: processRunSteps.status })
+      .from(processRunSteps)
+      .where(eq(processRunSteps.id, row.id))
+      .for("update");
+    if (!cur || cur.status !== "running")
+      throw new StepError("process.run_ended", "The step is no longer running", false);
+    const stored = isPlain(cur.input) ? cur.input : {};
+    if (Object.hasOwn(stored, "resolvedInput") && isPlain(stored.resolvedInput)) return stored.resolvedInput;
+    let resolvedInput: Record<string, unknown>;
+    try {
+      resolvedInput = resolveInputBindings(step.config.input, { input: ctx.input, steps: ctx.steps });
+    } catch (err) {
+      if (err instanceof BindingResolutionError)
+        throw new StepError("process.binding_error", err.message, false);
+      throw err;
+    }
+    await tx
+      .update(processRunSteps)
+      .set({ input: { ...stored, resolvedInput } })
+      .where(eq(processRunSteps.id, row.id));
+    return resolvedInput;
+  });
+}
+
 export async function workspaceEffect(
   deps: AppDeps,
   cfg: MotorConfig,
   run: RunRow,
-  _spec: ProcessSpec,
+  spec: ProcessSpec,
   step: Extract<ProcessStep, { kind: "mutate_workspace" }>,
   row: StepRow,
   ctx: StepContext,
@@ -156,7 +197,9 @@ export async function workspaceEffect(
 ): Promise<KindResult> {
   const port = cfg.executors.mutate;
   if (!port) throw missing("workspace writer");
-  if (!(await gateEffect(deps, cfg, run, step, row, ctx, risk))) return "waiting";
+  const resolvedInput = await resolveAndPersistStepInput(deps, spec, step, row, ctx);
+  const ec = await effectContextFor(deps, cfg, run, step, resolvedInput);
+  if (!(await gateEffect(deps, cfg, run, step, row, ctx, risk, undefined, ec))) return "waiting";
   const key = effectKeyOf(run, step);
   const tool = `workspace.${step.config.target}.${step.config.operation}`;
   if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit");
@@ -177,7 +220,7 @@ export async function workspaceEffect(
             ...ctx,
             target: step.config.target,
             operation: step.config.operation,
-            input: step.config.input ?? {},
+            input: resolvedInput,
             idempotencyKey: key,
             lockProjectIds: [...lockProjectIds].sort(),
           });

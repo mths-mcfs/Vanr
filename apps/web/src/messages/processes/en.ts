@@ -28,6 +28,7 @@ export default {
   "row.when.manual": "Started by hand",
   "row.when.routine": "On a routine",
   "row.when.event": "When {event} happens",
+  "row.when.desk": "From the desk",
   "row.state.draft": "draft",
   "row.state.paused": "paused",
   "row.last.decision": "waits for you",

@@ -17,7 +17,6 @@ import { classifyConnectorAction, stricter } from "./simulate";
 export interface BuilderContext {
   bases?: { id: string; name: string }[];
   policies?: { id: string; title: string }[];
-  agents?: { id: string; name: string }[];
   connectors?: string[];
   runners?: { id: string; name: string; folders: string[] }[];
 }
@@ -60,7 +59,7 @@ export function detectLanguage(text: string): BuilderLanguage {
   return PT_HINTS.test(text) ? "pt" : "en";
 }
 
-const INSTRUCTIONS = `Write a Vanr process spec as one JSON object: {"version":1,"name","description","triggers":[{"kind":"manual"}],"entry","steps":[...],"edges":[{"from","to","when"?}]}. Step kinds: deterministic_code {source}, query_base {baseId}, agent_task {instructions, tools?: ["search_wiki"|"read_wiki_page"|"query_base"|"search_precedents"|"use_skill"|"connector_read"], skills?, maxTurns?: 1..8}, fan_out {mode: "map"|"orchestrate", itemsPath? (required for "map"), instructions, tools?, skills?, maxTurns?: 1..8, maxConcurrency?: 1..50, maxItems?: 1..100, onItemError?: "fail_fast"|"continue", reduceInstructions?}, business_ci {action, policyPageIds}, debate_check {question}, wait_duration {durationMs}, wait_event {event, timeoutMs}, wait_decision {question, timeoutMs}, connector_action {service, action, effect: K0|K1|K2|K3}, mutate_workspace {target, operation}. When a fan_out step in "map" mode reads an upstream step's array via itemsPath (e.g. "$.steps.<stepId>.rows"), you MUST include that upstream <stepId> in the step's context.steps array. A business_ci step may add checks: [{name, runnerId, folder, argv: ["cmd", "arg"], timeoutSeconds?}], each a command run read-only on a runner folder (a failure blocks). To edit files on a runner folder, use connector_action {service: "runner:<runnerId>", action: "write_files", effect: "K2", input: {folder, files: [{path, content}]}}: a person approves the exact diff first. Step ids are lowercase. Only use the Bases, policies, connectors, runners and runner folders listed in the context. Answer with the JSON only.`;
+const INSTRUCTIONS = `Write a Vanr process spec as one JSON object: {"version":2,"name","description","triggers":[{"kind":"manual"}],"entry","steps":[{"id","title","kind","config","context"?:{"steps":["<stepId>"]}}],"edges":[{"from","to","when"?}],"deliverables","customerReturn"}. Triggers: {"kind":"manual"}, {"kind":"routine"}, {"kind":"desk"} (a customer request arriving at the desk), {"kind":"event","event":"issue.created"}. Step kinds: deterministic_code {source}, query_base {baseId}, agent_task {instructions, tools?: ["search_wiki"|"read_wiki_page"|"query_base"|"search_precedents"|"use_skill"|"connector_read"], skills?, maxTurns?: 1..8}, fan_out {mode: "map"|"orchestrate", itemsPath? (required for "map"), instructions, tools?, skills?, maxTurns?: 1..8, maxConcurrency?: 1..50, maxItems?: 1..100, onItemError?: "fail_fast"|"continue", reduceInstructions?}, business_ci {action, policyPageIds}, debate_check {question}, wait_duration {durationMs}, wait_event {event, timeoutMs}, wait_decision {question, timeoutMs}, connector_action {service, action, effect: K0|K1|K2|K3, input?}, mutate_workspace {target: "base_row"|"wiki_page"|"issue"|"calendar_event"|"memory", operation: "create"|"update"|"delete", input?}. Inside mutate_workspace.config.input and connector_action.config.input, at any depth, a value may be a literal or a ValueBinding that takes run data: {"fromInput":"path","default"?} reads the run's input, and {"fromStep":"stepId","path":"field.path","default"?} reads an earlier step's output. Paths are dot-separated, with array positions as numbers (e.g. "rows.0.email"). A fromStep MUST name a step upstream of the one that uses it and be listed in that step's context.steps. Without a default, a missing value fails the step. "deliverables" is "none" or [{key, kind: "wiki_page"|"base_row"|"file"|"issue"|"decision"|"external", title, description?, destinationId?, required?}]: what the process produces, with unique lowercase keys. "customerReturn" says how the process ends for the customer: {"kind":"none","reason"?}, {"kind":"reply","text": string | ValueBinding} or {"kind":"handoff","reason": string | ValueBinding, "summary"?: string | ValueBinding}. customerReturn is REQUIRED whenever triggers includes "desk". When a fan_out step in "map" mode reads an upstream step's array via itemsPath (e.g. "$.steps.<stepId>.rows"), you MUST include that upstream <stepId> in the step's context.steps array. A business_ci step may add checks: [{name, runnerId, folder, argv: ["cmd", "arg"], timeoutSeconds?}], each a command run read-only on a runner folder (a failure blocks). To edit files on a runner folder, use connector_action {service: "runner:<runnerId>", action: "write_files", effect: "K2", input: {folder, files: [{path, content}]}}: a person approves the exact diff first, so this input takes literals only, no ValueBinding. Step ids are lowercase. Only use the Bases, policies, connectors, runners and runner folders listed in the context. Answer with the JSON only.`;
 
 export async function draftProcess(input: {
   description: string;
@@ -75,14 +74,19 @@ export async function draftProcess(input: {
   const context = input.context ?? {};
   let fallback: BuilderFallback = { reason: "no_completer" };
   if (input.completer) {
+    let text: string | undefined;
     try {
-      const text = await input.completer({
+      text = await input.completer({
         description,
         language,
         context,
         instructions: INSTRUCTIONS,
         caller: input.caller ?? null,
       });
+    } catch (err) {
+      fallback = { reason: "model_error", error: errorText(err) };
+    }
+    if (text !== undefined) {
       const read = readModelSpec(text);
       if (read.ok) {
         const fromModel = reclassified(read.spec);
@@ -96,8 +100,6 @@ export async function draftProcess(input: {
         };
       }
       fallback = { reason: read.reason, error: read.error };
-    } catch (err) {
-      fallback = { reason: "model_error", error: errorText(err) };
     }
     log.warn("process.builder_fallback", {
       reason: fallback.reason,
@@ -147,12 +149,6 @@ function referenceIssues(spec: ProcessSpec, context: BuilderContext, language: B
         s.id,
         `Step "${s.id}" reads a Base the sector doesn't have`,
         `O passo "${s.id}" lê uma Base que o setor não tem`,
-      );
-    if (s.kind === "agent_task" && s.config.agentId && !offered(context.agents, s.config.agentId))
-      flag(
-        s.id,
-        `Step "${s.id}" names an agent the sector doesn't have`,
-        `O passo "${s.id}" usa um agente que o setor não tem`,
       );
     if (s.kind === "business_ci") {
       for (const id of s.config.policyPageIds)
