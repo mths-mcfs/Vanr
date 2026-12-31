@@ -142,6 +142,16 @@ describe("connection", () => {
     expect(refetches).toBe(1);
   });
 
+  test("asks the app to refetch when the first connect fails and a retry opens", () => {
+    let refetches = 0;
+    const { rt, sockets, clock } = setup({ onReconnect: () => refetches++ });
+    rt.start();
+    sockets.last.drop();
+    clock.advance(500);
+    sockets.last.open();
+    expect(refetches).toBe(1);
+  });
+
   test("4401 ends it: no reconnect, and the app is told the session ended", () => {
     const ended: string[] = [];
     const { rt, sockets, clock, statuses } = setup({ onEnded: (s) => ended.push(s) });

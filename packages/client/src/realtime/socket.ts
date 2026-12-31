@@ -449,7 +449,7 @@ export class RealtimeClient {
     const frame = parsed.value;
     switch (frame.type) {
       case "ready": {
-        const reconnected = this.everOpened;
+        const reconnected = this.everOpened || this.attempt > 0;
         this.everOpened = true;
         this.cancelStable?.();
         this.cancelStable = this.clock.setTimer(() => {
