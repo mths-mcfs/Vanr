@@ -603,6 +603,14 @@ describe("the product's MCP server", () => {
       }),
       201,
     );
+    const basePublic = await ok(call(a.ana, "POST", `${a.w}/bases`, { title: "Public Roadmap" }), 201);
+    const tablePublic = basePublic.tables[0];
+    await ok(
+      call(a.ana, "POST", `${a.w}/bases/${basePublic.id}/tables/${tablePublic.id}/rows`, {
+        props: { [tablePublic.titlePropId]: "Public Launch" },
+      }),
+      201,
+    );
     const baseB = await ok(call(b.ana, "POST", `${b.w}/bases`, { title: "Other WS Base" }), 201);
 
     const docPublic = await ok(
@@ -781,17 +789,27 @@ describe("the product's MCP server", () => {
     const anaBases = await text(anaFull.token, "list_bases", {});
     expect(anaBases).toContain("Roadmap");
     expect(anaBases).toContain("Private Base Host");
+    expect(anaBases).toContain("Public Roadmap");
     expect(anaBases).not.toContain("Other WS Base");
+    expect(await text(anaFull.token, "query_base", { baseId: baseA.id })).toContain("Launch Q4");
     const caioBases = await text(caioFull.token, "list_bases", {});
-    expect(caioBases).toContain("Roadmap");
+    expect(caioBases).not.toContain(baseA.id);
     expect(caioBases).not.toContain("Private Base Host");
-    expect(await text(caioFull.token, "query_base", { baseId: baseA.id })).toContain("Launch Q4");
+    expect(caioBases).toContain("Public Roadmap");
+    expect(await tool(caioFull.token, "query_base", { baseId: baseA.id })).toMatchObject({
+      isError: true,
+      content: [{ text: NOT_VISIBLE }],
+    });
+    expect(
+      (await rpc(caioFull.token, "resources/read", { uri: `vanr://bases/${baseA.id}` })).body.error.code,
+    ).toBe(-32002);
+    expect(await text(caioFull.token, "query_base", { baseId: basePublic.id })).toContain("Public Launch");
     expect(await tool(caioFull.token, "query_base", { baseId: baseB.id })).toMatchObject({
       isError: true,
       content: [{ text: NOT_VISIBLE }],
     });
-    const baseRes = await rpc(caioFull.token, "resources/read", { uri: `vanr://bases/${baseA.id}` });
-    expect(baseRes.body.result.contents?.[0]?.text).toContain("Launch Q4");
+    const baseRes = await rpc(caioFull.token, "resources/read", { uri: `vanr://bases/${basePublic.id}` });
+    expect(baseRes.body.result.contents?.[0]?.text).toContain("Public Launch");
     expect(
       (await rpc(caioFull.token, "resources/read", { uri: `vanr://bases/${baseB.id}` })).body.error.code,
     ).toBe(-32002);

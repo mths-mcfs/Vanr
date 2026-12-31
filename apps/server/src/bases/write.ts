@@ -2,17 +2,6 @@
 import type { ActorRef, BaseViewType } from "@vanr/contract";
 import { keyBetween, keysBetween } from "@vanr/core/bases/position";
 import { linkedValues, rollupReadable } from "@vanr/core/bases/rollup";
-import { summaryFns } from "@vanr/core/bases/summary";
-import {
-  checkFilter,
-  effectiveFilter,
-  filterKind,
-  OPS_BY_KIND,
-  pruneFilter,
-  type QuickFilter,
-  type ViewConfig,
-  viewConfigSchema,
-} from "@vanr/core/bases/view";
 import { evaluateRow, planFormulas, resultTypeOf, rewritePropRefs } from "@vanr/core/formula";
 import {
   applyProps,
@@ -33,6 +22,7 @@ import { conflict, HttpError, notFound } from "../http";
 import { log } from "../logger";
 import { reindexRows, unindexMany } from "../search-index";
 import { readablePagesSql, viewerOfActor } from "../wiki/access";
+import { type BaseViewer, readableDatabaseById, readableTableById, viewerOfBaseActor } from "./access";
 import {
   type DatabaseRow,
   MAX_BODY,
@@ -41,26 +31,36 @@ import {
   type Names,
   namesOf,
   normalizeRowProps,
-  publishBase,
-  publishRows,
   type RowRow,
   rowCounts,
   type TableRow,
   type Tx,
+  tableIn,
   toRow,
   toTable,
   type ViewRow,
 } from "./core";
+import { redactRowComputed, unreadableDerivedPropIds } from "./derived-access";
 import {
+  checkRefs,
   checkRelationIds,
   dependentsOf,
   type Linked,
   loadLinked,
   noteChanged,
   propagate,
+  readableRelationRowIds,
   withRollupTypes,
 } from "./links";
-import { groupable, validateFilter, validateSorts } from "./query";
+import {
+  baseAudiences,
+  publishBase,
+  publishBaseCreated,
+  publishBaseDeleted,
+  publishBaseRecalc,
+  publishRows,
+} from "./realtime";
+import { pruneConfig, validateViewConfig } from "./view-config";
 
 const {
   dbDatabases,
@@ -205,13 +205,9 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
     pageId = page.id;
   }
   let linked: TableRow | null = null;
+  const viewer = viewerOfBaseActor(input.workspaceId, input.actor);
   if (input.linkedTableId) {
-    const [found] = await db
-      .select()
-      .from(dbTables)
-      .where(and(eq(dbTables.id, input.linkedTableId), eq(dbTables.workspaceId, input.workspaceId)));
-    if (!found) throw notFound("Table not found");
-    linked = found;
+    linked = await readableTableById(db, viewer, input.linkedTableId);
   }
   const id = newId("dbs");
   const tableId = newId("dbt");
@@ -240,7 +236,6 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
         .for("share");
       if (!sector) throw bad("base.sector", "Pick an active sector of this workspace");
     }
-    // Linked base: lock source's database then re-read source so concurrent deletes return 404.
     if (linked) {
       await baseLocks.databases(tx, [linked.databaseId]);
       const [source] = await tx
@@ -249,6 +244,7 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
         .where(eq(dbTables.id, linked.id))
         .for("share");
       if (!source) throw notFound("Table not found");
+      await readableTableById(tx, viewer, linked.id);
     }
     const [created] = await tx
       .insert(dbDatabases)
@@ -308,9 +304,9 @@ export async function createDatabase(deps: AppDeps, input: CreateDatabaseInput) 
     if (!created) throw notFound("Database not found");
     return { row: created, table, inserted };
   });
-  deps.hub.toWorkspace(input.workspaceId, { type: "base.created", baseId: row.id });
+  await publishBaseCreated(deps, input.workspaceId, row.id);
   if (table && w && inserted.length) {
-    publishRows(deps, input.workspaceId, table, { rowIds: [], by: input.actor });
+    await publishRows(deps, input.workspaceId, table, { rowIds: [], by: input.actor });
     await indexRows(deps, inserted);
   }
   return row;
@@ -320,86 +316,18 @@ export async function touchDatabase(db: Db, id: string, at: Date) {
   await db.update(dbDatabases).set({ updatedAt: at }).where(eq(dbDatabases.id, id));
 }
 
-async function checkRefs(
-  db: Tx,
-  workspaceId: string,
-  defs: readonly PropDef[],
-  write: Props,
-): Promise<PropError[]> {
-  const errors: PropError[] = [];
-  const byId = new Map(defs.map((d) => [d.id, d]));
-  const people = new Set<string>();
-  const bots = new Set<string>();
-  const fileIds = new Set<string>();
-  for (const [id, v] of Object.entries(write)) {
-    const def = byId.get(id);
-    if (!def || v === null) continue;
-    if (def.type === "person") {
-      for (const a of v as ActorRef[]) (a.type === "person" ? people : bots).add(a.id);
-    } else if (def.type === "file") for (const f of v as string[]) fileIds.add(f);
-  }
-  const okPeople = people.size
-    ? new Set(
-        (
-          await db
-            .select({ id: members.userId })
-            .from(members)
-            .where(and(eq(members.workspaceId, workspaceId), inArray(members.userId, [...people])))
-        ).map((r) => r.id),
-      )
-    : new Set<string>();
-  const okBots = bots.size
-    ? new Set(
-        (
-          await db
-            .select({ id: agents.id })
-            .from(agents)
-            .where(and(eq(agents.workspaceId, workspaceId), inArray(agents.id, [...bots])))
-        ).map((r) => r.id),
-      )
-    : new Set<string>();
-  const okFiles = fileIds.size
-    ? new Set(
-        (
-          await db
-            .select({ id: files.id })
-            .from(files)
-            .where(
-              and(
-                eq(files.workspaceId, workspaceId),
-                inArray(files.id, [...fileIds]),
-                isNull(files.deletedAt),
-              ),
-            )
-        ).map((r) => r.id),
-      )
-    : new Set<string>();
-  for (const [id, v] of Object.entries(write)) {
-    const def = byId.get(id);
-    if (!def || v === null) continue;
-    if (
-      def.type === "person" &&
-      (v as ActorRef[]).some((a) => !(a.type === "person" ? okPeople : okBots).has(a.id))
-    ) {
-      errors.push({ propId: id, code: "invalid" });
-    }
-    if (def.type === "file" && (v as string[]).some((f) => !okFiles.has(f)))
-      errors.push({ propId: id, code: "invalid" });
-  }
-  return errors;
-}
-
 async function validWrite(
   db: Tx,
   table: TableRow,
   current: Props,
   write: Record<string, unknown>,
+  viewer?: BaseViewer,
 ): Promise<Props> {
   const applied = applyProps(table.defs, current, write);
   if (!applied.ok) throw bad("base.invalid_props", "Invalid property values", { errors: applied.errors });
   const refErrors = [
     ...(await checkRefs(db, table.workspaceId, table.defs, write as Props)),
-    ...(await checkRelationIds(db, table, current, write as Props)),
+    ...(await checkRelationIds(db, table, current, write as Props, viewer)),
   ];
   if (refErrors.length) throw bad("base.invalid_props", "Invalid property values", { errors: refErrors });
   return applied.props;
@@ -579,7 +507,27 @@ export interface WriteCtx {
   names: Names;
   at: Date;
   processRunId?: string;
+  viewer?: BaseViewer;
+  databaseId?: string;
 }
+
+const revalidate = (tx: Tx, table: TableRow, viewer?: BaseViewer, databaseId?: string) =>
+  viewer ? tableIn(tx, viewer, databaseId ?? table.databaseId, table.id) : Promise.resolve(table);
+
+const makeWriteCtx = async (
+  deps: AppDeps,
+  table: TableRow,
+  actor: ActorRef,
+  names?: Names,
+  viewer?: BaseViewer,
+  databaseId?: string,
+): Promise<WriteCtx> => ({
+  actor,
+  names: names ?? (await namesOf(deps.db, table.workspaceId)),
+  at: deps.now(),
+  ...(viewer ? { viewer } : {}),
+  ...(databaseId ? { databaseId } : {}),
+});
 
 /** Locks the source (`db_tables`) after any required database lock and before data-row writes so row-cap and schema checks stay atomic until commit. */
 async function lockTable(tx: Tx, tableId: string): Promise<TableRow> {
@@ -650,7 +598,7 @@ async function addRowTx(tx: Tx, table: TableRow, input: RowWrite, w: WriteCtx): 
   if ((await rowTotal(tx, table.id)) >= MAX_ROWS)
     throw conflict("base.too_many_rows", "This database is full", { max: MAX_ROWS });
   checkBody(input.body);
-  const props = await validWrite(tx, table, {}, input.props ?? {});
+  const props = await validWrite(tx, table, {}, input.props ?? {}, w.viewer);
   const id = newId("dbr");
   const position = await positionFor(tx, table.id, input);
   const computed = computeRow(
@@ -680,19 +628,31 @@ async function addRowTx(tx: Tx, table: TableRow, input: RowWrite, w: WriteCtx): 
   return created as RowRow;
 }
 
+async function afterRowChange(
+  deps: AppDeps,
+  table: Pick<TableRow, "id" | "databaseId" | "workspaceId">,
+  change: { rowIds?: string[]; deleted?: string[]; by?: ActorRef; index?: readonly Pick<RowRow, "id">[] },
+) {
+  await publishRows(deps, table.workspaceId, table, change);
+  if (change.index?.length) await indexRows(deps, change.index);
+  await settleLinks(deps, true);
+}
+
 export async function createRow(
   deps: AppDeps,
   table: TableRow,
   input: RowWrite & { actor: ActorRef },
   names?: Names,
+  viewer?: BaseViewer,
+  databaseId?: string,
 ): Promise<RowRow> {
-  const { db } = deps;
   checkBody(input.body);
-  const w = { actor: input.actor, names: names ?? (await namesOf(db, table.workspaceId)), at: deps.now() };
-  const row = await writeTx(db, async (tx) => addRowTx(tx, await lockTable(tx, table.id), input, w));
-  publishRows(deps, table.workspaceId, table, { rowIds: [row.id], by: input.actor });
-  await indexRows(deps, [row]);
-  await settleLinks(deps, true);
+  const w = await makeWriteCtx(deps, table, input.actor, names, viewer, databaseId);
+  const row = await writeTx(deps.db, async (tx) => {
+    const fresh = await revalidate(tx, await lockTable(tx, table.id), viewer, databaseId);
+    return addRowTx(tx, fresh, input, w);
+  });
+  await afterRowChange(deps, table, { rowIds: [row.id], by: input.actor, index: [row] });
   return row;
 }
 
@@ -712,9 +672,7 @@ export async function createRowTx(
   };
   const row = await addRowTx(tx, table, input, w);
   const afterCommit = async () => {
-    publishRows(deps, table.workspaceId, table, { rowIds: [row.id], by: input.actor });
-    await indexRows(deps, [row]);
-    await settleLinks(deps, true);
+    await afterRowChange(deps, table, { rowIds: [row.id], by: input.actor, index: [row] });
     await touchDatabase(deps.db, table.databaseId, w.at);
   };
   return { row, table, afterCommit };
@@ -736,16 +694,18 @@ export async function updateRowTx(
     .from(dbRows)
     .where(and(eq(dbRows.id, rowId), eq(dbRows.tableId, table.id)))
     .for("update");
+  await revalidate(tx, fresh, w.viewer, w.databaseId);
   if (!current) throw notFound("Row not found");
   if (input.parentVersion !== undefined && input.parentVersion !== current.version) {
+    const hiddenProps = w.viewer ? await unreadableDerivedPropIds(tx, fresh, w.viewer) : undefined;
     throw conflict("base.row_conflict", "Someone saved this row after you read it", {
-      row: toRow(current, table.databaseId),
+      row: toRow(redactRowComputed(current, hiddenProps, fresh), table.databaseId),
     });
   }
   // Row advances to calc_version: normalize untouched stale values now or recalc skips them.
   const was =
     current.calcVersion < fresh.calcVersion ? normalizeRowProps(fresh.defs, current.props) : current.props;
-  const props = input.props ? await validWrite(tx, fresh, was, input.props) : was;
+  const props = input.props ? await validWrite(tx, fresh, was, input.props, w.viewer) : was;
   const moved = input.afterId || input.beforeId;
   const position = moved
     ? await positionFor(tx, fresh.id, { ...input, selfId: current.id })
@@ -798,15 +758,14 @@ export async function updateRow(
   rowId: string,
   input: RowWrite & { actor: ActorRef; parentVersion?: number },
   names?: Names,
+  viewer?: BaseViewer,
+  databaseId?: string,
 ): Promise<{ row: RowRow; before: RowRow }> {
-  const { db } = deps;
   checkBody(input.body);
-  const w = { actor: input.actor, names: names ?? (await namesOf(db, table.workspaceId)), at: deps.now() };
-  const result = await writeTx(db, async (tx) => updateRowTx(tx, table, rowId, input, w));
-  publishRows(deps, table.workspaceId, table, { rowIds: [rowId], by: input.actor });
-  await indexRows(deps, [result.row]);
-  await settleLinks(deps, true);
-  const [row] = await db.select().from(dbRows).where(eq(dbRows.id, rowId));
+  const w = await makeWriteCtx(deps, table, input.actor, names, viewer, databaseId);
+  const result = await writeTx(deps.db, async (tx) => updateRowTx(tx, table, rowId, input, w));
+  await afterRowChange(deps, table, { rowIds: [rowId], by: input.actor, index: [result.row] });
+  const [row] = await deps.db.select().from(dbRows).where(eq(dbRows.id, rowId));
   return { ...result, row: row ?? result.row };
 }
 
@@ -843,11 +802,28 @@ export async function deleteRowsTx(
   return gone;
 }
 
-export async function deleteRows(deps: AppDeps, table: TableRow, rowIds: string[], actor: ActorRef) {
+export async function deleteRows(
+  deps: AppDeps,
+  table: TableRow,
+  rowIds: string[],
+  actor: ActorRef,
+  viewer?: BaseViewer,
+  databaseId?: string,
+) {
   if (!rowIds.length) return [];
-  const gone = await writeTx(deps.db, async (tx) => deleteRowsTx(tx, table, rowIds, actor));
-  publishRows(deps, table.workspaceId, table, { deleted: gone.map((r) => r.id), by: actor });
-  await settleLinks(deps, true);
+  const gone = await writeTx(deps.db, async (tx) => {
+    const [fresh] = await tx.select().from(dbTables).where(eq(dbTables.id, table.id)).for("share");
+    if (!fresh) throw notFound("Table not found");
+    await tx
+      .select({ id: dbRows.id })
+      .from(dbRows)
+      .where(and(eq(dbRows.tableId, fresh.id), inArray(dbRows.id, rowIds)))
+      .orderBy(asc(dbRows.id))
+      .for("update");
+    await revalidate(tx, fresh, viewer, databaseId);
+    return deleteRowsTx(tx, fresh, rowIds, actor);
+  });
+  await afterRowChange(deps, table, { deleted: gone.map((r) => r.id), by: actor });
   return gone;
 }
 
@@ -925,9 +901,12 @@ async function finishRowWrites(
   touched: RowRow[],
   gone: string[],
 ): Promise<RowRow[]> {
-  publishRows(deps, table.workspaceId, table, { rowIds: touched.map((r) => r.id), deleted: gone, by: actor });
-  await indexRows(deps, touched);
-  await settleLinks(deps, true);
+  await afterRowChange(deps, table, {
+    rowIds: touched.map((r) => r.id),
+    deleted: gone,
+    by: actor,
+    index: touched,
+  });
   const current = touched.length
     ? await deps.db
         .select()
@@ -955,12 +934,15 @@ export async function rewriteRows(
     create: (input: RowWrite) => Promise<RowRow>;
     remove: (rowIds: string[]) => Promise<RowRow[]>;
   }) => Promise<void>,
+  viewer?: BaseViewer,
+  databaseId?: string,
 ): Promise<RowRow[]> {
-  const w = { actor, names: await namesOf(deps.db, table.workspaceId), at: deps.now() };
+  const w = await makeWriteCtx(deps, table, actor, undefined, viewer, databaseId);
   const touched: RowRow[] = [];
   const gone: string[] = [];
   await writeTx(deps.db, async (tx) => {
     const fresh = await lockTable(tx, table.id);
+    await revalidate(tx, fresh, viewer, databaseId);
     await plan({
       tx,
       table: fresh,
@@ -1025,6 +1007,7 @@ async function validateCreateBatch(
   tx: Tx,
   table: TableRow,
   ops: readonly BulkOp[],
+  viewer?: BaseViewer,
 ): Promise<{ propsList: Props[]; skipped: number }> {
   const defsById = new Map(table.defs.map((d) => [d.id, d]));
   type Prep = { ok: true; write: Record<string, unknown>; props: Props } | { ok: false; errors: PropError[] };
@@ -1107,16 +1090,7 @@ async function validateCreateBatch(
     okRelByTable.set(
       targetTableId,
       await collectIds(ids, (chunk) =>
-        tx
-          .select({ id: dbRows.id })
-          .from(dbRows)
-          .where(
-            and(
-              eq(dbRows.workspaceId, table.workspaceId),
-              eq(dbRows.tableId, targetTableId),
-              inArray(dbRows.id, chunk),
-            ),
-          ),
+        readableRelationRowIds(tx, table.workspaceId, targetTableId, chunk, viewer),
       ),
     );
   }
@@ -1159,6 +1133,8 @@ export async function bulkRows(
   table: TableRow,
   ops: BulkOp[],
   actor: ActorRef,
+  viewer?: BaseViewer,
+  databaseId?: string,
 ): Promise<{ rows: RowRow[]; skipped: number }> {
   if (ops.length > MAX_BULK_ROWS) throw badBulk("Too many rows", { max: MAX_BULK_ROWS });
   const cells = ops.reduce(
@@ -1175,9 +1151,10 @@ export async function bulkRows(
     const w: WriteCtx = { actor, names: await namesOf(deps.db, table.workspaceId), at: deps.now() };
     const { created, skipped } = await writeTx(deps.db, async (tx) => {
       const fresh = await lockTable(tx, table.id);
+      await revalidate(tx, fresh, viewer, databaseId);
       if ((await rowTotal(tx, fresh.id)) + creates > MAX_ROWS)
         throw conflict("base.too_many_rows", "This database would pass the row limit", { max: MAX_ROWS });
-      const { propsList, skipped } = await validateCreateBatch(tx, fresh, ops);
+      const { propsList, skipped } = await validateCreateBatch(tx, fresh, ops, viewer);
       const [last] = await tx
         .select({ p: dbRows.position })
         .from(dbRows)
@@ -1242,22 +1219,29 @@ export async function bulkRows(
   }
 
   let skipped = 0;
-  const rows = await rewriteRows(deps, table, actor, async ({ tx, table: fresh, update, create }) => {
-    if (creates && (await rowTotal(tx, fresh.id)) + creates > MAX_ROWS)
-      throw conflict("base.too_many_rows", "This database would pass the row limit", { max: MAX_ROWS });
-    const defsById = new Map(fresh.defs.map((d) => [d.id, d]));
-    for (const op of ops) {
-      const parsed = parseBulkOp(defsById, op);
-      if (!parsed.ok) throw bad("base.invalid_props", "Invalid property values", { errors: parsed.errors });
-      skipped += parsed.skipped;
-      if (op.rowId)
-        await update(op.rowId, {
-          props: parsed.write,
-          ...(op.parentVersion !== undefined ? { parentVersion: op.parentVersion } : {}),
-        });
-      else await create({ props: parsed.write });
-    }
-  });
+  const rows = await rewriteRows(
+    deps,
+    table,
+    actor,
+    async ({ tx, table: fresh, update, create }) => {
+      if (creates && (await rowTotal(tx, fresh.id)) + creates > MAX_ROWS)
+        throw conflict("base.too_many_rows", "This database would pass the row limit", { max: MAX_ROWS });
+      const defsById = new Map(fresh.defs.map((d) => [d.id, d]));
+      for (const op of ops) {
+        const parsed = parseBulkOp(defsById, op);
+        if (!parsed.ok) throw bad("base.invalid_props", "Invalid property values", { errors: parsed.errors });
+        skipped += parsed.skipped;
+        if (op.rowId)
+          await update(op.rowId, {
+            props: parsed.write,
+            ...(op.parentVersion !== undefined ? { parentVersion: op.parentVersion } : {}),
+          });
+        else await create({ props: parsed.write });
+      }
+    },
+    viewer,
+    databaseId,
+  );
   return { rows, skipped };
 }
 
@@ -1283,19 +1267,27 @@ export async function saveSchema(
   deps: AppDeps,
   table: TableRow,
   input: { defs: PropDef[]; parentVersion: number },
+  viewer?: BaseViewer,
+  databaseId?: string,
 ): Promise<TableRow> {
   const at = deps.now();
   const saved = await lockedTx(
     deps,
     (q) => reachOfSources(q, table.databaseId, [table.id]),
-    (tx, held) => writeSchemaTx(tx, deps, table, input.defs, input.parentVersion, at, held.recheck),
+    (tx, held) =>
+      writeSchemaTx(tx, deps, table, input.defs, input.parentVersion, at, held.recheck, viewer, databaseId),
   );
   return afterSchema(deps, saved);
 }
 
 type PreparedSchema = { defs: PropDef[]; recalc: boolean };
 
-async function prepareSchema(db: Db | Tx, table: TableRow, input: PropDef[]): Promise<PreparedSchema> {
+async function prepareSchema(
+  db: Db | Tx,
+  table: TableRow,
+  input: PropDef[],
+  viewer?: BaseViewer,
+): Promise<PreparedSchema> {
   const problems = checkDefs(input);
   if (problems.length) throw bad("base.invalid_schema", "Invalid schema", { problems });
   const title = input.find((d) => d.id === table.titlePropId);
@@ -1318,9 +1310,7 @@ async function prepareSchema(db: Db | Tx, table: TableRow, input: PropDef[]): Pr
       : d,
   );
   defs = await withOptionsFromValues(db, table, defs);
-  // Compute rollup types before formulas (formulas read rollup result types).
-  const linked = await withRollupTypes(db, table, defs);
-  // Existing broken links stay (cell shows error); only new or changed links must close.
+  const linked = await withRollupTypes(db, table, defs, viewer);
   const unclosed = linked.problems.filter((p) => {
     const before = table.defs.find((d) => d.id === p.propId);
     const now = defs.find((d) => d.id === p.propId);
@@ -1347,15 +1337,18 @@ async function writeSchemaTx(
   parentVersion: number,
   at: Date,
   recheck: () => Promise<void>,
+  viewer?: BaseViewer,
+  databaseId?: string,
 ): Promise<{ table: TableRow; touched: Set<string>; recalc: boolean }> {
   const current = await lockTable(tx, table.id);
   await recheck();
+  await revalidate(tx, current, viewer, databaseId);
   if (current.schemaVersion !== parentVersion) {
     throw conflict("base.schema_conflict", "Someone changed the properties after you read them", {
       table: toTable(current),
     });
   }
-  const { defs, recalc } = await prepareSchema(tx, current, input);
+  const { defs, recalc } = await prepareSchema(tx, current, input, viewer);
   const [row] = await tx
     .update(dbTables)
     .set({
@@ -1383,7 +1376,7 @@ async function afterSchema(
 ): Promise<TableRow> {
   if (saved.recalc) await recalcPolicy(deps, saved.table);
   if (saved.recalc) for (const id of await refreshDependents(deps, saved.table)) saved.touched.add(id);
-  for (const id of saved.touched) publishBase(deps, saved.table.workspaceId, id);
+  for (const id of saved.touched) await publishBase(deps, saved.table.workspaceId, id);
   const [after] = await deps.db.select().from(dbTables).where(eq(dbTables.id, saved.table.id));
   return after ?? saved.table;
 }
@@ -1392,6 +1385,8 @@ export async function importRows(
   deps: AppDeps,
   table: TableRow,
   input: { defs: PropDef[] | null; rows: (table: TableRow) => Props[]; actor: ActorRef },
+  viewer?: BaseViewer,
+  databaseId?: string,
 ): Promise<{ table: TableRow; created: number }> {
   const w = { actor: input.actor, names: await namesOf(deps.db, table.workspaceId), at: deps.now() };
   const done = await lockedTx(
@@ -1399,9 +1394,20 @@ export async function importRows(
     async (q) => (input.defs ? reachOfSources(q, table.databaseId, [table.id]) : []),
     async (tx, held) => {
       const saved = input.defs
-        ? await writeSchemaTx(tx, deps, table, input.defs, table.schemaVersion, w.at, held.recheck)
+        ? await writeSchemaTx(
+            tx,
+            deps,
+            table,
+            input.defs,
+            table.schemaVersion,
+            w.at,
+            held.recheck,
+            viewer,
+            databaseId,
+          )
         : null;
       const fresh = saved?.table ?? (await lockTable(tx, table.id));
+      if (!saved) await revalidate(tx, fresh, viewer, databaseId);
       if (fresh.schemaVersion !== (saved ? table.schemaVersion + 1 : table.schemaVersion))
         throw conflict("base.schema_conflict", "Someone changed the properties during the import", {
           table: toTable(fresh),
@@ -1412,9 +1418,7 @@ export async function importRows(
   );
   const after = done.saved ? await afterSchema(deps, done.saved) : done.fresh;
   if (done.inserted.length) {
-    publishRows(deps, table.workspaceId, after, { rowIds: [], by: input.actor });
-    await indexRows(deps, done.inserted);
-    await settleLinks(deps, true);
+    await afterRowChange(deps, after, { rowIds: [], by: input.actor, index: done.inserted });
   }
   return { table: after, created: done.inserted.length };
 }
@@ -1554,24 +1558,18 @@ export async function runRecalc(deps: AppDeps, tableId: string): Promise<void> {
     }
     processed += changed.length;
     await indexRows(deps, changed);
-    deps.hub.toWorkspace(table.workspaceId, {
-      type: "base.recalc",
-      baseId: table.databaseId,
-      tableId,
-      processed,
-      done: false,
-    });
+    await publishBaseRecalc(deps, table.workspaceId, table, processed, false);
   }
   const [after] = await deps.db.select().from(dbTables).where(eq(dbTables.id, tableId));
   if (after) {
-    deps.hub.toWorkspace(after.workspaceId, {
-      type: "base.recalc",
-      baseId: after.databaseId,
-      tableId,
+    await publishBaseRecalc(
+      deps,
+      after.workspaceId,
+      after,
       processed,
-      done: after.calcDoneVersion >= after.calcVersion,
-    });
-    publishRows(deps, after.workspaceId, after, {});
+      after.calcDoneVersion >= after.calcVersion,
+    );
+    await publishRows(deps, after.workspaceId, after, {});
   }
   // Background settle avoids waiting on dependents recalculating inside this call.
   await settleLinks(deps, false);
@@ -1739,69 +1737,6 @@ async function refreshDependents(deps: AppDeps, table: Pick<TableRow, "id" | "wo
   return touched;
 }
 
-function quickOk(q: QuickFilter, defs: readonly PropDef[]): boolean {
-  const def = defs.find((d) => d.id === q.prop);
-  if (!def) return false;
-  if (q.op && !(OPS_BY_KIND[filterKind(def)] as readonly string[]).includes(q.op)) return false;
-  const cond = effectiveFilter({ quickFilters: [q] }, defs);
-  return !cond || checkFilter(cond, defs).length === 0;
-}
-
-function pruneConfig(cfg: ViewConfig, defs: readonly PropDef[]): ViewConfig {
-  const byId = new Map(defs.map((d) => [d.id, d]));
-  const known = (id: string | null | undefined) => id !== null && id !== undefined && byId.has(id);
-  const out: ViewConfig = { ...cfg };
-  if (cfg.filter) out.filter = pruneFilter(cfg.filter, defs);
-  if (cfg.sorts) out.sorts = cfg.sorts.filter((s) => known(s.prop));
-  if (cfg.groupBy) {
-    const def = byId.get(cfg.groupBy.prop);
-    if (!def || !groupable(def)) out.groupBy = null;
-  }
-  if (cfg.quickFilters) out.quickFilters = cfg.quickFilters.filter((q) => quickOk(q, defs));
-  if (cfg.columns) out.columns = cfg.columns.filter((c) => known(c.prop));
-  if (cfg.cover && !known(cfg.cover)) out.cover = null;
-  if (cfg.dateProp && !known(cfg.dateProp)) out.dateProp = null;
-  if (cfg.endProp && !known(cfg.endProp)) out.endProp = null;
-  if (cfg.chart) {
-    const chart = { ...cfg.chart };
-    if (chart.x && !known(chart.x)) chart.x = null;
-    if (chart.y && !known(chart.y)) chart.y = null;
-    out.chart = chart;
-  }
-  if (cfg.formProps) out.formProps = cfg.formProps.filter(known);
-  if (cfg.summaries)
-    out.summaries = Object.fromEntries(
-      Object.entries(cfg.summaries).filter(([k, fn]) => {
-        const def = byId.get(k);
-        return def && summaryFns(def).some((f) => f === fn);
-      }),
-    );
-  return out;
-}
-
-function validateViewConfig(config: unknown, table: TableRow): ViewConfig {
-  const parsed = viewConfigSchema.safeParse(config ?? {});
-  if (!parsed.success) throw bad("base.bad_view", "Invalid view settings");
-  const cfg: ViewConfig = parsed.data;
-  validateFilter(effectiveFilter(cfg, table.defs), table.defs);
-  validateSorts(cfg.sorts, table.defs);
-  const known = new Set(table.defs.map((d) => d.id));
-  const refs = [
-    cfg.groupBy?.prop,
-    cfg.cover,
-    cfg.dateProp,
-    cfg.endProp,
-    cfg.chart?.x,
-    cfg.chart?.y,
-    ...(cfg.quickFilters ?? []).map((q) => q.prop),
-  ].filter((x): x is string => typeof x === "string");
-  const unknown = refs.filter((r) => !known.has(r));
-  if (unknown.length) throw bad("base.bad_view", "Unknown property in view", { props: unknown });
-  if (JSON.stringify(pruneConfig(cfg, table.defs)) !== JSON.stringify(cfg))
-    throw bad("base.bad_view", "Invalid view settings");
-  return cfg;
-}
-
 async function sourceNow(tx: Tx, tableId: string): Promise<TableRow> {
   const [table] = await tx.select().from(dbTables).where(eq(dbTables.id, tableId)).for("share");
   if (!table) throw notFound("Table not found");
@@ -1815,6 +1750,7 @@ export async function createView(
   database: DatabaseRow,
   table: TableRow,
   input: { name: string; type: BaseViewType; config?: unknown },
+  viewer?: BaseViewer,
 ): Promise<ViewRow> {
   validateViewConfig(input.config, table);
   const at = deps.now();
@@ -1824,6 +1760,10 @@ export async function createView(
     async (tx, held) => {
       if (!held.found.has(database.id)) throw notFound("Database not found");
       const source = await sourceNow(tx, table.id);
+      if (viewer) {
+        await readableDatabaseById(tx, viewer, database.id);
+        if (source.databaseId !== database.id) await readableTableById(tx, viewer, source.id);
+      }
       const config = validateViewConfig(input.config, source);
       const existing = await tx
         .select({ position: dbViews.position })
@@ -1853,7 +1793,7 @@ export async function createView(
       return created;
     },
   );
-  publishBase(deps, database.workspaceId, database.id);
+  await publishBase(deps, database.workspaceId, database.id);
   return view;
 }
 
@@ -1863,12 +1803,14 @@ export async function updateView(
   view: ViewRow,
   table: TableRow,
   input: { name?: string; type?: BaseViewType; config?: unknown; afterId?: string | null },
+  viewer?: BaseViewer,
 ): Promise<ViewRow> {
   if (input.config !== undefined) validateViewConfig(input.config, table);
   const saved = await lockedTx(
     deps,
     async () => [database.id, table.databaseId],
     async (tx) => {
+      if (viewer) await tableIn(tx, viewer, database.id, view.tableId);
       const patch: Partial<typeof dbViews.$inferInsert> = { updatedAt: deps.now() };
       if (input.name !== undefined) patch.name = input.name;
       if (input.type !== undefined) patch.type = input.type;
@@ -1899,11 +1841,11 @@ export async function updateView(
       return row;
     },
   );
-  publishBase(deps, database.workspaceId, database.id);
+  await publishBase(deps, database.workspaceId, database.id);
   return saved;
 }
 
-export async function deleteView(deps: AppDeps, database: DatabaseRow, view: ViewRow) {
+export async function deleteView(deps: AppDeps, database: DatabaseRow, view: ViewRow, viewer?: BaseViewer) {
   const [source] = await deps.db
     .select({ owner: dbTables.databaseId })
     .from(dbTables)
@@ -1912,13 +1854,14 @@ export async function deleteView(deps: AppDeps, database: DatabaseRow, view: Vie
     deps,
     async () => [database.id, ...(source ? [source.owner] : [])],
     async (tx) => {
+      if (viewer) await tableIn(tx, viewer, database.id, view.tableId);
       const [n] = await tx.select({ n: count() }).from(dbViews).where(eq(dbViews.databaseId, database.id));
       if (Number(n?.n ?? 0) <= 1) throw conflict("base.last_view", "A database needs at least one view");
       await baseLocks.pause("view:deleting", tx);
       await tx.delete(dbViews).where(and(eq(dbViews.id, view.id), eq(dbViews.databaseId, database.id)));
     },
   );
-  publishBase(deps, database.workspaceId, database.id);
+  await publishBase(deps, database.workspaceId, database.id);
 }
 
 export async function viewIn(db: Db, database: DatabaseRow, viewId: string): Promise<ViewRow> {
@@ -1931,13 +1874,15 @@ export async function viewIn(db: Db, database: DatabaseRow, viewId: string): Pro
 }
 
 /** Locks reached databases (asc id) then sources; restores own default views, unindexes rows. */
-export async function deleteDatabase(deps: AppDeps, database: DatabaseRow) {
+export async function deleteDatabase(deps: AppDeps, database: DatabaseRow, viewer?: BaseViewer) {
   const at = deps.now();
   const result = await lockedTx(
     deps,
     (q) => reachOfDatabase(q, database.id),
     async (tx, held) => {
       if (!held.found.has(database.id)) return null;
+      if (viewer) await readableDatabaseById(tx, viewer, database.id);
+      const audiences = await baseAudiences(tx, database.workspaceId, held.found);
       const tables = await tx
         .select({ id: dbTables.id })
         .from(dbTables)
@@ -1974,7 +1919,7 @@ export async function deleteDatabase(deps: AppDeps, database: DatabaseRow) {
           })),
         );
       const reached = [...held.found].filter((id) => id !== database.id);
-      if (!reached.length) return { gone: [], healed: [] };
+      if (!reached.length) return { gone: [], healed: [], audiences };
       const bare = sql`not exists (select 1 from ${dbViews} where ${dbViews.databaseId} = ${dbDatabases.id})`;
       const gone = await tx
         .delete(dbDatabases)
@@ -2002,12 +1947,12 @@ export async function deleteDatabase(deps: AppDeps, database: DatabaseRow) {
             updatedAt: at,
           })),
         );
-      return { gone, healed: healed.map(([id]) => id) };
+      return { gone, healed: healed.map(([id]) => id), audiences };
     },
   );
   if (!result) return;
-  for (const id of result.healed) publishBase(deps, database.workspaceId, id);
+  for (const id of result.healed) await publishBase(deps, database.workspaceId, id);
   for (const id of [database.id, ...result.gone.map((g) => g.id)])
-    deps.hub.toWorkspace(database.workspaceId, { type: "base.deleted", baseId: id });
+    publishBaseDeleted(deps, database.workspaceId, id, result.audiences.get(id) ?? []);
   await settleLinks(deps, true);
 }

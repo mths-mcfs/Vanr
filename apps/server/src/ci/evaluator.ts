@@ -21,6 +21,7 @@ import { canonicalJson, type RunRisk } from "@vanr/core/effects";
 import type { PropDef } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { canReadBaseForSectors } from "../bases/access";
 import { tableIn } from "../bases/core";
 import { aggregateRows } from "../bases/query";
 import {
@@ -52,7 +53,7 @@ import {
   parsePolicySpec,
 } from "../wiki/wiki";
 
-const { knowledgePages, sectors, dbDatabases, sectorGrants } = schema;
+const { knowledgePages, sectors } = schema;
 
 export const BUSINESS_CI_ESTIMATE_USD = 0.02;
 export const BUSINESS_CI_PRECEDENTS = 10;
@@ -517,41 +518,13 @@ export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
   };
 }
 
-/** Checks whether involved sectors may read a Base (public host page, owned, or actively granted). */
 export async function baseReadable(
   db: Db,
   workspaceId: string,
   sectorIds: readonly string[],
   databaseId: string,
 ): Promise<boolean> {
-  const [base] = await db
-    .select({ sectorId: dbDatabases.sectorId, pageId: dbDatabases.pageId })
-    .from(dbDatabases)
-    .where(and(eq(dbDatabases.workspaceId, workspaceId), eq(dbDatabases.id, databaseId)));
-  if (!base) return false;
-  if (base.pageId) {
-    const [page] = await db
-      .select({ access: knowledgePages.access, deletedAt: knowledgePages.deletedAt })
-      .from(knowledgePages)
-      .where(and(eq(knowledgePages.workspaceId, workspaceId), eq(knowledgePages.id, base.pageId)));
-    if (!page || page.deletedAt || page.access !== null) return false;
-  }
-  if (base.sectorId === null || sectorIds.includes(base.sectorId)) return true;
-  if (sectorIds.length === 0) return false;
-  const [grant] = await db
-    .select({ id: sectorGrants.id })
-    .from(sectorGrants)
-    .where(
-      and(
-        eq(sectorGrants.workspaceId, workspaceId),
-        eq(sectorGrants.resourceKind, "database"),
-        eq(sectorGrants.resourceId, databaseId),
-        inArray(sectorGrants.sectorId, [...sectorIds]),
-        isNull(sectorGrants.revokedAt),
-      ),
-    )
-    .limit(1);
-  return !!grant;
+  return canReadBaseForSectors(db, workspaceId, sectorIds, databaseId);
 }
 
 export function filterColumns(filter: Filter | null | undefined): string[] {
@@ -581,7 +554,7 @@ export function liveBaseFacts(db: Db): BusinessCIPorts["baseFacts"] {
       if (Object.hasOwn(out, q.name)) continue;
       try {
         if (!(await baseReadable(db, workspaceId, sectorIds, q.databaseId))) continue;
-        const table = await tableIn(db, workspaceId, q.databaseId, q.tableId);
+        const table = await tableIn(db, { workspaceId, sectorIds }, q.databaseId, q.tableId);
         if (table.databaseId !== q.databaseId || !ownColumnsOnly(table.defs, q)) continue;
         const res = await aggregateRows(
           db,

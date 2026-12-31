@@ -4,6 +4,7 @@ import { isStorable } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
 import { and, desc, eq, ilike, isNull, or } from "drizzle-orm";
 import { agentInWorkspace } from "./agents";
+import { readableDatabasesSql, viewerOfMember } from "./bases/access";
 import {
   cellText,
   databaseById,
@@ -14,6 +15,7 @@ import {
   tableIn,
   toSummaries,
 } from "./bases/core";
+import { redactRowComputed, unreadableDerivedPropIds } from "./bases/derived-access";
 import { queryRows } from "./bases/query";
 import { busyOf, eventFor, eventsInRange, expand, toEvent } from "./calendar/calendar";
 import type { AppDeps, WorkspaceMember } from "./context";
@@ -64,16 +66,17 @@ async function resolveBaseTable(
   onMissing: () => Error,
 ) {
   if (!isStorable(baseId) || (tableId !== undefined && !isStorable(tableId))) throw onMissing();
-  const base = await orMissing(databaseById(deps.db, me.workspaceId, baseId), onMissing);
+  const viewer = viewerOfMember(me);
+  const base = await orMissing(databaseById(deps.db, viewer, baseId), onMissing);
   if (tableId) {
-    const table = await orMissing(tableIn(deps.db, me.workspaceId, base.id, tableId), onMissing);
+    const table = await orMissing(tableIn(deps.db, viewer, base.id, tableId), onMissing);
     return { base, table };
   }
   const [own] = await deps.db.select().from(dbTables).where(eq(dbTables.databaseId, base.id)).limit(1);
   if (own) return { base, table: own };
   const [view] = await deps.db.select().from(dbViews).where(eq(dbViews.databaseId, base.id)).limit(1);
   if (!view) throw onMissing();
-  const table = await orMissing(tableIn(deps.db, me.workspaceId, base.id, view.tableId), onMissing);
+  const table = await orMissing(tableIn(deps.db, viewer, base.id, view.tableId), onMissing);
   return { base, table };
 }
 
@@ -97,9 +100,8 @@ export async function listBasesRead(
   input: { q?: string; limit?: number },
 ): Promise<string> {
   if (input.q && !isStorable(input.q)) return "No bases.";
-  const where = input.q
-    ? and(eq(dbDatabases.workspaceId, me.workspaceId), ilike(dbDatabases.title, `%${escapeLike(input.q)}%`))
-    : eq(dbDatabases.workspaceId, me.workspaceId);
+  const access = readableDatabasesSql(viewerOfMember(me));
+  const where = input.q ? and(access, ilike(dbDatabases.title, `%${escapeLike(input.q)}%`)) : access;
   const rows = await deps.db
     .select()
     .from(dbDatabases)
@@ -180,6 +182,8 @@ export async function queryBaseRead(
     throw new McpToolError("Invalid search or cursor.");
   }
   const { base, table } = await resolveBaseTable(deps, me, input.baseId, input.tableId, toolMissing);
+  const viewer = viewerOfMember(me);
+  const hiddenProps = await unreadableDerivedPropIds(deps.db, table, viewer);
   let page: Awaited<ReturnType<typeof queryRows>>;
   try {
     page = await queryRows(
@@ -190,7 +194,7 @@ export async function queryBaseRead(
         limit: input.limit ?? 25,
         cursor: input.cursor ?? null,
       },
-      { now: deps.now().getTime(), me: personRef(me) },
+      { now: deps.now().getTime(), me: personRef(me), hiddenProps },
     );
   } catch (err) {
     if (err instanceof HttpError && err.status === 400) throw new McpToolError(err.message);
@@ -198,13 +202,13 @@ export async function queryBaseRead(
   }
   const [names, linked] = await Promise.all([
     namesOf(deps.db, me.workspaceId),
-    linkedTitles(deps.db, table, page.rows),
+    linkedTitles(deps.db, table, page.rows, viewer),
   ]);
   const offset = input.cursor ? Number.parseInt(input.cursor, 10) : 0;
   const allColumns: ColumnMeta[] = table.defs.map((d) => ({ id: d.id, name: d.name, type: d.type }));
   const allItems: QueryRowItem[] = page.rows.map((r) => ({
     id: r.id,
-    values: rowValues(table, r, names, linked),
+    values: rowValues(table, redactRowComputed(r, hiddenProps), names, linked),
   }));
   const serializeWithColumns = (
     columns: ColumnMeta[],
@@ -279,7 +283,7 @@ export async function listBaseResources(deps: AppDeps, me: WorkspaceMember, max:
   const rows = await deps.db
     .select()
     .from(dbDatabases)
-    .where(eq(dbDatabases.workspaceId, me.workspaceId))
+    .where(readableDatabasesSql(viewerOfMember(me)))
     .orderBy(desc(dbDatabases.updatedAt))
     .limit(max);
   const summaries = await toSummaries(deps.db, rows, viewerOf(me));
@@ -299,15 +303,17 @@ export async function readBaseMarkdown(
   onMissing: () => Error,
 ): Promise<string> {
   const { base, table } = await resolveBaseTable(deps, me, baseId, undefined, onMissing);
+  const viewer = viewerOfMember(me);
+  const hiddenProps = await unreadableDerivedPropIds(deps.db, table, viewer);
   const page = await queryRows(
     deps.db,
     table,
     { limit: BASE_RESOURCE_ROWS, cursor: null },
-    { now: deps.now().getTime(), me: personRef(me) },
+    { now: deps.now().getTime(), me: personRef(me), hiddenProps },
   );
   const [names, linked] = await Promise.all([
     namesOf(deps.db, me.workspaceId),
-    linkedTitles(deps.db, table, page.rows),
+    linkedTitles(deps.db, table, page.rows, viewer),
   ]);
   const header = `# ${base.title}\n\nBase ID: ${base.id}\nTable ID: ${table.id}\nTotal rows: ${page.total}\nTotal columns: ${table.defs.length}`;
   const allColLines = table.defs.map((d) => `- ${d.name} (${d.type})`);
@@ -317,7 +323,7 @@ export async function readBaseMarkdown(
     return `## Columns\n${lines.join("\n")}${note}`;
   };
   const allRowLines = page.rows.map(
-    (r) => `- ${r.id}: ${JSON.stringify(rowValues(table, r, names, linked))}`,
+    (r) => `- ${r.id}: ${JSON.stringify(rowValues(table, redactRowComputed(r, hiddenProps), names, linked))}`,
   );
   const fullColsSection = formatColsSection(allColLines, false);
   const fullRowsSection = allRowLines.length
@@ -346,7 +352,7 @@ export async function readBaseMarkdown(
     const first = page.rows[0];
     const rowHeader = `${prefix}\n\n## Rows (showing 1 of ${page.total})\n- ${first.id}: `;
     const budget = Math.max(0, MAX_TEXT - rowHeader.length);
-    const values = rowValues(table, first, names, linked);
+    const values = rowValues(table, redactRowComputed(first, hiddenProps), names, linked);
     const kept: Record<string, string> = {};
     for (const [k, v] of Object.entries(values)) {
       const short = v.length > 60 ? `${v.slice(0, 59)}…` : v;

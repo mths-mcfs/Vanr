@@ -6,10 +6,8 @@ import {
   matchHeader,
   parseCsv,
   protectCell,
-  toCsv,
   uniqueNames,
 } from "@vanr/core/bases/csv";
-import { effectiveFilter, type ViewConfig } from "@vanr/core/bases/view";
 import { SNIFF_BYTES, sniffType } from "@vanr/core/file-type";
 import {
   applyProps,
@@ -30,24 +28,14 @@ import type { AppDeps } from "../context";
 import { isUniqueViolation } from "../db-errors";
 import { canSeeFile, contentOf, versionOf } from "../drive/drive";
 import { forbidden, HttpError, notFound } from "../http";
-import {
-  type CellRow,
-  cellText,
-  type DatabaseRow,
-  databaseById,
-  linkedTitles,
-  type Names,
-  namesOf,
-  type TableRow,
-  type Tx,
-  type ViewRow,
-} from "./core";
-import { queryRows } from "./query";
-import { createDatabase, importRows, newOptionId, newPropId, refreshVolatile, scheduleRecalc } from "./write";
+import { type BaseViewer, readableDatabaseBySourceFile, viewerOfBaseActor } from "./access";
+import { type DatabaseRow, databaseById, type TableRow } from "./core";
+import { exportBaseName, exportCsv, exportXlsx, safeExcelSheetName, XLSX_MIME } from "./export";
+import { createDatabase, importRows, newOptionId, newPropId } from "./write";
 
-const { dbDatabases, dbTables, dbViews, files } = schema;
+const { files } = schema;
 
-export const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+export { exportBaseName, exportCsv, exportXlsx, safeExcelSheetName, XLSX_MIME };
 
 export const XLSX_LIMITS = {
   maxBytes: 10 * 1024 * 1024,
@@ -165,6 +153,8 @@ async function importGrid(
   table: TableRow,
   parsed: string[][],
   actor: ActorRef,
+  viewer?: BaseViewer,
+  databaseId?: string,
 ): Promise<ImportGridResult> {
   const [header = [], ...rows] = parsed;
   const matched = matchHeader(header, table.defs);
@@ -187,16 +177,22 @@ async function importGrid(
   const defs = addMissingOptions([...table.defs, ...added], cols, rows);
   let skipped = 0;
   let skippedCells: SkippedCell[] = [];
-  const done = await importRows(deps, table, {
-    defs: JSON.stringify(defs) !== JSON.stringify(table.defs) ? defs : null,
-    rows: (fresh) => {
-      const out = rowsToProps(fresh.defs, cols, rows);
-      skipped = out.skipped;
-      skippedCells = out.skippedCells;
-      return out.props;
+  const done = await importRows(
+    deps,
+    table,
+    {
+      defs: JSON.stringify(defs) !== JSON.stringify(table.defs) ? defs : null,
+      rows: (fresh) => {
+        const out = rowsToProps(fresh.defs, cols, rows);
+        skipped = out.skipped;
+        skippedCells = out.skippedCells;
+        return out.props;
+      },
+      actor,
     },
-    actor,
-  });
+    viewer,
+    databaseId,
+  );
   return {
     created: done.created,
     skipped,
@@ -206,14 +202,21 @@ async function importGrid(
   };
 }
 
-export async function importCsv(deps: AppDeps, table: TableRow, csv: string, actor: ActorRef) {
+export async function importCsv(
+  deps: AppDeps,
+  table: TableRow,
+  csv: string,
+  actor: ActorRef,
+  viewer?: BaseViewer,
+  databaseId?: string,
+) {
   let parsed: string[][];
   try {
     parsed = parseCsv(csv);
   } catch (err) {
     csvError(err);
   }
-  return importGrid(deps, table, parsed, actor);
+  return importGrid(deps, table, parsed, actor, viewer, databaseId);
 }
 
 export async function createFromCsv(
@@ -264,220 +267,8 @@ async function createWithRows(
   });
 }
 
-export function exportBaseName(title: string | null | undefined): string {
-  const cleaned = (title ?? "database").replace(/[^\p{L}\p{N} _-]+/gu, "").trim();
-  return Array.from(cleaned).slice(0, 80).join("").trim() || "database";
-}
-
-function truncateUtf16Safe(value: string, maxCodeUnits: number): string {
-  if (value.length <= maxCodeUnits) return value;
-  let out = "";
-  for (const cp of value) {
-    if (out.length + cp.length > maxCodeUnits) break;
-    out += cp;
-  }
-  return out;
-}
-
-async function primeExport(deps: AppDeps, table: TableRow) {
-  const fresh = await refreshVolatile(deps, table);
-  if (fresh.calcDoneVersion < fresh.calcVersion) await scheduleRecalc(deps, fresh.id);
-}
-
-/** Loads schema, view, names, and title inside the same REPEATABLE READ READ ONLY snapshot as rows. */
-async function readExportSnapshot(tx: Tx, table: TableRow, view: ViewRow | null) {
-  const [fresh] = await tx
-    .select()
-    .from(dbTables)
-    .where(and(eq(dbTables.id, table.id), eq(dbTables.workspaceId, table.workspaceId)));
-  if (!fresh) throw notFound("Table not found");
-
-  let freshView: ViewRow | null = null;
-  if (view) {
-    const [loadedView] = await tx
-      .select()
-      .from(dbViews)
-      .where(
-        and(
-          eq(dbViews.id, view.id),
-          eq(dbViews.databaseId, view.databaseId),
-          eq(dbViews.workspaceId, table.workspaceId),
-        ),
-      );
-    if (!loadedView) throw notFound("View not found");
-    if (loadedView.tableId !== fresh.id) {
-      throw new HttpError(400, "base.view_table", "This view shows another table");
-    }
-    freshView = loadedView;
-  }
-
-  const cfg: ViewConfig = freshView?.config ?? {};
-  const hidden = new Set((cfg.columns ?? []).filter((c) => c.hidden).map((c) => c.prop));
-  const ordered = (cfg.columns ?? []).map((c) => c.prop);
-  const defs = [
-    ...ordered.map((id) => fresh.defs.find((d) => d.id === id)).filter((d): d is PropDef => Boolean(d)),
-    ...fresh.defs.filter((d) => !ordered.includes(d.id)),
-  ].filter((d) => !hidden.has(d.id) || d.id === fresh.titlePropId);
-  const title = defs.find((d) => d.id === fresh.titlePropId);
-  const cols = title ? [title, ...defs.filter((d) => d !== title)] : defs;
-  const filter = effectiveFilter(cfg, fresh.defs);
-
-  const names = await namesOf(tx, fresh.workspaceId);
-  const [db] = await tx
-    .select({ title: dbDatabases.title })
-    .from(dbDatabases)
-    .where(and(eq(dbDatabases.id, fresh.databaseId), eq(dbDatabases.workspaceId, fresh.workspaceId)));
-  const baseName = exportBaseName(db?.title);
-
-  return { table: fresh, cfg, cols, filter, names, baseName };
-}
-
-export async function exportCsv(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
-  await primeExport(deps, table);
-  const now = deps.now().getTime();
-  // Single REPEATABLE READ READ ONLY snapshot keeps headers, filters, and rows consistent.
-  const { baseName, lines } = await deps.db.transaction(
-    async (tx) => {
-      const {
-        table: fresh,
-        cfg,
-        cols,
-        filter,
-        names,
-        baseName: stem,
-      } = await readExportSnapshot(tx, table, view);
-      const out: string[][] = [cols.map((d) => d.name)];
-      let cursor: string | null = null;
-      do {
-        const page = await queryRows(
-          tx,
-          fresh,
-          { filter, sorts: cfg.sorts, limit: 500, cursor },
-          { now, me },
-        );
-        const linked = await linkedTitles(tx, fresh, page.rows);
-        for (const r of page.rows) out.push(cols.map((d) => cellText(d, r, names, linked)));
-        cursor = page.nextCursor;
-      } while (cursor);
-      return { baseName: stem, lines: out };
-    },
-    { isolationLevel: "repeatable read", accessMode: "read only" },
-  );
-  return { fileName: `${baseName}.csv`, csv: toCsv(lines) };
-}
-
 function unprotectExcelText(text: string): string {
   return text.startsWith("'") && protectCell(text.slice(1)) === text ? text.slice(1) : text;
-}
-
-function xlsxCellValue(
-  def: PropDef,
-  row: CellRow,
-  names: Names,
-  linked: Readonly<Record<string, { title: string; tableId: string; databaseId: string }>>,
-): { value: ExcelJS.CellValue; numFmt?: string } {
-  switch (def.type) {
-    case "number": {
-      const v = row.props[def.id];
-      if (typeof v === "number" && Number.isFinite(v)) return { value: v };
-      return { value: "" };
-    }
-    case "checkbox": {
-      const v = row.props[def.id];
-      if (typeof v === "boolean") return { value: v };
-      return { value: "" };
-    }
-    case "date": {
-      const v = row.props[def.id];
-      if (v && typeof v === "object" && !Array.isArray(v) && "start" in v && typeof v.start === "string") {
-        if (!v.end) {
-          const isDayOnly = /^\d{4}-\d{2}-\d{2}$/.test(v.start);
-          const parsed = new Date(isDayOnly ? `${v.start}T00:00:00.000Z` : v.start);
-          if (!Number.isNaN(parsed.getTime())) {
-            return { value: parsed, numFmt: isDayOnly ? "yyyy-mm-dd" : "yyyy-mm-dd hh:mm:ss" };
-          }
-        }
-      }
-      return { value: protectCell(cellText(def, row, names, linked)) };
-    }
-    case "created_time":
-      return { value: row.createdAt, numFmt: "yyyy-mm-dd hh:mm:ss" };
-    case "edited_time":
-      return { value: row.editedAt, numFmt: "yyyy-mm-dd hh:mm:ss" };
-    case "formula":
-    case "rollup": {
-      const v = row.computed[def.id];
-      if (typeof v === "number" && Number.isFinite(v)) return { value: v };
-      if (typeof v === "boolean") return { value: v };
-      return { value: protectCell(cellText(def, row, names, linked)) };
-    }
-    default:
-      return { value: protectCell(cellText(def, row, names, linked)) };
-  }
-}
-
-export function safeExcelSheetName(raw: string, fallback = "Data"): string {
-  const trimmed = raw.replace(/[[\]:*?/\\]/g, " ").replace(/^[\s']+|[\s']+$/g, "");
-  const cleaned = truncateUtf16Safe(trimmed, 31).replace(/^[\s']+|[\s']+$/g, "");
-  if (!cleaned) return fallback;
-  if (/^history$/i.test(cleaned)) return `${cleaned} (1)`;
-  return cleaned;
-}
-
-export async function exportXlsx(deps: AppDeps, table: TableRow, view: ViewRow | null, me: ActorRef) {
-  await primeExport(deps, table);
-  const wb = new ExcelJS.Workbook();
-  wb.creator = "Vanr";
-  const now = deps.now().getTime();
-
-  // Single REPEATABLE READ READ ONLY snapshot keeps headers, filters, and rows consistent.
-  const baseName = await deps.db.transaction(
-    async (tx) => {
-      const {
-        table: fresh,
-        cfg,
-        cols,
-        filter,
-        names,
-        baseName: stem,
-      } = await readExportSnapshot(tx, table, view);
-      const sheetName = safeExcelSheetName(stem, "Data");
-      const ws = wb.addWorksheet(sheetName);
-
-      const headerRow = ws.addRow(cols.map((d) => protectCell(d.name)));
-      headerRow.font = { bold: true };
-
-      let cursor: string | null = null;
-      do {
-        const page = await queryRows(
-          tx,
-          fresh,
-          { filter, sorts: cfg.sorts, limit: 500, cursor },
-          { now, me },
-        );
-        const linked = await linkedTitles(tx, fresh, page.rows);
-        for (const r of page.rows) {
-          const cells = cols.map((d) => xlsxCellValue(d, r, names, linked));
-          const added = ws.addRow(cells.map((c) => c.value));
-          cells.forEach((cell, idx) => {
-            if (cell.numFmt) added.getCell(idx + 1).numFmt = cell.numFmt;
-          });
-        }
-        cursor = page.nextCursor;
-      } while (cursor);
-
-      cols.forEach((d, idx) => {
-        ws.getColumn(idx + 1).width = Math.min(48, Math.max(12, d.name.length + 4));
-      });
-
-      return stem;
-    },
-    { isolationLevel: "repeatable read", accessMode: "read only" },
-  );
-
-  const buf = await wb.xlsx.writeBuffer();
-  const bytes = new Uint8Array(buf instanceof ArrayBuffer ? buf : (buf as Uint8Array));
-  return { fileName: `${baseName}.xlsx`, mimeType: XLSX_MIME, bytes };
 }
 
 /** Small push chunk aborts forged originalSize ZIP bombs within a few MB. */
@@ -1794,6 +1585,8 @@ export async function importXlsx(
   table: TableRow,
   bytes: Uint8Array,
   actor: ActorRef,
+  viewer?: BaseViewer,
+  databaseId?: string,
 ): Promise<ImportGridResult> {
   const { header, rows, rowNumbers } = await parseXlsxGrid(bytes);
   const matched = matchHeader(header, table.defs);
@@ -1828,16 +1621,22 @@ export async function importXlsx(
   const defs = addMissingOptions([...table.defs, ...added], cols, textRows);
   let skipped = 0;
   let skippedCells: SkippedCell[] = [];
-  const done = await importRows(deps, table, {
-    defs: JSON.stringify(defs) !== JSON.stringify(table.defs) ? defs : null,
-    rows: (fresh) => {
-      const out = xlsxRowsToProps(fresh.defs, cols, rows, rowNumbers);
-      skipped = out.skipped;
-      skippedCells = out.skippedCells;
-      return out.props;
+  const done = await importRows(
+    deps,
+    table,
+    {
+      defs: JSON.stringify(defs) !== JSON.stringify(table.defs) ? defs : null,
+      rows: (fresh) => {
+        const out = xlsxRowsToProps(fresh.defs, cols, rows, rowNumbers);
+        skipped = out.skipped;
+        skippedCells = out.skippedCells;
+        return out.props;
+      },
+      actor,
     },
-    actor,
-  });
+    viewer,
+    databaseId,
+  );
   return {
     created: done.created,
     skipped,
@@ -1875,9 +1674,9 @@ export async function createFromXlsx(
   });
 }
 
-/** Only workspace-readable Drive tables (no channel or public) become workspace-wide databases. */
 export async function databaseFromFile(deps: AppDeps, workspaceId: string, fileId: string, actor: ActorRef) {
   const { db } = deps;
+  const viewer = viewerOfBaseActor(workspaceId, actor);
   const [file] = await db
     .select()
     .from(files)
@@ -1891,15 +1690,11 @@ export async function databaseFromFile(deps: AppDeps, workspaceId: string, fileI
       throw forbidden("Tables from private channels and DMs can't become workspace-wide databases");
     }
   }
-  const [existing] = await db
-    .select()
-    .from(dbDatabases)
-    .where(and(eq(dbDatabases.workspaceId, workspaceId), eq(dbDatabases.sourceFileId, file.id)));
+  const existing = await readableDatabaseBySourceFile(db, viewer, file.id);
   if (existing) return existing;
   const content = contentOf(await versionOf(db, file));
   if (content.kind !== "table")
     throw new HttpError(400, "base.not_a_table", "Only Drive tables become databases");
-  // Unique index aborts concurrent duplicate conversions; retry returns the winning database.
   try {
     const created = await createWithRows(deps, {
       workspaceId,
@@ -1909,14 +1704,11 @@ export async function databaseFromFile(deps: AppDeps, workspaceId: string, fileI
       actor,
       sourceFileId: file.id,
     });
-    return databaseById(db, workspaceId, created.id);
+    return databaseById(db, viewer, created.id);
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
-    const [winner] = await db
-      .select()
-      .from(dbDatabases)
-      .where(and(eq(dbDatabases.workspaceId, workspaceId), eq(dbDatabases.sourceFileId, file.id)));
-    if (!winner) throw err;
+    const winner = await readableDatabaseBySourceFile(db, viewer, file.id);
+    if (!winner) throw notFound("File not found");
     return winner;
   }
 }

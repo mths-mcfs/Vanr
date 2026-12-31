@@ -6,11 +6,12 @@ import { checkDefs, isStorable, type PropDef } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
+import { type BaseViewer, canReadDatabase } from "../../bases/access";
 import type { DatabaseRow, TableRow } from "../../bases/core";
 import { createDatabase, createView, newOptionId, newPropId, saveSchema } from "../../bases/write";
 import type { WorkspaceMember } from "../../context";
 import { HttpError } from "../../http";
-import { canReadPage, readablePagesSql } from "../../wiki/access";
+import { readablePagesSql } from "../../wiki/access";
 import {
   blocksPromotion,
   checkWikiPromotion,
@@ -69,17 +70,15 @@ async function inSector(ctx: ToolContext, r: Requester, sectorId: string): Promi
   return !!m;
 }
 
+export const coordinatorViewer = (ctx: ToolContext, r: Requester): BaseViewer => ({
+  workspaceId: ctx.workspaceId,
+  userId: r.userId,
+  requireActiveSector: true,
+});
+
 export async function reachesBase(ctx: ToolContext, r: Requester, base: DatabaseRow): Promise<boolean> {
-  if (base.workspaceId !== ctx.workspaceId) return false;
-  if (base.pageId) {
-    const [host] = await ctx.deps.db
-      .select()
-      .from(knowledgePages)
-      .where(and(eq(knowledgePages.id, base.pageId), isNull(knowledgePages.deletedAt)));
-    if (!host || !(await canReadPage(ctx.deps.db, { workspaceId: ctx.workspaceId, userId: r.userId }, host)))
-      return false;
-  }
-  return !base.sectorId || inSector(ctx, r, base.sectorId);
+  if (ctx.agent.archivedAt !== null) return false;
+  return canReadDatabase(ctx.deps.db, coordinatorViewer(ctx, r), base);
 }
 
 const notFoundBase = (ref: string) => new ToolInputError(`Base ${ref} not found.`);
@@ -255,7 +254,13 @@ export const addBaseColumn = () =>
       checkSchema(defs);
       let saved: TableRow;
       try {
-        saved = await saveSchema(ctx.deps, table, { defs, parentVersion: version });
+        saved = await saveSchema(
+          ctx.deps,
+          table,
+          { defs, parentVersion: version },
+          coordinatorViewer(ctx, r),
+          base.id,
+        );
       } catch (err) {
         if (err instanceof HttpError && err.code === "base.schema_conflict") throw stale();
         if (err instanceof HttpError) throw new ToolInputError(err.message);
@@ -305,7 +310,13 @@ export const createBaseView = () =>
       if (input.sorts?.length)
         config.sorts = input.sorts.map((s) => ({ prop: columnOf(table, s.column).id, dir: s.dir }));
       const view = await domain(
-        createView(ctx.deps, base, table, { name: input.name, type: input.type, config }),
+        createView(
+          ctx.deps,
+          base,
+          table,
+          { name: input.name, type: input.type, config },
+          coordinatorViewer(ctx, r),
+        ),
       );
       return `Created view ${view.id} "${view.name}" (${view.type}) on "${base.title}".`;
     },

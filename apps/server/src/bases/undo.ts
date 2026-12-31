@@ -6,11 +6,13 @@ import { z } from "zod";
 import type { AppDeps } from "../context";
 import type { ActionRow, Undoer } from "../control";
 import { HttpError } from "../http";
-import type { TableRow, Tx } from "./core";
+import { type BaseViewer, readableTableById } from "./access";
+import { type TableRow, type Tx, tableIn } from "./core";
 import { rewriteRows } from "./write";
 
-const { reversibleActions, dbTables, dbRows } = schema;
+const { reversibleActions, dbRows } = schema;
 
+const gone = () => new HttpError(409, "action.gone", "The database no longer exists");
 const changed = (message: string) => new HttpError(409, "action.changed_since", message);
 const person = (userId: string): ActorRef => ({ type: "person", id: userId });
 
@@ -38,14 +40,29 @@ const params = z.object({
 });
 type Params = z.infer<typeof params>;
 
-async function tableOf(deps: AppDeps, row: ActionRow): Promise<{ p: Params; table: TableRow }> {
+async function tableOf(
+  deps: AppDeps,
+  row: ActionRow,
+  actorUserId: string,
+): Promise<{ p: Params; table: TableRow; viewer: BaseViewer; databaseId: string }> {
   const p = params.parse(row.params);
-  const [table] = await deps.db
-    .select()
-    .from(dbTables)
-    .where(and(eq(dbTables.id, p.tableId), eq(dbTables.workspaceId, row.workspaceId)));
-  if (!table) throw new HttpError(409, "action.gone", "The database no longer exists");
-  return { p, table };
+  const viewer: BaseViewer = { workspaceId: row.workspaceId, userId: actorUserId };
+  try {
+    const table = await readableTableById(deps.db, viewer, p.tableId);
+    const databaseId = row.target.id.startsWith("dbs_") ? row.target.id : table.databaseId;
+    if (databaseId !== table.databaseId) {
+      await tableIn(deps.db, viewer, databaseId, p.tableId);
+    }
+    return { p, table, viewer, databaseId };
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404) throw gone();
+    throw err;
+  }
+}
+
+function asGone(err: unknown): never {
+  if (err instanceof HttpError && err.status === 404) throw gone();
+  throw err;
 }
 
 function replaceWith(table: TableRow, current: Props, target: Props): Record<string, unknown> {
@@ -113,38 +130,52 @@ async function setParams(tx: Tx, row: ActionRow, next: Partial<Params>) {
 export const BASE_UNDOERS: Record<"base_rows_upserted", Undoer> = {
   base_rows_upserted: {
     async undo(deps, row, actorUserId) {
-      const { p, table } = await tableOf(deps, row);
-      await rewriteRows(deps, table, person(actorUserId), async (ops) => {
-        const made = p.created.length
-          ? await ops.tx
-              .select()
-              .from(dbRows)
-              .where(and(eq(dbRows.tableId, table.id), inArray(dbRows.id, p.created)))
-              .for("update")
-          : [];
-        if (made.some((r) => r.version > 1)) throw changed("Someone edited a row the agent created");
-        const updated = await rewrite(ops, p.updated, "before");
-        await ops.remove(made.map((r) => r.id));
-        await setParams(ops.tx, row, {
-          updated,
-          created: [],
-          removed: made.map((r) => ({ props: r.props, body: r.body })),
-        });
-      });
+      const { p, table, viewer, databaseId } = await tableOf(deps, row, actorUserId);
+      await rewriteRows(
+        deps,
+        table,
+        person(actorUserId),
+        async (ops) => {
+          const made = p.created.length
+            ? await ops.tx
+                .select()
+                .from(dbRows)
+                .where(and(eq(dbRows.tableId, table.id), inArray(dbRows.id, p.created)))
+                .for("update")
+            : [];
+          if (made.some((r) => r.version > 1)) throw changed("Someone edited a row the agent created");
+          const updated = await rewrite(ops, p.updated, "before");
+          await ops.remove(made.map((r) => r.id));
+          await setParams(ops.tx, row, {
+            updated,
+            created: [],
+            removed: made.map((r) => ({ props: r.props, body: r.body })),
+          });
+        },
+        viewer,
+        databaseId,
+      ).catch(asGone);
     },
     async redo(deps, row, actorUserId) {
-      const { p, table } = await tableOf(deps, row);
-      await rewriteRows(deps, table, person(actorUserId), async (ops) => {
-        const updated = await rewrite(ops, p.updated, "after");
-        const created: string[] = [];
-        for (const r of p.removed ?? []) {
-          const made = await ops
-            .create({ props: r.props, ...(r.body ? { body: r.body } : {}) })
-            .catch(asChanged);
-          created.push(made.id);
-        }
-        await setParams(ops.tx, row, { updated, created, removed: [] });
-      });
+      const { p, table, viewer, databaseId } = await tableOf(deps, row, actorUserId);
+      await rewriteRows(
+        deps,
+        table,
+        person(actorUserId),
+        async (ops) => {
+          const updated = await rewrite(ops, p.updated, "after");
+          const created: string[] = [];
+          for (const r of p.removed ?? []) {
+            const made = await ops
+              .create({ props: r.props, ...(r.body ? { body: r.body } : {}) })
+              .catch(asChanged);
+            created.push(made.id);
+          }
+          await setParams(ops.tx, row, { updated, created, removed: [] });
+        },
+        viewer,
+        databaseId,
+      ).catch(asGone);
     },
   },
 };

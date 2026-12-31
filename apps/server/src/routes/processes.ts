@@ -3,6 +3,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { readableDatabasesSql, viewerOfMember } from "../bases/access";
 import type { AppEnv, Ctx, WorkspaceMember } from "../context";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { log } from "../logger";
@@ -363,7 +364,13 @@ export async function builderContext(db: Db, me: WorkspaceMember, sectorId: stri
     db
       .select({ id: dbDatabases.id, name: dbDatabases.title })
       .from(dbDatabases)
-      .where(and(eq(dbDatabases.workspaceId, me.workspaceId), eq(dbDatabases.sectorId, sectorId)))
+      .where(
+        and(
+          eq(dbDatabases.workspaceId, me.workspaceId),
+          eq(dbDatabases.sectorId, sectorId),
+          readableDatabasesSql(viewerOfMember(me)),
+        ),
+      )
       .limit(50),
     db
       .select({ id: knowledgePages.id, title: officialColumns.title, access: knowledgePages.access })

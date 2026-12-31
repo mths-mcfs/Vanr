@@ -6,10 +6,10 @@ import { isStorable, type PropDef, parsePropText } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, count, desc, eq, ilike, inArray } from "drizzle-orm";
 import { z } from "zod";
+import { type BaseViewer, readableDatabaseById, readableDatabasesSql } from "../bases/access";
 import {
   cellText,
   type DatabaseRow,
-  databaseById,
   linkedTitles,
   namesOf,
   normalizeRowProps,
@@ -17,7 +17,9 @@ import {
   rowCounts,
   type TableRow,
   type Tx,
+  tableIn,
 } from "../bases/core";
+import { redactRowComputed, unreadableDerivedPropIds } from "../bases/derived-access";
 import { hasPendingLinkedDirty, type Linked, linkedRollupStatus, loadLinked } from "../bases/links";
 import { type InMemoryRow, queryRows, queryRowsInMemory } from "../bases/query";
 import { computeRowsInMemory, refreshVolatile, rewriteRows, touchDatabase } from "../bases/write";
@@ -42,18 +44,29 @@ async function domain<T>(work: Promise<T>): Promise<T> {
 
 const escapeLike = (s: string) => s.replace(/[%_\\]/g, "\\$&");
 
+function baseViewer(ctx: ToolContext): BaseViewer {
+  const userId = ctx.personId ?? ctx.trigger?.authorId;
+  return {
+    workspaceId: ctx.workspaceId,
+    agentId: ctx.agent.id,
+    ...(userId ? { userId } : {}),
+    sectorIds: ctx.channel.sectorId ? [ctx.channel.sectorId] : [],
+  };
+}
+
 async function findBase(
   ctx: ToolContext,
   ref: string,
   db: Db | Tx = ctx.deps.db,
 ): Promise<{ base: DatabaseRow; table: TableRow }> {
+  const viewer = baseViewer(ctx);
   let base: DatabaseRow | undefined;
-  if (ref.startsWith("dbs_")) base = await databaseById(db, ctx.workspaceId, ref).catch(() => undefined);
+  if (ref.startsWith("dbs_")) base = await readableDatabaseById(db, viewer, ref).catch(() => undefined);
   if (!base) {
     const found = await db
       .select()
       .from(dbDatabases)
-      .where(and(eq(dbDatabases.workspaceId, ctx.workspaceId), ilike(dbDatabases.title, escapeLike(ref))))
+      .where(and(readableDatabasesSql(viewer), ilike(dbDatabases.title, escapeLike(ref))))
       .limit(2);
     if (found.length > 1) throw new ToolInputError(`More than one database is called "${ref}"; use its id`);
     base = found[0];
@@ -62,13 +75,9 @@ async function findBase(
   const [own] = await db.select().from(dbTables).where(eq(dbTables.databaseId, base.id)).limit(1);
   if (own) return { base, table: own };
   const [view] = await db.select().from(dbViews).where(eq(dbViews.databaseId, base.id)).limit(1);
-  const [linked] = view
-    ? await db
-        .select()
-        .from(dbTables)
-        .where(and(eq(dbTables.id, view.tableId), eq(dbTables.workspaceId, ctx.workspaceId)))
-    : [];
-  if (!linked) throw new ToolInputError(`Database ${ref} has no rows to show`);
+  if (!view) throw new ToolInputError(`Database ${ref} has no rows to show`);
+  const linked = await tableIn(db, viewer, base.id, view.tableId).catch(() => undefined);
+  if (!linked) throw new ToolInputError(`Database ${ref} not found. Use list_bases.`);
   return { base, table: linked };
 }
 
@@ -133,12 +142,8 @@ const listBases = define({
   input: storable(z.object({ q: z.string().trim().max(200).optional() })),
   async run(ctx, input) {
     const { db } = ctx.deps;
-    const where = input.q
-      ? and(
-          eq(dbDatabases.workspaceId, ctx.workspaceId),
-          ilike(dbDatabases.title, `%${escapeLike(input.q)}%`),
-        )
-      : eq(dbDatabases.workspaceId, ctx.workspaceId);
+    const access = readableDatabasesSql(baseViewer(ctx));
+    const where = input.q ? and(access, ilike(dbDatabases.title, `%${escapeLike(input.q)}%`)) : access;
     const rows = await db
       .select()
       .from(dbDatabases)
@@ -181,7 +186,15 @@ const readBaseSchema = define({
     const views = await ctx.deps.db
       .select({ name: dbViews.name, type: dbViews.type })
       .from(dbViews)
-      .where(eq(dbViews.databaseId, base.id));
+      .innerJoin(dbTables, eq(dbTables.id, dbViews.tableId))
+      .innerJoin(dbDatabases, eq(dbDatabases.id, dbTables.databaseId))
+      .where(
+        and(
+          eq(dbViews.databaseId, base.id),
+          eq(dbTables.workspaceId, ctx.workspaceId),
+          readableDatabasesSql(baseViewer(ctx)),
+        ),
+      );
     return [
       `# ${base.title} (${base.id})`,
       `Schema version ${table.schemaVersion}. Properties:`,
@@ -201,9 +214,13 @@ function throwIfAborted(signal?: AbortSignal): void {
   throw err;
 }
 
-function titlesFromLinked(linked: Linked): Record<string, BaseLinkedRow> {
+function titlesFromLinked(
+  linked: Linked,
+  readableTableIds: ReadonlySet<string>,
+): Record<string, BaseLinkedRow> {
   const out: Record<string, BaseLinkedRow> = {};
   for (const [id, r] of linked.rows) {
+    if (!readableTableIds.has(r.tableId)) continue;
     const t = linked.tables.get(r.tableId);
     if (!t) continue;
     const raw = r.props[t.titlePropId];
@@ -265,6 +282,7 @@ const queryBase = define({
   async run(ctx, input) {
     const nowDate = ctx.deps.now();
     const todayDay = nowDate.toISOString().slice(0, 10);
+    const viewer = baseViewer(ctx);
 
     if (!ctx.pureRead) {
       const found = await findBase(ctx, input.base);
@@ -284,17 +302,23 @@ const queryBase = define({
         sorts ??= view.config.sorts;
       }
       const names = await namesOf(ctx.deps.db, ctx.workspaceId);
+      const hiddenProps = await unreadableDerivedPropIds(ctx.deps.db, table, viewer);
       const page = await domain(
         queryRows(
           ctx.deps.db,
           table,
           { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
-          { now: nowDate.getTime(), me: self(ctx) },
+          { now: nowDate.getTime(), me: self(ctx), hiddenProps },
         ),
       );
-      const linked = await linkedTitles(ctx.deps.db, table, page.rows);
+      const linked = await linkedTitles(ctx.deps.db, table, page.rows, viewer);
       const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.`;
-      return [head, ...page.rows.map((r) => rowLine(table, r, names, linked, ctx.redact))].join("\n");
+      return [
+        head,
+        ...page.rows.map((r) =>
+          rowLine(table, redactRowComputed(r, hiddenProps, table), names, linked, ctx.redact),
+        ),
+      ].join("\n");
     }
 
     // Pure-read mode: single short REPEATABLE READ, READ ONLY tx with zero reads outside it.
@@ -328,12 +352,13 @@ const queryBase = define({
           const volatileStale = formulaPlan.volatile && table.calcDay !== todayDay;
           const hasPendingCalc = table.calcDoneVersion < table.calcVersion;
           const hasPendingDirty = await hasPendingLinkedDirty(tx, table, ctx.signal);
-          const rollupStatus = await linkedRollupStatus(tx, table, todayDay, ctx.signal);
+          const rollupStatus = await linkedRollupStatus(tx, table, todayDay, ctx.signal, viewer);
           const linkedStaleReason = rollupStatus.staleReason;
           const needsInMemory =
             volatileStale || hasPendingCalc || hasPendingDirty || rollupStatus.needsRecompute;
 
           const names = await namesOf(tx, ctx.workspaceId);
+          const hiddenProps = await unreadableDerivedPropIds(tx, table, viewer);
           throwIfAborted(ctx.signal);
 
           if (needsInMemory) {
@@ -348,13 +373,14 @@ const queryBase = define({
                 tx,
                 table,
                 { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
-                { now: nowDate.getTime(), me: self(ctx) },
+                { now: nowDate.getTime(), me: self(ctx), hiddenProps },
               );
-              const linked = await linkedTitles(tx, table, page.rows);
+              const linked = await linkedTitles(tx, table, page.rows, viewer);
               return {
                 mode: "sql" as const,
                 table,
                 names,
+                hiddenProps,
                 volatileStale,
                 linkedStaleReason,
                 skippedStaleReason: `recomputation skipped (${totalTableRows} rows exceeds pure-read cap of ${maxRecomputeRows})`,
@@ -362,7 +388,6 @@ const queryBase = define({
                 linked,
               };
             }
-            // Skip heavy `body` and enforce cap via SELECT LIMIT `maxRecomputeRows + 1`.
             const allRows = await tx
               .select({
                 id: dbRows.id,
@@ -388,13 +413,14 @@ const queryBase = define({
                 tx,
                 table,
                 { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
-                { now: nowDate.getTime(), me: self(ctx) },
+                { now: nowDate.getTime(), me: self(ctx), hiddenProps },
               );
-              const linked = await linkedTitles(tx, table, page.rows);
+              const linked = await linkedTitles(tx, table, page.rows, viewer);
               return {
                 mode: "sql" as const,
                 table,
                 names,
+                hiddenProps,
                 volatileStale,
                 linkedStaleReason,
                 skippedStaleReason: `recomputation skipped (exceeded pure-read cap of ${maxRecomputeRows} rows)`,
@@ -402,7 +428,8 @@ const queryBase = define({
                 linked,
               };
             }
-            const linkedRows = await loadLinked(tx, table, allRows, ctx.signal);
+            const linkedRows = await loadLinked(tx, table, allRows, ctx.signal, viewer);
+            const readableLinkedTableIds = new Set(linkedRows.tables.keys());
             throwIfAborted(ctx.signal);
             return {
               mode: "memory" as const,
@@ -410,11 +437,13 @@ const queryBase = define({
               filter,
               sorts,
               names,
+              hiddenProps,
               volatileStale,
               linkedStaleReason,
               skippedStaleReason: null,
               allRows,
               linkedRows,
+              readableLinkedTableIds,
             };
           }
 
@@ -422,13 +451,14 @@ const queryBase = define({
             tx,
             table,
             { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
-            { now: nowDate.getTime(), me: self(ctx) },
+            { now: nowDate.getTime(), me: self(ctx), hiddenProps },
           );
-          const linked = await linkedTitles(tx, table, page.rows);
+          const linked = await linkedTitles(tx, table, page.rows, viewer);
           return {
             mode: "sql" as const,
             table,
             names,
+            hiddenProps,
             volatileStale,
             linkedStaleReason,
             skippedStaleReason: null,
@@ -462,13 +492,14 @@ const queryBase = define({
                   limit: input.limit,
                   cursor: input.cursor ?? null,
                 },
-                { now: nowDate.getTime(), me: self(ctx), signal: ctx.signal },
+                { now: nowDate.getTime(), me: self(ctx), signal: ctx.signal, hiddenProps: snap.hiddenProps },
               );
             })(),
           )
         : snap.page;
 
-    const linked = snap.mode === "memory" ? titlesFromLinked(snap.linkedRows) : snap.linked;
+    const linked =
+      snap.mode === "memory" ? titlesFromLinked(snap.linkedRows, snap.readableLinkedTableIds) : snap.linked;
     const staleReasons = [snap.skippedStaleReason, snap.linkedStaleReason].filter((r): r is string =>
       Boolean(r),
     );
@@ -479,14 +510,15 @@ const queryBase = define({
         : "";
     const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.${freshness}`;
     // Normalize pre-migration rows before rendering so `propText` never throws.
-    const displayRows =
+    const displayRows = (
       snap.mode === "sql" && snap.table.calcDoneVersion < snap.table.calcVersion
         ? page.rows.map((r) =>
             r.calcVersion < snap.table.calcVersion
               ? { ...r, props: normalizeRowProps(snap.table.defs, r.props) }
               : r,
           )
-        : page.rows;
+        : page.rows
+    ).map((r) => redactRowComputed(r, snap.hiddenProps, snap.table));
     return [head, ...displayRows.map((r) => rowLine(snap.table, r, snap.names, linked, ctx.redact))].join(
       "\n",
     );
@@ -562,46 +594,64 @@ const upsertBaseRows = define({
     const lines: string[] = [];
     let at: (typeof planned)[number] | undefined;
     try {
-      // Rows and undo receipt commit in one transaction.
-      await rewriteRows(ctx.deps, table, self(ctx), async (ops) => {
-        for (const p of planned) {
-          at = p;
-          if (!p.id) {
-            const row = await ops.create({ props: p.props });
-            created.push(row.id);
-            lines.push(`#${p.n} created ${row.id} (parentVersion 1)`);
-            continue;
+      await rewriteRows(
+        ctx.deps,
+        table,
+        self(ctx),
+        async (ops) => {
+          for (const p of planned) {
+            at = p;
+            if (!p.id) {
+              const row = await ops.create({ props: p.props });
+              created.push(row.id);
+              lines.push(`#${p.n} created ${row.id} (parentVersion 1)`);
+              continue;
+            }
+            const [prev] = await ops.tx
+              .select({ props: dbRows.props })
+              .from(dbRows)
+              .where(and(eq(dbRows.id, p.id), eq(dbRows.tableId, ops.table.id)));
+            const row = await ops.update(p.id, { props: p.props, parentVersion: p.parentVersion });
+            const again = updated.find((u) => u.id === row.id);
+            if (again) Object.assign(again, { after: row.props, version: row.version });
+            else
+              updated.push({ id: row.id, before: prev?.props ?? {}, after: row.props, version: row.version });
+            lines.push(`#${p.n} updated ${row.id} (parentVersion ${row.version})`);
           }
-          const [prev] = await ops.tx
-            .select({ props: dbRows.props })
-            .from(dbRows)
-            .where(and(eq(dbRows.id, p.id), eq(dbRows.tableId, ops.table.id)));
-          const row = await ops.update(p.id, { props: p.props, parentVersion: p.parentVersion });
-          // Repeated row in one call collapses to one undo entry (first before, last version).
-          const again = updated.find((u) => u.id === row.id);
-          if (again) Object.assign(again, { after: row.props, version: row.version });
-          else
-            updated.push({ id: row.id, before: prev?.props ?? {}, after: row.props, version: row.version });
-          lines.push(`#${p.n} updated ${row.id} (parentVersion ${row.version})`);
-        }
-        await ctx.recordAction(
-          {
-            kind: "base_rows_upserted",
-            target: { type: "base", id: base.id, title: base.title },
-            params: { tableId: table.id, created, updated },
-          },
-          ops.tx,
-        );
-      });
+          await ctx.recordAction(
+            {
+              kind: "base_rows_upserted",
+              target: { type: "base", id: base.id, title: base.title },
+              params: { tableId: table.id, created, updated },
+            },
+            ops.tx,
+          );
+        },
+        baseViewer(ctx),
+        base.id,
+      );
     } catch (err) {
       if (!(err instanceof HttpError)) throw err;
       const n = at?.n ?? 1;
       if (err.code === "base.row_conflict") {
+        const viewer = baseViewer(ctx);
+        const freshTable = await tableIn(ctx.deps.db, viewer, base.id, table.id).catch(() => null);
+        if (!freshTable) return { content: "Database not found. Use list_bases.", isError: true };
         const [current] = await ctx.deps.db
           .select()
           .from(dbRows)
-          .where(and(eq(dbRows.id, at?.id ?? ""), eq(dbRows.tableId, table.id)));
-        const now = current ? rowLine(table, current, names) : "deleted";
+          .where(and(eq(dbRows.id, at?.id ?? ""), eq(dbRows.tableId, freshTable.id)));
+        const hiddenProps = await unreadableDerivedPropIds(ctx.deps.db, freshTable, viewer);
+        const linked = current ? await linkedTitles(ctx.deps.db, freshTable, [current], viewer) : {};
+        const now = current
+          ? rowLine(
+              freshTable,
+              redactRowComputed(current, hiddenProps, freshTable),
+              names,
+              linked,
+              ctx.redact,
+            )
+          : "deleted";
         return {
           content: `#${n} conflict: someone saved ${at?.id} after you read it. Now: ${now}\n${NOTHING_SAVED}`,
           isError: true,

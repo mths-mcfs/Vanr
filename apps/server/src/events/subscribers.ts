@@ -1,5 +1,6 @@
 import { schema } from "@vanr/engine/db";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { derivedDepDatabaseIds, filterPropIds } from "../bases/derived-access";
 import type { AppDeps } from "../context";
 import { fromPremiseChallenged } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
@@ -13,7 +14,7 @@ import { pluginEventSubscriber } from "../plugins/events";
 import { type ProcessMotor, processEventWaits } from "../processes/motor";
 import { decisionChanged, premiseChallenged, processRunChanged } from "../realtime/signals";
 import { handleDomainEventForRoutines } from "../routines";
-import { checkWatchersForDatabase } from "../wiki/watchers";
+import { checkWatchersForDatabase, watcherQuery } from "../wiki/watchers";
 import { decisionWakeRelay, type Subscriber } from "./bus";
 
 const { dbDatabases, dbTables, decisionItems, knowledgePages, knowledgeWatchers } = schema;
@@ -96,6 +97,7 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
           sectorId: knowledgeWatchers.sectorId,
           pageId: knowledgeWatchers.pageId,
           databaseId: knowledgeWatchers.databaseId,
+          query: knowledgeWatchers.query,
         })
         .from(knowledgeWatchers)
         .where(and(eq(knowledgeWatchers.workspaceId, event.workspaceId), eq(knowledgeWatchers.id, watcherId)))
@@ -132,14 +134,23 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
       if (base.pageId !== null && !hostPage) return;
 
       // Also enforce the source Base's host page ACL on linked views.
-      const tableId = str(event.payload.tableId);
+      const parsedQuery = watcherQuery.safeParse(watcher.query);
+      if (!parsedQuery.success) return;
+      const tableId = str(event.payload.tableId) ?? parsedQuery.data.tableId ?? null;
       const [table] = tableId
         ? await deps.db
-            .select({ databaseId: dbTables.databaseId, defs: dbTables.defs })
+            .select()
             .from(dbTables)
             .where(and(eq(dbTables.workspaceId, event.workspaceId), eq(dbTables.id, tableId)))
             .limit(1)
-        : [];
+        : await deps.db
+            .select()
+            .from(dbTables)
+            .where(
+              and(eq(dbTables.workspaceId, event.workspaceId), eq(dbTables.databaseId, watcher.databaseId)),
+            )
+            .orderBy(asc(dbTables.createdAt), asc(dbTables.id))
+            .limit(1);
       if (tableId && !table) return;
       let sourceHostPage: { id: string; title: string } | null = null;
       if (table && table.databaseId !== watcher.databaseId) {
@@ -165,6 +176,19 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
         event.payload,
         (prop && table?.defs.find((d) => d.id === prop)?.name) || null,
       );
+      const sourceDatabaseId = table && table.databaseId !== watcher.databaseId ? table.databaseId : null;
+      const refProps = [
+        ...(parsedQuery.data.prop ? [parsedQuery.data.prop] : []),
+        ...filterPropIds(parsedQuery.data.filter),
+        ...(prop ? [prop] : []),
+      ];
+      const rawDepDbIds = table ? await derivedDepDatabaseIds(deps.db, table, refProps) : [];
+      const eventDepDbIds = Array.isArray(event.payload.depDatabaseIds)
+        ? event.payload.depDatabaseIds.filter((x): x is string => typeof x === "string")
+        : [];
+      const depDatabaseIds = [...new Set([...rawDepDbIds, ...eventDepDbIds])].filter(
+        (id) => id !== watcher.databaseId && id !== sourceDatabaseId,
+      );
       const input =
         subjectPage !== null
           ? fromPremiseChallenged({
@@ -172,6 +196,9 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
               sectorId: watcher.sectorId,
               watcherId: watcher.id,
               pageId: subjectPage.id,
+              databaseId: watcher.databaseId,
+              sourceDatabaseId,
+              depDatabaseIds,
               hostPageId: host?.id ?? null,
               sourceHostPageId: sourceHost?.id ?? null,
               title,
@@ -186,7 +213,13 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
               sectorId: watcher.sectorId,
               subjectKind: null,
               subjectId: null,
-              payload: { watcherId: watcher.id, eventId: event.id },
+              payload: {
+                watcherId: watcher.id,
+                eventId: event.id,
+                databaseId: watcher.databaseId,
+                ...(sourceDatabaseId ? { sourceDatabaseId } : {}),
+                ...(depDatabaseIds.length ? { depDatabaseIds } : {}),
+              },
               dedupeKey,
               createdBy: null,
             };

@@ -25,6 +25,16 @@ import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { z } from "zod";
 import { HttpError } from "../http";
 import type { RowRow, TableRow, Tx } from "./core";
+import {
+  dayOfSql as dayOf,
+  endDayOfSql as endDayOf,
+  instantOfSql as instantOf,
+  isEmptyPropSql as isEmptySql,
+  derivedCellSql as jcell,
+  numOfSql as numOf,
+  redactRowComputed,
+  textOfSql as textOf,
+} from "./derived-access";
 
 const { dbRows: R } = schema;
 
@@ -34,57 +44,6 @@ const MAX_GROUPED_ROWS = 2_000;
 
 const bad = (code: string, message: string, params?: Record<string, unknown>) =>
   new HttpError(400, code, message, params);
-
-function jcell(def: PropDef): SQL {
-  switch (def.type) {
-    case "formula":
-    case "rollup":
-      return sql`(case when (${R.computed} -> ${def.id}::text) ->> 'err' is not null then null else ${R.computed} -> ${def.id}::text end)`;
-    case "creator":
-      return sql`${R.createdBy}`;
-    case "editor":
-      return sql`${R.editedBy}`;
-    default:
-      return sql`(${R.props} -> ${def.id}::text)`;
-  }
-}
-
-const textOf = (c: SQL) => sql`(case when jsonb_typeof(${c}) = 'string' then ${c} #>> '{}' end)`;
-const numOf = (c: SQL) => sql`(case when jsonb_typeof(${c}) = 'number' then (${c} #>> '{}')::numeric end)`;
-const emptyOf = (c: SQL) =>
-  sql`(${c} is null or ${c} = 'null'::jsonb or ${c} = '""'::jsonb or ${c} = '[]'::jsonb)`;
-
-// Days compare as calendar days; times as instants (bare = UTC). Invalid times yield null.
-const DAY_RE = "^\\d{4}-\\d{2}-\\d{2}$";
-const TIME_RE =
-  "^\\d{4}-\\d{2}-\\d{2}T([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d(\\.\\d+)?)?(Z|[+-]([01]\\d|2[0-3]):[0-5]\\d)?$";
-
-const ZONE_RE = "(Z|[+-]\\d{2}:\\d{2})$";
-
-function instantOf(text: SQL): SQL {
-  return sql`(case when ${text} ~ ${DAY_RE} then (${text} || 'T00:00:00Z')::timestamptz
-    when ${text} ~ ${TIME_RE} then (case when ${text} ~ ${ZONE_RE} then ${text} else ${text} || 'Z' end)::timestamptz end)`;
-}
-
-function dayOfText(text: SQL): SQL {
-  return sql`(case when strpos(${text}, 'T') = 0 then left(${text}, 10) else to_char(${instantOf(text)} at time zone 'UTC', 'YYYY-MM-DD') end)`;
-}
-
-function dayOf(def: PropDef): SQL {
-  if (def.type === "created_time") return sql`to_char(${R.createdAt} at time zone 'UTC', 'YYYY-MM-DD')`;
-  if (def.type === "edited_time") return sql`to_char(${R.editedAt} at time zone 'UTC', 'YYYY-MM-DD')`;
-  return dayOfText(sql`(${jcell(def)} ->> 'start')`);
-}
-
-function endDayOf(def: PropDef): SQL {
-  if (def.type === "created_time" || def.type === "edited_time") return sql`null::text`;
-  return sql`nullif(${dayOfText(sql`(${jcell(def)} ->> 'end')`)}, '')`;
-}
-
-function isEmptySql(def: PropDef): SQL {
-  if (def.type === "created_time" || def.type === "edited_time") return sql`false`;
-  return emptyOf(jcell(def));
-}
 
 const like = (s: string) => foldCase(s).replace(/[\\%_]/g, (c) => `\\${c}`);
 const folded = (t: SQL) => sql`translate(${t}, ${FOLD_UPPER}::text, ${FOLD_LOWER}::text)`;
@@ -121,13 +80,14 @@ function listItemMatches(item: SQL, want: unknown): SQL {
 export interface QueryCtx {
   now: number;
   me: ActorRef;
+  hiddenProps?: ReadonlySet<string>;
 }
 
 function condition(c: FilterCondition, defs: readonly PropDef[], ctx: QueryCtx): SQL {
   const def = defs.find((d) => d.id === c.prop) as PropDef;
-  if (c.op === "empty") return isEmptySql(def);
-  if (c.op === "not_empty") return sql`not ${isEmptySql(def)}`;
-  const cell = jcell(def);
+  if (c.op === "empty") return isEmptySql(def, ctx.hiddenProps);
+  if (c.op === "not_empty") return sql`not ${isEmptySql(def, ctx.hiddenProps)}`;
+  const cell = jcell(def, ctx.hiddenProps);
   const v = c.value;
   switch (filterKind(def)) {
     case "text": {
@@ -216,14 +176,14 @@ function condition(c: FilterCondition, defs: readonly PropDef[], ctx: QueryCtx):
       break;
     }
     case "date": {
-      const d = dayOf(def);
+      const d = dayOf(def, ctx.hiddenProps);
       if (c.op === "between" || c.op === "overlaps") {
         const [a, b] = Array.isArray(v) ? v : [];
         const from = resolveDay(a, ctx.now);
         const to = resolveDay(b, ctx.now);
         if (!from || !to) throw bad("base.bad_filter", "Two dates expected", { prop: c.prop });
         if (c.op === "between") return sql`(${d} >= ${from} and ${d} <= ${to})`;
-        return sql`(${d} <= ${to} and greatest(${d}, ${endDayOf(def)}) >= ${from})`;
+        return sql`(${d} <= ${to} and greatest(${d}, ${endDayOf(def, ctx.hiddenProps)}) >= ${from})`;
       }
       const w = resolveDay(v, ctx.now);
       if (!w) throw bad("base.bad_filter", "Date expected", { prop: c.prop });
@@ -288,8 +248,8 @@ export function validateFilter(filter: Filter | null | undefined, defs: readonly
   if (problems.length) throw bad("base.bad_filter", "Invalid filter", { problems });
 }
 
-function sortExprs(def: PropDef): SQL[] {
-  const cell = jcell(def);
+function sortExprs(def: PropDef, hidden?: ReadonlySet<string>): SQL[] {
+  const cell = jcell(def, hidden);
   switch (def.type) {
     case "created_time":
       return [sql`${R.createdAt}`];
@@ -335,11 +295,15 @@ export function validateSorts(sorts: readonly Sort[] | undefined, defs: readonly
   }
 }
 
-function orderSql(sorts: readonly Sort[] | undefined, defs: readonly PropDef[]): SQL[] {
+function orderSql(
+  sorts: readonly Sort[] | undefined,
+  defs: readonly PropDef[],
+  hidden?: ReadonlySet<string>,
+): SQL[] {
   const out: SQL[] = [];
   for (const s of sorts ?? []) {
     const def = defs.find((d) => d.id === s.prop) as PropDef;
-    for (const e of sortExprs(def))
+    for (const e of sortExprs(def, hidden))
       out.push(s.dir === "desc" ? sql`${e} desc nulls last` : sql`${e} asc nulls last`);
   }
   out.push(sql`${R.position} collate "C"`, sql`${R.id}`);
@@ -351,8 +315,8 @@ export function groupable(def: PropDef): boolean {
   return kind !== "multi" && kind !== "file" && kind !== "list";
 }
 
-function groupKey(def: PropDef): SQL {
-  const cell = jcell(def);
+function groupKey(def: PropDef, hidden?: ReadonlySet<string>): SQL {
+  const cell = jcell(def, hidden);
   switch (def.type) {
     case "creator":
     case "editor":
@@ -366,7 +330,7 @@ function groupKey(def: PropDef): SQL {
     case "person":
       return sql`(case when jsonb_typeof(${cell}) = 'array' then (${cell} -> 0 ->> 'type') || ':' || (${cell} -> 0 ->> 'id') else (${cell} ->> 'type') || ':' || (${cell} ->> 'id') end)`;
     case "date":
-      return dayOf(def);
+      return dayOf(def, hidden);
     case "number":
       return sql`(case when jsonb_typeof(${cell}) = 'number' then ${cell} #>> '{}' end)`;
     default:
@@ -422,13 +386,13 @@ export async function queryRows(db: Db | Tx, table: TableRow, q: RowQuery, ctx: 
   const defs = table.defs;
   validateSorts(q.sorts, defs);
   const where = rowsWhere(table, q, ctx);
-  const order = orderSql(q.sorts, defs);
+  const order = orderSql(q.sorts, defs, ctx.hiddenProps);
 
   if (q.groupBy) {
     const def = defs.find((d) => d.id === q.groupBy?.prop);
     if (!def || !groupable(def))
       throw bad("base.bad_group", "Can't group by this property", { prop: q.groupBy.prop });
-    const key = groupKey(def);
+    const key = groupKey(def, ctx.hiddenProps);
     // GROUP BY 1 avoids mismatched parameter numbers across repeated SQL expressions.
     const grouped = db
       .select({ key: sql<string | null>`${key}`.as("k"), n: sql<number>`count(*)::int`.as("n") })
@@ -466,7 +430,12 @@ export async function queryRows(db: Db | Tx, table: TableRow, q: RowQuery, ctx: 
       table.id,
       visible.map((p) => p.id),
     );
-    return { rows, total: groups.reduce((n, g) => n + g.count, 0), nextCursor: null, groups };
+    return {
+      rows: rows.map((r) => redactRowComputed(r, ctx.hiddenProps, table)),
+      total: groups.reduce((n, g) => n + g.count, 0),
+      nextCursor: null,
+      groups,
+    };
   }
 
   const limit = Math.min(Math.max(q.limit ?? 200, 1), MAX_LIMIT);
@@ -482,7 +451,7 @@ export async function queryRows(db: Db | Tx, table: TableRow, q: RowQuery, ctx: 
     .offset(offset);
   const more = rows.length > limit;
   return {
-    rows: more ? rows.slice(0, limit) : rows,
+    rows: (more ? rows.slice(0, limit) : rows).map((r) => redactRowComputed(r, ctx.hiddenProps, table)),
     total: Number(count?.n ?? 0),
     nextCursor: more ? String(offset + limit) : null,
   };
@@ -627,7 +596,7 @@ export async function queryRowsInMemory<R extends InMemoryRow>(
     } else if (i === 0) {
       throwIfAborted(ctx.signal);
     }
-    const row = rows[i] as R;
+    const row = redactRowComputed(rows[i] as R, ctx.hiddenProps, table);
     if (searchFolded !== null) {
       const title = row.props[table.titlePropId];
       if (typeof title !== "string" || !foldCase(title).includes(searchFolded)) continue;
@@ -705,9 +674,9 @@ const isoText = (at: SQL, time: SQL) => {
   return sql`(case when ${time} then to_char(${utc}, ${sql.raw(ISO_TIME)}) || (case when to_char(${utc}, 'MS') = '000' then '' else '.' || to_char(${utc}, 'MS') end) || 'Z' else to_char(${utc}, ${sql.raw(ISO_DAY)}) end)`;
 };
 
-function dateParts(def: PropDef): { start: SQL; end: SQL; time: SQL } {
+function dateParts(def: PropDef, hidden?: ReadonlySet<string>): { start: SQL; end: SQL; time: SQL } {
   if (isTime(def)) return { start: sql`${timeCol(def)}`, end: sql`${timeCol(def)}`, time: sql`true` };
-  const c = jcell(def);
+  const c = jcell(def, hidden);
   const start = sql`(${c} ->> 'start')`;
   const end = sql`coalesce(${c} ->> 'end', ${c} ->> 'start')`;
   return { start: instantOf(start), end: instantOf(end), time: sql`(strpos(${start}, 'T') > 0)` };
@@ -717,9 +686,9 @@ const itemPresent = (c: SQL) => sql`${c} not in ('null'::jsonb, '""'::jsonb, '[]
 const dateKey = (c: SQL) =>
   sql`jsonb_build_array(extract(epoch from ${instantOf(sql`${c} ->> 'start'`)}), extract(epoch from ${instantOf(sql`${c} ->> 'end'`)}))`;
 
-function summarySql(def: PropDef, fn: SummaryFn): SQL {
-  const c = jcell(def);
-  const empty = isEmptySql(def);
+function summarySql(def: PropDef, fn: SummaryFn, hidden?: ReadonlySet<string>): SQL {
+  const c = jcell(def, hidden);
+  const empty = isEmptySql(def, hidden);
   const all = sql`count(*)::float8`;
   const ratio = (part: SQL) => sql`(${part})::float8 / nullif(count(*), 0)`;
   const n = numOf(c);
@@ -761,15 +730,15 @@ function summarySql(def: PropDef, fn: SummaryFn): SQL {
     case "range":
       return sql`(max(${n}) - min(${n}))`;
     case "earliest": {
-      const d = dateParts(def);
+      const d = dateParts(def, hidden);
       return sql`(array_agg(${isoText(d.start, d.time)} order by ${d.start} asc) filter (where ${d.start} is not null))[1]`;
     }
     case "latest": {
-      const d = dateParts(def);
+      const d = dateParts(def, hidden);
       return sql`(array_agg(${isoText(d.end, d.time)} order by ${d.end} desc) filter (where ${d.end} is not null))[1]`;
     }
     case "date_range": {
-      const d = dateParts(def);
+      const d = dateParts(def, hidden);
       const time = sql`coalesce(bool_or(${d.time}) filter (where ${d.start} is not null), false)`;
       return sql`case when count(${d.start}) = 0 then null else jsonb_build_object('start', ${isoText(sql`min(${d.start})`, time)}, 'end', ${isoText(sql`max(${d.end})`, time)}) end`;
     }
@@ -824,14 +793,18 @@ export async function summarizeRows(
     picked.push({ def, fn });
   }
   if (!picked.length) return {};
-  const cols = picked.map((p, i) => sql`${summarySql(p.def, p.fn)} as ${sql.raw(`"s${i}"`)}`);
+  const cols = picked.map(
+    (p, i) => sql`${summarySql(p.def, p.fn, ctx.hiddenProps)} as ${sql.raw(`"s${i}"`)}`,
+  );
   const row = z
     .record(z.string(), summaryCell)
     .parse(firstRow(await db.execute(sql`select ${sql.join(cols, sql`, `)} from ${R} where ${where}`)));
   const out: Record<string, unknown> = {};
   for (const [i, p] of picked.entries()) {
     const v =
-      p.fn === "count_unique" && isList(p.def) ? await uniqueItems(db, p.def, where) : (row[`s${i}`] ?? null);
+      p.fn === "count_unique" && isList(p.def)
+        ? await uniqueItems(db, p.def, where, ctx.hiddenProps)
+        : (row[`s${i}`] ?? null);
     if (p.fn === "earliest" || p.fn === "latest") out[p.def.id] = typeof v === "string" ? { start: v } : null;
     else if (p.fn === "date_range") out[p.def.id] = typeof v === "object" ? v : null;
     else out[p.def.id] = typeof v === "object" ? null : numberOut(v);
@@ -839,8 +812,8 @@ export async function summarizeRows(
   return out;
 }
 
-async function uniqueItems(db: Db, def: PropDef, where: SQL): Promise<number> {
-  const c = jcell(def);
+async function uniqueItems(db: Db, def: PropDef, where: SQL, hidden?: ReadonlySet<string>): Promise<number> {
+  const c = jcell(def, hidden);
   const row = z
     .object({ n: z.union([z.number(), z.string()]) })
     .parse(
@@ -866,7 +839,7 @@ export async function aggregateRows(
     const y = defs.find((d) => d.id === q.y);
     if (!y || filterKind(y) !== "number")
       throw bad("base.bad_chart", "Pick a number property to add up", { prop: q.y ?? null });
-    const n = numOf(jcell(y));
+    const n = numOf(jcell(y, ctx.hiddenProps));
     // Exact `numeric` maps overflow to `not_finite` instead of 500.
     value = {
       sum: sql`coalesce(sum(${n}), 0)`,
@@ -886,7 +859,7 @@ export async function aggregateRows(
   }
   const def = defs.find((d) => d.id === q.x);
   if (!def || !groupable(def)) throw bad("base.bad_chart", "Can't group by this property", { prop: q.x });
-  const key = groupKey(def);
+  const key = groupKey(def, ctx.hiddenProps);
   const grouped = db
     .select({ key: sql<string | null>`${key}`.as("k"), v: sql<number | string | null>`${value}`.as("v") })
     .from(R)

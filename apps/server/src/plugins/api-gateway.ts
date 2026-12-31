@@ -5,6 +5,7 @@ import { sha256Hex } from "@vanr/engine/ids";
 import { and, desc, eq, gt, isNull, ne, or, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { publicDatabasesSql } from "../bases/access";
 import type { AppDeps, AppEnv, Ctx } from "../context";
 import { badRequest, forbidden, notFound, param, readJson, unauthorized } from "../http";
 import { PRIORITIES } from "../issue-ai";
@@ -417,13 +418,7 @@ export function registerPluginApi(app: Hono<AppEnv>) {
           updatedAt: dbDatabases.updatedAt,
         })
         .from(dbDatabases)
-        .where(
-          and(
-            eq(dbDatabases.workspaceId, auth.workspaceId),
-            isNull(dbDatabases.pageId),
-            isNull(dbDatabases.sectorId),
-          ),
-        )
+        .where(publicDatabasesSql(auth.workspaceId))
         .orderBy(desc(dbDatabases.updatedAt))
         .limit(200),
     );

@@ -6,6 +6,7 @@ import {
 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, desc, eq, inArray, isNull, ne, or, type SQL, sql } from "drizzle-orm";
+import { readableDatabasesSql, viewerOfMember } from "../bases/access";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { type DecisionInput, fromDeskHandoff, fromKnowledgeGap } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
@@ -444,6 +445,8 @@ export async function deskSectorResources(
         eq(dbDatabases.workspaceId, me.workspaceId),
         eq(dbDatabases.kind, "database"),
         or(eq(dbDatabases.sectorId, sectorId), inArray(dbDatabases.id, granted)),
+        readableDatabasesSql(viewerOfMember(me)),
+        readableDatabasesSql({ workspaceId: me.workspaceId, sectorIds: [sectorId] }),
       ),
     )
     .orderBy(asc(dbDatabases.id));

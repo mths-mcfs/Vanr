@@ -1129,7 +1129,7 @@ describe("bases XLSX export and import", () => {
       });
       const spyDeps = { ...server.deps, db: proxiedDb };
 
-      const dbRow = await databaseById(server.deps.db, ws, base.id);
+      const dbRow = await databaseById(server.deps.db, { workspaceId: ws, userId: ana.user.id }, base.id);
       expect(dbRow.title).toBe("MultiPage Export");
 
       const csvOut = await exportCsv(spyDeps, tableRow, null, actor);

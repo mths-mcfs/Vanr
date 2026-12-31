@@ -40,6 +40,7 @@ let ws: string;
 const people: Record<"ana" | "bia" | "caio" | "dani", WorkspaceMember> = {} as never;
 let sectorId: string;
 let otherSectorId: string;
+let openBaseId: string;
 const waiting = new Set<string>();
 const woken: { id: string; decision: string; payloadHash?: string }[] = [];
 
@@ -79,6 +80,14 @@ beforeAll(async () => {
     { workspaceId: ws, sectorId, userId: people.bia.userId, role: "lead" },
     { workspaceId: ws, sectorId, userId: people.caio.userId, role: "member" },
   ]);
+  openBaseId = newId("dbs");
+  await db.insert(schema.dbDatabases).values({
+    id: openBaseId,
+    workspaceId: ws,
+    title: "Open Base",
+    kind: "database",
+    createdBy: { type: "person", id: people.ana.userId },
+  });
 }, SERVER_TEST_MS);
 
 afterAll(async () => {
@@ -373,6 +382,7 @@ describe("queueing", () => {
         sectorId,
         watcherId: "kw_1",
         pageId: "pg_1",
+        databaseId: openBaseId,
         title: "Stock is not 40",
         observed: "Base says 12",
         eventId: "evt_1",
@@ -622,6 +632,7 @@ describe("who sees and who resolves", () => {
       sectorId: null,
       watcherId: "kw",
       pageId: secret,
+      databaseId: openBaseId,
       title: "Premise",
       observed: "x",
       eventId: newId("evt"),
@@ -686,6 +697,7 @@ describe("who sees and who resolves", () => {
           sectorId: null,
           watcherId: "kw",
           pageId: watched,
+          databaseId: openBaseId,
           hostPageId: host,
           title: "Premise",
           observed: "x",

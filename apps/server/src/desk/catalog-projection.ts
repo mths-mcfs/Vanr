@@ -16,7 +16,9 @@ import type { PropDef } from "@vanr/core/props";
 import type { DeskRow } from "@vanr/desk-runtime";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { canReadBaseForSectors } from "../bases/access";
 import { cellText, namesOf } from "../bases/core";
+import { unreadableDerivedPropIds } from "../bases/derived-access";
 import { queryRows } from "../bases/query";
 import type { AppDeps } from "../context";
 import { badRequest, conflict } from "../http";
@@ -325,6 +327,7 @@ async function baseReachable(
   sectorId: string,
   base: { id: string; sectorId: string | null },
 ): Promise<boolean> {
+  if (!(await canReadBaseForSectors(db, workspaceId, [sectorId], base.id))) return false;
   if (base.sectorId === sectorId) return true;
   const [grant] = await db
     .select({ id: sectorGrants.id })
@@ -479,6 +482,10 @@ export async function loadDeskCatalogSnapshot(
   let truncatedSource = false;
   let viewOrder = 0;
   for (const plan of plans) {
+    const hiddenProps = await unreadableDerivedPropIds(deps.db, plan.table, {
+      workspaceId: snap.workspaceId,
+      sectorIds: [snap.sectorId],
+    });
     const matchIds = new Set(plan.match.map((d) => d.id));
     const projectedColumns: DeskCatalogProjectedColumn[] = plan.cols.map((def) => ({
       id: def.id,
@@ -495,7 +502,7 @@ export async function loadDeskCatalogSnapshot(
           deps.db,
           plan.table,
           { filter, sorts, limit: CATALOG_SCAN_PAGE_LIMIT, cursor },
-          { now, me },
+          { now, me, hiddenProps },
         );
         for (let i = 0; i < page.rows.length; i++) {
           const r = page.rows[i];
