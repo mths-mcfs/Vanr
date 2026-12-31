@@ -11,7 +11,7 @@ import type {
 import { isStorable } from "@vanr/core/props";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../../test/harness";
 import { memberOf, type Person, seedChannel, seedDm, seedWorkspace } from "../../../test/seed";
 import { channelRow, seedAgent, toolRun } from "../../../test/tool-run";
@@ -23,7 +23,7 @@ import type { RunningServer } from "../../server";
 import { TOOL_OUTPUT_MAX, type ToolDef } from "../tools";
 import { type CoordinatorPorts, coordinatorTools } from "./index";
 
-const { agents, sectors, sectorMembers, processes, processVersions } = schema;
+const { agents, members, sectors, sectorMembers, processes, processVersions } = schema;
 
 let server: RunningServer;
 beforeAll(async () => {
@@ -569,6 +569,58 @@ describe("coordinate_sector_processes", () => {
         { index: 0, status: "failed", code: "not_found", error: "Not found" },
         { index: 1, status: "failed", code: "not_found", error: "Not found" },
       ]);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "refreshes requester authority per item so mid-batch demotion hides subsequent duplicate runs",
+    async () => {
+      const w = await world();
+      const demotedAdmin = await memberOf(server, w.workspaceId, "Dina", email("dina"), "admin");
+      const dina = await w.as(demotedAdmin);
+      const batchInput = {
+        batchKey: "mid-batch-demote",
+        items: [
+          { sector: "sales", process: "Follow up" },
+          { sector: "support", process: "Refund" },
+        ],
+      };
+      const first = parseBatch((await dina("coordinate_sector_processes", batchInput)).content);
+      expect(first.summary).toEqual({ total: 2, launched: 2, reused: 0, failed: 0 });
+      const secondRunId = first.results[1]?.status === "launched" ? first.results[1].runId : "";
+      expect(secondRunId).not.toBe("");
+
+      w.fake.launches.length = 0;
+      const baseLaunch = w.fake.ports.launch.launch.bind(w.fake.ports.launch);
+      let calls = 0;
+      w.fake.ports.launch.launch = async (input) => {
+        calls++;
+        const out = await baseLaunch(input);
+        if (calls === 1) {
+          await server.deps.db
+            .update(members)
+            .set({ role: "member" })
+            .where(and(eq(members.workspaceId, w.workspaceId), eq(members.userId, demotedAdmin.user.id)));
+        }
+        return out;
+      };
+      const retry = await dina("coordinate_sector_processes", batchInput);
+      expect(retry.isError).toBe(false);
+      expect(retry.content).not.toContain(secondRunId);
+      expect(calls).toBe(1);
+      const parsed = parseBatch(retry.content);
+      expect(parsed.summary).toEqual({ total: 2, launched: 0, reused: 1, failed: 1 });
+      expect(parsed.results[0]).toMatchObject({ index: 0, status: "reused" });
+      expect(parsed.results[1]).toEqual({
+        index: 1,
+        sector: "support",
+        process: "Refund",
+        mode: "live",
+        status: "failed",
+        code: "not_found",
+        error: "Not found",
+      });
     },
     SERVER_TEST_MS,
   );

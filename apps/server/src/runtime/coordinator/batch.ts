@@ -203,7 +203,11 @@ async function runPlannedItem(
     return failedResult(item, "launch_failed", "Could not start now. Try again later.");
   }
   if (!result.ok) return failedResult(item, result.reason, REFUSAL_TEXT[result.reason]);
-  if (result.run.processId !== process.id || result.run.sectorId !== sector.id) {
+  if (
+    result.run.processId !== process.id ||
+    result.run.sectorId !== sector.id ||
+    (!result.duplicate && result.run.version !== item.version)
+  ) {
     log.error("coordinator.batch_launch_mismatch", { batchKey, processId: process.id, runId: result.run.id });
     return failedResult(item, "launch_failed", "Could not start now. Try again later.");
   }
@@ -249,9 +253,14 @@ export const coordinateSectorProcesses = (ports: CoordinatorPorts) =>
     async run(ctx, input, planned) {
       const payload = (planned?.payload as PlannedBatch | undefined) ?? (await planBatch(ctx, input));
       if ("refused" in payload) throw new ToolInputError(payload.refused);
-      const r = await coordinatorRequester(ctx);
+      await coordinatorRequester(ctx);
       const results: BatchResultItem[] = [];
       for (const item of payload.items) {
+        const r = await orNull(() => coordinatorRequester(ctx));
+        if (!r) {
+          results.push(failedResult(item, "not_found", "Not found"));
+          continue;
+        }
         results.push(
           item.kind === "failed"
             ? item.sectorId && !(await starterSector(ctx, r, item.sectorId))
