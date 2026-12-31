@@ -1,24 +1,14 @@
-import type {
-  BrowserInterventionDecisionPayload,
-  BrowserProfile,
-  BrowserSessionLease,
-  EffectClass,
-} from "@vanr/contract";
+import type { BrowserInterventionDecisionPayload, BrowserProfile, BrowserSessionLease } from "@vanr/contract";
 import type { BrowserInspectResult, OpArgs } from "@vanr/core/runner-protocol";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, desc, eq, inArray, isNull, lte } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { enqueueDecision } from "../decisions/service";
 import { badRequest } from "../http";
 import { log } from "../logger";
 import { resolveSectorProcessBrowserPolicy, verifyBrowserResumeState } from "../processes/browser-step";
-import {
-  enterBrowserHumanWait,
-  getBrowserProfile,
-  releaseBrowserSessionLease,
-  resumeBrowserSessionLease,
-} from "./browser-profiles";
+import { DEFAULT_HUMAN_WAIT_TTL_MS, DEFAULT_LEASE_TTL_MS, getBrowserProfile } from "./browser-profiles";
 import type { RunnerHub } from "./hub";
 import {
   type AuthorizedSectorScope,
@@ -27,32 +17,24 @@ import {
   sectorPolicyOf,
 } from "./sector-scope";
 
-const {
-  browserInterventions: bi,
-  browserProfiles: bp,
-  browserSessions: bs,
-  decisionItems: di,
-  runners,
-  workspaces,
-} = schema;
-
+const { browserInterventions: bi, browserProfiles: bp, browserSessions: bs, decisionItems: di } = schema;
+const { runners: rnr, sectorGrants: sg, sectors: sec, workspaces: wsTbl } = schema;
 const KINDS = ["captcha", "confirm", "intervention", "login", "other"] as const;
 const EFFECTS = ["K0", "K1", "K2", "K3"] as const;
-const INSPECT_ACTIONS = ["click", "fill", "press", "upload", "check", "select"] as const;
-const OPEN_STATUSES = ["pending", "active"] as const;
-const DEFAULT_EXPIRE_BATCH_SIZE = 100;
-const DEFAULT_CLOSE_TIMEOUT_MS = 10_000;
+const INSPECT = ["click", "fill", "press", "upload", "check", "select"] as const;
+const OPEN = ["pending", "active"] as const;
+const RECONCILE = ["expired", "canceled"] as const;
+const MODES = ["use", "write"] as const;
 
-const idSchema = z.string().trim().min(1);
-const optId = idSchema.nullable().optional();
-const dateSchema = z.date().refine((value) => Number.isFinite(value.getTime()));
-const msSchema = z.number().int().min(1);
-const scopeSchema = z.object({ workspaceId: idSchema, sectorId: idSchema });
-
-const openSchema = scopeSchema.extend({
-  runnerId: idSchema,
-  profileId: idSchema,
-  leaseId: idSchema,
+const idS = z.string().trim().min(1);
+const optId = idS.nullable().optional();
+const dtS = z.date().refine((v) => Number.isFinite(v.getTime()));
+const msS = z.number().int().min(1);
+const scopeS = z.object({ workspaceId: idS, sectorId: idS });
+const openSchema = scopeS.extend({
+  runnerId: idS,
+  profileId: idS,
+  leaseId: idS,
   expectedGeneration: z.number().int(),
   processRunId: optId,
   stepId: optId,
@@ -62,51 +44,54 @@ const openSchema = scopeSchema.extend({
   actionLabel: z.string().trim().min(1).max(200).nullable().optional(),
   url: z.string().trim().min(1).max(4000).nullable().optional(),
   pageFingerprint: z.string().nullable().optional(),
-  humanWaitMs: msSchema.optional(),
+  humanWaitMs: msS.optional(),
   title: z.string().trim().min(1).max(200).optional(),
   summary: z.string().max(4000).optional(),
-  now: dateSchema.optional(),
+  now: dtS.optional(),
 });
 const expireSchema = z.object({
-  workspaceId: idSchema.optional(),
-  sectorId: idSchema.optional(),
-  runnerId: idSchema.optional(),
+  workspaceId: idS.optional(),
+  sectorId: idS.optional(),
+  runnerId: idS.optional(),
   batchSize: z.number().int().min(1).max(500).optional(),
-  closeTimeoutMs: msSchema.optional(),
-  now: dateSchema.optional(),
+  closeTimeoutMs: msS.optional(),
+  now: dtS.optional(),
 });
-const resumeSchema = scopeSchema.extend({
-  interventionId: idSchema,
-  decisionItemId: idSchema.optional(),
+const resumeSchema = scopeS.extend({
+  interventionId: idS,
+  decisionItemId: idS.optional(),
   currentUrl: z.string().nullable().optional(),
   currentPageFingerprint: z.string().nullable().optional(),
-  inspectAction: z.enum(INSPECT_ACTIONS).optional(),
+  inspectAction: z.enum(INSPECT).optional(),
   inspectSelector: z.string().max(2000).optional(),
-  ttlMs: msSchema.optional(),
-  now: dateSchema.optional(),
+  ttlMs: msS.optional(),
+  now: dtS.optional(),
 });
 const payloadSchema = z.object({
   actionLabel: z.string().nullable().optional(),
   effectClass: z.enum(EFFECTS).nullable().optional(),
   generation: z.number().int().min(1),
   instructions: z.string(),
-  interventionId: idSchema,
+  interventionId: idS,
   kind: z.enum(KINDS),
-  leaseId: idSchema,
+  leaseId: idS,
   pageFingerprint: z.string().nullable(),
-  processRunId: idSchema.nullable(),
-  profileId: idSchema,
-  runnerId: idSchema,
-  stepId: idSchema.nullable(),
+  processRunId: idS.nullable(),
+  profileId: idS,
+  runnerId: idS,
+  stepId: idS.nullable(),
   url: z.string().nullable(),
 });
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type BrowserOp = "browser.open" | "browser.act" | "browser.inspect" | "browser.close";
-type RunnerHubLike = Pick<RunnerHub, "isOnline" | "has" | "call">;
-
-export type BrowserInterventionRow = typeof schema.browserInterventions.$inferSelect;
-export type DecisionRow = typeof schema.decisionItems.$inferSelect;
+type HubLike = Pick<RunnerHub, "isOnline" | "has" | "call">;
+type InspectAction = (typeof INSPECT)[number];
+type OpenFail = "not_found" | "lease_expired" | "stale_generation" | "invalid_state";
+type LeaseRow = typeof bs.$inferSelect;
+type ProfileRow = typeof bp.$inferSelect;
+export type BrowserInterventionRow = typeof bi.$inferSelect;
+export type DecisionRow = typeof di.$inferSelect;
 export interface BrowserRunnerCallOptions {
   agent?: null;
   sector?: AuthorizedSectorScope;
@@ -124,22 +109,22 @@ export interface BrowserRunnerHub {
     opts?: BrowserRunnerCallOptions,
   ): Promise<T>;
 }
-export function adaptBrowserRunnerHub(runnersHub: RunnerHubLike): BrowserRunnerHub {
+export function adaptBrowserRunnerHub(hub: HubLike): BrowserRunnerHub {
   return {
-    isOnline: (runnerId) => runnersHub.isOnline(runnerId),
-    has: (runnerId, feature) => runnersHub.has(runnerId, feature),
+    isOnline: (id) => hub.isOnline(id),
+    has: (id, feature) => hub.has(id, feature),
     call: <T = unknown>(
-      runnerId: string,
+      id: string,
       op: BrowserOp,
       args: Record<string, unknown>,
       opts?: BrowserRunnerCallOptions,
-    ): Promise<T> => runnersHub.call<typeof op, T>(runnerId, op, args as OpArgs<typeof op>, opts),
+    ) => hub.call<typeof op, T>(id, op, args as OpArgs<typeof op>, opts),
   };
 }
 export interface ProcessBrowserInterventionDeps {
   db: Db;
   now?: () => Date;
-  runners?: BrowserRunnerHub | RunnerHubLike;
+  runners?: BrowserRunnerHub | HubLike;
 }
 export type OpenProcessBrowserInterventionInput = z.input<typeof openSchema>;
 export type OpenProcessBrowserInterventionResult =
@@ -150,12 +135,7 @@ export type OpenProcessBrowserInterventionResult =
       lease: BrowserSessionLease;
       payload: BrowserInterventionDecisionPayload;
     }
-  | {
-      ok: false;
-      reason: "not_found" | "lease_expired" | "stale_generation" | "invalid_state";
-      message: string;
-      lease?: BrowserSessionLease;
-    };
+  | { ok: false; reason: OpenFail; message: string; lease?: BrowserSessionLease };
 export type ExpireProcessBrowserInterventionsInput = z.input<typeof expireSchema>;
 export interface ExpiredBrowserIntervention {
   interventionId: string;
@@ -204,237 +184,256 @@ export type ResumeProcessBrowserInterventionResult =
       message: string;
     };
 
-const ENTER_MESSAGES = {
-  not_found: "Browser session lease was not found",
-  lease_expired: "Browser session lease has expired",
-  stale_generation: "Browser session lease generation does not match",
-  invalid_state: "Browser session lease is not active",
+const M = {
+  noLease: "Browser session lease was not found",
+  leaseMiss: "Browser session lease is missing",
+  expired: "Browser session lease has expired",
+  staleGen: "Browser session lease generation does not match",
+  notActive: "Browser session lease is not active",
+  notWait: "Browser session lease is not waiting for human input",
+  noInt: "Browser intervention was not found",
+  intExp: "Browser intervention has expired",
+  noDec: "Linked decision item was not found",
+  decPend: "Browser intervention decision is still pending",
+  decRej: "Browser intervention decision was not approved",
+  badPay: "Browser intervention decision does not match the intervention",
+  leaseMis: "Browser session lease does not match the intervention payload",
+  noProf: "Browser profile is unavailable",
+  noRnr: "Assigned runner is unavailable",
+  noSec: "Sector is unavailable",
+  noGrant: "Runner is not granted to this sector",
 } as const;
-const LEASE_RESUME_MAP = {
-  not_found: ["lease_missing", "Browser session lease is missing"],
-  invalid_state: ["lease_inactive", "Browser session lease is not waiting for human input"],
-  profile_inactive: ["profile_unavailable", "Browser profile is unavailable"],
-  runner_unavailable: ["runner_unavailable", "Assigned runner is unavailable"],
-  sector_unavailable: ["sector_unavailable", "Sector is unavailable"],
-  no_runner_grant: ["no_runner_grant", "Runner is not granted to this sector"],
-  lease_expired: ["lease_expired", "Browser session lease has expired"],
-  stale_generation: ["stale_generation", "Browser session lease generation does not match"],
-} as const satisfies Record<string, readonly [ResumeProcessBrowserInterventionFailureReason, string]>;
 
-function parseInput<T extends z.ZodType>(validator: T, input: unknown): z.infer<T> {
-  const result = validator.safeParse(input);
-  if (!result.success) {
-    throw badRequest("Invalid browser intervention input", { issues: z.treeifyError(result.error) });
-  }
-  return result.data;
-}
-
-const resolveNow = (deps: ProcessBrowserInterventionDeps, explicit?: Date) =>
-  explicit ?? deps.now?.() ?? new Date();
-const toHub = (h: BrowserRunnerHub | RunnerHubLike) => adaptBrowserRunnerHub(h as RunnerHubLike);
+const parse = <T extends z.ZodType>(v: T, input: unknown): z.infer<T> => {
+  const r = v.safeParse(input);
+  if (!r.success) throw badRequest("Invalid browser intervention input", { issues: z.treeifyError(r.error) });
+  return r.data;
+};
+const one = async <T>(q: Promise<T[]>): Promise<T | null> => (await q)[0] ?? null;
+const must = <T>(r: T | undefined, msg: string): T => {
+  if (!r) throw new Error(msg);
+  return r;
+};
+const nowOf = (deps: ProcessBrowserInterventionDeps, exp?: Date) => exp ?? deps.now?.() ?? new Date();
 const isOpen = (s: BrowserInterventionRow["status"]) => s === "pending" || s === "active";
-const leaseWhere = (ws: string, sec: string, id: string) =>
-  and(eq(bs.workspaceId, ws), eq(bs.sectorId, sec), eq(bs.id, id));
-const profileWhere = (ws: string, sec: string, rnr: string, id: string) =>
-  and(eq(bp.workspaceId, ws), eq(bp.sectorId, sec), eq(bp.runnerId, rnr), eq(bp.id, id));
-const failOpen = (
-  reason: "not_found" | "lease_expired" | "stale_generation" | "invalid_state",
-  message: string,
-  lease?: BrowserSessionLease,
-): Extract<OpenProcessBrowserInterventionResult, { ok: false }> =>
-  lease ? { ok: false, reason, message, lease } : { ok: false, reason, message };
-const failResume = (
+const isApp = (d: DecisionRow) => d.status === "resolved" && d.resolution?.choice === "approve";
+const isLive = (r: { revokedAt: Date | null; removedAt: Date | null } | null) =>
+  !!r && !r.revokedAt && !r.removedAt;
+const isStale = (l: LeaseRow, now: Date) =>
+  l.expiresAt <= now || (l.state === "waiting_human" && (!l.humanWaitUntil || l.humanWaitUntil <= now));
+const addMs = (base: Date, ms: number) => {
+  const next = new Date(base.getTime() + ms);
+  if (!Number.isFinite(next.getTime())) throw badRequest("Duration overflows valid timestamp");
+  return next;
+};
+const fO = (reason: OpenFail, message: string, lease?: BrowserSessionLease) =>
+  ({ ok: false, reason, message, ...(lease ? { lease } : {}) }) as const;
+const fR = (
   reason: ResumeProcessBrowserInterventionFailureReason,
   message: string,
   requireReapproval = true,
-): Extract<ResumeProcessBrowserInterventionResult, { ok: false }> => ({
-  ok: false,
-  reason,
-  requireReapproval,
-  message,
-});
-
-function toLease(row: typeof bs.$inferSelect): BrowserSessionLease {
-  const { workspaceId: _, acquiredAt, expiresAt, humanWaitUntil, releasedAt, ...rest } = row;
+) => ({ ok: false, reason, requireReapproval, message }) as const;
+const iso = (d: Date | null) => d?.toISOString() ?? null;
+const toLease = (r: LeaseRow): BrowserSessionLease => {
+  const { workspaceId: _, ...rest } = r;
   return {
     ...rest,
-    acquiredAt: acquiredAt.toISOString(),
-    expiresAt: expiresAt.toISOString(),
-    humanWaitUntil: humanWaitUntil?.toISOString() ?? null,
-    releasedAt: releasedAt?.toISOString() ?? null,
+    acquiredAt: r.acquiredAt.toISOString(),
+    expiresAt: r.expiresAt.toISOString(),
+    humanWaitUntil: iso(r.humanWaitUntil),
+    releasedAt: iso(r.releasedAt),
   };
-}
+};
+const toProf = (r: ProfileRow): BrowserProfile => {
+  const { workspaceId: _, ...rest } = r;
+  return {
+    ...rest,
+    portalDomains: [...r.portalDomains],
+    lastUsedAt: iso(r.lastUsedAt),
+    createdAt: r.createdAt.toISOString(),
+    updatedAt: r.updatedAt.toISOString(),
+  };
+};
+const intW = (w: string, s: string, id: string) =>
+  and(eq(bi.workspaceId, w), eq(bi.sectorId, s), eq(bi.id, id), isNull(bi.agentId));
+const profW = (w: string, s: string, r: string, id: string) =>
+  and(eq(bp.workspaceId, w), eq(bp.sectorId, s), eq(bp.runnerId, r), eq(bp.id, id));
+const leaseW = (w: string, s: string, id: string) =>
+  and(eq(bs.workspaceId, w), eq(bs.sectorId, s), eq(bs.id, id));
+const decW = (w: string, s: string, id: string) =>
+  and(eq(di.workspaceId, w), eq(di.sectorId, s), eq(di.id, id));
+const decOk = (d: DecisionRow, r: BrowserInterventionRow) =>
+  d.kind === "process_ask" && d.processRunId === r.processRunId;
+const payOk = (p: BrowserInterventionDecisionPayload, r: BrowserInterventionRow, d: DecisionRow) =>
+  p.interventionId === r.id &&
+  p.runnerId === r.runnerId &&
+  p.profileId === r.profileId &&
+  p.leaseId === r.leaseId &&
+  p.processRunId === r.processRunId &&
+  p.stepId === r.stepId &&
+  p.url === r.url &&
+  (d.effect ?? null) === (p.effectClass ?? null);
 
-async function lockTenantAndRunner(tx: Tx, workspaceId: string, runnerId: string) {
-  const [ws] = await tx
-    .select({ id: workspaces.id })
-    .from(workspaces)
-    .where(eq(workspaces.id, workspaceId))
-    .for("key share");
-  if (!ws) return { wsOk: false, runner: null };
-  const [runner] = await tx
-    .select({ id: runners.id, revokedAt: runners.revokedAt, removedAt: runners.removedAt })
-    .from(runners)
-    .where(and(eq(runners.workspaceId, workspaceId), eq(runners.id, runnerId)))
-    .for("share");
-  return { wsOk: true, runner: runner ?? null };
-}
-
-async function bestEffortRelease(
-  db: Db,
-  scope: { workspaceId: string; sectorId: string; leaseId: string; expectedGeneration: number; now: Date },
+async function lockAll(
+  tx: Tx,
+  w: string,
+  rId: string,
+  sId: string,
+  wg: boolean,
+  pId: string | null,
+  lId: string | null,
+  strict = false,
 ) {
-  try {
-    await releaseBrowserSessionLease(db, scope);
-  } catch (err) {
-    log.warn("browser_intervention.cleanup_release_failed", { leaseId: scope.leaseId, err });
+  const ws = await one(tx.select({ id: wsTbl.id }).from(wsTbl).where(eq(wsTbl.id, w)).for("key share"));
+  if (!ws)
+    return { wsOk: false as const, runner: null, sector: null, grant: null, profile: null, lease: null };
+  const rW = and(eq(rnr.workspaceId, w), eq(rnr.id, rId));
+  const sW = and(eq(sec.workspaceId, w), eq(sec.id, sId));
+  const gW = and(
+    eq(sg.workspaceId, w),
+    eq(sg.sectorId, sId),
+    eq(sg.resourceKind, "runner"),
+    eq(sg.resourceId, rId),
+    inArray(sg.mode, MODES),
+    isNull(sg.revokedAt),
+  );
+  const pW = strict && pId ? profW(w, sId, rId, pId) : and(eq(bp.workspaceId, w), eq(bp.id, pId ?? ""));
+  const lW = strict && lId ? leaseW(w, sId, lId) : and(eq(bs.workspaceId, w), eq(bs.id, lId ?? ""));
+  const runner = await one(tx.select().from(rnr).where(rW).for("share"));
+  const sector = await one(tx.select().from(sec).where(sW).for("share"));
+  const grant = wg ? await one(tx.select({ id: sg.id }).from(sg).where(gW).for("share")) : null;
+  const profile = pId ? await one(tx.select().from(bp).where(pW).for("update")) : null;
+  const lease = lId ? await one(tx.select().from(bs).where(lW).for("update")) : null;
+  return { wsOk: true as const, runner, sector, grant, profile, lease };
+}
+
+const lockInt = (tx: Tx, where: ReturnType<typeof and>) =>
+  one(tx.select().from(bi).where(where).for("update"));
+const lockDec = (tx: Tx, where: ReturnType<typeof and>) =>
+  one(tx.select().from(di).where(where).for("share"));
+const closeLease = (tx: Tx, id: string, state: "released" | "expired", now: Date) =>
+  tx.update(bs).set({ state, releasedAt: now }).where(eq(bs.id, id)).returning();
+async function checkLease(tx: Tx, l: LeaseRow, gen: number, req: "active" | "waiting_human", now: Date) {
+  if (l.state === "released") return { kind: "inactive" as const, lease: l };
+  if (l.state === "expired") return { kind: "expired" as const, lease: l };
+  if (isStale(l, now)) {
+    const [exp] = await closeLease(tx, l.id, "expired", now);
+    return { kind: "expired" as const, lease: must(exp, "lease expire failed") };
   }
+  if (l.generation !== gen) return { kind: "stale" as const, lease: l };
+  return l.state !== req ? { kind: "inactive" as const, lease: l } : null;
+}
+function decErr(r: BrowserInterventionRow | null, d: DecisionRow | null, now: Date) {
+  if (!r) return fR("intervention_not_found", M.noInt);
+  if (!isOpen(r.status))
+    return fR("intervention_closed", `Browser intervention is already closed (${r.status})`);
+  if (r.expiresAt <= now) return fR("intervention_expired", M.intExp);
+  if (!d) return fR("decision_missing", M.noDec);
+  if (d.subjectKind !== "browser_intervention" || d.subjectId !== r.id || !decOk(d, r))
+    return fR("invalid_payload", M.badPay);
+  if (d.status === "pending") return fR("decision_pending", M.decPend, false);
+  return isApp(d) ? null : fR("decision_rejected", M.decRej);
 }
 
 export async function openProcessBrowserIntervention(
   deps: ProcessBrowserInterventionDeps,
   input: OpenProcessBrowserInterventionInput,
 ): Promise<OpenProcessBrowserInterventionResult> {
-  const data = parseInput(openSchema, input);
-  const now = resolveNow(deps, data.now);
-  const effectClass: EffectClass = data.effectClass ?? "K3";
-  const lWhere = leaseWhere(data.workspaceId, data.sectorId, data.leaseId);
-  const pWhere = profileWhere(data.workspaceId, data.sectorId, data.runnerId, data.profileId);
-  const [pre] = await deps.db
-    .select({ profileId: bs.profileId, runnerId: bs.runnerId, profileStatus: bp.status })
-    .from(bs)
-    .leftJoin(
-      bp,
-      and(
-        eq(bp.workspaceId, bs.workspaceId),
-        eq(bp.sectorId, bs.sectorId),
-        eq(bp.runnerId, data.runnerId),
-        eq(bp.id, data.profileId),
-      ),
-    )
-    .where(lWhere);
-  if (!pre) return failOpen("not_found", ENTER_MESSAGES.not_found);
-  if (pre.profileId !== data.profileId || pre.runnerId !== data.runnerId)
-    return failOpen("invalid_state", "Browser session lease does not match profile or runner");
-  if (!pre.profileStatus) return failOpen("not_found", "Browser profile was not found");
-  if (pre.profileStatus !== "active")
-    return failOpen("invalid_state", `Browser profile is not active (${pre.profileStatus})`);
-
-  const entered = await enterBrowserHumanWait(deps.db, {
-    workspaceId: data.workspaceId,
-    sectorId: data.sectorId,
-    leaseId: data.leaseId,
-    expectedGeneration: data.expectedGeneration,
-    ...(data.pageFingerprint !== undefined ? { pageFingerprint: data.pageFingerprint } : {}),
-    ...(data.humanWaitMs !== undefined ? { humanWaitMs: data.humanWaitMs } : {}),
-    now,
+  const d = parse(openSchema, input);
+  const { workspaceId: w, sectorId: s, runnerId: r, profileId: pId, leaseId: lId, kind, instructions } = d;
+  const effect = d.effectClass ?? "K3";
+  return deps.db.transaction<OpenProcessBrowserInterventionResult>(async (tx) => {
+    const lk = await lockAll(tx, w, r, s, true, pId, lId, true);
+    if (!lk.wsOk || !isLive(lk.runner)) return fO("not_found", "Workspace or runner is unavailable");
+    if (!lk.sector || lk.sector.archivedAt) return fO("not_found", M.noSec);
+    if (lk.sector.status !== "active") return fO("invalid_state", "Sector is not active");
+    if (!lk.grant) return fO("invalid_state", M.noGrant);
+    if (!lk.profile) return fO("not_found", "Browser profile was not found");
+    if (lk.profile.status !== "active")
+      return fO("invalid_state", `Browser profile is not active (${lk.profile.status})`);
+    if (!lk.lease) return fO("not_found", M.noLease);
+    if (lk.lease.profileId !== pId || lk.lease.runnerId !== r)
+      return fO("invalid_state", "Browser session lease does not match profile or runner");
+    const now = nowOf(deps, d.now);
+    const due = addMs(now, d.humanWaitMs ?? DEFAULT_HUMAN_WAIT_TTL_MS);
+    const bad = await checkLease(tx, lk.lease, d.expectedGeneration, "active", now);
+    if (bad) {
+      if (bad.kind === "expired") return fO("lease_expired", M.expired, toLease(bad.lease));
+      if (bad.kind === "stale") return fO("stale_generation", M.staleGen, toLease(bad.lease));
+      return fO("invalid_state", M.notActive, toLease(bad.lease));
+    }
+    const expiresAt = new Date(Math.max(lk.lease.expiresAt.getTime(), due.getTime()));
+    const fp = d.pageFingerprint !== undefined ? { pageFingerprint: d.pageFingerprint } : {};
+    const lPatch = { state: "waiting_human" as const, humanWaitUntil: due, expiresAt, ...fp };
+    const base = {
+      runnerId: r,
+      processRunId: d.processRunId ?? null,
+      stepId: d.stepId ?? null,
+      profileId: pId,
+      leaseId: lId,
+      kind,
+      instructions,
+      url: d.url ?? null,
+    };
+    const [uLease] = await tx.update(bs).set(lPatch).where(eq(bs.id, lk.lease.id)).returning();
+    const lease = must(uLease, "lease wait update failed");
+    const id = newId("bi");
+    const label = d.actionLabel ?? null;
+    const payload: BrowserInterventionDecisionPayload = {
+      ...base,
+      actionLabel: label,
+      effectClass: effect,
+      generation: lease.generation,
+      interventionId: id,
+      pageFingerprint: lease.pageFingerprint,
+    };
+    const [intervention] = await tx
+      .insert(bi)
+      .values({
+        ...base,
+        id,
+        workspaceId: w,
+        agentId: null,
+        sectorId: s,
+        status: "pending",
+        createdAt: now,
+        expiresAt: due,
+      })
+      .returning();
+    const title =
+      d.title ??
+      (label
+        ? `Browser intervention required: ${label}`.slice(0, 200)
+        : `Browser intervention required (${kind})`);
+    const decIn = {
+      workspaceId: w,
+      sectorId: s,
+      processRunId: base.processRunId,
+      kind: "process_ask" as const,
+      title,
+      summary: d.summary ?? instructions,
+      effect,
+      subjectKind: "browser_intervention",
+      subjectId: id,
+      payload: { ...payload, options: ["approve", "reject"], allowFreeText: false },
+      dedupeKey: `browser_intervention:${lId}:${lease.generation}`,
+      dueAt: due,
+      createdBy: null,
+    };
+    const { row: decision } = await enqueueDecision(tx, decIn);
+    return {
+      ok: true,
+      intervention: must(intervention, "intervention insert failed"),
+      decision,
+      lease: toLease(lease),
+      payload,
+    };
   });
-  if (!entered.ok)
-    return failOpen(
-      entered.reason,
-      ENTER_MESSAGES[entered.reason],
-      "lease" in entered ? entered.lease : undefined,
-    );
-  const release = () =>
-    bestEffortRelease(deps.db, {
-      workspaceId: data.workspaceId,
-      sectorId: data.sectorId,
-      leaseId: entered.lease.id,
-      expectedGeneration: entered.lease.generation,
-      now,
-    });
-  try {
-    const expiresAt = entered.lease.humanWaitUntil ? new Date(entered.lease.humanWaitUntil) : null;
-    if (!expiresAt || !Number.isFinite(expiresAt.getTime()))
-      throw new Error("Browser session human wait deadline is invalid");
-    const result = await deps.db.transaction<OpenProcessBrowserInterventionResult>(async (tx) => {
-      const { wsOk, runner } = await lockTenantAndRunner(tx, data.workspaceId, data.runnerId);
-      const [profile] = await tx.select({ status: bp.status }).from(bp).where(pWhere).for("update");
-      const [lease] = await tx.select().from(bs).where(lWhere).for("update");
-      const leaseView = lease ? toLease(lease) : undefined;
-      if (!wsOk || !runner || runner.revokedAt !== null || runner.removedAt !== null)
-        return failOpen("not_found", "Workspace or runner is unavailable", leaseView);
-      if (!profile) return failOpen("not_found", "Browser profile was not found", leaseView);
-      if (profile.status !== "active")
-        return failOpen("invalid_state", `Browser profile is not active (${profile.status})`, leaseView);
-      if (!lease) return failOpen("not_found", ENTER_MESSAGES.not_found);
-      if (lease.profileId !== data.profileId || lease.runnerId !== data.runnerId)
-        return failOpen("invalid_state", "Browser session lease does not match profile or runner", leaseView);
-      if (lease.generation !== entered.lease.generation)
-        return failOpen("stale_generation", "Browser session lease generation changed", leaseView);
-      if (lease.state !== "waiting_human" || lease.releasedAt !== null) {
-        return failOpen(
-          lease.state === "expired" ? "lease_expired" : "invalid_state",
-          lease.state === "expired"
-            ? ENTER_MESSAGES.lease_expired
-            : "Browser session lease is not waiting for human input",
-          leaseView,
-        );
-      }
-      const interventionId = newId("bi");
-      const { workspaceId, sectorId, runnerId, profileId, kind, instructions } = data;
-      const processRunId = data.processRunId ?? null;
-      const stepId = data.stepId ?? null;
-      const url = data.url ?? null;
-      const actionLabel = data.actionLabel ?? null;
-      const leaseId = entered.lease.id;
-      const generation = entered.lease.generation;
-      const shared = { runnerId, processRunId, stepId, profileId, leaseId, kind, instructions, url };
-      const payload: BrowserInterventionDecisionPayload = {
-        ...shared,
-        actionLabel,
-        effectClass,
-        generation,
-        interventionId,
-        pageFingerprint: entered.lease.pageFingerprint,
-      };
-      const [intervention] = await tx
-        .insert(bi)
-        .values({
-          ...shared,
-          id: interventionId,
-          workspaceId,
-          agentId: null,
-          sectorId,
-          status: "pending",
-          createdAt: now,
-          expiresAt,
-        })
-        .returning();
-      if (!intervention) throw new Error("Browser intervention insert returned nothing");
-      const title =
-        data.title ??
-        (actionLabel
-          ? `Browser intervention required: ${actionLabel}`.slice(0, 200)
-          : `Browser intervention required (${kind})`);
-      const { row: decision } = await enqueueDecision(tx, {
-        workspaceId,
-        sectorId,
-        processRunId,
-        kind: "process_ask",
-        title,
-        summary: data.summary ?? instructions,
-        effect: effectClass,
-        subjectKind: "browser_intervention",
-        subjectId: interventionId,
-        payload: { ...payload, options: ["approve", "reject"], allowFreeText: false },
-        dedupeKey: `browser_intervention:${leaseId}:${generation}`,
-        dueAt: expiresAt,
-        createdBy: null,
-      });
-      return { ok: true, intervention, decision, lease: entered.lease, payload };
-    });
-    if (!result.ok) await release();
-    return result;
-  } catch (err) {
-    await release();
-    throw err;
-  }
 }
 
-async function expireCandidate(
-  db: Db,
-  candidate: {
+async function expireOne(
+  deps: ProcessBrowserInterventionDeps,
+  c: {
     id: string;
     workspaceId: string;
     sectorId: string | null;
@@ -442,91 +441,64 @@ async function expireCandidate(
     profileId: string | null;
     leaseId: string | null;
   },
-  now: Date,
+  expNow?: Date,
 ): Promise<ExpiredBrowserIntervention | null> {
-  if (!candidate.sectorId) return null;
-  const ws = candidate.workspaceId;
-  return db.transaction(async (tx) => {
-    const { wsOk } = await lockTenantAndRunner(tx, ws, candidate.runnerId);
-    if (!wsOk) return null;
-    const [lockedProfile] = candidate.profileId
-      ? await tx
-          .select({ profileKey: bp.profileKey })
-          .from(bp)
-          .where(and(eq(bp.workspaceId, ws), eq(bp.id, candidate.profileId)))
-          .for("update")
-      : [];
-    const [lockedLease] = candidate.leaseId
-      ? await tx
-          .select({ id: bs.id, state: bs.state })
-          .from(bs)
-          .where(and(eq(bs.workspaceId, ws), eq(bs.id, candidate.leaseId)))
-          .for("update")
-      : [];
-    const [row] = await tx
-      .select()
-      .from(bi)
-      .where(and(eq(bi.workspaceId, ws), eq(bi.id, candidate.id), isNull(bi.agentId)))
-      .for("update", { skipLocked: true });
+  if (!c.sectorId) return null;
+  const { workspaceId: w, sectorId: s } = c;
+  return deps.db.transaction(async (tx) => {
+    const lk = await lockAll(tx, w, c.runnerId, s, false, c.profileId, c.leaseId);
+    if (!lk.wsOk) return null;
+    const iW = and(eq(bi.workspaceId, w), eq(bi.id, c.id), isNull(bi.agentId));
+    const row = await one(tx.select().from(bi).where(iW).for("update", { skipLocked: true }));
     if (
       !row ||
       row.agentId !== null ||
-      row.sectorId === null ||
-      !isOpen(row.status) ||
-      row.expiresAt.getTime() > now.getTime() ||
-      lockedLease?.state === "active"
-    ) {
+      row.sectorId !== s ||
+      row.runnerId !== c.runnerId ||
+      (row.profileId && row.profileId !== lk.profile?.id) ||
+      (row.leaseId && row.leaseId !== lk.lease?.id)
+    )
       return null;
-    }
-    const pending = await tx
-      .select({ id: di.id })
-      .from(di)
-      .where(
-        and(
-          eq(di.workspaceId, ws),
-          eq(di.sectorId, row.sectorId),
-          eq(di.subjectKind, "browser_intervention"),
-          eq(di.subjectId, row.id),
-          eq(di.status, "pending"),
-        ),
-      )
-      .orderBy(asc(di.id))
-      .for("update");
-    await tx
-      .update(bi)
-      .set({ status: "expired", handledAt: now })
-      .where(and(eq(bi.workspaceId, ws), eq(bi.id, row.id)));
-    const leaseExpired = lockedLease?.state === "waiting_human";
-    if (leaseExpired && lockedLease) {
+    const pW = and(
+      eq(di.workspaceId, w),
+      eq(di.sectorId, s),
+      eq(di.subjectKind, "browser_intervention"),
+      eq(di.subjectId, row.id),
+      eq(di.status, "pending"),
+    );
+    const pend = await tx.select({ id: di.id }).from(di).where(pW).orderBy(asc(di.id)).for("update");
+    const now = nowOf(deps, expNow);
+    const hasL = row.leaseId !== null && lk.lease?.id === row.leaseId;
+    if (hasL && lk.lease?.state === "active") return null;
+    const waitL = hasL && lk.lease?.state === "waiting_human";
+    const closed = row.status === "expired" || row.status === "canceled";
+    if (isOpen(row.status)) {
+      if (row.expiresAt > now) return null;
       await tx
-        .update(bs)
-        .set({ state: "expired", releasedAt: now })
-        .where(and(eq(bs.workspaceId, ws), eq(bs.id, lockedLease.id)));
-    }
-    if (pending.length > 0) {
+        .update(bi)
+        .set({ status: "expired", handledAt: now })
+        .where(and(eq(bi.workspaceId, w), eq(bi.id, row.id)));
+    } else if (!closed || (!waitL && !pend.length)) return null;
+    const cancel = closed && row.status === "canceled";
+    if (waitL && lk.lease) await closeLease(tx, lk.lease.id, cancel ? "released" : "expired", now);
+    if (pend.length) {
+      const pIds = pend.map((x) => x.id);
+      const decW2 = and(eq(di.workspaceId, w), inArray(di.id, pIds));
       await tx
         .update(di)
-        .set({ status: "expired", updatedAt: now })
-        .where(
-          and(
-            eq(di.workspaceId, ws),
-            inArray(
-              di.id,
-              pending.map((d) => d.id),
-            ),
-          ),
-        );
+        .set({ status: cancel ? "canceled" : "expired", updatedAt: now })
+        .where(decW2);
     }
     return {
       interventionId: row.id,
-      workspaceId: ws,
-      sectorId: row.sectorId,
+      workspaceId: w,
+      sectorId: s,
       runnerId: row.runnerId,
       profileId: row.profileId,
-      profileKey: lockedProfile?.profileKey ?? null,
+      profileKey: row.profileId ? (lk.profile?.profileKey ?? null) : null,
       leaseId: row.leaseId,
-      decisionItemId: pending[pending.length - 1]?.id ?? null,
-      leaseExpired,
+      decisionItemId: pend.at(-1)?.id ?? null,
+      leaseExpired: waitL,
       runnerCloseAttempted: false,
       runnerClosed: false,
     };
@@ -537,114 +509,109 @@ export async function expireProcessBrowserInterventions(
   deps: ProcessBrowserInterventionDeps,
   input: ExpireProcessBrowserInterventionsInput = {},
 ): Promise<ExpiredBrowserIntervention[]> {
-  const data = parseInput(expireSchema, input);
-  const now = resolveNow(deps, data.now);
-  const { workspaceId, sectorId, runnerId } = data;
-  const candidates = await deps.db
-    .select({
-      id: bi.id,
-      workspaceId: bi.workspaceId,
-      sectorId: bi.sectorId,
-      runnerId: bi.runnerId,
-      profileId: bi.profileId,
-      leaseId: bi.leaseId,
-    })
+  const d = parse(expireSchema, input);
+  const now = nowOf(deps, d.now);
+  const sL = sql`exists (select 1 from ${bs} where ${bs.workspaceId} = ${bi.workspaceId} and ${bs.id} = ${bi.leaseId} and ${bs.state} = 'waiting_human')`;
+  const pD = sql`exists (select 1 from ${di} where ${di.workspaceId} = ${bi.workspaceId} and ${di.sectorId} = ${bi.sectorId} and ${di.subjectKind} = 'browser_intervention' and ${di.subjectId} = ${bi.id} and ${di.status} = 'pending')`;
+  const cond = and(
+    isNull(bi.agentId),
+    or(and(inArray(bi.status, OPEN), lte(bi.expiresAt, now)), and(inArray(bi.status, RECONCILE), or(sL, pD))),
+    d.workspaceId ? eq(bi.workspaceId, d.workspaceId) : undefined,
+    d.sectorId ? eq(bi.sectorId, d.sectorId) : undefined,
+    d.runnerId ? eq(bi.runnerId, d.runnerId) : undefined,
+  );
+  const cols = {
+    id: bi.id,
+    workspaceId: bi.workspaceId,
+    sectorId: bi.sectorId,
+    runnerId: bi.runnerId,
+    profileId: bi.profileId,
+    leaseId: bi.leaseId,
+  };
+  const rows = await deps.db
+    .select(cols)
     .from(bi)
-    .where(
-      and(
-        isNull(bi.agentId),
-        inArray(bi.status, OPEN_STATUSES),
-        lte(bi.expiresAt, now),
-        workspaceId ? eq(bi.workspaceId, workspaceId) : undefined,
-        sectorId ? eq(bi.sectorId, sectorId) : undefined,
-        runnerId ? eq(bi.runnerId, runnerId) : undefined,
-      ),
-    )
+    .where(cond)
     .orderBy(asc(bi.expiresAt), asc(bi.id))
-    .limit(data.batchSize ?? DEFAULT_EXPIRE_BATCH_SIZE);
-
-  const expired: ExpiredBrowserIntervention[] = [];
-  for (const candidate of candidates) {
-    const item = await expireCandidate(deps.db, candidate, now);
-    if (item) expired.push(item);
+    .limit(d.batchSize ?? 100);
+  const out: ExpiredBrowserIntervention[] = [];
+  for (const c of rows) {
+    const item = await expireOne(deps, c, d.now);
+    if (item) out.push(item);
   }
-  if (!deps.runners) return expired;
-  const hub = toHub(deps.runners);
-  const timeoutMs = data.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
-  for (const item of expired) {
-    const { workspaceId: ws, sectorId: sec, runnerId: rnr, profileKey, interventionId } = item;
-    if (!profileKey || !hub.isOnline(rnr)) continue;
+  if (!deps.runners) return out;
+  const hub = adaptBrowserRunnerHub(deps.runners as HubLike);
+  const timeoutMs = d.closeTimeoutMs ?? 10_000;
+  for (const it of out) {
+    if (!it.profileKey || !hub.isOnline(it.runnerId)) continue;
     try {
       const scope = await removalSectorScope(deps.db, {
-        workspaceId: ws,
-        sectorId: sec,
+        workspaceId: it.workspaceId,
+        sectorId: it.sectorId,
         agentId: null,
-        runnerId: rnr,
+        runnerId: it.runnerId,
       });
       if (!scope) continue;
-      item.runnerCloseAttempted = true;
+      it.runnerCloseAttempted = true;
       await hub.call(
-        rnr,
+        it.runnerId,
         "browser.close",
-        { profileId: profileKey },
+        { profileId: it.profileKey },
         { agent: null, sector: scope, timeoutMs },
       );
-      item.runnerClosed = true;
+      it.runnerClosed = true;
     } catch (err) {
       log.warn("browser_intervention.expire_close_failed", {
-        interventionId,
-        runnerId: rnr,
-        profileKey,
+        interventionId: it.interventionId,
+        runnerId: it.runnerId,
+        profileKey: it.profileKey,
         err,
       });
     }
   }
-  return expired;
+  return out;
 }
 
-type InspectAction = (typeof INSPECT_ACTIONS)[number];
-
-const resolveInspectAction = (
-  explicit: InspectAction | undefined,
-  actionLabel: string | null | undefined,
-): InspectAction => {
-  if (explicit) return explicit;
-  return (INSPECT_ACTIONS as readonly string[]).includes(actionLabel ?? "")
-    ? (actionLabel as InspectAction)
-    : "click";
-};
-
-async function inspectLivePage(
+async function inspectLive(
   deps: ProcessBrowserInterventionDeps,
-  scope: {
+  sc: {
     workspaceId: string;
     sectorId: string;
     interventionId: string;
     inspectAction?: InspectAction;
     inspectSelector?: string;
   },
-  payload: BrowserInterventionDecisionPayload,
-  profileKey: string,
-): Promise<{ currentUrl: string | null; currentPageFingerprint: string | null }> {
-  const empty = { currentUrl: null, currentPageFingerprint: null };
+  p: BrowserInterventionDecisionPayload,
+  key: string,
+) {
+  const empty = { currentUrl: null as string | null, currentPageFingerprint: null as string | null };
   if (!deps.runners) return empty;
-  const hub = toHub(deps.runners);
-  if (!hub.isOnline(payload.runnerId)) return empty;
-  const { workspaceId, sectorId, interventionId } = scope;
-  const { runnerId, leaseId } = payload;
+  const hub = adaptBrowserRunnerHub(deps.runners as HubLike);
+  if (!hub.isOnline(p.runnerId)) return empty;
   try {
-    const auth = await authorizeSectorPrincipal(deps.db, { workspaceId, sectorId, runnerId });
+    const auth = await authorizeSectorPrincipal(deps.db, {
+      workspaceId: sc.workspaceId,
+      sectorId: sc.sectorId,
+      runnerId: p.runnerId,
+    });
     if (!auth.ok) return empty;
-    const rawPolicy = await sectorPolicyOf(deps.db, workspaceId, sectorId);
-    const policy = resolveSectorProcessBrowserPolicy(rawPolicy, "agent");
+    const action =
+      sc.inspectAction ??
+      ((INSPECT as readonly string[]).includes(p.actionLabel ?? "")
+        ? (p.actionLabel as InspectAction)
+        : "click");
+    const policy = resolveSectorProcessBrowserPolicy(
+      await sectorPolicyOf(deps.db, sc.workspaceId, sc.sectorId),
+      "agent",
+    );
     const args = {
-      action: resolveInspectAction(scope.inspectAction, payload.actionLabel),
-      ...(scope.inspectSelector ? { selector: scope.inspectSelector } : {}),
+      action,
+      ...(sc.inspectSelector ? { selector: sc.inspectSelector } : {}),
       policy,
-      profileId: profileKey,
-      leaseOwner: leaseId,
+      profileId: key,
+      leaseOwner: p.leaseId,
     };
-    const res = await hub.call<BrowserInspectResult>(runnerId, "browser.inspect", args, {
+    const res = await hub.call<BrowserInspectResult>(p.runnerId, "browser.inspect", args, {
       agent: null,
       sector: auth.scope,
     });
@@ -653,138 +620,172 @@ async function inspectLivePage(
       currentPageFingerprint: typeof res?.fingerprint === "string" ? res.fingerprint : null,
     };
   } catch (err) {
-    log.warn("browser_intervention.resume_inspect_failed", { interventionId, runnerId, profileKey, err });
+    log.warn("browser_intervention.resume_inspect_failed", {
+      interventionId: sc.interventionId,
+      runnerId: p.runnerId,
+      profileKey: key,
+      err,
+    });
     return empty;
   }
+}
+
+async function closeRejected(
+  deps: ProcessBrowserInterventionDeps,
+  r: BrowserInterventionRow,
+  decId: string,
+  s: string,
+  expNow?: Date,
+) {
+  const { workspaceId: w, runnerId: rId, profileId: pId, leaseId: lId, id } = r;
+  await deps.db.transaction(async (tx) => {
+    const lk = await lockAll(tx, w, rId, s, false, pId, lId);
+    if (!lk.wsOk) return;
+    const li = await lockInt(tx, intW(w, s, id));
+    const ld = await lockDec(tx, decW(w, s, decId));
+    if (
+      !li ||
+      !isOpen(li.status) ||
+      li.runnerId !== rId ||
+      li.leaseId !== lId ||
+      !ld ||
+      !decOk(ld, li) ||
+      ld.status === "pending" ||
+      isApp(ld)
+    )
+      return;
+    const now = nowOf(deps, expNow);
+    await tx
+      .update(bi)
+      .set({ status: ld.status === "expired" ? "expired" : "canceled", handledAt: now })
+      .where(eq(bi.id, li.id));
+    if (li.leaseId && lk.lease?.id === li.leaseId && lk.lease.state === "waiting_human")
+      await closeLease(tx, lk.lease.id, "released", now);
+  });
 }
 
 export async function resumeProcessBrowserIntervention(
   deps: ProcessBrowserInterventionDeps,
   input: ResumeProcessBrowserInterventionInput,
 ): Promise<ResumeProcessBrowserInterventionResult> {
-  const data = parseInput(resumeSchema, input);
-  const now = resolveNow(deps, data.now);
-  const { workspaceId, sectorId, interventionId, decisionItemId } = data;
-  const [intervention] = await deps.db
-    .select()
-    .from(bi)
-    .where(
-      and(
-        eq(bi.workspaceId, workspaceId),
-        eq(bi.sectorId, sectorId),
-        eq(bi.id, interventionId),
-        isNull(bi.agentId),
-      ),
+  const d = parse(resumeSchema, input);
+  const { workspaceId: w, sectorId: s, interventionId: id, decisionItemId } = d;
+  const row = await one(
+    deps.db
+      .select()
+      .from(bi)
+      .where(intW(w, s, id)),
+  );
+  const dW =
+    row &&
+    and(
+      eq(di.workspaceId, w),
+      eq(di.sectorId, s),
+      eq(di.subjectKind, "browser_intervention"),
+      eq(di.subjectId, row.id),
+      decisionItemId !== undefined ? eq(di.id, decisionItemId) : undefined,
     );
-  if (!intervention) return failResume("intervention_not_found", "Browser intervention was not found");
-  if (!isOpen(intervention.status)) {
-    return failResume(
-      "intervention_closed",
-      `Browser intervention is already closed (${intervention.status})`,
-    );
+  const dec = dW
+    ? await one(deps.db.select().from(di).where(dW).orderBy(desc(di.createdAt), desc(di.id)).limit(1))
+    : null;
+  const preErr = decErr(row, dec, nowOf(deps, d.now));
+  if (preErr) {
+    if (preErr.reason === "decision_rejected" && row && dec) await closeRejected(deps, row, dec.id, s, d.now);
+    return preErr;
   }
-  if (intervention.expiresAt.getTime() <= now.getTime())
-    return failResume("intervention_expired", "Browser intervention has expired");
-  const [decision] = await deps.db
-    .select()
-    .from(di)
-    .where(
-      and(
-        eq(di.workspaceId, workspaceId),
-        eq(di.sectorId, sectorId),
-        eq(di.subjectKind, "browser_intervention"),
-        eq(di.subjectId, intervention.id),
-        decisionItemId !== undefined ? eq(di.id, decisionItemId) : undefined,
-      ),
+  const activeRow = row as BrowserInterventionRow;
+  const activeDec = dec as DecisionRow;
+  const parsed = payloadSchema.safeParse(activeDec.payload);
+  if (!parsed.success) return fR("invalid_payload", "Browser intervention decision payload is invalid");
+  const payload: BrowserInterventionDecisionPayload = parsed.data;
+  if (!payOk(payload, activeRow, activeDec)) return fR("invalid_payload", M.badPay);
+  const profile = await getBrowserProfile(deps.db, {
+    workspaceId: w,
+    sectorId: s,
+    profileId: payload.profileId,
+  });
+  if (profile?.status !== "active") return fR("profile_unavailable", M.noProf);
+  const lRow = await one(
+    deps.db
+      .select({ fp: bs.pageFingerprint })
+      .from(bs)
+      .where(leaseW(w, s, payload.leaseId)),
+  );
+  if (lRow && lRow.fp !== payload.pageFingerprint) return fR("invalid_payload", M.leaseMis);
+  const expPage = d.currentUrl !== undefined || d.currentPageFingerprint !== undefined;
+  const { currentUrl, currentPageFingerprint } = expPage
+    ? { currentUrl: d.currentUrl ?? null, currentPageFingerprint: d.currentPageFingerprint ?? null }
+    : await inspectLive(deps, d, payload, profile.profileKey);
+  return deps.db.transaction<ResumeProcessBrowserInterventionResult>(async (tx) => {
+    const lk = await lockAll(tx, w, payload.runnerId, s, true, payload.profileId, payload.leaseId, true);
+    const li = await lockInt(tx, intW(w, s, id));
+    const ld = await lockDec(tx, decW(w, s, activeDec.id));
+    const now = nowOf(deps, d.now);
+    if (!lk.wsOk) return fR("intervention_not_found", M.noInt);
+    const txErr = decErr(li, ld, now);
+    if (txErr) return txErr;
+    if (!payOk(payload, li as BrowserInterventionRow, ld as DecisionRow))
+      return fR("invalid_payload", M.badPay);
+    const l = lk.lease;
+    if (!l) return fR("lease_missing", M.leaseMiss);
+    if (
+      l.profileId !== payload.profileId ||
+      l.runnerId !== payload.runnerId ||
+      l.sectorId !== s ||
+      l.pageFingerprint !== payload.pageFingerprint
     )
-    .orderBy(desc(di.createdAt), desc(di.id))
-    .limit(1);
-  if (!decision) return failResume("decision_missing", "Linked decision item was not found");
-  if (decision.status === "pending")
-    return failResume("decision_pending", "Browser intervention decision is still pending", false);
-  if (decision.status !== "resolved" || decision.resolution?.choice !== "approve") {
-    return failResume("decision_rejected", "Browser intervention decision was not approved");
-  }
-  const parsedPayload = payloadSchema.safeParse(decision.payload);
-  if (!parsedPayload.success)
-    return failResume("invalid_payload", "Browser intervention decision payload is invalid");
-  const payload: BrowserInterventionDecisionPayload = parsedPayload.data;
-  if (
-    payload.interventionId !== intervention.id ||
-    payload.runnerId !== intervention.runnerId ||
-    payload.profileId !== intervention.profileId ||
-    payload.leaseId !== intervention.leaseId ||
-    payload.processRunId !== intervention.processRunId ||
-    payload.stepId !== intervention.stepId
-  ) {
-    return failResume(
-      "invalid_payload",
-      "Browser intervention decision payload does not match the intervention",
-    );
-  }
-  const profile = await getBrowserProfile(deps.db, { workspaceId, sectorId, profileId: payload.profileId });
-  if (profile?.status !== "active")
-    return failResume("profile_unavailable", "Browser profile is unavailable");
-  const [leaseRow] = await deps.db
-    .select()
-    .from(bs)
-    .where(leaseWhere(workspaceId, sectorId, payload.leaseId));
-  const { currentUrl, currentPageFingerprint } =
-    data.currentUrl !== undefined || data.currentPageFingerprint !== undefined
-      ? { currentUrl: data.currentUrl ?? null, currentPageFingerprint: data.currentPageFingerprint ?? null }
-      : await inspectLivePage(deps, data, payload, profile.profileKey);
-  const verified = verifyBrowserResumeState({
-    lease: leaseRow ? toLease(leaseRow) : null,
-    payload,
-    expectedSectorId: sectorId,
-    currentUrl,
-    currentPageFingerprint,
-    now: now.getTime(),
-  });
-  if (!verified.ok) return failResume(verified.reason, verified.message, verified.requireReapproval);
-  const resumed = await resumeBrowserSessionLease(deps.db, {
-    workspaceId,
-    sectorId,
-    leaseId: payload.leaseId,
-    expectedGeneration: payload.generation,
-    pageFingerprint: currentPageFingerprint ?? payload.pageFingerprint,
-    ...(data.ttlMs !== undefined ? { ttlMs: data.ttlMs } : {}),
-    now,
-  });
-  if (!resumed.ok) {
-    const [reason, message] = LEASE_RESUME_MAP[resumed.reason];
-    return failResume(reason, message);
-  }
-  const release = () =>
-    bestEffortRelease(deps.db, {
-      workspaceId,
-      sectorId,
-      leaseId: resumed.lease.id,
-      expectedGeneration: resumed.lease.generation,
-      now,
+      return fR("lease_mismatch", M.leaseMis);
+    const bad = await checkLease(tx, l, payload.generation, "waiting_human", now);
+    if (bad)
+      return fR(
+        bad.kind === "expired"
+          ? "lease_expired"
+          : bad.kind === "stale"
+            ? "stale_generation"
+            : "lease_inactive",
+        bad.kind === "expired" ? M.expired : bad.kind === "stale" ? M.staleGen : M.notWait,
+      );
+    const v = verifyBrowserResumeState({
+      lease: toLease(l),
+      payload,
+      expectedSectorId: s,
+      currentUrl,
+      currentPageFingerprint,
+      now: now.getTime(),
     });
-  let updated: BrowserInterventionRow | undefined;
-  try {
-    [updated] = await deps.db
+    if (!v.ok) return fR(v.reason, v.message, v.requireReapproval);
+    if (!isLive(lk.runner)) return fR("runner_unavailable", M.noRnr);
+    if (!lk.sector || lk.sector.archivedAt || lk.sector.status !== "active")
+      return fR("sector_unavailable", M.noSec);
+    if (!lk.grant) return fR("no_runner_grant", M.noGrant);
+    if (lk.profile?.status !== "active") return fR("profile_unavailable", M.noProf);
+    const expiresAt = new Date(
+      Math.max(addMs(now, d.ttlMs ?? DEFAULT_LEASE_TTL_MS).getTime(), l.acquiredAt.getTime() + 1),
+    );
+    const lPatch = {
+      state: "active" as const,
+      humanWaitUntil: null,
+      expiresAt,
+      generation: l.generation + 1,
+      pageFingerprint: currentPageFingerprint ?? payload.pageFingerprint,
+    };
+    const [uLease] = await tx.update(bs).set(lPatch).where(eq(bs.id, l.id)).returning();
+    const [uProf] = await tx
+      .update(bp)
+      .set({ lastUsedAt: now, updatedAt: now })
+      .where(profW(w, s, payload.runnerId, payload.profileId))
+      .returning();
+    const [uInt] = await tx
       .update(bi)
       .set({ status: "done", handledAt: now })
-      .where(
-        and(
-          eq(bi.id, intervention.id),
-          eq(bi.workspaceId, workspaceId),
-          eq(bi.sectorId, sectorId),
-          isNull(bi.agentId),
-          inArray(bi.status, OPEN_STATUSES),
-        ),
-      )
+      .where(eq(bi.id, (li as BrowserInterventionRow).id))
       .returning();
-  } catch (err) {
-    await release();
-    throw err;
-  }
-  if (!updated) {
-    await release();
-    return failResume("intervention_closed", "Browser intervention closed before resume completed");
-  }
-  return { ok: true, intervention: updated, lease: resumed.lease, profile, payload };
+    return {
+      ok: true,
+      intervention: must(uInt, "intervention resume failed"),
+      lease: toLease(must(uLease, "lease resume failed")),
+      profile: toProf(must(uProf, "profile update failed")),
+      payload,
+    };
+  });
 }

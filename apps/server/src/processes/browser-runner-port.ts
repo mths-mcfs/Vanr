@@ -5,10 +5,16 @@ import type {
   EffectClass,
   InjectionSignal,
 } from "@vanr/contract";
-import { type BrowserPolicy, sensitiveCategory } from "@vanr/core/browser-policy";
+import {
+  type AimedAction,
+  type BrowserPolicy,
+  consequenceOf,
+  sensitiveCategory,
+} from "@vanr/core/browser-policy";
 import { type GateCall, type GateDecision, gate, RiskTracker, type RunRisk } from "@vanr/core/effects";
 import { pageSignals } from "@vanr/core/injection";
 import {
+  BROWSER_FILL_EXPECT_FEATURE,
   BROWSER_HEADED_FEATURE,
   type BrowserActResult,
   type BrowserInspectResult,
@@ -55,10 +61,11 @@ import {
 } from "./browser-step";
 
 type RunnerHubLike = Pick<RunnerHub, "isOnline" | "has" | "call">;
-type InspectAction = "click" | "fill" | "press" | "upload" | "check" | "select";
+type InspectAction = AimedAction | "fill";
 type PageResult = BrowserActResult & { fingerprint?: unknown; pageFingerprint?: unknown };
 type PageState = { url: string; fingerprint: string | null };
 type Refused = Extract<BrowserTaskOutcome, { kind: "refused" }>;
+type ActionCheck = { ok: true; expect?: string } | { ok: false; outcome: BrowserTaskOutcome };
 
 const MAX_WAIT_ACTION_MS = 30_000;
 const WAIT_CALL_ALLOWANCE_MS = 10_000;
@@ -160,17 +167,25 @@ function mapRunnerError(err: unknown): BrowserTaskRefusalCode {
   }
 }
 
-function inspectActionOf(action: BrowserTaskAction): InspectAction {
+function isAimed(action: BrowserTaskAction): action is AimedAction {
   switch (action) {
-    case "fill":
+    case "click":
     case "press":
     case "upload":
     case "check":
     case "select":
-      return action;
+      return true;
     default:
-      return "click";
+      return false;
   }
+}
+
+const inspectActionOf = (action: BrowserTaskAction): InspectAction =>
+  isAimed(action) || action === "fill" ? action : "click";
+
+function consequenceDetailOf(input: BrowserTaskInput): string | undefined {
+  if (input.action === "press") return input.key;
+  return input.action === "select" ? input.text : undefined;
 }
 
 function httpUrl(raw: unknown): URL | null {
@@ -291,7 +306,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
 
   const openPage = (task: RunnableTask) => callRunner<PageResult>(task, "browser.open", { url: task.url });
 
-  function actOnPage(task: RunnableTask): Promise<PageResult> {
+  function actOnPage(task: RunnableTask, expect?: string): Promise<PageResult> {
     const { action, selector, text, key, timeoutMs } = task.input;
     const ms =
       action === "wait" && timeoutMs !== undefined ? Math.min(timeoutMs, MAX_WAIT_ACTION_MS) : undefined;
@@ -304,18 +319,21 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
         ...(text ? { text } : {}),
         ...(key ? { key } : {}),
         ...(ms !== undefined ? { ms } : {}),
+        ...(expect ? { expect } : {}),
       },
       ms !== undefined ? ms + WAIT_CALL_ALLOWANCE_MS : timeoutMs,
     );
   }
 
+  const inspectTarget = (task: RunnableTask) =>
+    callRunner<BrowserInspectResult>(task, "browser.inspect", {
+      action: inspectActionOf(task.input.action),
+      ...(task.input.selector ? { selector: task.input.selector } : {}),
+    });
+
   async function inspectPage(task: RunnableTask, fallbackUrl: string): Promise<PageState> {
-    const { action, selector } = task.input;
     try {
-      const res = await callRunner<BrowserInspectResult>(task, "browser.inspect", {
-        action: inspectActionOf(action),
-        ...(selector ? { selector } : {}),
-      });
+      const res = await inspectTarget(task);
       if (!httpUrl(res?.url)) return { url: fallbackUrl, fingerprint: null };
       return { url: res.url, fingerprint: res.fingerprint || null };
     } catch (err) {
@@ -469,6 +487,60 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     };
   }
 
+  async function checkAction(task: RunnableTask, page: PageResult, lastUrl: string): Promise<ActionCheck> {
+    const { input } = task;
+    const { action } = input;
+    const guardsFill = action === "fill" && hub.has(task.profile.runnerId, BROWSER_FILL_EXPECT_FEATURE);
+    if (!isAimed(action) && !guardsFill) return { ok: true };
+    let inspected: BrowserInspectResult;
+    try {
+      inspected = await inspectTarget(task);
+    } catch (err) {
+      return { ok: false, outcome: await handleRunnerFailure(task, err, lastUrl) };
+    }
+    const targetUrl = [inspected.url, lastUrl].find((url) => httpUrl(url)) ?? task.url;
+    const inspectedPage = { ...page, url: targetUrl };
+    const category = sensitiveHit(inspectedPage);
+    if (category) return { ok: false, outcome: await pauseForSensitive(task, inspectedPage, category) };
+    const block = async (message: string): Promise<ActionCheck> => {
+      await record(task, { url: targetUrl, outcome: "blocked", message });
+      return { ok: false, outcome: refused("site_not_allowed", message) };
+    };
+    if (!inspected.allowed) return block("Browser action is not allowed on the current page");
+    const allowed: ActionCheck = {
+      ok: true,
+      ...(inspected.fingerprint ? { expect: inspected.fingerprint } : {}),
+    };
+    if (!isAimed(action)) return allowed;
+    const consequence = consequenceOf(inspected.element, action, consequenceDetailOf(input));
+    if (consequence === null) return allowed;
+    const effectClass = classifyBrowserTaskEffect({
+      action,
+      url: targetUrl,
+      submits: true,
+      irreversible: true,
+    });
+    const call = gateCallOf(input, targetUrl, effectClass);
+    const decision = evaluateEffect(riskOf(input.ctx), call);
+    if (decision.kind === "deny") return block(`Browser action was denied (${decision.reason})`);
+    if (decision.kind === "allow") return allowed;
+    const instructions = `Approve before continuing: ${call.preview.title} (${consequence})`;
+    const label = inspected.element?.label;
+    const outcome = await pause(task, {
+      kind: "confirm",
+      effectClass,
+      instructions,
+      page: { url: targetUrl, fingerprint: inspected.fingerprint || null },
+      summary: [
+        `${input.instructions?.trim() || instructions}\n`,
+        call.preview.body ?? "",
+        `consequence: ${consequence}`,
+        ...(label ? [`element: ${label}`] : []),
+      ].join("\n"),
+    });
+    return { ok: false, outcome };
+  }
+
   async function runOnRunner(task: RunnableTask): Promise<BrowserTaskOutcome> {
     const visited = [task.url];
     let res: PageResult;
@@ -481,8 +553,10 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     if (openedCategory) return pauseForSensitive(task, res, openedCategory);
     if (task.input.action === "navigate" || res.ok === false) return complete(task, res, visited);
     if (res.url) visited.push(res.url);
+    const check = await checkAction(task, res, visited.at(-1) ?? task.url);
+    if (!check.ok) return check.outcome;
     try {
-      res = await actOnPage(task);
+      res = await actOnPage(task, check.expect);
     } catch (err) {
       return handleRunnerFailure(task, err, visited.at(-1) ?? task.url);
     }

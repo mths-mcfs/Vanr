@@ -306,7 +306,8 @@ export function verifyBrowserResumeState(
     lease.profileId !== payload.profileId ||
     lease.runnerId !== payload.runnerId ||
     lease.sectorId !== expectedSectorId ||
-    (payload.processRunId !== null && lease.holderRunId !== payload.processRunId)
+    lease.holderRunId !== payload.processRunId ||
+    lease.pageFingerprint !== payload.pageFingerprint
   ) {
     return failResume("lease_mismatch", "Browser session lease does not match the intervention payload");
   }

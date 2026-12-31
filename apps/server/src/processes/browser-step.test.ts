@@ -516,6 +516,24 @@ describe("verifyBrowserResumeState", () => {
       reason: "lease_mismatch",
     },
     {
+      label: "non-null holderRunId when payload processRunId is null",
+      lease: makeLease({ holderRunId: "proc_run_1" }),
+      payload: makePayload({ processRunId: null }),
+      reason: "lease_mismatch",
+    },
+    {
+      label: "mismatched lease pageFingerprint when payload has null",
+      lease: makeLease({ pageFingerprint: "fp_abc123" }),
+      payload: makePayload({ pageFingerprint: null }),
+      reason: "lease_mismatch",
+    },
+    {
+      label: "mismatched lease pageFingerprint when payload differs",
+      lease: makeLease({ pageFingerprint: "fp_abc123" }),
+      payload: makePayload({ pageFingerprint: "fp_other" }),
+      reason: "lease_mismatch",
+    },
+    {
       label: "stale generation",
       lease: makeLease({ generation: 4 }),
       payload: makePayload({ generation: 3 }),

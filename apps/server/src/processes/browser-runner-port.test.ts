@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { SectorPolicy } from "@vanr/contract";
+import type { ElementFacts } from "@vanr/core/browser-policy";
 import {
+  BROWSER_FILL_EXPECT_FEATURE,
   BROWSER_HEADED_FEATURE,
   type RunnerErrorCode,
   SECTOR_BROWSER_FEATURE,
@@ -542,6 +544,185 @@ describe("durable human pauses", () => {
     const outcome = await portWith(hub).executeTask(taskOf(fix));
     const { payload } = await expectPaused(fix, outcome);
     expect(payload).toMatchObject({ kind, effectClass: "K3", pageFingerprint: "fp_before" });
+  });
+});
+
+describe("inspection before acting", () => {
+  const elementOf = (overrides: Partial<ElementFacts> = {}): ElementFacts => ({
+    tag: "button",
+    type: null,
+    role: null,
+    label: "Show details",
+    href: null,
+    submits: false,
+    form: null,
+    editable: false,
+    control: true,
+    ...overrides,
+  });
+  const form = { action: PORTAL, method: "post", search: false };
+  const inspecting =
+    (overrides: Record<string, unknown>, act: Handler = () => pageOf()): Handler =>
+    (call) => {
+      if (call.op === "browser.inspect")
+        return { url: PORTAL, allowed: true, element: elementOf(), fingerprint: "fp_before", ...overrides };
+      return call.op === "browser.act" ? act(call) : pageOf();
+    };
+  const expectReleased = async (fix: Fixture) => {
+    expect((await leasesOf(fix)).map((lease) => lease.state)).toEqual(["released"]);
+    expect(await interventionsOf(fix)).toEqual([]);
+  };
+  const orderButton = elementOf({ label: "Place order", submits: true, form });
+
+  test.each<{ name: string; task: TaskOverrides; element: ElementFacts | null; consequence: string }>([
+    {
+      name: "purchasing click",
+      task: { action: "click", selector: "#go" },
+      element: orderButton,
+      consequence: "purchase",
+    },
+    {
+      name: "form submitting click",
+      task: { action: "click", selector: "#go" },
+      element: elementOf({ label: "Next", submits: true, form }),
+      consequence: "submit",
+    },
+    {
+      name: "Enter in a form field",
+      task: { action: "press", key: "Enter" },
+      element: elementOf({ tag: "input", label: "Email", form, editable: true }),
+      consequence: "submit",
+    },
+    {
+      name: "consequential option",
+      task: { action: "select", selector: "#op", text: "Delete" },
+      element: elementOf({ tag: "select", label: "Action" }),
+      consequence: "delete",
+    },
+  ])("pauses an unannotated $name without acting", async ({ task, element, consequence }) => {
+    const fix = await seedSector();
+    const url = "https://portal.example.com/checkout";
+    const { hub, calls, ops } = makeHub(inspecting({ url, element }));
+    const outcome = await portWith(hub).executeTask(taskOf(fix, task));
+    expect(outcome).toMatchObject({ kind: "intervention_required", effectClass: "K3" });
+    const payload = payloadOf(outcome);
+    expect(payload).toMatchObject({
+      kind: "confirm",
+      effectClass: "K3",
+      url,
+      pageFingerprint: "fp_before",
+    });
+    expect((await decisionOf(payload.interventionId)).summary).toContain(`consequence: ${consequence}`);
+    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect(calls[1]?.args).toMatchObject({
+      action: task.action,
+      profileId: fix.profile.profileKey,
+      leaseOwner: payload.leaseId,
+    });
+    expect((await leasesOf(fix)).map((lease) => lease.state)).toEqual(["waiting_human"]);
+  });
+
+  test("pins the inspected fingerprint on a click without consequences", async () => {
+    const fix = await seedSector();
+    const { hub, calls, ops } = makeHub(inspecting({}));
+    const outcome = await portWith(hub).executeTask(taskOf(fix, { action: "click", selector: "#more" }));
+    expect(outcome).toMatchObject({ kind: "completed", result: { risk: { readExternal: true } } });
+    expect(ops()).toEqual(["browser.open", "browser.inspect", "browser.act"]);
+    expect(calls[2]?.args).toMatchObject({ action: "click", selector: "#more", expect: "fp_before" });
+    await expectReleased(fix);
+  });
+
+  test("refuses when the page changed between inspection and action", async () => {
+    const fix = await seedSector();
+    const { hub } = makeHub(
+      inspecting({}, () => {
+        throw new RunnerCallError("page_changed", "The page changed");
+      }),
+    );
+    expect(await portWith(hub).executeTask(taskOf(fix, { action: "click", selector: "#more" }))).toEqual({
+      kind: "refused",
+      code: "runner_error",
+      message: "The page changed",
+    });
+    expect((await stepsOf(fix)).map((step) => [step.outcome, step.message])).toEqual([
+      ["error", "The page changed"],
+    ]);
+    await expectReleased(fix);
+  });
+
+  test.each(["click", "fill"] as const)("refuses a %s the page does not allow", async (action) => {
+    const fix = await seedSector();
+    const { hub, ops } = makeHub(inspecting({ allowed: false, element: null }), [
+      SECTOR_BROWSER_FEATURE,
+      BROWSER_FILL_EXPECT_FEATURE,
+    ]);
+    expect(await portWith(hub).executeTask(taskOf(fix, { action, selector: "#x" }))).toMatchObject({
+      kind: "refused",
+      code: "site_not_allowed",
+    });
+    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect((await stepsOf(fix)).map((step) => step.outcome)).toEqual(["blocked"]);
+    await expectReleased(fix);
+  });
+
+  test("hands a sensitive page found by the inspection to a person", async () => {
+    const fix = await seedSector();
+    const { hub, ops } = makeHub(inspecting({ url: "https://acesso.gov.br", allowed: false, element: null }));
+    const outcome = await portWith(hub).executeTask(taskOf(fix, { action: "click", selector: "#x" }));
+    expect(payloadOf(outcome)).toMatchObject({ kind: "login", effectClass: "K3" });
+    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+  });
+
+  test.each<{ code: RunnerErrorCode; kind: string }>([
+    { code: "timeout", kind: "refused" },
+    { code: "person_driving", kind: "intervention_required" },
+  ])("never acts when the inspection fails with $code", async ({ code, kind }) => {
+    const fix = await seedSector();
+    const { hub, ops } = makeHub((call) => {
+      if (call.op === "browser.inspect") throw new RunnerCallError(code, "Inspection failed");
+      return pageOf();
+    });
+    const outcome = await portWith(hub).executeTask(taskOf(fix, { action: "click", selector: "#x" }));
+    expect(outcome.kind).toBe(kind as BrowserTaskOutcome["kind"]);
+    expect(ops()).not.toContain("browser.act");
+    expect((await leasesOf(fix)).map((lease) => lease.state)).toEqual([
+      kind === "refused" ? "released" : "waiting_human",
+    ]);
+  });
+
+  test("refuses when the gate denies the escalated effect", async () => {
+    const fix = await seedSector();
+    const { hub, ops } = makeHub(inspecting({ element: orderButton }));
+    const effects: string[] = [];
+    const port = portWith(hub, {
+      evaluateEffect: (_run, { effect }) => {
+        effects.push(effect);
+        return effect === "K3"
+          ? { kind: "deny", reason: "untrusted_to_external", effect, flags: [] }
+          : { kind: "allow", effect, flags: [] };
+      },
+    });
+    expect(await port.executeTask(taskOf(fix, { action: "click", selector: "#go" }))).toMatchObject({
+      kind: "refused",
+      code: "site_not_allowed",
+    });
+    expect(effects).toEqual(["K2", "K3"]);
+    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect((await stepsOf(fix)).map((step) => step.outcome)).toEqual(["blocked"]);
+    await expectReleased(fix);
+  });
+
+  test("pins a fill only on runners that support it", async () => {
+    const fix = await seedSector();
+    const task = taskOf(fix, { action: "fill", selector: "#name", text: "Ana" });
+    const guarded = makeHub(inspecting({}), [SECTOR_BROWSER_FEATURE, BROWSER_FILL_EXPECT_FEATURE]);
+    expect((await portWith(guarded.hub).executeTask(task)).kind).toBe("completed");
+    expect(guarded.calls[1]).toMatchObject({ op: "browser.inspect", args: { action: "fill" } });
+    expect(guarded.calls[2]?.args.expect).toBe("fp_before");
+    const older = makeHub(inspecting({}));
+    expect((await portWith(older.hub).executeTask(task)).kind).toBe("completed");
+    expect(older.ops()).toEqual(["browser.open", "browser.act"]);
+    expect(older.calls[1]?.args).not.toHaveProperty("expect");
   });
 });
 
