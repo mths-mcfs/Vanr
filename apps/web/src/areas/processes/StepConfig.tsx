@@ -2,8 +2,17 @@ import { useApiQuery } from "@vanr/client/react";
 import { SECTOR_WORKER_TOOLS, type SectorWorkerTool } from "@vanr/core/process-spec";
 import { Checkbox, Field } from "@vanr/ui";
 import { useMessages } from "../../i18n/react.tsx";
+import { BindingInputEditor } from "./BindingInputEditor.tsx";
 import { ChoiceField, IdListField, JsonField, NumberField, TextField } from "./fields.tsx";
-import { EFFECT_CLASSES, MUTATE_OPERATIONS, MUTATE_TARGETS, type ProcessStep } from "./spec.ts";
+import {
+  EFFECT_CLASSES,
+  MUTATE_OPERATIONS,
+  MUTATE_TARGETS,
+  type ProcessSpec,
+  type ProcessStep,
+  runnerOfService,
+  withStepBindingContext,
+} from "./spec.ts";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3600_000;
@@ -83,9 +92,24 @@ function WorkerToolsField({
 
 const toUnit = (ms: number, unit: number) => Math.round((ms / unit) * 100) / 100;
 
-export function StepConfig({ step, onChange }: { step: ProcessStep; onChange: (step: ProcessStep) => void }) {
+export function StepConfig({
+  spec,
+  step,
+  readOnly = false,
+  onChange,
+}: {
+  spec: ProcessSpec;
+  step: ProcessStep;
+  readOnly?: boolean;
+  onChange: (step: ProcessStep) => void;
+}) {
   const t = useMessages("processes");
   const badJson = t("field.json.invalid");
+  const updateInput = (input: Record<string, unknown> | undefined, addContextStep?: string) => {
+    if (step.kind !== "connector_action" && step.kind !== "mutate_workspace") return;
+    const next = { ...step, config: withOptional(step.config, "input", input) } as ProcessStep;
+    onChange(addContextStep ? withStepBindingContext(next, addContextStep) : next);
+  };
   switch (step.kind) {
     case "deterministic_code":
       return (
@@ -384,12 +408,22 @@ export function StepConfig({ step, onChange }: { step: ProcessStep; onChange: (s
             options={EFFECT_CLASSES.map((value) => ({ value, label: t(`effect.${value}`) }))}
             onChange={(effect) => onChange({ ...step, config: { ...step.config, effect } })}
           />
-          <JsonField
-            label={t("field.input")}
-            error={badJson}
-            value={step.config.input}
-            onChange={(input) => onChange({ ...step, config: withOptional(step.config, "input", input) })}
-          />
+          {runnerOfService(step.config.service) !== null ? (
+            <JsonField
+              label={t("field.input")}
+              error={badJson}
+              value={step.config.input}
+              onChange={(input) => onChange({ ...step, config: withOptional(step.config, "input", input) })}
+            />
+          ) : (
+            <BindingInputEditor
+              spec={spec}
+              step={step}
+              value={step.config.input}
+              readOnly={readOnly}
+              onChange={updateInput}
+            />
+          )}
         </>
       );
     case "mutate_workspace":
@@ -407,11 +441,12 @@ export function StepConfig({ step, onChange }: { step: ProcessStep; onChange: (s
             options={MUTATE_OPERATIONS.map((value) => ({ value, label: t(`operation.${value}`) }))}
             onChange={(operation) => onChange({ ...step, config: { ...step.config, operation } })}
           />
-          <JsonField
-            label={t("field.input")}
-            error={badJson}
+          <BindingInputEditor
+            spec={spec}
+            step={step}
             value={step.config.input}
-            onChange={(input) => onChange({ ...step, config: withOptional(step.config, "input", input) })}
+            readOnly={readOnly}
+            onChange={updateInput}
           />
         </>
       );

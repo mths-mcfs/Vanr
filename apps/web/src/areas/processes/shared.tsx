@@ -169,6 +169,12 @@ export function useIssueText() {
         return t("issue.context_not_upstream", { steps });
       case "cap_exceeds_process":
         return t("issue.cap_exceeds_process", { steps });
+      case "desk_missing_customer_return":
+        return t("issue.desk_missing_customer_return");
+      case "binding_not_upstream":
+        return t("issue.binding_not_upstream", { steps });
+      case "binding_missing_context_step":
+        return t("issue.binding_missing_context_step", { steps });
       default:
         return issue.message;
     }

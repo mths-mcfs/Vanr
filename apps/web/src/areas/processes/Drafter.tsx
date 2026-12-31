@@ -134,6 +134,13 @@ export function Drafter({
             <p className="processes__draft-name">{shown.spec.name}</p>
             <p className="processes__draft-summary">{shown.summary}</p>
           </div>
+          {shown.source === "rules" && (
+            <div className="processes__field-row">
+              <Callout tone="warning" role="status">
+                {t("drafter.rulesWarning")}
+              </Callout>
+            </div>
+          )}
           <ol className="processes__draft-rows" aria-label={t("drafter.steps")}>
             {shown.spec.steps.map((step) => (
               <li key={step.id}>

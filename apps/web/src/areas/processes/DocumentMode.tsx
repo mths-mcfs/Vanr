@@ -22,6 +22,7 @@ import { type ReactElement, useId, useState } from "react";
 import { useMessages } from "../../i18n/react.tsx";
 import { type Draft, Drafter } from "./Drafter.tsx";
 import { ChoiceField, TextField } from "./fields.tsx";
+import { SpecProduction } from "./SpecProduction.tsx";
 import { StepConfig } from "./StepConfig.tsx";
 import { IssueList } from "./shared.tsx";
 import {
@@ -89,7 +90,12 @@ export function DocumentMode({
   const [kind, setKind] = useState<StepKind>("agent_task");
   const [drafting, setDrafting] = useState(false);
   const byStep = issuesByStep(issues, spec);
-  const general = issues.filter((issue) => issue.stepIds.length === 0 && issue.path?.[0] !== "steps");
+  const stepIds = new Set(spec.steps.map((step) => step.id));
+  const general = issues.filter(
+    (issue) =>
+      (issue.stepIds.length === 0 || !issue.stepIds.some((id) => stepIds.has(id))) &&
+      issue.path?.[0] !== "steps",
+  );
   const kindOptions = STEP_KINDS.map((value) => ({ value, label: t(`kind.${value}`) }));
 
   const replaceWithDraft = (draft: Draft) => {
@@ -278,6 +284,10 @@ export function DocumentMode({
           </div>
         )}
       </Group>
+
+      <fieldset className="processes__document" disabled={readOnly}>
+        <SpecProduction spec={spec} readOnly={readOnly} onChange={onChange} />
+      </fieldset>
     </div>
   );
 }
@@ -390,7 +400,7 @@ export function StepView({
         </Group>
 
         <Group label={t("doc.step.setup")} className="processes__fields">
-          <StepConfig step={step} onChange={update} />
+          <StepConfig spec={spec} step={step} readOnly={readOnly} onChange={update} />
         </Group>
 
         {others.length > 0 && (
