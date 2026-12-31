@@ -31,6 +31,7 @@ import {
 import { useSession } from "../session/react.tsx";
 import { rememberWorkspace } from "../session/session.ts";
 import { Column } from "./Column.tsx";
+import { useWaitingDebates } from "./debates-badge.ts";
 import {
   DOCKED_SIDEBAR_QUERY,
   FrameLayoutContext,
@@ -215,6 +216,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
     me.user.id,
     overview.data?.myApprovalQueue,
   );
+  const debates = useWaitingDebates(workspaceId, workspace.role, me.user.id);
   useInvalidateOn("approval.requested", { method: "getOverview", args: scope });
   useInvalidateOn("approval.resolved", { method: "getOverview", args: scope });
   useInvalidateOn("budget.threshold_reached", { method: "getOverview", args: scope });
@@ -324,6 +326,7 @@ function FrameBody({ me, workspace }: { me: Me; workspace: WorkspaceSummary }) {
       workspace={workspace}
       principal={principal}
       decisions={decisions}
+      debates={debates}
       unread={unread}
       focusContent={focusContent}
       onPlace={

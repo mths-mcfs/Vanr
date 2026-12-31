@@ -6,6 +6,7 @@ import { useState } from "react";
 import { z } from "zod";
 import { AppLink, useGo, useRouteParams, useSearch } from "../../app/navigation.tsx";
 import { ScreenError, ScreenLoading, useDocumentTitle } from "../../app/screens.tsx";
+import { isDebateAwaitingHuman } from "../../frame/debates-badge.ts";
 import { useMessages } from "../../i18n/react.tsx";
 import { DebateMetrics } from "./Metrics.tsx";
 import { NewDebate } from "./NewDebate.tsx";
@@ -24,9 +25,11 @@ import {
 
 const ListSearch = z.object({
   view: z.enum(["new", "metrics"]).optional(),
+  filter: z.enum(["waiting", "running", "concluded"]).optional(),
   mine: z.literal("1").optional(),
   runs: z.literal("1").optional(),
 });
+type DebateListFilter = z.infer<typeof ListSearch>["filter"];
 const NO_SEARCH: z.infer<typeof ListSearch> = {};
 
 export function DebatesScreen() {
@@ -39,17 +42,20 @@ function DebatesView({ workspaceId }: { workspaceId: string }) {
   const search = useSearch(ListSearch, NO_SEARCH);
   const directory = useDirectory(workspaceId);
   useDocumentTitle(shell("route.debates"));
-  // The page's name, for screen readers and the shell: no title shows, the groups say what this is.
   return (
     <>
       <h1 className="vr-visually-hidden">{shell("route.debates")}</h1>
       {search.view === "new" ? (
-        // The same element with or without `runs`, so what was typed survives the settings and back.
         <NewDebate workspaceId={workspaceId} directory={directory} runs={search.runs === "1"} />
       ) : search.view === "metrics" ? (
         <DebateMetrics workspaceId={workspaceId} />
       ) : (
-        <DebateList workspaceId={workspaceId} directory={directory} mine={search.mine === "1"} />
+        <DebateList
+          workspaceId={workspaceId}
+          directory={directory}
+          mine={search.mine === "1"}
+          filter={search.filter}
+        />
       )}
     </>
   );
@@ -59,13 +65,15 @@ function DebateList({
   workspaceId,
   directory,
   mine,
+  filter,
 }: {
   workspaceId: string;
   directory: Directory;
   mine: boolean;
+  filter: DebateListFilter;
 }) {
   const t = useMessages("debates");
-  const me = useMe(workspaceId).id;
+  const { id: me, role } = useMe(workspaceId);
   const go = useGo();
   const [text, setText] = useState("");
   const list = useApiQuery("listDebates", { workspaceId });
@@ -106,12 +114,19 @@ function DebateList({
       .join("\n")
       .toLocaleLowerCase()
       .includes(needle);
-  const shown = all.filter((debate) => matches(debate) && (!mine || takesPart(debate, me)));
-  // What waits on the person comes first; otherwise the server's order (last moved first) stands.
-  const running = shown
-    .filter((debate) => !isFinished(debate))
-    .sort((a, b) => Number(needsMe(b, me)) - Number(needsMe(a, me)));
-  const concluded = shown.filter(isFinished);
+  const shown = all.filter(
+    (debate) =>
+      matches(debate) &&
+      (!mine || takesPart(debate, me)) &&
+      (filter !== "waiting" || isDebateAwaitingHuman(debate, me, role)),
+  );
+  const running =
+    filter === "concluded"
+      ? []
+      : shown
+          .filter((debate) => !isFinished(debate))
+          .sort((a, b) => Number(needsMe(b, me)) - Number(needsMe(a, me)));
+  const concluded = filter === "running" ? [] : shown.filter(isFinished);
   const rows = (debates: Debate[]) =>
     debates.map((debate) => (
       <DebateRow key={debate.id} workspaceId={workspaceId} debate={debate} me={me} directory={directory} />
@@ -135,7 +150,16 @@ function DebateList({
           <MenuRadioGroup
             value={mine ? "mine" : "all"}
             onValueChange={(value) =>
-              void go("debates", { workspaceId }, { search: value === "mine" ? { mine: "1" } : {} })
+              void go(
+                "debates",
+                { workspaceId },
+                {
+                  search: {
+                    ...(filter !== undefined && { filter }),
+                    ...(value === "mine" && { mine: "1" }),
+                  },
+                },
+              )
             }
           >
             <MenuRadioItem value="all">{t("list.view.all")}</MenuRadioItem>

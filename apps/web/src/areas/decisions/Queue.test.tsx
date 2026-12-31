@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { act, screen, waitFor, within } from "@testing-library/react";
-import { renderApp } from "../../../test/app.tsx";
+import { chooseOption, renderApp } from "../../../test/app.tsx";
 import { item } from "./fixtures.ts";
 import { decisionsServer, WORKSPACE } from "./testing.test.ts";
 
@@ -214,5 +214,72 @@ describe("paging", () => {
     expect(within(card).queryByRole("button", { name: "Approve step" })).toBeNull();
     expect(within(card).queryByRole("button", { name: "Refuse" })).toBeNull();
     expect(within(card).getByRole("link", { name: "Approve external reply" })).toBeDefined();
+  });
+});
+
+describe("filters and oldest-first ordering", () => {
+  test("open queue defaults to oldest-first and closed queue defaults to newest-first", async () => {
+    const { app } = await open();
+    const list = within(await screen.findByRole("list", { name: "Waiting for you" }));
+    const headings = list.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
+    expect(headings[0]).toBe("Customer wants to talk about an invoice");
+    expect(headings.at(-1)).toBe("Post in #print-queue");
+    expect(listCalls(app.server).at(-1)).toMatchObject({ status: "open", order: "oldest" });
+
+    const bar = within(screen.getByRole("group", { name: "Filter decisions" }));
+    await chooseOption(app, bar.getByRole("combobox", { name: "Status" }), "Already decided");
+    await waitFor(() => expect(app.address()).toBe(`${QUEUE}?status=closed`));
+    await waitFor(() =>
+      expect(listCalls(app.server).at(-1)).toMatchObject({ status: "closed", order: "newest" }),
+    );
+  });
+
+  test("selecting sector, type, urgency, and order preserves URL params and filters the queue", async () => {
+    const { app } = await open();
+    await screen.findByRole("list", { name: "Waiting for you" });
+    const bar = within(screen.getByRole("group", { name: "Filter decisions" }));
+
+    await chooseOption(app, bar.getByRole("combobox", { name: "Urgency" }), "Urgent only");
+    await waitFor(() => expect(app.address()).toBe(`${QUEUE}?urgent=1`));
+    await waitFor(() =>
+      expect(listCalls(app.server).at(-1)).toMatchObject({ status: "open", order: "oldest", urgent: "1" }),
+    );
+    const urgentTitles = within(screen.getByRole("list", { name: "Waiting for you" }))
+      .getAllByRole("heading", { level: 2 })
+      .map((h) => h.textContent);
+    expect(urgentTitles).toEqual(["Which paper for the Hartley job?", "Post in #print-queue"]);
+
+    await chooseOption(app, bar.getByRole("combobox", { name: "Order" }), "Newest first");
+    await waitFor(() => expect(app.address()).toBe(`${QUEUE}?urgent=1&order=newest`));
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("list", { name: "Waiting for you" }))
+          .getAllByRole("heading", { level: 2 })
+          .map((h) => h.textContent),
+      ).toEqual(["Post in #print-queue", "Which paper for the Hartley job?"]),
+    );
+
+    await chooseOption(app, bar.getByRole("combobox", { name: "Sector" }), "Print room");
+    await waitFor(() => expect(app.address()).toBe(`${QUEUE}?sector=sec_print&urgent=1&order=newest`));
+
+    await chooseOption(app, bar.getByRole("combobox", { name: "Type" }), "Process question");
+    await waitFor(() =>
+      expect(app.address()).toBe(`${QUEUE}?sector=sec_print&kind=process_ask&urgent=1&order=newest`),
+    );
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("list", { name: "Waiting for you" }))
+          .getAllByRole("heading", { level: 2 })
+          .map((h) => h.textContent),
+      ).toEqual(["Which paper for the Hartley job?"]),
+    );
+  });
+
+  test("narrowed empty state offers Clear filters and restores the view", async () => {
+    const { app } = await open(undefined, `${QUEUE}?sector=sec_sales&kind=process_ask&urgent=1`);
+    expect(await screen.findByText("Nothing waits for you.")).toBeDefined();
+    await app.user.click(screen.getByRole("link", { name: "Clear filters" }));
+    await waitFor(() => expect(app.address()).toBe(QUEUE));
+    expect(await screen.findByRole("article", { name: "Post in #print-queue" })).toBeDefined();
   });
 });

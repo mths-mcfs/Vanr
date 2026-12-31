@@ -1368,3 +1368,213 @@ describe("a process step's gap or objection (S1, S2, G2)", () => {
     );
   });
 });
+
+describe("ordering and urgency filters", () => {
+  const routesApp = () => {
+    const app = new Hono<AppEnv>();
+    app.onError((err, c) =>
+      err instanceof HttpError
+        ? c.json(errorBody(err.code, err.message, err.params), err.status)
+        : c.json(errorBody("internal", String(err)), 500),
+    );
+    app.use("*", async (c, next) => {
+      c.set("deps", server.deps);
+      c.set("member", people.caio);
+      await next();
+    });
+    registerDecisions(app, recordingPorts().ports);
+    return app;
+  };
+
+  test("default order is newest-first; oldest-first reverses order and paginates with keyset cursor in both directions", async () => {
+    const { db } = server.deps;
+    const lane = newId("sec");
+    const hiddenLane = newId("sec");
+    await db.insert(schema.sectors).values([
+      { id: lane, workspaceId: ws, name: "OrderLane", slug: lane },
+      { id: hiddenLane, workspaceId: ws, name: "HiddenLane", slug: hiddenLane },
+    ]);
+    await db
+      .insert(schema.sectorMembers)
+      .values({ workspaceId: ws, sectorId: lane, userId: people.caio.userId });
+
+    const t0 = new Date("2026-01-01T10:00:00.000Z");
+    const t1 = new Date("2026-01-01T11:00:00.000Z");
+    const t2 = new Date("2026-01-01T12:00:00.000Z");
+    const t3 = new Date("2026-01-01T13:00:00.000Z");
+    const visibleRows = [
+      { id: `dec_${lane}_a`, createdAt: t0 },
+      { id: `dec_${lane}_b`, createdAt: t1 },
+      { id: `dec_${lane}_c`, createdAt: t1 },
+      { id: `dec_${lane}_d`, createdAt: t2 },
+      { id: `dec_${lane}_e`, createdAt: t3 },
+    ];
+    const hiddenRows = [
+      { id: `dec_${hiddenLane}_1`, createdAt: new Date("2026-01-01T10:30:00.000Z") },
+      { id: `dec_${hiddenLane}_2`, createdAt: new Date("2026-01-01T11:30:00.000Z") },
+    ];
+    await db.insert(decisionItems).values([
+      ...visibleRows.map((r) => ({
+        id: r.id,
+        workspaceId: ws,
+        sectorId: lane,
+        kind: "knowledge_gap" as const,
+        title: r.id,
+        createdAt: r.createdAt,
+      })),
+      ...hiddenRows.map((r) => ({
+        id: r.id,
+        workspaceId: ws,
+        sectorId: hiddenLane,
+        kind: "knowledge_gap" as const,
+        title: r.id,
+        createdAt: r.createdAt,
+      })),
+    ]);
+
+    const expectedOldest = visibleRows.map((r) => r.id);
+    const expectedNewest = [...expectedOldest].reverse();
+
+    const defaultIds = (
+      await listDecisions(db, people.caio, { sectorId: lane, status: "open" })
+    ).decisions.map((d) => d.id);
+    expect(defaultIds).toEqual(expectedNewest);
+
+    const paginate = async (order: "oldest" | "newest") => {
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      let pages = 0;
+      do {
+        const page = await listDecisions(db, people.caio, {
+          sectorId: lane,
+          status: "open",
+          order,
+          limit: 2,
+          ...(cursor ? { cursor } : {}),
+        });
+        seen.push(...page.decisions.map((d) => d.id));
+        cursor = page.nextCursor ?? undefined;
+        pages += 1;
+      } while (cursor);
+      return { seen, pages };
+    };
+
+    const oldest = await paginate("oldest");
+    expect(oldest.seen).toEqual(expectedOldest);
+    expect(oldest.pages).toBe(3);
+
+    const newest = await paginate("newest");
+    expect(newest.seen).toEqual(expectedNewest);
+    expect(newest.pages).toBe(3);
+  });
+
+  test("urgent filter returns overdue, due within 24h, and pending approvals while enforcing visibleSql", async () => {
+    const { db } = server.deps;
+    const lane = newId("sec");
+    const secretLane = newId("sec");
+    await db.insert(schema.sectors).values([
+      { id: lane, workspaceId: ws, name: "UrgentLane", slug: lane },
+      { id: secretLane, workspaceId: ws, name: "SecretUrgentLane", slug: secretLane },
+    ]);
+    await db
+      .insert(schema.sectorMembers)
+      .values({ workspaceId: ws, sectorId: lane, userId: people.caio.userId });
+
+    const now = new Date("2026-06-15T12:00:00.000Z");
+    const hour = 3_600_000;
+    const overdueId = newId("dec");
+    const boundaryId = newId("dec");
+    const soonId = newId("dec");
+    const laterId = newId("dec");
+    const noDueId = newId("dec");
+    const hiddenUrgentId = newId("dec");
+
+    await db.insert(decisionItems).values([
+      {
+        id: overdueId,
+        workspaceId: ws,
+        sectorId: lane,
+        kind: "process_ask",
+        title: "Overdue",
+        dueAt: new Date(now.getTime() - hour),
+      },
+      {
+        id: soonId,
+        workspaceId: ws,
+        sectorId: lane,
+        kind: "process_ask",
+        title: "Due soon",
+        dueAt: new Date(now.getTime() + 6 * hour),
+      },
+      {
+        id: boundaryId,
+        workspaceId: ws,
+        sectorId: lane,
+        kind: "process_ask",
+        title: "Exact 24h boundary",
+        dueAt: new Date(now.getTime() + 24 * hour),
+      },
+      {
+        id: laterId,
+        workspaceId: ws,
+        sectorId: lane,
+        kind: "process_ask",
+        title: "Due later",
+        dueAt: new Date(now.getTime() + 24 * hour + 1000),
+      },
+      {
+        id: noDueId,
+        workspaceId: ws,
+        sectorId: lane,
+        kind: "knowledge_gap",
+        title: "No deadline",
+        dueAt: null,
+      },
+      {
+        id: hiddenUrgentId,
+        workspaceId: ws,
+        sectorId: secretLane,
+        kind: "process_ask",
+        title: "Hidden urgent",
+        dueAt: new Date(now.getTime() - hour),
+      },
+    ]);
+
+    const { item: approvalRow } = await approvalItem(people.caio, false, { sector: lane });
+    await db
+      .update(decisionItems)
+      .set({ dueAt: new Date(now.getTime() + 72 * hour) })
+      .where(eq(decisionItems.id, approvalRow.id));
+
+    const urgentLaneIds = (
+      await listDecisions(db, people.caio, { sectorId: lane, status: "open", urgent: true, now })
+    ).decisions.map((d) => d.id);
+    expect(urgentLaneIds.sort()).toEqual([overdueId, soonId, boundaryId, approvalRow.id].sort());
+    expect(urgentLaneIds).not.toContain(laterId);
+    expect(urgentLaneIds).not.toContain(noDueId);
+
+    const allUrgentCaio = (
+      await listDecisions(db, people.caio, { status: "open", urgent: true, now })
+    ).decisions.map((d) => d.id);
+    expect(allUrgentCaio).not.toContain(hiddenUrgentId);
+
+    const allUrgentAdmin = (
+      await listDecisions(db, people.dani, { status: "open", urgent: true, now })
+    ).decisions.map((d) => d.id);
+    expect(allUrgentAdmin).toContain(hiddenUrgentId);
+  });
+
+  test("HTTP route parses order and urgent query params and rejects invalid values fail-closed", async () => {
+    const app = routesApp();
+    const okOrder = await app.request(`/api/v1/workspaces/${ws}/decisions?order=oldest&urgent=1`);
+    expect(okOrder.status).toBe(200);
+    const okTrue = await app.request(`/api/v1/workspaces/${ws}/decisions?order=newest&urgent=true`);
+    expect(okTrue.status).toBe(200);
+    const badOrder = await app.request(`/api/v1/workspaces/${ws}/decisions?order=random`);
+    expect(badOrder.status).toBe(400);
+    const badUrgent = await app.request(`/api/v1/workspaces/${ws}/decisions?urgent=yes`);
+    expect(badUrgent.status).toBe(400);
+    const badCursor = await app.request(`/api/v1/workspaces/${ws}/decisions?order=oldest&cursor=bad`);
+    expect(badCursor.status).toBe(400);
+  });
+});

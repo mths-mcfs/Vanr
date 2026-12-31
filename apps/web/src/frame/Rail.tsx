@@ -33,6 +33,7 @@ type MenuProps = {
 export type RailProps = MenuProps & {
   principal: Agent | undefined;
   decisions: NavCount | undefined;
+  debates?: NavCount | undefined;
   unread: boolean;
   onPlace?: () => void;
 };
@@ -180,24 +181,36 @@ function badgeOf(value: NavCount | undefined): string | null {
   return atLeast ? `${count}+` : String(count);
 }
 
-export function Rail({ me, workspace, principal, decisions, unread, focusContent, onPlace }: RailProps) {
+export function Rail({
+  me,
+  workspace,
+  principal,
+  decisions,
+  debates,
+  unread,
+  focusContent,
+  onPlace,
+}: RailProps) {
   const t = useMessages("shell");
   const open = placeOf(useCurrentRouteId());
   const workspaceId = workspace.id;
   const firstSection = visibleSettingsFor(workspace.role)[0] ?? "profile";
   const nameOf = (place: Place) =>
     place.id === "scout" ? (principal?.name ?? t("rail.scout")) : t(`rail.${place.id}`);
+  const countOf = (place: Place): NavCount | undefined =>
+    place.id === "decisions" ? decisions : place.id === "debates" ? debates : undefined;
   const labelOf = (place: Place) => {
     const label = nameOf(place);
     if (place.id === "conversations" && unread) return t("nav.unread", { label });
-    if (place.id !== "decisions") return label;
-    const { count, atLeast, active } = navCountState(decisions);
+    const value = countOf(place);
+    if (value === undefined) return label;
+    const { count, atLeast, active } = navCountState(value);
     if (!active) return label;
     if (!atLeast) return t("nav.count", { label, count });
     return count === 0 ? t("nav.countUnchecked", { label }) : t("nav.countAtLeast", { label, count });
   };
   const link = (place: Place) => {
-    const badge = place.id === "decisions" ? badgeOf(decisions) : null;
+    const badge = badgeOf(countOf(place));
     const glyph =
       place.id === "scout" && principal !== undefined ? (
         <AgentSigil agentId={principal.id} name="" size="sm" aria-hidden="true" />
