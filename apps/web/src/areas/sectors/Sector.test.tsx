@@ -1091,6 +1091,64 @@ describe("a sector's execution policy", () => {
     ).toBeDefined();
   });
 
+  for (const first of ["browser", "execution"] as const) {
+    test(`serializes overlapping policy saves (${first} first delayed) and preserves both edits even if refetch fails`, async () => {
+      const { server, sectors } = setup();
+      const initialCommands = {
+        mode: "manual" as const,
+        rules: [{ kind: "command" as const, prefix: "git status", action: "allow" as const }],
+      };
+      const print = seedPrintPolicy(sectors, {
+        requireSandbox: true,
+        commands: initialCommands,
+        secretAllowlist: ["GH_TOKEN"],
+      });
+      const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+      const executionForm = within(await screen.findByRole("form", { name: "Execution policy" }));
+      const browserForm = within(await screen.findByRole("form", { name: "Browser policy" }));
+
+      await app.user.click(browserForm.getByRole("radio", { name: /Balanced/ }));
+      await app.user.type(browserForm.getByRole("textbox", { name: "Site" }), "docs.example.com");
+      await app.user.click(browserForm.getByRole("button", { name: "Add site" }));
+      await app.user.type(
+        executionForm.getByRole("textbox", { name: /^Allowed secrets/ }),
+        "\nSTRIPE_API_KEY",
+      );
+
+      const held = server.hold("updateSector");
+      server.force("getSector", { kind: "error", status: 500, code: "internal" }, 1);
+      const saveBrowser = () => browserForm.getByRole("button", { name: "Save browser policy" });
+      const saveExecution = () => executionForm.getByRole("button", { name: "Save policy" });
+      const updateCalls = () => server.calls.filter((call) => call.method === "updateSector");
+
+      await app.user.click(first === "browser" ? saveBrowser() : saveExecution());
+      await waitFor(() => expect(updateCalls()).toHaveLength(1));
+
+      await app.user.click(first === "browser" ? saveExecution() : saveBrowser());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(updateCalls()).toHaveLength(1);
+
+      held.release();
+
+      const expected = {
+        requireSandbox: true,
+        commands: initialCommands,
+        secretAllowlist: ["GH_TOKEN", "STRIPE_API_KEY"],
+        browser: {
+          level: "balanced" as const,
+          sites: [{ pattern: "docs.example.com", access: "read" as const }],
+        },
+      };
+      await waitFor(() => expect(updateCalls()).toHaveLength(2));
+      await waitFor(() => expect(print.policy).toEqual(expected));
+      expect(updateCalls().at(-1)?.params.policy).toEqual(expected);
+      expect(
+        (executionForm.getByRole("textbox", { name: /^Allowed secrets/ }) as HTMLTextAreaElement).value,
+      ).toBe("GH_TOKEN\nSTRIPE_API_KEY");
+      expect(browserForm.getByRole("radio", { name: /Balanced/ }).getAttribute("aria-checked")).toBe("true");
+    });
+  }
+
   test("hides policy controls and browser slot from leads while keeping settings functional", async () => {
     const { server, sectors } = setup();
     const print = seedPrintPolicy(sectors, { browser: initialBrowser, requireSandbox: true });

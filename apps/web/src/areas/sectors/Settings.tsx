@@ -1,6 +1,6 @@
 import { isApiError } from "@vanr/client";
 import { useApiMutation, useApiQuery } from "@vanr/client/react";
-import type { SectorExecutionProfile, SectorPatch } from "@vanr/contract";
+import type { SectorExecutionProfile, SectorPatch, SectorPolicy } from "@vanr/contract";
 import {
   Button,
   Callout,
@@ -15,7 +15,7 @@ import {
   Textarea,
   useToast,
 } from "@vanr/ui";
-import { type FormEvent, type ReactNode, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { useGo } from "../../app/navigation.tsx";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
@@ -59,18 +59,67 @@ export function SettingsView({ browserPolicy, ...props }: SectorTabProps & { bro
       <ExecutionProfileForm {...props} />
       {props.access.admin && (
         <>
-          <SectorPolicyForm {...props} />
-          {browserPolicy === undefined ? (
-            <SectorBrowserPolicySection
-              workspaceId={props.workspaceId}
-              sector={props.sector}
-              canEdit={props.access.admin}
-            />
-          ) : (
-            browserPolicy
-          )}
+          <AdminPolicyForms
+            key={`${props.workspaceId}/${props.sector.id}`}
+            browserPolicy={browserPolicy}
+            {...props}
+          />
           <DangerZone {...props} />
         </>
+      )}
+    </>
+  );
+}
+
+function AdminPolicyForms({ browserPolicy, ...props }: SectorTabProps & { browserPolicy?: ReactNode }) {
+  const [latestPolicy, setLatestPolicy] = useState<SectorPolicy | null>(null);
+  const latestPolicyRef = useRef<SectorPolicy | null>(null);
+  const propPolicyRef = useRef(props.sector.policy);
+  propPolicyRef.current = props.sector.policy;
+  const queueRef = useRef<Promise<void>>(Promise.resolve());
+  const inFlightRef = useRef(0);
+  const update = useApiMutation("updateSector", {
+    invalidates: () => sectorChanged(props.workspaceId, props.sector.id),
+  });
+
+  useEffect(() => {
+    if (props.sector.policy !== propPolicyRef.current || inFlightRef.current > 0) return;
+    latestPolicyRef.current = null;
+    setLatestPolicy(null);
+  }, [props.sector.policy]);
+
+  const savePolicy = (merge: (current: SectorPolicy) => SectorPolicy): Promise<void> => {
+    inFlightRef.current += 1;
+    const run = queueRef.current.then(async () => {
+      const base = latestPolicyRef.current ?? propPolicyRef.current;
+      const saved = await update.mutateAsync({
+        workspaceId: props.workspaceId,
+        sectorId: props.sector.id,
+        body: { policy: merge(base) },
+      });
+      latestPolicyRef.current = saved.policy;
+      setLatestPolicy(saved.policy);
+    });
+    queueRef.current = run.catch(() => {});
+    return run.finally(() => {
+      inFlightRef.current -= 1;
+    });
+  };
+
+  const sector = latestPolicy === null ? props.sector : { ...props.sector, policy: latestPolicy };
+
+  return (
+    <>
+      <SectorPolicyForm {...props} sector={sector} onSavePolicy={savePolicy} />
+      {browserPolicy === undefined ? (
+        <SectorBrowserPolicySection
+          workspaceId={props.workspaceId}
+          sector={sector}
+          canEdit={props.access.admin}
+          onSave={(browser) => savePolicy((current) => ({ ...current, browser }))}
+        />
+      ) : (
+        browserPolicy
       )}
     </>
   );

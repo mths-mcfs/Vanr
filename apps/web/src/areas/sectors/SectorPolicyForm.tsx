@@ -1,4 +1,3 @@
-import { useApiMutation } from "@vanr/client/react";
 import {
   COMMAND_APPROVAL_MODES,
   COMMAND_RULE_ACTIONS,
@@ -25,10 +24,10 @@ import {
   useToast,
 } from "@vanr/ui";
 import { Trash2 } from "lucide-react";
-import { type FormEvent, type KeyboardEvent, useState } from "react";
+import { type FormEvent, type KeyboardEvent, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import { type SectorTabProps, sectorChanged } from "./access.ts";
+import type { SectorTabProps } from "./access.ts";
 
 const UNSET = "__unset__";
 const COMMAND_PREFIX_MAX = 300;
@@ -84,7 +83,12 @@ function sameStrings(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((item, i) => item === b[i]);
 }
 
-export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
+export function SectorPolicyForm({
+  sector,
+  onSavePolicy,
+}: SectorTabProps & {
+  onSavePolicy: (merge: (current: SectorPolicy) => SectorPolicy) => Promise<void>;
+}) {
   const t = useMessages("sectors");
   const describe = useErrorMessage("sectors");
   const toast = useToast();
@@ -92,9 +96,9 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
   const [ruleKind, setRuleKind] = useState<CommandRuleKind>("command");
   const [ruleAction, setRuleAction] = useState<CommandRuleAction>("ask");
   const [typedPrefix, setTypedPrefix] = useState("");
-  const update = useApiMutation("updateSector", {
-    invalidates: () => sectorChanged(workspaceId, sector.id),
-  });
+  const [pending, setPending] = useState(false);
+  const [saveError, setSaveError] = useState<unknown>(null);
+  const inFlightRef = useRef(false);
 
   const savedRequireSandbox = sector.policy.requireSandbox === true;
   const savedCommandMode: CommandModeChoice = sector.policy.commands?.mode ?? UNSET;
@@ -122,7 +126,7 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
         ? t("policy.commands.duplicate")
         : undefined;
   const canAddRule =
-    prefix !== "" && !prefixTooLong && !prefixHasControl && !duplicateRule && !rulesFull && !update.isPending;
+    prefix !== "" && !prefixTooLong && !prefixHasControl && !duplicateRule && !rulesFull && !pending;
 
   const secrets = parseSecretAllowlist(secretText);
   const secretError = secrets.ok
@@ -140,7 +144,7 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
   const changed = sandboxChanged || commandsChanged || secretsChanged;
   const hasPendingRule = commandMode !== UNSET && prefix !== "";
   const ready =
-    secrets.ok && !(commandMode !== UNSET && tooManyRules) && !hasPendingRule && changed && !update.isPending;
+    secrets.ok && !(commandMode !== UNSET && tooManyRules) && !hasPendingRule && changed && !pending;
 
   const addRule = () => {
     if (!canAddRule) return;
@@ -163,35 +167,41 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
     addRule();
   };
 
-  const submit = (event: FormEvent) => {
+  const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!ready || !secrets.ok) return;
-    const policy: SectorPolicy = {
-      ...(sector.policy.browser !== undefined && { browser: sector.policy.browser }),
+    if (!ready || !secrets.ok || inFlightRef.current) return;
+    inFlightRef.current = true;
+    setPending(true);
+    setSaveError(null);
+    const executionFields: SectorPolicy = {
       ...(commandMode !== UNSET && { commands: { mode: commandMode, rules } }),
       ...(requireSandbox && { requireSandbox: true }),
       ...(secrets.value.length > 0 && { secretAllowlist: secrets.value }),
     };
-    update.mutate(
-      { workspaceId, sectorId: sector.id, body: { policy } },
-      {
-        onSuccess: () => {
-          setDraft({});
-          setTypedPrefix("");
-          toast.push({ tone: "success", title: t("policy.saved") });
-        },
-      },
-    );
+    try {
+      await onSavePolicy((current) => ({
+        ...(current.browser !== undefined && { browser: current.browser }),
+        ...executionFields,
+      }));
+      setDraft({});
+      setTypedPrefix("");
+      toast.push({ tone: "success", title: t("policy.saved") });
+    } catch (error) {
+      setSaveError(error);
+    } finally {
+      inFlightRef.current = false;
+      setPending(false);
+    }
   };
 
   return (
-    <form aria-label={t("policy.title")} onSubmit={submit}>
+    <form aria-label={t("policy.title")} onSubmit={(event) => void submit(event)}>
       <Group label={t("policy.title")}>
         <div className="sector-fields">
           <p className="sector-fields__note">{t("policy.intro")}</p>
           <Switch
             checked={requireSandbox}
-            disabled={update.isPending}
+            disabled={pending}
             label={t("policy.requireSandbox")}
             hint={t("policy.requireSandbox.hint")}
             onCheckedChange={(checked) => setDraft((was) => ({ ...was, requireSandbox: checked }))}
@@ -199,7 +209,7 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
           <Field label={t("policy.commands.mode")} hint={t("policy.commands.mode.hint")}>
             <Select
               value={commandMode}
-              disabled={update.isPending}
+              disabled={pending}
               onValueChange={(next) =>
                 setDraft((was) => ({
                   ...was,
@@ -239,7 +249,7 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
                         variant="ghost"
                         size="sm"
                         type="button"
-                        disabled={update.isPending}
+                        disabled={pending}
                         icon={<Trash2 size={16} />}
                         aria-label={t("policy.commands.remove", { prefix: rule.prefix })}
                         onClick={() => removeRule(index)}
@@ -258,7 +268,7 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
                   <Field label={t("policy.commands.ruleKind")}>
                     <Select
                       value={ruleKind}
-                      disabled={update.isPending}
+                      disabled={pending}
                       onValueChange={(next) => setRuleKind(pick(COMMAND_RULE_KINDS, next, ruleKind))}
                     >
                       {COMMAND_RULE_KINDS.map((each) => (
@@ -277,7 +287,7 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
                       mono
                       value={typedPrefix}
                       spellCheck={false}
-                      disabled={update.isPending}
+                      disabled={pending}
                       onChange={(event) => setTypedPrefix(event.target.value)}
                       onKeyDown={onPrefixKeyDown}
                     />
@@ -285,7 +295,7 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
                   <Field label={t("policy.commands.ruleAction")}>
                     <Select
                       value={ruleAction}
-                      disabled={update.isPending}
+                      disabled={pending}
                       onValueChange={(next) => setRuleAction(pick(COMMAND_RULE_ACTIONS, next, ruleAction))}
                     >
                       {COMMAND_RULE_ACTIONS.map((each) => (
@@ -312,16 +322,16 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
               rows={4}
               spellCheck={false}
               value={secretText}
-              disabled={update.isPending}
+              disabled={pending}
               placeholder={t("policy.secrets.placeholder")}
               onChange={(event) => setDraft((was) => ({ ...was, secretText: event.target.value }))}
             />
           </Field>
           {hasPendingRule && <Callout tone="warning">{t("policy.commands.pendingRule")}</Callout>}
-          {update.isError && <Callout tone="danger">{describe(update.error)}</Callout>}
+          {saveError !== null && <Callout tone="danger">{describe(saveError)}</Callout>}
         </div>
         <GroupActions>
-          <Button variant="primary" type="submit" disabled={!ready} loading={update.isPending}>
+          <Button variant="primary" type="submit" disabled={!ready} loading={pending}>
             {t("policy.save")}
           </Button>
         </GroupActions>
