@@ -30,7 +30,7 @@ import {
   Textarea,
   useToast,
 } from "@vanr/ui";
-import { Activity, Ellipsis, ExternalLink, KeyRound, Play, Puzzle, Send, Users } from "lucide-react";
+import { Activity, Ellipsis, ExternalLink, KeyRound, Play, Puzzle, Send } from "lucide-react";
 import { type FormEvent, useMemo, useState } from "react";
 import { AppLink, useRouteParams } from "../../../app/navigation.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
@@ -41,7 +41,6 @@ import { Block, MarkTile, PartError, PartLoading, SECRET, useLatch } from "../co
 
 function iconFor(slug: string) {
   if (slug === "workspace-pulse") return Activity;
-  if (slug === "crm-sync-pack") return Users;
   if (slug === "telegram-desk-bridge") return Send;
   return Puzzle;
 }

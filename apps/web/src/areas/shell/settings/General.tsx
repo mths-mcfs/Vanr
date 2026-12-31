@@ -5,6 +5,7 @@ import { useId, useRef, useState } from "react";
 import { useRuntime } from "../../../app/context.tsx";
 import { useErrorMessage } from "../../../app/screens.tsx";
 import { useMessages } from "../../../i18n/react.tsx";
+import { MailProviderNotice } from "../OperationalReadinessStrip.tsx";
 import {
   EditDialog,
   isTimeZone,
@@ -43,6 +44,7 @@ export function GeneralSection() {
   const editable = may("configure");
   return (
     <>
+      {editable && <MailProviderNotice workspaceId={workspaceId} className="readiness-general-notice" />}
       <Workspace workspaceId={workspaceId} saved={settings.data} editable={editable} />
       {editable && <Reviewer workspaceId={workspaceId} on={settings.data.approvalReviewer} />}
     </>

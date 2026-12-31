@@ -9,6 +9,14 @@ export interface ImageBody {
 }
 
 const InviteLink = s.object({ url: s.string, expiresAt: s.string });
+const WorkspaceReadiness = s.object({
+  mailProvider: s.nullable(s.literal("file", "resend")),
+  aiReady: s.boolean,
+  hasActiveCredential: s.nullable(s.boolean),
+  hasPrimaryCredential: s.nullable(s.boolean),
+  principalModelCompatible: s.boolean,
+  issue: s.nullable(s.literal("no_credential", "no_primary_credential", "incompatible_principal_model")),
+});
 
 export const workspaces = {
   createWorkspace: e(
@@ -22,6 +30,11 @@ export const workspaces = {
     context?: string;
   }>(),
   getOverview: e("GET", "/api/v1/workspaces/:workspaceId/overview", C.WorkspaceOverview),
+  getWorkspaceReadiness: e(
+    "GET",
+    "/api/v1/workspaces/:workspaceId/overview",
+    s.field("readiness", WorkspaceReadiness),
+  ),
   getSettings: e("GET", "/api/v1/workspaces/:workspaceId/settings", C.WorkspaceSettings),
   updateSettings: e("PATCH", "/api/v1/workspaces/:workspaceId/settings", C.WorkspaceSettings).body<
     Partial<T.WorkspaceSettings>

@@ -242,6 +242,10 @@ const WRITES: Record<string, How> = {
   "wiki/git/storage.ts writeStoredRow: insert(connections)": {
     books: "workspace wiki Git sync config and manifest (workspace-scoped, no agent)",
   },
+  "workspace-readiness.ts alignPrincipalModelInTx: update(agents)": {
+    locked:
+      "under holdWorkspaceKeys('no key update'), lockPrincipal, and Principal row FOR UPDATE (archived excluded)",
+  },
 };
 
 describe("writes to an agent's own state", () => {

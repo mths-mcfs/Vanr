@@ -125,6 +125,14 @@ describe("workspaces", () => {
       budgetSpentPct: 0,
       people: 1,
       agents: 1,
+      readiness: {
+        mailProvider: "file",
+        aiReady: true,
+        hasActiveCredential: false,
+        hasPrimaryCredential: false,
+        principalModelCompatible: true,
+        issue: null,
+      },
     });
     expect((await browser.fetch(`${ws(id)}/overview`)).headers.get("cache-control")).toBe("no-store");
     const report = (await call(browser, "GET", `${ws(id)}/usage/report?since=2026-10-01`)).body;
@@ -940,6 +948,14 @@ describe("workspace route rules", () => {
         budgetSpentPct: 50,
         people: 1,
         agents: 1,
+        readiness: {
+          mailProvider: "file",
+          aiReady: true,
+          hasActiveCredential: false,
+          hasPrimaryCredential: false,
+          principalModelCompatible: true,
+          issue: null,
+        },
       });
       const report = (await call(bento.browser, "GET", `${ws(id)}/usage/report`)).body;
       expect(report).toEqual({

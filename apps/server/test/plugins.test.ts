@@ -73,6 +73,71 @@ const fakeFetch: typeof fetch = Object.assign(
 
 const publicResolve = async () => ["93.184.216.34"];
 
+const crmTestManifest = (): PluginManifest => ({
+  manifestVersion: 1,
+  slug: "crm-sync-test",
+  name: "CRM Sync Test",
+  version: "1.0.0",
+  description: "Declarative CRM test plugin with connector, skill, process template and webhook.",
+  permissions: ["events:subscribe", "issues:read"],
+  connectors: [
+    {
+      id: "crm_mcp",
+      label: "CRM MCP",
+      description: "Remote MCP connector for lead sync tests.",
+      serverUrl: "https://mcp.crm.internal.test/mcp",
+      auth: "api_key",
+      defaultToolAccess: "approval",
+    },
+  ],
+  skills: [
+    {
+      name: "crm-sync-playbook",
+      description: "Playbook for qualifying leads before syncing.",
+      body: "Validate company, contact, and source before proposing external sync.",
+    },
+  ],
+  processTemplates: [
+    {
+      name: "Lead Qualification",
+      description: "Scores a lead deterministically and waits for approval.",
+      spec: {
+        version: 1,
+        name: "Lead Qualification",
+        description: "Scores leads created from issues and requests approval.",
+        triggers: [{ kind: "event", event: "issue.created" }],
+        entry: "score_lead",
+        steps: [
+          {
+            id: "score_lead",
+            title: "Score lead",
+            kind: "deterministic_code",
+            config: {
+              source:
+                "const score = input && input.priority === 'urgent' ? 90 : 60; return { score, tier: score >= 80 ? 'hot' : 'warm' };",
+            },
+          },
+          {
+            id: "review_lead",
+            title: "Approve CRM sync",
+            kind: "wait_decision",
+            context: { steps: ["score_lead"] },
+            config: { question: "Sync this qualified lead?", timeoutMs: 86_400_000 },
+          },
+        ],
+        edges: [{ from: "score_lead", to: "review_lead" }],
+      },
+    },
+  ],
+  webhooks: [
+    {
+      name: "crm_events",
+      url: "https://hooks.crm.internal.test/vanr",
+      events: ["issue.created"],
+    },
+  ],
+});
+
 const customManifest = (overrides: Partial<PluginManifest> = {}): PluginManifest => ({
   manifestVersion: 1,
   slug: overrides.slug ?? `plug-${newId("s").toLowerCase().slice(-8)}`,
@@ -252,7 +317,7 @@ describe("plugins catalog, lifecycle, provisioning and RBAC", () => {
     const res = await call(admin, "GET", "/api/v1/plugins/catalog");
     expect(res.status).toBe(200);
     const slugs = (res.body.entries as { slug: string }[]).map((e) => e.slug);
-    expect(slugs).toEqual(["workspace-pulse", "crm-sync-pack", "telegram-desk-bridge"]);
+    expect(slugs).toEqual(["workspace-pulse", "telegram-desk-bridge"]);
   });
 
   test("health endpoint keeps modules empty", async () => {
@@ -264,11 +329,11 @@ describe("plugins catalog, lifecycle, provisioning and RBAC", () => {
   test("install validates input, intersects scopes, enforces RBAC and cleans up on uninstall", async () => {
     const { admin, member, workspaceId, w } = await makeWorkspace();
 
-    const deniedMember = await call(member, "POST", `${w}/plugins`, { catalogSlug: "crm-sync-pack" });
+    const deniedMember = await call(member, "POST", `${w}/plugins`, { manifest: crmTestManifest() });
     expect(deniedMember.status).toBe(403);
 
     const badBoth = await call(admin, "POST", `${w}/plugins`, {
-      catalogSlug: "crm-sync-pack",
+      catalogSlug: "workspace-pulse",
       manifest: customManifest(),
     });
     expect(badBoth.status).toBe(400);
@@ -278,7 +343,7 @@ describe("plugins catalog, lifecycle, provisioning and RBAC", () => {
 
     const secretVal = "crm-secret-xyz-98765";
     const installed = await call(admin, "POST", `${w}/plugins`, {
-      catalogSlug: "crm-sync-pack",
+      manifest: crmTestManifest(),
       grantedScopes: ["events:subscribe", "issues:write"],
       secrets: { crm_mcp: secretVal },
     });
@@ -290,7 +355,7 @@ describe("plugins catalog, lifecycle, provisioning and RBAC", () => {
     expect(plugin.provisioned.skillIds).toHaveLength(1);
     expect(plugin.provisioned.connectionIds).toHaveLength(1);
 
-    const dup = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "crm-sync-pack" });
+    const dup = await call(admin, "POST", `${w}/plugins`, { manifest: crmTestManifest() });
     expect(dup.status).toBe(409);
 
     const [conn] = await server.deps.db
@@ -364,7 +429,7 @@ describe("plugins catalog, lifecycle, provisioning and RBAC", () => {
       .where(eq(schema.pluginTokens.id, tok.body.id));
     expect(tokAfter?.revokedAt).not.toBeNull();
 
-    const reinstalled = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "crm-sync-pack" });
+    const reinstalled = await call(admin, "POST", `${w}/plugins`, { manifest: crmTestManifest() });
     expect(reinstalled.status).toBe(201);
   });
 
@@ -800,7 +865,7 @@ describe("connector lifecycle, atomic KV, and lock serialization", () => {
   test("provisioned MCP connector tracks pause, resume, secret updates, and uninstall cleanup", async () => {
     const { admin, workspaceId, w } = await makeWorkspace();
     const installed = await call(admin, "POST", `${w}/plugins`, {
-      catalogSlug: "crm-sync-pack",
+      manifest: crmTestManifest(),
       secrets: { crm_mcp: "initial-crm-key-123" },
     });
     expect(installed.status).toBe(201);
@@ -1249,7 +1314,7 @@ describe("hardening: connectors, KV isolation, UI session expiry, and Principal 
   test("S10: grantToSector(connection) fails closed when owning plugin is paused or uninstalled", async () => {
     const { admin, workspaceId, w } = await makeWorkspace();
     const installed = await call(admin, "POST", `${w}/plugins`, {
-      catalogSlug: "crm-sync-pack",
+      manifest: crmTestManifest(),
       secrets: { crm_mcp: "s10-secret-123" },
     });
     const pluginId = installed.body.id as string;
@@ -1409,7 +1474,7 @@ describe("Codex R1 hardening: manifest sanitization, strict connector keys, KV k
   test("connector secret binding never falls back to shared api_key when dedicated key is removed", async () => {
     const { admin, w } = await makeWorkspace();
     const installed = await call(admin, "POST", `${w}/plugins`, {
-      catalogSlug: "crm-sync-pack",
+      manifest: crmTestManifest(),
       secrets: { crm_mcp: "crm-only-secret-111", api_key: "other-server-secret-222" },
     });
     expect(installed.status).toBe(201);
@@ -1490,7 +1555,7 @@ describe("Codex R1 hardening: manifest sanitization, strict connector keys, KV k
   test("refreshCustom refuses stale active snapshot after pause or secret removal before probing", async () => {
     const { admin, workspaceId, w } = await makeWorkspace();
     const installed = await call(admin, "POST", `${w}/plugins`, {
-      catalogSlug: "crm-sync-pack",
+      manifest: crmTestManifest(),
       secrets: { crm_mcp: "refresh-secret-12345" },
     });
     const pluginId = installed.body.id as string;
@@ -1796,9 +1861,9 @@ describe("sector process execution, approval pinning, risk provenance and proces
     expect(midRevokeRun.outcome.ok ? "" : midRevokeRun.outcome.error.message).toMatch(/revoked/i);
   });
 
-  test("crm-sync-pack process template applies to a live sector at version 1 and enforces RBAC and bounds", async () => {
+  test("CRM process template applies to a live sector at version 1 and enforces RBAC and bounds", async () => {
     const { admin, member, workspaceId, w } = await makeWorkspace();
-    const installed = await call(admin, "POST", `${w}/plugins`, { catalogSlug: "crm-sync-pack" });
+    const installed = await call(admin, "POST", `${w}/plugins`, { manifest: crmTestManifest() });
     const pluginId = installed.body.id as string;
     const [sec] = await server.deps.db
       .insert(schema.sectors)

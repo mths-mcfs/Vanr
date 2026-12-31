@@ -15,6 +15,7 @@ import { FakeDebates } from "./fake-debates.ts";
 import { FakeDesk } from "./fake-desk.ts";
 import { FakeFiles } from "./fake-files.ts";
 import { FakePlugins } from "./fake-plugins.ts";
+import { buildFakeOverview, type FakeReadinessState } from "./fake-readiness.ts";
 import { FakeRunners } from "./fake-runners.ts";
 import { FakeWiki } from "./fake-wiki.ts";
 import { FakeWork } from "./fake-work.ts";
@@ -311,6 +312,8 @@ export type FakeServerOptions = {
 export class FakeServer {
   inner: ClientFake;
   signupOpen = true;
+  mailProvider: "file" | "resend" = "resend";
+  readiness = new Map<string, FakeReadinessState>();
   dms = new Map<string, T.DirectMessage[]>();
   agents: FakeAgent[] = [];
   runs: FakeRun[] = [];
@@ -1446,6 +1449,13 @@ export class FakeServer {
     }
   }
 
+  private overviewReply(params: Record<string, unknown>, session: string | undefined): Reply {
+    const scope = this.scope(params, session);
+    if ("status" in scope) return scope;
+    const role = this.memberOf(scope.workspaceId, scope.user.id)?.role ?? "member";
+    return reply(200, buildFakeOverview(this, scope, role));
+  }
+
   noticeCounts(workspaceId: string, userId: string): T.NotificationCounts {
     const seen = this.inbox(workspaceId, userId);
     const count = (keep: (notice: FakeNotification) => boolean) => seen.filter(keep).length;
@@ -1732,25 +1742,8 @@ export class FakeServer {
       return reply(204, null);
     },
 
-    getOverview: (params, session) => {
-      const scope = this.scope(params, session);
-      if ("status" in scope) return scope;
-      const here = <Row extends { workspaceId: string }>(rows: Row[]) =>
-        rows.filter((row) => row.workspaceId === scope.workspaceId);
-      const overview: T.WorkspaceOverview = {
-        people: here(this.state.members).length,
-        agents: here(this.agents).length,
-        myApprovalQueue: (this.approvals.get(scope.workspaceId) ?? []).filter((id) => id === scope.user.id)
-          .length,
-        // As the server: the share of the budget only for whoever may view usage.
-        budgetSpentPct: !can(this.memberOf(scope.workspaceId, scope.user.id)?.role ?? "member", "view_usage")
-          ? null
-          : scope.workspaceId === "workspace_birchwood"
-            ? 38
-            : 0,
-      };
-      return reply(200, overview);
-    },
+    getOverview: (params, session) => this.overviewReply(params, session),
+    getWorkspaceReadiness: (params, session) => this.overviewReply(params, session),
     listNotificationCounts: (params, session) => {
       const scope = this.scope(params, session);
       if ("status" in scope) return scope;

@@ -194,4 +194,23 @@ export default {
   "settings.mcp": "Acesso por MCP",
   "settings.locked.title": "Esta seção é para admins",
   "settings.locked.body": "Peça a um admin deste espaço de trabalho se algo aqui precisar mudar.",
+
+  "readiness.label": "Prontidão operacional",
+  "readiness.ai.no_credential.title": "A IA ainda não está configurada",
+  "readiness.ai.no_credential.admin":
+    "Adicione uma chave de API de provedor para que o Agente Principal possa responder.",
+  "readiness.ai.no_credential.member":
+    "Peça a um admin do espaço de trabalho para configurar um provedor de IA para que o Agente Principal possa responder.",
+  "readiness.ai.no_primary_credential.title": "Nenhum provedor principal selecionado",
+  "readiness.ai.no_primary_credential.admin":
+    "Escolha uma credencial principal em Provedores para que o Agente Principal possa responder.",
+  "readiness.ai.incompatible_principal_model.title": "O modelo do Agente Principal é incompatível",
+  "readiness.ai.incompatible_principal_model.admin":
+    "O provedor ativo não executa o modelo atual do Agente Principal. Ajuste o modelo em Agente Principal ou selecione novamente a credencial principal em Provedores.",
+  "readiness.ai.incompatible_principal_model.member":
+    "Peça a um admin do espaço de trabalho para ajustar o provedor de IA ou o modelo do Agente Principal.",
+  "readiness.ai.action": "Abrir Provedores",
+  "readiness.mail.file.title": "Os e-mails estão sendo gravados em disco (MAIL_PROVIDER=file)",
+  "readiness.mail.file.body":
+    "Convites, recuperação de senha e notificações estão sendo salvos no disco local em vez de enviados via Resend.",
 } satisfies TranslationOf<typeof en>;

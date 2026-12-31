@@ -260,6 +260,7 @@ describe("a key revoked while the agent's write is open", () => {
       expect((await agentRow(agent.id))?.credentialId).toBeNull();
 
       const other = await key("openai");
+      await client.updateSettings({ workspaceId, body: { primaryCredentialId: null } });
       const { id: agentId } = await create("lia");
       const later = savedFirst(() => revoke(other.id));
       await client.updateAgent({

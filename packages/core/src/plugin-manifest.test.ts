@@ -33,12 +33,10 @@ const VALID_PROCESS_SPEC = {
 
 describe("validatePluginManifest", () => {
   test("accepts every built-in catalog entry and exposes lookup by slug", () => {
-    expect(PLUGIN_CATALOG.map((entry) => entry.slug)).toEqual([
-      "workspace-pulse",
-      "crm-sync-pack",
-      "telegram-desk-bridge",
-    ]);
+    expect(PLUGIN_CATALOG.map((entry) => entry.slug)).toEqual(["workspace-pulse", "telegram-desk-bridge"]);
+    expect(pluginCatalogEntry("crm-sync-pack")).toBeNull();
     for (const entry of PLUGIN_CATALOG) {
+      expect(JSON.stringify(entry).toLowerCase()).not.toContain("example.com");
       const result = validatePluginManifest(entry.manifest);
       expect(result.ok, `${entry.slug}: ${result.ok ? "" : result.problems.join("; ")}`).toBe(true);
       if (result.ok) {

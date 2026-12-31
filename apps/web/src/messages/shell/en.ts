@@ -193,4 +193,22 @@ export default {
   "settings.mcp": "MCP access",
   "settings.locked.title": "This section is for admins",
   "settings.locked.body": "Ask an admin of this workspace if something here needs to change.",
+
+  "readiness.label": "Operational readiness",
+  "readiness.ai.no_credential.title": "AI is not configured yet",
+  "readiness.ai.no_credential.admin": "Add a provider API key so the Principal Agent can answer.",
+  "readiness.ai.no_credential.member":
+    "Ask a workspace admin to configure an AI provider so the Principal Agent can answer.",
+  "readiness.ai.no_primary_credential.title": "No primary provider selected",
+  "readiness.ai.no_primary_credential.admin":
+    "Choose a primary credential in Providers so the Principal Agent can answer.",
+  "readiness.ai.incompatible_principal_model.title": "Principal Agent model is incompatible",
+  "readiness.ai.incompatible_principal_model.admin":
+    "The active provider does not run the Principal Agent's current model. Update the model in Principal Agent settings or reselect the primary credential in Providers.",
+  "readiness.ai.incompatible_principal_model.member":
+    "Ask a workspace admin to update the AI provider or the Principal Agent's model.",
+  "readiness.ai.action": "Open Providers",
+  "readiness.mail.file.title": "Emails are being saved to disk (MAIL_PROVIDER=file)",
+  "readiness.mail.file.body":
+    "Invitations, password resets, and notifications are written to local disk instead of sent through Resend.",
 } as const satisfies Catalog;
