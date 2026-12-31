@@ -41,6 +41,7 @@ import {
   valueForGroup,
   viewColumns,
 } from "./model.ts";
+import { UntrustedRowBadge } from "./UntrustedRow.tsx";
 
 export type ViewProps = {
   workspaceId: string;
@@ -159,6 +160,7 @@ function GridCell({ table, column, row: { original: row } }: TableCellContext<ty
       {def.id === props.table.titlePropId ? (
         <div className="bases__title-cell">
           {editor}
+          <UntrustedRowBadge row={row} />
           <Button
             size="sm"
             variant="ghost"
@@ -383,6 +385,7 @@ export const Card = memo(
         <button type="button" className="bases__card-title" onClick={() => props.onOpen(row)}>
           {title === "" ? t("row.untitled") : title}
         </button>
+        <UntrustedRowBadge row={row} />
         {shown.map((def) => {
           const text = cellText(def, row, props.context);
           if (text === "") return null;

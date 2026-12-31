@@ -426,6 +426,16 @@ export default {
   "row.body": "Texto da página",
   "row.bodyPlaceholder": "Escreva notas sobre esta linha",
   "row.saveBody": "Salvar texto",
+  "row.untrustedBadge": "Não verificada",
+  "row.untrustedTitle": "Conteúdo externo não verificado",
+  "row.untrustedBody":
+    "Esta linha veio de origem externa e aguarda revisão humana antes que agentes a tratem como confiável.",
+  "row.promoteTrust": "Confirmar como confiável",
+  "row.promoteTrustTitle": "Confirmar esta linha como confiável?",
+  "row.promoteTrustBody":
+    "Você confirma que revisou esta linha e que os dados podem ser tratados como confiáveis.",
+  "row.promotedTrust": "Linha confirmada como confiável",
+  "row.promoteSaveFirst": "Salve suas alterações antes de confirmar esta linha como confiável.",
   "row.made": "Criada por {name}, {when}.",
   "row.changed": "Última alteração de {name}, {when}.",
   "row.delete": "Excluir linha",

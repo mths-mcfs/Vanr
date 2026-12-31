@@ -35,6 +35,7 @@ import {
   PenTool,
   Pin,
   Plus,
+  ShieldAlert,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -119,6 +120,11 @@ function useOwner(workspaceId: string): (page: WikiPageSummary) => string {
 function Marks({ page }: { page: WikiPageSummary }) {
   const t = useMessages("wiki");
   const marks = [
+    page.untrusted === true && {
+      icon: ShieldAlert,
+      label: t("index.untrusted"),
+      tone: "warning" as const,
+    },
     page.docStatus === "official" && { icon: BadgeCheck, label: t("index.official") },
     page.docStatus !== "official" &&
       page.officialVersion != null && {
@@ -133,7 +139,13 @@ function Marks({ page }: { page: WikiPageSummary }) {
   return (
     <span className="wiki-index__marks">
       {marks.map((mark) => (
-        <Icon key={mark.label} icon={mark.icon} size="sm" label={mark.label} />
+        <Icon
+          key={mark.label}
+          icon={mark.icon}
+          size="sm"
+          label={mark.label}
+          className={"tone" in mark ? "wiki-index__mark--warning" : undefined}
+        />
       ))}
     </span>
   );
