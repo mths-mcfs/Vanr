@@ -15,7 +15,6 @@ import {
   IDEMPOTENT_OPS,
   INTERACTIVE_TERMINAL_FEATURE,
   JOB_DENY_FEATURE,
-  MAX_INFLIGHT,
   opArgs,
   type RejectReason,
   RUNNER_PROTOCOL,
@@ -80,6 +79,7 @@ import {
 } from "./outbound";
 import { type CommandSandbox, defaultPolicyContext, openSandbox, type PolicyContext } from "./sandbox";
 import { maskSecrets, SecretStore } from "./secrets";
+import { claimSlot, hasSlotFor } from "./slot-pools";
 import { runningBundle, UpdateError, update } from "./update";
 import { openValidator, type Validator } from "./validate-run";
 
@@ -652,8 +652,9 @@ export class RunnerClient {
     if (this.updating) return this.fail(id, { code: "internal", message: "Updating; retry shortly" });
     if (this.inflight.has(id))
       return this.fail(id, { code: "bad_request", message: "Request id already in use" });
-    if (this.inflight.size >= MAX_INFLIGHT) return this.fail(id, { code: "internal", message: "busy" });
-    const schema = opArgs[op as RunnerOp];
+    const runnerOp = op as RunnerOp;
+    if (!hasSlotFor(this.inflight, runnerOp)) return this.fail(id, { code: "no_slot", message: "busy" });
+    const schema = opArgs[runnerOp];
     const parsed = schema.safeParse(frame.args);
     if (!parsed.success)
       return this.fail(id, { code: "bad_request", message: parsed.error.issues[0]?.message ?? "" });
@@ -676,8 +677,7 @@ export class RunnerClient {
         ? { ...frame.agent, scope }
         : sectorPrincipal(scope)
       : frame.agent;
-    const controller = new AbortController();
-    this.inflight.set(id, controller);
+    const controller = claimSlot(this.inflight, id, runnerOp);
     // Wait for initial mask read before running so outside text never leaves unmasked.
     if (this.maskState.kind === "unknown") await this.reading;
     if (controller.signal.aborted) {
