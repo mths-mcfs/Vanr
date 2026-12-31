@@ -6,7 +6,7 @@ import { and, eq } from "drizzle-orm";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { call, ws } from "../../test/route-calls";
 import { memberOf, seedWorkspace } from "../../test/seed";
-import type { WorkspaceMember } from "../context";
+import type { AppDeps, WorkspaceMember } from "../context";
 import { fromDeskHandoff, fromKnowledgeGap } from "../decisions/projectors";
 import {
   DESK_DECISION_RESOLVED,
@@ -18,13 +18,28 @@ import { type BusEvent, toBusEvent } from "../events/bus";
 import { serverSubscribers } from "../events/subscribers";
 import type { RunningServer } from "../server";
 import { wikiTxWriter } from "../wiki/official";
-import { deskDecisionRelay } from "./decision-relay";
+import {
+  DESK_DECISION_RELAY_APPLIED,
+  DESK_DECISION_RELAY_EFFECT_KIND,
+  DESK_DECISION_RELAY_SKIPPED,
+  type DeskDecisionRelaySkipReason,
+  deskDecisionRelay,
+  listDeskDecisionRelayOutcomes,
+  readDeskDecisionRelayOutcome,
+} from "./decision-relay";
+import {
+  DESK_SEND_MESSAGE_TOOL,
+  DeskRiskSession,
+  deskEffectStorageKey,
+  sendDeskMessageWithEffect,
+} from "./effects";
 import { deskConversationRuntime } from "./outcomes";
 
 const {
   decisionItems,
   deskTurns,
   domainEvents,
+  effectKeys,
   externalBridges,
   externalConversations,
   externalMessages,
@@ -1314,5 +1329,776 @@ describe("desk decision relay", () => {
     expect(emailMsgs[0]?.externalMessageId).toBe(`<smtp-${emailMsgs[0]?.id}@relay.test>`);
     expect(emailDispatched).toHaveLength(1);
     expect(emailConv?.automationGeneration).toBe(2);
+  });
+
+  test("persists durable skipped outcomes for all seven early-exit reasons and reads them individually and in batch", async () => {
+    const withBridgeForShareOverride = (
+      baseDeps: AppDeps,
+      override: (rows: unknown[]) => unknown[],
+    ): { deps: AppDeps; didIntercept: () => boolean } => {
+      let intercepted = false;
+      const wrapSelect = (origSelect: typeof baseDeps.db.select): typeof baseDeps.db.select =>
+        ((...args: Parameters<typeof baseDeps.db.select>) => {
+          const builder = origSelect(...args);
+          const origFrom = builder.from.bind(builder);
+          builder.from = ((table: unknown) => {
+            const fromRes = origFrom(table as never);
+            if (table === externalBridges) {
+              const origWhere = fromRes.where.bind(fromRes);
+              fromRes.where = ((cond: unknown) => {
+                const whereRes = origWhere(cond as never);
+                const origFor = whereRes.for.bind(whereRes);
+                whereRes.for = ((strength: unknown, config?: unknown) => {
+                  const forRes = origFor(strength as never, config as never);
+                  if (strength === "share") {
+                    return Promise.resolve(forRes).then((rows: unknown) => {
+                      intercepted = true;
+                      return override(Array.isArray(rows) ? rows : []);
+                    });
+                  }
+                  return forRes;
+                }) as typeof whereRes.for;
+                return whereRes;
+              }) as typeof fromRes.where;
+            }
+            return fromRes;
+          }) as typeof builder.from;
+          return builder;
+        }) as typeof baseDeps.db.select;
+      const wrappedDb = {
+        transaction: (fn: (tx: unknown) => Promise<unknown>) =>
+          baseDeps.db.transaction(async (tx) => {
+            const target = tx as unknown as Record<string, unknown>;
+            const proxiedTx = new Proxy(target, {
+              get(obj, prop, receiver) {
+                if (prop === "select") {
+                  return wrapSelect((obj.select as typeof baseDeps.db.select).bind(obj));
+                }
+                const val = Reflect.get(obj, prop, receiver);
+                return typeof val === "function" ? val.bind(obj) : val;
+              },
+            });
+            return fn(proxiedTx);
+          }),
+      } as unknown as typeof baseDeps.db;
+      return { deps: { ...baseDeps, db: wrappedDb }, didIntercept: () => intercepted };
+    };
+
+    const makeRelayEvent = (opts: {
+      decisionId: string;
+      conversationId: string;
+      bridgeId?: string | null;
+      destinationEpoch?: unknown;
+      userId?: string;
+      replyText?: string;
+      resumeAi?: boolean;
+    }): BusEvent => {
+      const userId = opts.userId ?? lead.userId;
+      return {
+        id: newId("evt"),
+        workspaceId,
+        sectorId,
+        type: DESK_DECISION_RESOLVED,
+        subjectKind: "decision_item",
+        subjectId: opts.decisionId,
+        actor: { type: "person", id: userId },
+        source: "decisions",
+        untrusted: false,
+        occurredAt: server.deps.now().toISOString(),
+        attempt: 1,
+        dedupeKey: null,
+        payload: {
+          decisionId: opts.decisionId,
+          conversationId: opts.conversationId,
+          bridgeId: opts.bridgeId ?? null,
+          destinationEpoch: opts.destinationEpoch,
+          outcome: "resolved",
+          resolvedByUserId: userId,
+          ...(opts.replyText !== undefined ? { replyCustomer: { text: opts.replyText } } : {}),
+          resumeAi: opts.resumeAi ?? false,
+        },
+      };
+    };
+
+    const base = await seedDeskScenario({ pauseReason: "handoff" });
+    const other = await seedDeskScenario({ pauseReason: "handoff" });
+    const epochMismatch = await seedDeskScenario({
+      pauseReason: "handoff",
+      destinationEpoch: 1,
+      bridgeEpoch: 2,
+    });
+    const relay = deskDecisionRelay(server.deps, { dispatch: async () => true });
+
+    const cases: Array<{
+      reason: DeskDecisionRelaySkipReason;
+      decisionId: string;
+      conversationId: string;
+      expectReply: boolean;
+      expectResume: boolean;
+      run: () => Promise<void>;
+    }> = [];
+
+    const dInvalid = newId("dec");
+    cases.push({
+      reason: "destination_epoch_invalid",
+      decisionId: dInvalid,
+      conversationId: base.convId,
+      expectReply: true,
+      expectResume: false,
+      run: () =>
+        relay.handle(
+          makeRelayEvent({
+            decisionId: dInvalid,
+            conversationId: base.convId,
+            bridgeId: base.bridgeId,
+            destinationEpoch: "not-an-integer",
+            replyText: "Bad epoch",
+            resumeAi: false,
+          }),
+        ),
+    });
+
+    const dMissingConv = newId("dec");
+    const missingConvId = newId("ecv");
+    cases.push({
+      reason: "conversation_not_found",
+      decisionId: dMissingConv,
+      conversationId: missingConvId,
+      expectReply: false,
+      expectResume: true,
+      run: () =>
+        relay.handle(
+          makeRelayEvent({
+            decisionId: dMissingConv,
+            conversationId: missingConvId,
+            bridgeId: base.bridgeId,
+            destinationEpoch: 1,
+            resumeAi: true,
+          }),
+        ),
+    });
+
+    const dBridgeMismatch = newId("dec");
+    cases.push({
+      reason: "bridge_mismatch",
+      decisionId: dBridgeMismatch,
+      conversationId: base.convId,
+      expectReply: true,
+      expectResume: true,
+      run: () =>
+        relay.handle(
+          makeRelayEvent({
+            decisionId: dBridgeMismatch,
+            conversationId: base.convId,
+            bridgeId: other.bridgeId,
+            destinationEpoch: base.convEpoch,
+            replyText: "Wrong bridge",
+            resumeAi: true,
+          }),
+        ),
+    });
+
+    const dSectorChanged = newId("dec");
+    const sectorChangedOverride = withBridgeForShareOverride(server.deps, (rows) =>
+      rows.map((row) => ({ ...(row as Record<string, unknown>), sectorId: otherSectorId })),
+    );
+    cases.push({
+      reason: "bridge_sector_changed",
+      decisionId: dSectorChanged,
+      conversationId: base.convId,
+      expectReply: true,
+      expectResume: false,
+      run: async () => {
+        await deskDecisionRelay(sectorChangedOverride.deps, { dispatch: async () => true }).handle(
+          makeRelayEvent({
+            decisionId: dSectorChanged,
+            conversationId: base.convId,
+            bridgeId: base.bridgeId,
+            destinationEpoch: base.convEpoch,
+            replyText: "Sector changed",
+            resumeAi: false,
+          }),
+        );
+        expect(sectorChangedOverride.didIntercept()).toBe(true);
+      },
+    });
+
+    const dBridgeNotFound = newId("dec");
+    const missingBridgeOverride = withBridgeForShareOverride(server.deps, () => []);
+    cases.push({
+      reason: "bridge_not_found",
+      decisionId: dBridgeNotFound,
+      conversationId: base.convId,
+      expectReply: false,
+      expectResume: true,
+      run: async () => {
+        await deskDecisionRelay(missingBridgeOverride.deps, { dispatch: async () => true }).handle(
+          makeRelayEvent({
+            decisionId: dBridgeNotFound,
+            conversationId: base.convId,
+            bridgeId: base.bridgeId,
+            destinationEpoch: base.convEpoch,
+            resumeAi: true,
+          }),
+        );
+        expect(missingBridgeOverride.didIntercept()).toBe(true);
+      },
+    });
+
+    const { row: dEpochRow } = await enqueueDecision(
+      server.deps.db,
+      fromDeskHandoff({
+        workspaceId,
+        sectorId,
+        bridgeId: epochMismatch.bridgeId,
+        conversationId: epochMismatch.convId,
+        destinationEpoch: 1,
+        reason: "Epoch skip outcome",
+        title: "Epoch skip outcome",
+      }),
+    );
+    await resolveDecision(server.deps, ports(), lead, dEpochRow.id, {
+      outcome: "resolved",
+      choice: "answered",
+      note: null,
+      desk: { replyCustomer: { text: "Epoch mismatch" }, resumeAi: true },
+    });
+    cases.push({
+      reason: "destination_epoch_mismatch",
+      decisionId: dEpochRow.id,
+      conversationId: epochMismatch.convId,
+      expectReply: true,
+      expectResume: true,
+      run: async () => relay.handle(await eventForDecision(dEpochRow.id, true)),
+    });
+
+    const dDenied = newId("dec");
+    cases.push({
+      reason: "access_denied",
+      decisionId: dDenied,
+      conversationId: base.convId,
+      expectReply: true,
+      expectResume: true,
+      run: () =>
+        relay.handle(
+          makeRelayEvent({
+            decisionId: dDenied,
+            conversationId: base.convId,
+            bridgeId: base.bridgeId,
+            destinationEpoch: base.convEpoch,
+            userId: outsider.userId,
+            replyText: "Denied reply",
+            resumeAi: true,
+          }),
+        ),
+    });
+
+    for (const c of cases) await c.run();
+
+    for (const c of cases) {
+      const outcome = await readDeskDecisionRelayOutcome(server.deps.db, workspaceId, c.decisionId);
+      expect(outcome).not.toBeNull();
+      expect(outcome?.eventType).toBe(DESK_DECISION_RELAY_SKIPPED);
+      expect(outcome?.decisionId).toBe(c.decisionId);
+      expect(outcome?.conversationId).toBe(c.conversationId);
+      expect(outcome?.skipReason).toBe(c.reason);
+      expect(outcome?.replyStatus).toBe(c.expectReply ? "skipped" : "none");
+      expect(outcome?.replySkipReason).toBe(c.expectReply ? c.reason : null);
+      expect(outcome?.resumeStatus).toBe(c.expectResume ? "blocked" : "none");
+      expect(outcome?.resumeBlockReason).toBe(c.expectResume ? c.reason : null);
+      expect(outcome?.messageId).toBeNull();
+      expect(outcome?.deliveryStatus).toBeNull();
+      expect(outcome?.deliveryError).toBeNull();
+      expect(outcome?.record).toMatchObject({
+        id: outcome?.eventId,
+        decisionItemId: c.decisionId,
+        effectKind: DESK_DECISION_RELAY_EFFECT_KIND,
+        targetKind: "desk_conversation",
+        targetId: c.conversationId,
+        status: "failed",
+        detail: c.reason,
+      });
+
+      const rows = await server.deps.db
+        .select()
+        .from(domainEvents)
+        .where(
+          and(
+            eq(domainEvents.workspaceId, workspaceId),
+            eq(domainEvents.dedupeKey, `desk_decision_relay:${c.decisionId}`),
+          ),
+        );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.type).toBe(DESK_DECISION_RELAY_SKIPPED);
+      expect(rows[0]?.source).toBe(DESK_DECISION_RELAY_EFFECT_KIND);
+      if (
+        c.reason === "destination_epoch_invalid" ||
+        c.reason === "conversation_not_found" ||
+        c.reason === "bridge_mismatch" ||
+        c.reason === "bridge_sector_changed" ||
+        c.reason === "bridge_not_found"
+      ) {
+        expect(rows[0]?.sectorId).toBeNull();
+      } else {
+        expect(rows[0]?.sectorId).toBe(sectorId);
+      }
+    }
+
+    const batched = await listDeskDecisionRelayOutcomes(server.deps.db, workspaceId, [
+      ...cases.map((c) => c.decisionId),
+      "non-existent-decision",
+    ]);
+    expect(batched.size).toBe(cases.length);
+    for (const c of cases) {
+      const item = batched.get(c.decisionId);
+      expect(item?.skipReason).toBe(c.reason);
+      expect(item?.record.status).toBe("failed");
+    }
+    expect(await readDeskDecisionRelayOutcome(server.deps.db, workspaceId, "missing")).toBeNull();
+    expect((await listDeskDecisionRelayOutcomes(server.deps.db, workspaceId, [])).size).toBe(0);
+  });
+
+  test("projects live deliveryStatus from external_messages without storing it in domain_events.payload", async () => {
+    const s = await seedDeskScenario({ enabled: true, pauseReason: "handoff" });
+    const relay = deskDecisionRelay(server.deps, { dispatch: async () => true });
+    const { row: dec } = await enqueueDecision(
+      server.deps.db,
+      fromDeskHandoff({
+        workspaceId,
+        sectorId,
+        bridgeId: s.bridgeId,
+        conversationId: s.convId,
+        destinationEpoch: s.convEpoch,
+        reason: "Live delivery projection",
+        title: "Live delivery projection",
+      }),
+    );
+    await resolveDecision(server.deps, ports(), lead, dec.id, {
+      outcome: "resolved",
+      choice: "answered",
+      note: null,
+      desk: { replyCustomer: { text: "Status updates live." }, resumeAi: false },
+    });
+    await relay.handle(await eventForDecision(dec.id, true));
+
+    const appliedEvt = await relayAppliedEventForDecision(dec.id);
+    expect("deliveryStatus" in appliedEvt.payload).toBe(false);
+    const [outMsg] = await server.deps.db
+      .select()
+      .from(externalMessages)
+      .where(eq(externalMessages.conversationId, s.convId));
+    if (!outMsg) throw new Error("missing enqueued message");
+
+    const transitions: Array<{
+      deliveryStatus:
+        | "pending"
+        | "sending"
+        | "sent"
+        | "delivered"
+        | "read"
+        | "failed"
+        | "ambiguous"
+        | "revoked";
+      deliveryError: string | null;
+      expectedStatus: "pending" | "succeeded" | "failed" | "ambiguous" | "canceled";
+      expectedDetail: string | null;
+    }> = [
+      { deliveryStatus: "pending", deliveryError: null, expectedStatus: "pending", expectedDetail: null },
+      { deliveryStatus: "sending", deliveryError: null, expectedStatus: "pending", expectedDetail: null },
+      { deliveryStatus: "sent", deliveryError: null, expectedStatus: "succeeded", expectedDetail: null },
+      { deliveryStatus: "delivered", deliveryError: null, expectedStatus: "succeeded", expectedDetail: null },
+      { deliveryStatus: "read", deliveryError: null, expectedStatus: "succeeded", expectedDetail: null },
+      {
+        deliveryStatus: "failed",
+        deliveryError: "smtp_550",
+        expectedStatus: "failed",
+        expectedDetail: "smtp_550",
+      },
+      {
+        deliveryStatus: "failed",
+        deliveryError: null,
+        expectedStatus: "failed",
+        expectedDetail: "delivery_failed",
+      },
+      {
+        deliveryStatus: "ambiguous",
+        deliveryError: null,
+        expectedStatus: "ambiguous",
+        expectedDetail: "delivery_ambiguous",
+      },
+      {
+        deliveryStatus: "revoked",
+        deliveryError: "deleted_by_sender",
+        expectedStatus: "canceled",
+        expectedDetail: "deleted_by_sender",
+      },
+      {
+        deliveryStatus: "revoked",
+        deliveryError: null,
+        expectedStatus: "canceled",
+        expectedDetail: "delivery_revoked",
+      },
+    ];
+
+    let step = 1;
+    for (const t of transitions) {
+      const updatedAt = new Date(server.deps.now().getTime() + step++ * 1000);
+      await server.deps.db
+        .update(externalMessages)
+        .set({ deliveryStatus: t.deliveryStatus, deliveryError: t.deliveryError, updatedAt })
+        .where(eq(externalMessages.id, outMsg.id));
+
+      const outcome = await readDeskDecisionRelayOutcome(server.deps.db, workspaceId, dec.id);
+      expect(outcome?.eventType).toBe(DESK_DECISION_RELAY_APPLIED);
+      expect(outcome?.replyStatus).toBe("enqueued");
+      expect(outcome?.messageId).toBe(outMsg.id);
+      expect(outcome?.deliveryStatus).toBe(t.deliveryStatus);
+      expect(outcome?.deliveryError).toBe(t.deliveryError);
+      expect(outcome?.record).toMatchObject({
+        id: appliedEvt.id,
+        decisionItemId: dec.id,
+        effectKind: DESK_DECISION_RELAY_EFFECT_KIND,
+        targetKind: "desk_message",
+        targetId: outMsg.id,
+        status: t.expectedStatus,
+        detail: t.expectedDetail,
+        recordedAt: updatedAt.toISOString(),
+      });
+    }
+
+    const evtAfter = await relayAppliedEventForDecision(dec.id);
+    expect("deliveryStatus" in evtAfter.payload).toBe(false);
+
+    await server.deps.db.delete(externalMessages).where(eq(externalMessages.id, outMsg.id));
+    const missingMsgOutcome = await readDeskDecisionRelayOutcome(server.deps.db, workspaceId, dec.id);
+    expect(missingMsgOutcome?.deliveryStatus).toBeNull();
+    expect(missingMsgOutcome?.deliveryError).toBeNull();
+    expect(missingMsgOutcome?.record.status).toBe("failed");
+    expect(missingMsgOutcome?.record.detail).toBe("message_not_found");
+
+    const op = await seedDeskScenario({ enabled: true, pauseReason: "operator" });
+    const { row: blockedReplyDec } = await enqueueDecision(
+      server.deps.db,
+      fromDeskHandoff({
+        workspaceId,
+        sectorId,
+        bridgeId: op.bridgeId,
+        conversationId: op.convId,
+        destinationEpoch: op.convEpoch,
+        reason: "Reply sent but resume blocked",
+        title: "Blocked resume with reply",
+      }),
+    );
+    await resolveDecision(server.deps, ports(), lead, blockedReplyDec.id, {
+      outcome: "resolved",
+      choice: "answered",
+      note: null,
+      desk: { replyCustomer: { text: "Reply still sent." }, resumeAi: true },
+    });
+    await relay.handle(await eventForDecision(blockedReplyDec.id, true));
+    const [opMsg] = await server.deps.db
+      .select()
+      .from(externalMessages)
+      .where(eq(externalMessages.conversationId, op.convId));
+    if (!opMsg) throw new Error("missing operator reply message");
+    const pendingBlocked = await readDeskDecisionRelayOutcome(
+      server.deps.db,
+      workspaceId,
+      blockedReplyDec.id,
+    );
+    expect(pendingBlocked?.record.status).toBe("pending");
+    expect(pendingBlocked?.record.detail).toBe("operator_pause_protected");
+    await server.deps.db
+      .update(externalMessages)
+      .set({ deliveryStatus: "sent" })
+      .where(eq(externalMessages.id, opMsg.id));
+    const sentBlocked = await readDeskDecisionRelayOutcome(server.deps.db, workspaceId, blockedReplyDec.id);
+    expect(sentBlocked?.record.status).toBe("failed");
+    expect(sentBlocked?.record.detail).toBe("operator_pause_protected");
+
+    const opPaused = await seedDeskScenario({ enabled: false, pauseReason: "operator" });
+    const { row: bothFailedDec } = await enqueueDecision(
+      server.deps.db,
+      fromDeskHandoff({
+        workspaceId,
+        sectorId,
+        bridgeId: opPaused.bridgeId,
+        conversationId: opPaused.convId,
+        destinationEpoch: opPaused.convEpoch,
+        reason: "Both skipped and blocked",
+        title: "Skipped reply and blocked resume",
+      }),
+    );
+    await resolveDecision(server.deps, ports(), lead, bothFailedDec.id, {
+      outcome: "resolved",
+      choice: "answered",
+      note: null,
+      desk: { replyCustomer: { text: "Blocked send." }, resumeAi: true },
+    });
+    await relay.handle(await eventForDecision(bothFailedDec.id, true));
+    const bothFailed = await readDeskDecisionRelayOutcome(server.deps.db, workspaceId, bothFailedDec.id);
+    expect(bothFailed?.record.status).toBe("failed");
+    expect(bothFailed?.record.detail).toBe("bridge_paused;operator_pause_protected");
+  });
+
+  test("preserves durable applied and skipped outcomes on duplicate replay even after state changes", async () => {
+    const appliedScenario = await seedDeskScenario({ enabled: true, pauseReason: "handoff" });
+    const relay = deskDecisionRelay(server.deps, { dispatch: async () => true });
+    const { row: appliedDec } = await enqueueDecision(
+      server.deps.db,
+      fromDeskHandoff({
+        workspaceId,
+        sectorId,
+        bridgeId: appliedScenario.bridgeId,
+        conversationId: appliedScenario.convId,
+        destinationEpoch: appliedScenario.convEpoch,
+        reason: "Replay after mutation",
+        title: "Replay after mutation",
+      }),
+    );
+    await resolveDecision(server.deps, ports(), lead, appliedDec.id, {
+      outcome: "resolved",
+      choice: "answered",
+      note: null,
+      desk: { replyCustomer: { text: "Applied once." }, resumeAi: false },
+    });
+    const appliedInputEvt = await eventForDecision(appliedDec.id, true);
+    await relay.handle(appliedInputEvt);
+
+    const originalEvt = await relayAppliedEventForDecision(appliedDec.id);
+    await server.deps.db
+      .update(externalBridges)
+      .set({ enabled: false, destinationEpoch: 99 })
+      .where(eq(externalBridges.id, appliedScenario.bridgeId));
+    await relay.handle(appliedInputEvt);
+    await relay.handle({
+      ...appliedInputEvt,
+      id: newId("evt"),
+      actor: { type: "person", id: outsider.userId },
+      payload: { ...appliedInputEvt.payload, resolvedByUserId: outsider.userId },
+    });
+
+    const appliedRows = await server.deps.db
+      .select()
+      .from(domainEvents)
+      .where(
+        and(
+          eq(domainEvents.workspaceId, workspaceId),
+          eq(domainEvents.dedupeKey, `desk_decision_relay:${appliedDec.id}`),
+        ),
+      );
+    expect(appliedRows).toHaveLength(1);
+    expect(appliedRows[0]?.id).toBe(originalEvt.id);
+    expect(appliedRows[0]?.type).toBe(DESK_DECISION_RELAY_APPLIED);
+    expect(appliedRows[0]?.payload).toEqual(originalEvt.payload);
+
+    const skipScenario = await seedDeskScenario({
+      enabled: true,
+      pauseReason: "handoff",
+      destinationEpoch: 1,
+      bridgeEpoch: 2,
+    });
+    const { row: skippedDec } = await enqueueDecision(
+      server.deps.db,
+      fromDeskHandoff({
+        workspaceId,
+        sectorId,
+        bridgeId: skipScenario.bridgeId,
+        conversationId: skipScenario.convId,
+        destinationEpoch: 1,
+        reason: "Skip replay",
+        title: "Skip replay",
+      }),
+    );
+    await resolveDecision(server.deps, ports(), lead, skippedDec.id, {
+      outcome: "resolved",
+      choice: "answered",
+      note: null,
+      desk: { replyCustomer: { text: "Should stay skipped." }, resumeAi: false },
+    });
+    const skipInputEvt = await eventForDecision(skippedDec.id, true);
+    await relay.handle(skipInputEvt);
+
+    const firstSkip = await readDeskDecisionRelayOutcome(server.deps.db, workspaceId, skippedDec.id);
+    expect(firstSkip?.eventType).toBe(DESK_DECISION_RELAY_SKIPPED);
+    expect(firstSkip?.skipReason).toBe("destination_epoch_mismatch");
+
+    await server.deps.db
+      .update(externalBridges)
+      .set({ destinationEpoch: 1 })
+      .where(eq(externalBridges.id, skipScenario.bridgeId));
+    await relay.handle(skipInputEvt);
+
+    const skippedRows = await server.deps.db
+      .select()
+      .from(domainEvents)
+      .where(
+        and(
+          eq(domainEvents.workspaceId, workspaceId),
+          eq(domainEvents.dedupeKey, `desk_decision_relay:${skippedDec.id}`),
+        ),
+      );
+    expect(skippedRows).toHaveLength(1);
+    expect(skippedRows[0]?.id).toBe(firstSkip?.eventId);
+    expect(skippedRows[0]?.type).toBe(DESK_DECISION_RELAY_SKIPPED);
+    const msgsAfterSkipReplay = await server.deps.db
+      .select()
+      .from(externalMessages)
+      .where(eq(externalMessages.conversationId, skipScenario.convId));
+    expect(msgsAfterSkipReplay).toHaveLength(0);
+  });
+
+  test("durably skips invalid destinationEpoch before approval execution and no-action early return", async () => {
+    const s = await seedDeskScenario({ enabled: true, pauseReason: "handoff" });
+    const dispatched: string[] = [];
+    const relay = deskDecisionRelay(server.deps, {
+      dispatch: async (_deps, id) => {
+        dispatched.push(id);
+        return true;
+      },
+    });
+    const risk = new DeskRiskSession({ origin: "process", conversationId: s.convId, untrusted: true });
+    risk.recordSource({ kind: "process_step_private", resourceId: "query_base:secret" });
+    const effectKey = `invalid-epoch-approval:${newId("k")}`;
+    const approval = await sendDeskMessageWithEffect(server.deps, {
+      workspaceId,
+      conversationId: s.convId,
+      effectKey,
+      origin: "process",
+      body: "Private balance reply",
+      risk,
+      expectedBridgeId: s.bridgeId,
+      expectedDestinationEpoch: s.convEpoch,
+    });
+    if (approval.kind !== "approval_required") {
+      throw new Error(`expected approval_required: ${JSON.stringify(approval)}`);
+    }
+
+    await relay.handle({
+      id: newId("evt"),
+      workspaceId,
+      sectorId,
+      type: DESK_DECISION_RESOLVED,
+      subjectKind: "decision_item",
+      subjectId: approval.decisionId,
+      actor: { type: "person", id: lead.userId },
+      source: "decisions",
+      untrusted: false,
+      occurredAt: server.deps.now().toISOString(),
+      attempt: 1,
+      dedupeKey: null,
+      payload: {
+        decisionId: approval.decisionId,
+        conversationId: s.convId,
+        bridgeId: s.bridgeId,
+        destinationEpoch: "bad",
+        outcome: "resolved",
+        resolvedByUserId: lead.userId,
+        tool: DESK_SEND_MESSAGE_TOOL,
+        choice: "approve",
+        payloadHash: approval.payloadHash,
+      },
+    });
+
+    const approvalEvents = await server.deps.db
+      .select()
+      .from(domainEvents)
+      .where(
+        and(
+          eq(domainEvents.workspaceId, workspaceId),
+          eq(domainEvents.dedupeKey, `desk_decision_relay:${approval.decisionId}`),
+        ),
+      );
+    expect(approvalEvents).toHaveLength(1);
+    expect(approvalEvents[0]?.type).toBe(DESK_DECISION_RELAY_SKIPPED);
+    const approvalOutcome = await readDeskDecisionRelayOutcome(
+      server.deps.db,
+      workspaceId,
+      approval.decisionId,
+    );
+    expect(approvalOutcome).toMatchObject({
+      eventType: DESK_DECISION_RELAY_SKIPPED,
+      skipReason: "destination_epoch_invalid",
+      replyStatus: "none",
+      resumeStatus: "none",
+    });
+    const [decisionAfter] = await server.deps.db
+      .select({ status: decisionItems.status, resolvedBy: decisionItems.resolvedBy })
+      .from(decisionItems)
+      .where(eq(decisionItems.id, approval.decisionId));
+    expect(decisionAfter).toEqual({ status: "pending", resolvedBy: null });
+    const [effectAfter] = await server.deps.db
+      .select({ status: effectKeys.status })
+      .from(effectKeys)
+      .where(
+        and(
+          eq(effectKeys.workspaceId, workspaceId),
+          eq(effectKeys.key, deskEffectStorageKey(workspaceId, s.convId, effectKey)),
+        ),
+      );
+    expect(effectAfter?.status).toBe("pending");
+    expect(
+      await server.deps.db
+        .select()
+        .from(externalMessages)
+        .where(eq(externalMessages.conversationId, s.convId)),
+    ).toHaveLength(0);
+    expect(dispatched).toHaveLength(0);
+
+    const noActionDecisionId = newId("dec");
+    await relay.handle({
+      id: newId("evt"),
+      workspaceId,
+      sectorId,
+      type: DESK_DECISION_RESOLVED,
+      subjectKind: "decision_item",
+      subjectId: noActionDecisionId,
+      actor: { type: "person", id: lead.userId },
+      source: "decisions",
+      untrusted: false,
+      occurredAt: server.deps.now().toISOString(),
+      attempt: 1,
+      dedupeKey: null,
+      payload: {
+        decisionId: noActionDecisionId,
+        conversationId: s.convId,
+        bridgeId: s.bridgeId,
+        destinationEpoch: 1.5,
+        outcome: "resolved",
+        resolvedByUserId: lead.userId,
+        replyCustomer: null,
+        resumeAi: false,
+      },
+    });
+
+    const noActionEvents = await server.deps.db
+      .select()
+      .from(domainEvents)
+      .where(
+        and(
+          eq(domainEvents.workspaceId, workspaceId),
+          eq(domainEvents.dedupeKey, `desk_decision_relay:${noActionDecisionId}`),
+        ),
+      );
+    expect(noActionEvents).toHaveLength(1);
+    expect(noActionEvents[0]?.type).toBe(DESK_DECISION_RELAY_SKIPPED);
+    const noActionOutcome = await readDeskDecisionRelayOutcome(
+      server.deps.db,
+      workspaceId,
+      noActionDecisionId,
+    );
+    expect(noActionOutcome).toMatchObject({
+      eventType: DESK_DECISION_RELAY_SKIPPED,
+      skipReason: "destination_epoch_invalid",
+      replyStatus: "none",
+      resumeStatus: "none",
+    });
+    expect(
+      await server.deps.db
+        .select()
+        .from(externalMessages)
+        .where(eq(externalMessages.conversationId, s.convId)),
+    ).toHaveLength(0);
+    expect(dispatched).toHaveLength(0);
   });
 });

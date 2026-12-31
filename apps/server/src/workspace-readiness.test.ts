@@ -6,6 +6,7 @@ import { memberOf, type Person, principalIn, seedWorkspace } from "../test/seed"
 import { DESK_PROVIDER_RECOVERED } from "./desk/notify";
 import { WORKSPACE_PRIMARY_CREDENTIAL_KEY } from "./models";
 import type { RunningServer } from "./server";
+import { resolveWorkspaceReadiness, workspaceReadiness } from "./workspace-readiness";
 
 let server: RunningServer;
 let n = 0;
@@ -419,6 +420,119 @@ describe("workspace readiness and first-credential activation", () => {
           principalModelCompatible: true,
           issue: null,
         });
+      });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "supports Mode A/B route classification and pluggable harness route without breaking overview schema",
+    async () => {
+      await withModelConfig({ provider: "workspace_only" }, async () => {
+        const { owner, member, workspaceId, w } = await setup();
+        const ownerMember = {
+          workspaceId,
+          userId: owner.user.id,
+          role: "owner" as const,
+          handle: "owner",
+        };
+        const plainMember = {
+          workspaceId,
+          userId: member.user.id,
+          role: "member" as const,
+          handle: "member",
+        };
+
+        const noRoute = await resolveWorkspaceReadiness(server.deps, ownerMember, {
+          hasHarnessRoute: async () => false,
+        });
+        expect(noRoute).toMatchObject({
+          aiReady: false,
+          principalModelCompatible: false,
+          issue: "no_credential",
+          aiRouteKind: "none",
+        });
+
+        const modeB = await resolveWorkspaceReadiness(server.deps, ownerMember, {
+          hasHarnessRoute: async (wsId) => wsId === workspaceId,
+        });
+        expect(modeB).toMatchObject({
+          aiReady: true,
+          hasActiveCredential: false,
+          hasPrimaryCredential: false,
+          principalModelCompatible: true,
+          issue: null,
+          aiRouteKind: "harness",
+        });
+
+        const modeBMember = await workspaceReadiness(server.deps, plainMember, {
+          hasHarnessRoute: () => true,
+        });
+        expect(modeBMember).toEqual({
+          mailProvider: null,
+          aiReady: true,
+          hasActiveCredential: null,
+          hasPrimaryCredential: null,
+          principalModelCompatible: true,
+          issue: null,
+        });
+
+        const created = await call(owner, "POST", `${w}/credentials`, {
+          label: "Mode A OpenAI",
+          provider: "openai",
+          apiKey: TEST_OPENAI_KEY,
+        });
+        expect(created.status).toBe(201);
+        const modeA = await resolveWorkspaceReadiness(server.deps, ownerMember, {
+          hasHarnessRoute: () => true,
+        });
+        expect(modeA).toMatchObject({
+          aiReady: true,
+          issue: null,
+          aiRouteKind: "api_key",
+        });
+      });
+
+      await withModelConfig({ provider: "anthropic", apiKey: TEST_PLATFORM_KEY }, async () => {
+        const { owner, workspaceId } = await setup();
+        const detail = await resolveWorkspaceReadiness(server.deps, {
+          workspaceId,
+          userId: owner.user.id,
+          role: "owner",
+          handle: "owner",
+        });
+        expect(detail.aiRouteKind).toBe("platform");
+      });
+
+      await withModelConfig({ provider: "fake", delayMs: 0, forced: true }, async () => {
+        const { owner, workspaceId } = await setup();
+        const detail = await resolveWorkspaceReadiness(server.deps, {
+          workspaceId,
+          userId: owner.user.id,
+          role: "owner",
+          handle: "owner",
+        });
+        expect(detail.aiRouteKind).toBe("test");
+      });
+
+      await withModelConfig({ provider: "workspace_only" }, async () => {
+        const { owner, workspaceId, w } = await setup();
+        const created = await call(owner, "POST", `${w}/credentials`, {
+          label: "Active OpenAI under any target",
+          provider: "openai",
+          apiKey: TEST_OPENAI_KEY,
+        });
+        expect(created.status).toBe(201);
+        const detail = await resolveWorkspaceReadiness(
+          { ...server.deps, testModelFor: async () => () => true },
+          {
+            workspaceId,
+            userId: owner.user.id,
+            role: "owner",
+            handle: "owner",
+          },
+        );
+        expect(detail.aiRouteKind).toBe("test");
       });
     },
     SERVER_TEST_MS,

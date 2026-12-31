@@ -2,12 +2,11 @@ import type * as T from "@vanr/contract";
 import { approvalMatches, type Destination, payloadHash, type RiskFlag } from "@vanr/core/effects";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { badRequest, notFound } from "../http";
 import { dispatchDeskOutboundMessage, resolveDeskConversationTarget } from "../integrations/desk-bridges";
 import { log } from "../logger";
-import { readStepRisk } from "../processes/motor-ports";
 import { decisionChanged } from "../realtime/signals";
 import { emitDeskConversationEvent, lockBridgeSectorShare, lockWorkspaceKeyShare } from "./access";
 import { insertGovernedOutboundInTx } from "./delivery";
@@ -48,9 +47,14 @@ import {
   resolvePendingOutcome,
   transitionEffectApprovalDecision,
 } from "./effects-store";
-import type { DeskIntentRow } from "./intents";
 import { notifyDeskEffectBlocked } from "./notify";
 
+export {
+  type DeskProcessCustomerReturnResult,
+  deliverDeskIntentProcessReturn,
+  executeDeskProcessCustomerReturn,
+  parseProcessCustomerReturn,
+} from "./customer-return";
 export {
   classifyDeskEffectSource,
   DESK_EFFECT_APPROVAL_SUBKIND,
@@ -75,7 +79,6 @@ const {
   externalBridges: bridges,
   externalConversations: convs,
   processRuns,
-  processRunSteps,
 } = schema;
 
 async function loadAuthorizedSendContext(
@@ -715,78 +718,4 @@ export async function approveDeskSendEffect(
   return result.kind === "denied"
     ? finalizeBlockedApprovedEffect(deps, { ...blockArgs, denied: result })
     : result;
-}
-
-export async function deliverDeskIntentProcessReturn(
-  deps: AppDeps,
-  input: {
-    intent: DeskIntentRow;
-    processRunId: string;
-    output: Record<string, unknown> | null | undefined;
-    eventPayload?: Record<string, unknown> | null;
-  },
-  opts?: SendDeskMessageEffectOpts,
-): Promise<SendDeskMessageEffectResult | null> {
-  const steps = await deps.db
-    .select({
-      id: processRunSteps.id,
-      stepId: processRunSteps.stepId,
-      kind: processRunSteps.kind,
-      status: processRunSteps.status,
-      output: processRunSteps.output,
-      finishedAt: processRunSteps.finishedAt,
-    })
-    .from(processRunSteps)
-    .where(
-      and(
-        eq(processRunSteps.workspaceId, input.intent.workspaceId),
-        eq(processRunSteps.runId, input.processRunId),
-      ),
-    )
-    .orderBy(asc(processRunSteps.finishedAt), asc(processRunSteps.id));
-  const stepOrder = steps.filter((s) => s.status === "succeeded").map((s) => s.stepId);
-  const body = extractProcessReturnMessage(
-    input.output,
-    input.eventPayload,
-    steps.length > 0 ? stepOrder : undefined,
-  );
-  if (!body) return null;
-  const risk = new DeskRiskSession({
-    origin: "process",
-    conversationId: input.intent.conversationId,
-    untrusted: true,
-    sourceLabel: `desk:intent:${input.intent.id}`,
-  });
-  for (const step of steps) {
-    if (step.status === "skipped") continue;
-    if (
-      step.kind === "query_base" ||
-      step.kind === "agent_task" ||
-      step.kind === "fan_out" ||
-      readStepRisk(step.output)?.readPrivate === true
-    ) {
-      risk.recordSource({ kind: "process_step_private", resourceId: `${step.kind}:${step.stepId}` });
-    }
-  }
-  if (readStepRisk(input.output)?.readPrivate === true) {
-    risk.recordSource({ kind: "process_step_private", resourceId: "process_output" });
-  }
-  return sendDeskMessageWithEffect(
-    deps,
-    {
-      workspaceId: input.intent.workspaceId,
-      conversationId: input.intent.conversationId,
-      effectKey: deskIntentReturnEffectKey(input.intent.id),
-      origin: "process",
-      body,
-      risk,
-      expectedBridgeId: input.intent.bridgeId,
-      expectedDestinationEpoch: input.intent.destinationEpoch,
-      expectedBindingRevision: input.intent.bindingRevision,
-      processRunId: input.processRunId,
-      originSectorId: input.intent.sectorId,
-      intentId: input.intent.id,
-    },
-    opts,
-  );
 }

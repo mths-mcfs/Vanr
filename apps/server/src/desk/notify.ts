@@ -259,6 +259,36 @@ export function notifyDeskHandoff(
   });
 }
 
+export function notifyDeskProcessHandoff(
+  deps: AppDeps,
+  input: {
+    workspaceId: string;
+    conversationId: string;
+    bridgeId: string;
+    sectorId?: string | null;
+    decisionId?: string | null;
+    eventId: string;
+    reason: string;
+    summary?: string | null;
+    contactLabel?: string | null;
+    urgent?: boolean;
+  },
+): Promise<string[]> {
+  const urgent = input.urgent ?? URGENT_HANDOFF_REASONS.has(input.reason);
+  return emitDeskNotification(deps, {
+    workspaceId: input.workspaceId,
+    conversationId: input.conversationId,
+    kind: "desk_handoff",
+    priority: urgent ? "critical" : "action_needed",
+    dedupeToken: `desk_handoff:${input.eventId}`,
+    slaMs: DESK_HANDOFF_SLA_MS,
+    sectorId: input.sectorId,
+    decisionId: input.decisionId,
+    contactLabel: input.contactLabel,
+    text: "A linked workflow requested human handoff for this conversation. Review the conversation to follow up.",
+  });
+}
+
 export function notifyDeskGap(
   deps: AppDeps,
   input: {
