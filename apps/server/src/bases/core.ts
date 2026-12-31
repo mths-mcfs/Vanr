@@ -28,7 +28,7 @@ import {
   readableDatabasesSql,
   viewerOfMember,
 } from "./access";
-import { relationDerivedPropIds } from "./derived-access";
+import { redactRowComputed, relationDerivedPropIds } from "./derived-access";
 import { publishBase as publishBaseScoped, publishRows as publishRowsScoped } from "./realtime";
 
 const { dbDatabases, dbTables, dbRows, dbViews, members, users, agents, knowledgePages } = schema;
@@ -357,17 +357,18 @@ export function rowChunks(
   row: Pick<
     RowRow,
     "id" | "workspaceId" | "props" | "computed" | "body" | "createdAt" | "createdBy" | "editedAt" | "editedBy"
-  >,
+  > & { calcVersion?: number },
   names: Names,
   skipPropIds?: ReadonlySet<string>,
 ): ChunkInput[] {
-  const title = String(row.props[table.titlePropId] ?? "").trim() || "Untitled";
+  const safeRow = redactRowComputed(row, undefined, table);
+  const title = String(safeRow.props[table.titlePropId] ?? "").trim() || "Untitled";
   const skip = relationDerivedPropIds(table.defs);
   if (skipPropIds) for (const id of skipPropIds) skip.add(id);
   const lines: string[] = [];
   for (const def of table.defs) {
     if (def.id === table.titlePropId || skip.has(def.id)) continue;
-    const text = cellText(def, row, names);
+    const text = cellText(def, safeRow, names);
     if (text) lines.push(`${def.name}: ${text}`);
   }
   const text = [lines.join("\n"), row.body ?? ""].filter(Boolean).join("\n\n").slice(0, 20_000);

@@ -21,7 +21,7 @@ import {
 } from "../mcp-domains";
 import { coordinatorViewer, findBase, reachesBase } from "../runtime/coordinator/knowledge";
 import type { ToolContext } from "../runtime/tools";
-import { backfillSearch, dbAccess } from "../search-index";
+import { backfillSearch, dbAccess, reindexRows } from "../search-index";
 import type { RunningServer } from "../server";
 import { resolveWikiMentions, searchWikiMentions } from "../wiki/mentions";
 import { checkWatchersForDatabase, createWatcher, listWatchers } from "../wiki/watchers";
@@ -1879,6 +1879,23 @@ describe("bases unified access guard", () => {
         filter: { prop: "p_f1", op: "eq", value: 543211 },
       });
       expect(staleProbe.total).toBe(0);
+      await reindexRows(server.deps, [openRow.id]);
+      const [staleReindexedChunk] = await db
+        .select()
+        .from(schema.searchChunks)
+        .where(
+          and(eq(schema.searchChunks.sourceKind, "db_row"), eq(schema.searchChunks.sourceId, openRow.id)),
+        );
+      expect(staleReindexedChunk?.isFacets).toContain(DB_ROW_CHUNK_MARKER);
+      expect(staleReindexedChunk?.text).not.toContain("543211");
+      expect(staleReindexedChunk?.text).not.toContain("543210");
+      expect(
+        await server.deps.search.search(
+          { workspaceId: f.workspaceId, userId: f.outsideMember.user.id },
+          "543211",
+          { kinds: ["db_row"] },
+        ),
+      ).toHaveLength(0);
 
       await db
         .update(schema.dbTables)
