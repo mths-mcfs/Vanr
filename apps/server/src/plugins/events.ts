@@ -3,6 +3,7 @@ import type { PluginManifestHook, PluginManifestWebhook } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, eq, isNull, lte, ne, sql } from "drizzle-orm";
+import { isPublicDatabase } from "../bases/access";
 import type { AppDeps } from "../context";
 import type { BusEvent, Subscriber } from "../events/bus";
 import {
@@ -24,16 +25,8 @@ import {
 } from "./sandbox";
 import { deriveWebhookSecret, openPluginSecrets, openPluginSecretValues, type PluginRow } from "./secrets";
 
-const {
-  channels,
-  dbDatabases,
-  issues,
-  knowledgePages,
-  messages,
-  pluginInstallations,
-  pluginWebhookDeliveries,
-  projects,
-} = schema;
+const { channels, issues, knowledgePages, messages, pluginInstallations, pluginWebhookDeliveries, projects } =
+  schema;
 
 const WEBHOOK_TIMEOUT_MS = 10_000;
 const STALE_PENDING_MS = 60_000;
@@ -180,17 +173,7 @@ async function canPluginSeeEvent(
           ? event.subjectId
           : null;
     if (!dbId) return false;
-    const baseQuery = db
-      .select({ pageId: dbDatabases.pageId, sectorId: dbDatabases.sectorId })
-      .from(dbDatabases)
-      .where(and(eq(dbDatabases.workspaceId, event.workspaceId), eq(dbDatabases.id, dbId)))
-      .limit(1);
-    const [base] = await (lock === "share" ? baseQuery.for("share") : baseQuery);
-    if (!base || base.sectorId !== null) return false;
-    if (base.pageId !== null && !(await isPublicWikiPage(db, event.workspaceId, base.pageId, lock))) {
-      return false;
-    }
-    return true;
+    return isPublicDatabase(db, event.workspaceId, dbId, lock ? { lock } : undefined);
   }
   if (family === "wiki") {
     if (!row.grantedScopes.includes("wiki:read")) return false;

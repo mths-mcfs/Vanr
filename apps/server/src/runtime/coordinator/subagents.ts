@@ -18,6 +18,7 @@ import {
   rowCounts,
   type TableRow,
 } from "../../bases/core";
+import { redactRowComputed, unreadableDerivedPropIds } from "../../bases/derived-access";
 import { type InMemoryRow, queryRows } from "../../bases/query";
 import { canSeeFile, contentOf, textOf, versionOf, visibleFilesSql } from "../../drive/drive";
 import { HttpError } from "../../http";
@@ -26,7 +27,7 @@ import { canReadPage, readablePagesSql } from "../../wiki/access";
 import { excerptOf } from "../../wiki/wiki";
 import { toFilter } from "../base-tools";
 import { SKILL_PART_CHARS, TOOL_OUTPUT_MAX, type ToolContext, ToolInputError } from "../tools";
-import { findBase, reachesBase } from "./knowledge";
+import { coordinatorViewer, findBase, reachesBase } from "./knowledge";
 import { coordinatorRequester, type Requester, scoped, short } from "./requester";
 
 const { dbDatabases, dbTables, dbViews, files, knowledgePages, skillGrants, skills } = schema;
@@ -124,7 +125,6 @@ function baseRowLine(
   return JSON.stringify({ id: row.id, parentVersion: row.version, values });
 }
 
-/** Drops relation-target titles from Bases the requester cannot reach. */
 async function filterReachableLinked(
   ctx: ToolContext,
   r: Requester,
@@ -450,32 +450,32 @@ const queryBaseTool: SubagentTool<{
     }));
     if (input.view) {
       const views = await db.select().from(dbViews).where(eq(dbViews.databaseId, base.id));
-      const view = views.find(
-        (v) => v.id === input.view || v.name.toLowerCase() === input.view?.toLowerCase(),
-      );
+      const lc = input.view.toLowerCase();
+      const view = views.find((x) => x.id === input.view || x.name.toLowerCase() === lc);
       if (!view || view.tableId !== table.id) throw new ToolInputError(`View "${input.view}" not found.`);
       filter = effectiveFilter(view.config, table.defs, filter);
       sorts ??= view.config.sorts;
     }
-    const names = await namesOf(db, ctx.workspaceId);
-    // Pure read-only: never call `refreshVolatile`.
+    const v = coordinatorViewer(ctx, r);
+    const [names, hiddenProps] = await Promise.all([
+      namesOf(db, ctx.workspaceId),
+      unreadableDerivedPropIds(db, table, v),
+    ]);
+    const q = { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null };
     const page = await domain(
-      queryRows(
-        db,
+      queryRows(db, table, q, { now: nowDate.getTime(), me: personOf(r), hiddenProps }),
+    );
+    const linked = await filterReachableLinked(ctx, r, await linkedTitles(db, table, page.rows, v));
+    const stale = table.calcDoneVersion < table.calcVersion;
+    const displayRows = page.rows.map((row) =>
+      redactRowComputed(
+        stale && row.calcVersion < table.calcVersion
+          ? { ...row, props: normalizeRowProps(table.defs, row.props) }
+          : row,
+        hiddenProps,
         table,
-        { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
-        { now: nowDate.getTime(), me: personOf(r) },
       ),
     );
-    const linked = await filterReachableLinked(ctx, r, await linkedTitles(db, table, page.rows));
-    const displayRows =
-      table.calcDoneVersion < table.calcVersion
-        ? page.rows.map((row) =>
-            row.calcVersion < table.calcVersion
-              ? { ...row, props: normalizeRowProps(table.defs, row.props) }
-              : row,
-          )
-        : page.rows;
     const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.`;
     return [head, ...displayRows.map((row) => baseRowLine(table, row, names, linked, mask))].join("\n");
   },

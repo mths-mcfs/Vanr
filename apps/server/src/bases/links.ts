@@ -1,13 +1,15 @@
 // Lock order: notices -> dependent source -> rows (`SKIP LOCKED`). Rollups stop after one hop.
+import type { ActorRef } from "@vanr/contract";
 import { type LinkedRow, type LinkedTable, rollupReadable, rollupType } from "@vanr/core/bases/rollup";
 import { planFormulas, propFType, resultTypeOf } from "@vanr/core/formula";
 import type { PropDef, PropError, Props } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
-import { and, asc, count, eq, inArray, notInArray, type SQL, sql } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNull, notInArray, type SQL, sql } from "drizzle-orm";
+import { type BaseViewer, readableDatabasesSql } from "./access";
 import { normalizeRowProps, type RowRow, relationTableIds, type TableRow, type Tx } from "./core";
 
-const { dbTables, dbRows, dbCalcDirty } = schema;
+const { agents, dbDatabases, dbTables, dbRows, dbCalcDirty, files, members } = schema;
 
 type Q = Db | Tx;
 
@@ -60,18 +62,32 @@ export async function linkedTables(
   db: Q,
   workspaceId: string,
   defs: readonly PropDef[],
+  viewer?: BaseViewer,
 ): Promise<Map<string, LinkedTable & { calcVersion?: number }>> {
   const ids = relationTableIds(defs);
   if (!ids.length) return new Map();
-  const rows = await db
-    .select({
-      id: dbTables.id,
-      defs: dbTables.defs,
-      titlePropId: dbTables.titlePropId,
-      calcVersion: dbTables.calcVersion,
-    })
-    .from(dbTables)
-    .where(and(eq(dbTables.workspaceId, workspaceId), inArray(dbTables.id, ids)));
+  const rows = viewer
+    ? await db
+        .select({
+          id: dbTables.id,
+          defs: dbTables.defs,
+          titlePropId: dbTables.titlePropId,
+          calcVersion: dbTables.calcVersion,
+        })
+        .from(dbTables)
+        .innerJoin(dbDatabases, eq(dbDatabases.id, dbTables.databaseId))
+        .where(
+          and(eq(dbTables.workspaceId, workspaceId), inArray(dbTables.id, ids), readableDatabasesSql(viewer)),
+        )
+    : await db
+        .select({
+          id: dbTables.id,
+          defs: dbTables.defs,
+          titlePropId: dbTables.titlePropId,
+          calcVersion: dbTables.calcVersion,
+        })
+        .from(dbTables)
+        .where(and(eq(dbTables.workspaceId, workspaceId), inArray(dbTables.id, ids)));
   return new Map(rows.map((t) => [t.id, { ...t, plan: planFormulas(t.defs) }]));
 }
 
@@ -80,11 +96,12 @@ export async function loadLinked(
   table: TableRow,
   rows: readonly { props: Props }[],
   signal?: AbortSignal,
+  viewer?: BaseViewer,
 ): Promise<Linked> {
   const rels = table.defs.filter((d) => d.type === "relation" && d.relation);
   if (!rels.length) return EMPTY;
   throwIfAborted(signal);
-  const tables = await linkedTables(db, table.workspaceId, table.defs);
+  const tables = await linkedTables(db, table.workspaceId, table.defs, viewer);
   const want = new Set<string>();
   for (const r of rows) for (const rel of rels) for (const id of idsOf(r.props[rel.id])) want.add(id);
   const out = new Map<string, LinkedRow>();
@@ -143,6 +160,7 @@ export async function linkedRollupStatus(
   table: TableRow,
   todayDay: string,
   signal?: AbortSignal,
+  viewer?: BaseViewer,
 ): Promise<{ staleReason: string | null; needsRecompute: boolean }> {
   const rollupRels: { tableId: string; targetPropId: string }[] = [];
   for (const def of table.defs) {
@@ -154,17 +172,36 @@ export async function linkedRollupStatus(
   if (!rollupRels.length) return { staleReason: null, needsRecompute: false };
   throwIfAborted(signal);
   const tableIds = [...new Set(rollupRels.map((r) => r.tableId))];
-  const linked = await db
-    .select({
-      id: dbTables.id,
-      name: dbTables.name,
-      defs: dbTables.defs,
-      calcVersion: dbTables.calcVersion,
-      calcDoneVersion: dbTables.calcDoneVersion,
-      calcDay: dbTables.calcDay,
-    })
-    .from(dbTables)
-    .where(and(eq(dbTables.workspaceId, table.workspaceId), inArray(dbTables.id, tableIds)));
+  const linked = viewer
+    ? await db
+        .select({
+          id: dbTables.id,
+          name: dbTables.name,
+          defs: dbTables.defs,
+          calcVersion: dbTables.calcVersion,
+          calcDoneVersion: dbTables.calcDoneVersion,
+          calcDay: dbTables.calcDay,
+        })
+        .from(dbTables)
+        .innerJoin(dbDatabases, eq(dbDatabases.id, dbTables.databaseId))
+        .where(
+          and(
+            eq(dbTables.workspaceId, table.workspaceId),
+            inArray(dbTables.id, tableIds),
+            readableDatabasesSql(viewer),
+          ),
+        )
+    : await db
+        .select({
+          id: dbTables.id,
+          name: dbTables.name,
+          defs: dbTables.defs,
+          calcVersion: dbTables.calcVersion,
+          calcDoneVersion: dbTables.calcDoneVersion,
+          calcDay: dbTables.calcDay,
+        })
+        .from(dbTables)
+        .where(and(eq(dbTables.workspaceId, table.workspaceId), inArray(dbTables.id, tableIds)));
   const byId = new Map(linked.map((t) => [t.id, t]));
   const staleTables = new Set<string>();
   let needsRecompute = false;
@@ -212,12 +249,116 @@ export async function hasPendingLinkedDirty(db: Q, table: TableRow, signal?: Abo
   return dirty !== undefined;
 }
 
-/** Validates only newly added relation IDs; existing dangling IDs are ignored by calculation. */
+export async function readableRelationRowIds(
+  db: Q,
+  workspaceId: string,
+  tableId: string,
+  rowIds: readonly string[],
+  viewer?: BaseViewer,
+): Promise<{ id: string }[]> {
+  if (!rowIds.length) return [];
+  if (!viewer) {
+    return db
+      .select({ id: dbRows.id })
+      .from(dbRows)
+      .where(
+        and(
+          eq(dbRows.workspaceId, workspaceId),
+          eq(dbRows.tableId, tableId),
+          inArray(dbRows.id, [...rowIds]),
+        ),
+      );
+  }
+  return db
+    .select({ id: dbRows.id })
+    .from(dbRows)
+    .innerJoin(dbTables, eq(dbTables.id, dbRows.tableId))
+    .innerJoin(dbDatabases, eq(dbDatabases.id, dbTables.databaseId))
+    .where(
+      and(
+        eq(dbRows.workspaceId, workspaceId),
+        eq(dbRows.tableId, tableId),
+        inArray(dbRows.id, [...rowIds]),
+        readableDatabasesSql(viewer),
+      ),
+    );
+}
+
+export async function checkRefs(
+  db: Q,
+  workspaceId: string,
+  defs: readonly PropDef[],
+  write: Props,
+): Promise<PropError[]> {
+  const errors: PropError[] = [];
+  const byId = new Map(defs.map((d) => [d.id, d]));
+  const people = new Set<string>();
+  const bots = new Set<string>();
+  const fileIds = new Set<string>();
+  for (const [id, v] of Object.entries(write)) {
+    const def = byId.get(id);
+    if (!def || v === null) continue;
+    if (def.type === "person") {
+      for (const a of v as ActorRef[]) (a.type === "person" ? people : bots).add(a.id);
+    } else if (def.type === "file") for (const f of v as string[]) fileIds.add(f);
+  }
+  const okPeople = people.size
+    ? new Set(
+        (
+          await db
+            .select({ id: members.userId })
+            .from(members)
+            .where(and(eq(members.workspaceId, workspaceId), inArray(members.userId, [...people])))
+        ).map((r) => r.id),
+      )
+    : new Set<string>();
+  const okBots = bots.size
+    ? new Set(
+        (
+          await db
+            .select({ id: agents.id })
+            .from(agents)
+            .where(and(eq(agents.workspaceId, workspaceId), inArray(agents.id, [...bots])))
+        ).map((r) => r.id),
+      )
+    : new Set<string>();
+  const okFiles = fileIds.size
+    ? new Set(
+        (
+          await db
+            .select({ id: files.id })
+            .from(files)
+            .where(
+              and(
+                eq(files.workspaceId, workspaceId),
+                inArray(files.id, [...fileIds]),
+                isNull(files.deletedAt),
+              ),
+            )
+        ).map((r) => r.id),
+      )
+    : new Set<string>();
+  for (const [id, v] of Object.entries(write)) {
+    const def = byId.get(id);
+    if (!def || v === null) continue;
+    if (
+      def.type === "person" &&
+      (v as ActorRef[]).some((a) => !(a.type === "person" ? okPeople : okBots).has(a.id))
+    ) {
+      errors.push({ propId: id, code: "invalid" });
+    }
+    if (def.type === "file" && (v as string[]).some((f) => !okFiles.has(f)))
+      errors.push({ propId: id, code: "invalid" });
+  }
+  return errors;
+}
+
 export async function checkRelationIds(
   db: Q,
   table: TableRow,
   current: Props,
   write: Props,
+  viewer?: BaseViewer,
 ): Promise<PropError[]> {
   const errors: PropError[] = [];
   for (const [id, v] of Object.entries(write)) {
@@ -226,16 +367,7 @@ export async function checkRelationIds(
     const had = new Set(idsOf(current[id]));
     const fresh = idsOf(v).filter((x) => !had.has(x));
     if (!fresh.length) continue;
-    const found = await db
-      .select({ id: dbRows.id })
-      .from(dbRows)
-      .where(
-        and(
-          eq(dbRows.workspaceId, table.workspaceId),
-          eq(dbRows.tableId, def.relation.tableId),
-          inArray(dbRows.id, fresh),
-        ),
-      );
+    const found = await readableRelationRowIds(db, table.workspaceId, def.relation.tableId, fresh, viewer);
     if (found.length !== fresh.length) errors.push({ propId: id, code: "invalid" });
   }
   return errors;
@@ -440,8 +572,9 @@ export async function withRollupTypes(
   db: Q,
   self: Pick<TableRow, "id" | "workspaceId" | "titlePropId">,
   defs: PropDef[],
+  viewer?: BaseViewer,
 ): Promise<{ defs: PropDef[]; problems: SchemaProblem[] }> {
-  const tables = await linkedTables(db, self.workspaceId, defs);
+  const tables = await linkedTables(db, self.workspaceId, defs, viewer);
   if (relationTableIds(defs).includes(self.id))
     tables.set(self.id, { id: self.id, defs, titlePropId: self.titlePropId, plan: planFormulas(defs) });
   const problems: SchemaProblem[] = [];

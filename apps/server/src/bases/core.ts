@@ -18,7 +18,18 @@ import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, notFound } from "../http";
+import { log } from "../logger";
 import { readablePagesSql, type WikiViewer } from "../wiki/access";
+import {
+  type BaseViewer,
+  DB_ROW_CHUNK_MARKER,
+  publicDatabasesSql,
+  readableDatabaseById,
+  readableDatabasesSql,
+  viewerOfMember,
+} from "./access";
+import { redactRowComputed, relationDerivedPropIds } from "./derived-access";
+import { publishBase as publishBaseScoped, publishRows as publishRowsScoped } from "./realtime";
 
 const { dbDatabases, dbTables, dbRows, dbViews, members, users, agents, knowledgePages } = schema;
 
@@ -32,55 +43,56 @@ export const MAX_ROWS = 100_000;
 export const MAX_BODY = 500_000;
 export const MAX_VIEWS = 50;
 
-export async function databaseById(db: Db | Tx, workspaceId: string, id: string): Promise<DatabaseRow> {
-  const [row] = await db
-    .select()
-    .from(dbDatabases)
-    .where(and(eq(dbDatabases.id, id), eq(dbDatabases.workspaceId, workspaceId)));
-  if (!row) throw notFound("Database not found");
-  return row;
+export async function databaseById(db: Db | Tx, viewer: BaseViewer, id: string): Promise<DatabaseRow> {
+  return readableDatabaseById(db, viewer, id);
 }
 
-/** Resolves own source or a source shown via a linked view of this database; else 404. */
 export async function tableIn(
-  db: Db,
-  workspaceId: string,
+  db: Db | Tx,
+  viewer: BaseViewer,
   databaseId: string,
   tableId: string,
 ): Promise<TableRow> {
   const [table] = await db
     .select()
     .from(dbTables)
-    .where(and(eq(dbTables.id, tableId), eq(dbTables.workspaceId, workspaceId)));
+    .where(and(eq(dbTables.id, tableId), eq(dbTables.workspaceId, viewer.workspaceId)));
   if (!table) throw notFound("Table not found");
-  if (table.databaseId === databaseId) return table;
-  const [view] = await db
-    .select({ id: dbViews.id })
-    .from(dbViews)
-    .where(
-      and(
-        eq(dbViews.databaseId, databaseId),
-        eq(dbViews.tableId, tableId),
-        eq(dbViews.workspaceId, workspaceId),
-      ),
-    )
-    .limit(1);
-  if (!view) throw notFound("Table not found");
+  if (table.databaseId !== databaseId) {
+    const [view] = await db
+      .select({ id: dbViews.id })
+      .from(dbViews)
+      .where(
+        and(
+          eq(dbViews.databaseId, databaseId),
+          eq(dbViews.tableId, tableId),
+          eq(dbViews.workspaceId, viewer.workspaceId),
+        ),
+      )
+      .limit(1);
+    if (!view) throw notFound("Table not found");
+  }
+  const requiredIds = table.databaseId === databaseId ? [databaseId] : [databaseId, table.databaseId];
+  const readable = await db
+    .select({ id: dbDatabases.id })
+    .from(dbDatabases)
+    .where(and(inArray(dbDatabases.id, requiredIds), readableDatabasesSql(viewer)));
+  if (readable.length !== requiredIds.length) throw notFound("Table not found");
   return table;
 }
 
 export async function rowIn(
-  db: Db,
-  workspaceId: string,
+  db: Db | Tx,
+  viewer: BaseViewer,
   databaseId: string,
   rowId: string,
 ): Promise<{ row: RowRow; table: TableRow }> {
   const [row] = await db
     .select()
     .from(dbRows)
-    .where(and(eq(dbRows.id, rowId), eq(dbRows.workspaceId, workspaceId)));
+    .where(and(eq(dbRows.id, rowId), eq(dbRows.workspaceId, viewer.workspaceId)));
   if (!row) throw notFound("Row not found");
-  const table = await tableIn(db, workspaceId, databaseId, row.tableId).catch(() => {
+  const table = await tableIn(db, viewer, databaseId, row.tableId).catch(() => {
     throw notFound("Row not found");
   });
   return { row, table };
@@ -201,20 +213,29 @@ export async function toBase(db: Db, row: DatabaseRow, me: WorkspaceMember | nul
     .where(eq(dbViews.databaseId, row.id))
     .orderBy(sql`${dbViews.position} collate "C"`, dbViews.id);
   const own = await db.select().from(dbTables).where(eq(dbTables.databaseId, row.id));
+  const baseViewer = me ? viewerOfMember(me) : null;
+  const accessSql = baseViewer ? readableDatabasesSql(baseViewer) : publicDatabasesSql(row.workspaceId);
   const linkedIds = [...new Set(views.map((v) => v.tableId))].filter((id) => !own.some((t) => t.id === id));
   const linked = linkedIds.length
-    ? await db.select().from(dbTables).where(inArray(dbTables.id, linkedIds))
+    ? (
+        await db
+          .select({ table: dbTables })
+          .from(dbTables)
+          .innerJoin(dbDatabases, eq(dbDatabases.id, dbTables.databaseId))
+          .where(and(inArray(dbTables.id, linkedIds), accessSql))
+      ).map((r) => r.table)
     : [];
   const viewer = me ? { workspaceId: me.workspaceId, userId: me.userId } : { workspaceId: row.workspaceId };
   const [summary] = await toSummaries(db, [row], viewer);
   if (!summary) throw notFound("Database not found");
   const tables = [...own, ...linked];
+  const allowedTableIds = new Set(tables.map((t) => t.id));
   return {
     ...summary,
     tables: tables.map(toTable),
-    views: views.map(toView),
+    views: views.filter((v) => allowedTableIds.has(v.tableId)).map(toView),
     deletable: me ? canDeleteDatabase(row, me) : false,
-    relationTargets: await relationTargets(db, row.workspaceId, tables),
+    relationTargets: await relationTargets(db, row.workspaceId, tables, baseViewer),
   };
 }
 
@@ -226,9 +247,11 @@ async function relationTargets(
   db: Db,
   workspaceId: string,
   tables: readonly TableRow[],
+  viewer: BaseViewer | null,
 ): Promise<BaseRelationTarget[]> {
   const ids = relationTableIds(tables.flatMap((t) => t.defs));
   if (!ids.length) return [];
+  const accessSql = viewer ? readableDatabasesSql(viewer) : publicDatabasesSql(workspaceId);
   return db
     .select({
       tableId: dbTables.id,
@@ -238,7 +261,7 @@ async function relationTargets(
     })
     .from(dbTables)
     .innerJoin(dbDatabases, eq(dbDatabases.id, dbTables.databaseId))
-    .where(and(eq(dbTables.workspaceId, workspaceId), inArray(dbTables.id, ids)));
+    .where(and(eq(dbTables.workspaceId, workspaceId), inArray(dbTables.id, ids), accessSql));
 }
 
 const LOOKUP_CHUNK = 500;
@@ -247,6 +270,7 @@ export async function linkedTitles(
   db: Db | Tx,
   table: TableRow,
   rows: readonly Pick<RowRow, "props">[],
+  viewer: BaseViewer,
 ): Promise<Record<string, BaseLinkedRow>> {
   const want = new Map<string, Set<string>>();
   for (const rel of table.defs) {
@@ -265,7 +289,14 @@ export async function linkedTitles(
     const [t] = await db
       .select({ databaseId: dbTables.databaseId, titlePropId: dbTables.titlePropId })
       .from(dbTables)
-      .where(and(eq(dbTables.id, tableId), eq(dbTables.workspaceId, table.workspaceId)));
+      .innerJoin(dbDatabases, eq(dbDatabases.id, dbTables.databaseId))
+      .where(
+        and(
+          eq(dbTables.id, tableId),
+          eq(dbTables.workspaceId, table.workspaceId),
+          readableDatabasesSql(viewer),
+        ),
+      );
     if (!t) continue;
     for (let i = 0; i < ids.length; i += LOOKUP_CHUNK) {
       const found = await db
@@ -303,7 +334,9 @@ export async function namesOf(db: Db | Tx, workspaceId: string): Promise<Names> 
 }
 
 export function publishBase(deps: AppDeps, workspaceId: string, databaseId: string) {
-  deps.hub.toWorkspace(workspaceId, { type: "base.updated", baseId: databaseId });
+  void publishBaseScoped(deps, workspaceId, databaseId).catch((err) =>
+    log.warn("base.realtime_failed", { type: "base.updated", baseId: databaseId, err }),
+  );
 }
 
 export function publishRows(
@@ -312,14 +345,9 @@ export function publishRows(
   table: Pick<TableRow, "id" | "databaseId">,
   change: { rowIds?: string[]; deleted?: string[]; by?: ActorRef },
 ) {
-  deps.hub.toWorkspace(workspaceId, {
-    type: "base.rows",
-    baseId: table.databaseId,
-    tableId: table.id,
-    rowIds: change.rowIds ?? [],
-    deleted: change.deleted ?? [],
-    ...(change.by ? { by: change.by } : {}),
-  });
+  void publishRowsScoped(deps, workspaceId, table, change).catch((err) =>
+    log.warn("base.realtime_failed", { type: "base.rows", baseId: table.databaseId, err }),
+  );
 }
 
 const actorKey = (a: ActorRef) => `${a.type === "person" ? "user" : "agent"}:${a.id}`;
@@ -329,14 +357,18 @@ export function rowChunks(
   row: Pick<
     RowRow,
     "id" | "workspaceId" | "props" | "computed" | "body" | "createdAt" | "createdBy" | "editedAt" | "editedBy"
-  >,
+  > & { calcVersion?: number },
   names: Names,
+  skipPropIds?: ReadonlySet<string>,
 ): ChunkInput[] {
-  const title = String(row.props[table.titlePropId] ?? "").trim() || "Untitled";
+  const safeRow = redactRowComputed(row, undefined, table);
+  const title = String(safeRow.props[table.titlePropId] ?? "").trim() || "Untitled";
+  const skip = relationDerivedPropIds(table.defs);
+  if (skipPropIds) for (const id of skipPropIds) skip.add(id);
   const lines: string[] = [];
   for (const def of table.defs) {
-    if (def.id === table.titlePropId) continue;
-    const text = cellText(def, row, names);
+    if (def.id === table.titlePropId || skip.has(def.id)) continue;
+    const text = cellText(def, safeRow, names);
     if (text) lines.push(`${def.name}: ${text}`);
   }
   const text = [lines.join("\n"), row.body ?? ""].filter(Boolean).join("\n\n").slice(0, 20_000);
@@ -351,7 +383,7 @@ export function rowChunks(
       authorId: actorKey(row.createdBy),
       updatedAt: row.editedAt.toISOString(),
       createdAt: row.createdAt.toISOString(),
-      facets: { has: textFacets(`${title}\n${text}`) },
+      facets: { has: textFacets(`${title}\n${text}`), is: [DB_ROW_CHUNK_MARKER as never] },
     },
   ];
 }

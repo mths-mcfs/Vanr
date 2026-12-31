@@ -23,7 +23,7 @@ import {
 } from "./projectors";
 import { type DecisionPorts, enqueueDecision, listDecisions } from "./service";
 
-const { approvals, decisionItems, knowledgePages, sectorMembers, sectors } = schema;
+const { approvals, dbDatabases, decisionItems, knowledgePages, sectorMembers, sectors } = schema;
 
 const NOW = new Date("2026-12-30T12:00:00.000Z");
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -40,6 +40,7 @@ let nonPrimaryOwnedByBia: string;
 let nonPrimaryGoneOwner: string;
 let foreignAgentId: string;
 let privateChannelAna: string;
+let openBaseId: string;
 
 const people: Record<"owner" | "admin" | "leadA" | "memberA" | "outsider", WorkspaceMember> = {} as never;
 
@@ -250,6 +251,14 @@ beforeAll(async () => {
     visibility: "private",
     members: [owner],
   });
+  openBaseId = newId("dbs");
+  await db.insert(dbDatabases).values({
+    id: openBaseId,
+    workspaceId: ws,
+    title: "Open Base",
+    kind: "database",
+    createdBy: { type: "person", id: people.owner.userId },
+  });
 }, SERVER_TEST_MS);
 
 afterAll(async () => {
@@ -429,6 +438,7 @@ describe("getActionableDecisionSummary", () => {
         sectorId: secA,
         watcherId: "kw1",
         pageId: secret,
+        databaseId: openBaseId,
         title: "Secret subject",
         observed: "x",
         eventId: newId("evt"),
@@ -441,6 +451,7 @@ describe("getActionableDecisionSummary", () => {
         sectorId: secA,
         watcherId: "kw2",
         pageId: open,
+        databaseId: openBaseId,
         hostPageId: secret,
         title: "Secret host",
         observed: "x",
@@ -584,6 +595,7 @@ describe("getActionableDecisionSummary", () => {
         sectorId: secA,
         watcherId: "kw",
         pageId: secret,
+        databaseId: openBaseId,
         title: "Hidden",
         observed: "x",
         eventId: newId("evt"),

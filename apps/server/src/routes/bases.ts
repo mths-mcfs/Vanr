@@ -20,11 +20,15 @@ import { and, desc, eq } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { type ZodType, z } from "zod";
 import {
+  readableDatabaseById,
+  readableDatabasesSql,
+  readableTableById,
+  viewerOfMember,
+} from "../bases/access";
+import {
   type DatabaseRow,
-  databaseById,
   linkedTitles,
   MAX_BODY,
-  publishBase,
   requireDeleter,
   rowIn,
   tableIn,
@@ -34,6 +38,7 @@ import {
   toTable,
   toView,
 } from "../bases/core";
+import { redactRowComputed, redactRowsSnapshot, unreadableDerivedPropIds } from "../bases/derived-access";
 import {
   createFromCsv,
   createFromXlsx,
@@ -45,6 +50,7 @@ import {
   XLSX_LIMITS,
 } from "../bases/io";
 import { aggregateRows, MAX_SUMMARIES, queryRows, summarizeRows } from "../bases/query";
+import { publishBase } from "../bases/realtime";
 import {
   bulkRows,
   createDatabase,
@@ -66,7 +72,7 @@ import { HttpError, notFound, param, readJson, readQuery } from "../http";
 import { viewerOf } from "../wiki/wiki";
 import { requireMember, WORKSPACE } from "../workspace-scope";
 
-const { dbDatabases, dbTables } = schema;
+const { dbDatabases } = schema;
 const B = `${WORKSPACE}/bases`;
 const me$ = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const title = z.string().trim().min(1).max(200);
@@ -143,7 +149,7 @@ function idOf(c: Context, name: string): string {
 }
 
 async function database(c: Ctx, me: WorkspaceMember) {
-  return databaseById(c.get("deps").db, me.workspaceId, idOf(c, "baseId"));
+  return readableDatabaseById(c.get("deps").db, viewerOfMember(me), idOf(c, "baseId"));
 }
 
 async function viewConfigOf(c: Ctx, row: DatabaseRow, tableId: string, viewId?: string): Promise<ViewConfig> {
@@ -160,7 +166,7 @@ export function registerBases(app: Hono<AppEnv>) {
     const rows = await db
       .select()
       .from(dbDatabases)
-      .where(eq(dbDatabases.workspaceId, me.workspaceId))
+      .where(readableDatabasesSql(viewerOfMember(me)))
       .orderBy(desc(dbDatabases.updatedAt))
       .limit(500);
     return c.json({ bases: await toSummaries(db, rows, viewerOf(me)) });
@@ -221,15 +227,17 @@ export function registerBases(app: Hono<AppEnv>) {
   app.patch(`${B}/:baseId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
     const input = await readBody(c, z.object({ title: title.optional(), icon: icon.optional() }).strict());
     const [saved] = await deps.db
       .update(dbDatabases)
       .set({ ...input, updatedAt: deps.now() })
-      .where(eq(dbDatabases.id, row.id))
+      .where(and(eq(dbDatabases.id, row.id), readableDatabasesSql(viewer)))
       .returning();
-    publishBase(deps, me.workspaceId, row.id);
-    return c.json(await toBase(deps.db, saved ?? row, me));
+    if (!saved) throw notFound("Database not found");
+    await publishBase(deps, me.workspaceId, row.id);
+    return c.json(await toBase(deps.db, saved, me));
   });
 
   app.delete(`${B}/:baseId`, async (c) => {
@@ -237,15 +245,16 @@ export function registerBases(app: Hono<AppEnv>) {
     const deps = c.get("deps");
     const row = await database(c, me);
     requireDeleter(row, me);
-    await deleteDatabase(deps, row);
+    await deleteDatabase(deps, row, viewerOfMember(me));
     return c.body(null, 204);
   });
 
   app.put(`${B}/:baseId/tables/:tableId/schema`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
-    const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    const table = await tableIn(deps.db, viewer, row.id, idOf(c, "tableId"));
     const input = await readBody(
       c,
       z
@@ -255,15 +264,16 @@ export function registerBases(app: Hono<AppEnv>) {
         })
         .strict(),
     );
-    const saved = await saveSchema(deps, table, input);
+    const saved = await saveSchema(deps, table, input, viewer, row.id);
     return c.json(toTable(saved));
   });
 
   app.post(`${B}/:baseId/tables/:tableId/query`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
-    let table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    let table = await tableIn(deps.db, viewer, row.id, idOf(c, "tableId"));
     const q = await readBody(
       c,
       z
@@ -282,6 +292,7 @@ export function registerBases(app: Hono<AppEnv>) {
     table = await refreshVolatile(deps, table);
     const cfg = await viewConfigOf(c, row, table.id, q.viewId);
     const filter = q.filter !== undefined ? q.filter : effectiveFilter(cfg, table.defs);
+    const hiddenProps = await unreadableDerivedPropIds(deps.db, table, viewer);
     const page = await queryRows(
       deps.db,
       table,
@@ -294,14 +305,14 @@ export function registerBases(app: Hono<AppEnv>) {
         limit: q.limit,
         cursor: q.cursor,
       },
-      { now: deps.now().getTime(), me: me$(me) },
+      { now: deps.now().getTime(), me: me$(me), hiddenProps },
     );
     return c.json({
-      rows: page.rows.map((r) => toRow(r, table.databaseId)),
+      rows: page.rows.map((r) => toRow(redactRowComputed(r, hiddenProps, table), table.databaseId)),
       total: page.total,
       nextCursor: page.nextCursor,
       ...(page.groups ? { groups: page.groups } : {}),
-      linked: await linkedTitles(deps.db, table, page.rows),
+      linked: await linkedTitles(deps.db, table, page.rows, viewer),
     } satisfies BaseQueryResult);
   });
 
@@ -315,8 +326,9 @@ export function registerBases(app: Hono<AppEnv>) {
   app.post(`${B}/:baseId/tables/:tableId/summaries`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
-    let table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    let table = await tableIn(deps.db, viewer, row.id, idOf(c, "tableId"));
     const q = await readBody(
       c,
       z
@@ -331,6 +343,7 @@ export function registerBases(app: Hono<AppEnv>) {
     );
     table = await refreshVolatile(deps, table);
     const cfg = await viewConfigOf(c, row, table.id, q.viewId);
+    const hiddenProps = await unreadableDerivedPropIds(deps.db, table, viewer);
     const values = await summarizeRows(
       deps.db,
       table,
@@ -340,7 +353,7 @@ export function registerBases(app: Hono<AppEnv>) {
         within: q.within ?? null,
         summaries: q.summaries ?? cfg.summaries ?? {},
       },
-      { now: deps.now().getTime(), me: me$(me) },
+      { now: deps.now().getTime(), me: me$(me), hiddenProps },
     );
     return c.json({ values } satisfies BaseSummariesResult);
   });
@@ -348,8 +361,9 @@ export function registerBases(app: Hono<AppEnv>) {
   app.post(`${B}/:baseId/tables/:tableId/aggregate`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
-    let table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    let table = await tableIn(deps.db, viewer, row.id, idOf(c, "tableId"));
     const q = await readBody(
       c,
       z
@@ -363,6 +377,7 @@ export function registerBases(app: Hono<AppEnv>) {
     );
     table = await refreshVolatile(deps, table);
     const cfg = await viewConfigOf(c, row, table.id, q.viewId);
+    const hiddenProps = await unreadableDerivedPropIds(deps.db, table, viewer);
     const result = await aggregateRows(
       deps.db,
       table,
@@ -374,7 +389,7 @@ export function registerBases(app: Hono<AppEnv>) {
         y: q.y !== undefined ? q.y : (cfg.chart?.y ?? null),
         agg: q.agg ?? cfg.chart?.agg ?? "count",
       },
-      { now: deps.now().getTime(), me: me$(me) },
+      { now: deps.now().getTime(), me: me$(me), hiddenProps },
     );
     return c.json(result satisfies BaseAggregateResult);
   });
@@ -389,19 +404,22 @@ export function registerBases(app: Hono<AppEnv>) {
   app.post(`${B}/:baseId/tables/:tableId/rows`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
-    const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    const table = await tableIn(deps.db, viewer, row.id, idOf(c, "tableId"));
     const input = await readBody(c, z.object(rowInput).strict());
-    const created = await createRow(deps, table, { ...input, actor: me$(me) });
+    const created = await createRow(deps, table, { ...input, actor: me$(me) }, undefined, viewer, row.id);
     await touchDatabase(deps.db, table.databaseId, deps.now());
-    return c.json(toRow(created, table.databaseId), 201);
+    const [safe] = await redactRowsSnapshot(deps.db, table.id, [created], viewer);
+    return c.json(toRow(safe ?? created, table.databaseId), 201);
   });
 
   app.post(`${B}/:baseId/tables/:tableId/rows/bulk`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
-    const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    const table = await tableIn(deps.db, viewer, row.id, idOf(c, "tableId"));
     const op = z
       .object({
         rowId: id.optional(),
@@ -411,10 +429,11 @@ export function registerBases(app: Hono<AppEnv>) {
       })
       .strict();
     const input = await readBody(c, z.object({ ops: z.array(op).min(1).max(MAX_BULK_ROWS) }).strict());
-    const out = await bulkRows(deps, table, input.ops, me$(me));
+    const out = await bulkRows(deps, table, input.ops, me$(me), viewer, row.id);
     await touchDatabase(deps.db, table.databaseId, deps.now());
+    const safeRows = await redactRowsSnapshot(deps.db, table.id, out.rows, viewer);
     return c.json({
-      rows: out.rows.map((r) => toRow(r, table.databaseId)),
+      rows: safeRows.map((r) => toRow(r, table.databaseId)),
       skipped: out.skipped,
     } satisfies BaseBulkResult);
   });
@@ -422,35 +441,48 @@ export function registerBases(app: Hono<AppEnv>) {
   app.get(`${B}/:baseId/rows/:rowId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const db = await database(c, me);
-    const { row, table } = await rowIn(deps.db, me.workspaceId, db.id, idOf(c, "rowId"));
+    const { row, table } = await rowIn(deps.db, viewer, db.id, idOf(c, "rowId"));
+    const hiddenProps = await unreadableDerivedPropIds(deps.db, table, viewer);
     return c.json({
-      ...toRow(row, table.databaseId),
+      ...toRow(redactRowComputed(row, hiddenProps, table), table.databaseId),
       body: row.body ?? "",
-      linked: await linkedTitles(deps.db, table, [row]),
+      linked: await linkedTitles(deps.db, table, [row], viewer),
     } satisfies BaseRowDetail);
   });
 
   app.patch(`${B}/:baseId/rows/:rowId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const db = await database(c, me);
-    const { row, table } = await rowIn(deps.db, me.workspaceId, db.id, idOf(c, "rowId"));
+    const { row, table } = await rowIn(deps.db, viewer, db.id, idOf(c, "rowId"));
     const input = await readBody(
       c,
       z.object({ ...rowInput, parentVersion: z.number().int().min(1).optional() }).strict(),
     );
-    const { row: saved } = await updateRow(deps, table, row.id, { ...input, actor: me$(me) });
+    const { row: saved } = await updateRow(
+      deps,
+      table,
+      row.id,
+      { ...input, actor: me$(me) },
+      undefined,
+      viewer,
+      db.id,
+    );
     await touchDatabase(deps.db, table.databaseId, deps.now());
-    return c.json(toRow(saved, table.databaseId));
+    const [safe] = await redactRowsSnapshot(deps.db, table.id, [saved], viewer);
+    return c.json(toRow(safe ?? saved, table.databaseId));
   });
 
   app.delete(`${B}/:baseId/rows/:rowId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const db = await database(c, me);
-    const { row, table } = await rowIn(deps.db, me.workspaceId, db.id, idOf(c, "rowId"));
-    await deleteRows(deps, table, [row.id], me$(me));
+    const { row, table } = await rowIn(deps.db, viewer, db.id, idOf(c, "rowId"));
+    await deleteRows(deps, table, [row.id], me$(me), viewer, db.id);
     return c.body(null, 204);
   });
 
@@ -459,6 +491,7 @@ export function registerBases(app: Hono<AppEnv>) {
   app.post(`${B}/:baseId/views`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
     const input = await readBody(
       c,
@@ -471,21 +504,18 @@ export function registerBases(app: Hono<AppEnv>) {
         })
         .strict(),
     );
-    const [table] = await deps.db
-      .select()
-      .from(dbTables)
-      .where(and(eq(dbTables.id, input.tableId), eq(dbTables.workspaceId, me.workspaceId)));
-    if (!table) throw notFound("Table not found");
-    const view = await createView(deps, row, table, input);
+    const table = await readableTableById(deps.db, viewer, input.tableId);
+    const view = await createView(deps, row, table, input, viewer);
     return c.json(toView(view), 201);
   });
 
   app.patch(`${B}/:baseId/views/:viewId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
     const view = await viewIn(deps.db, row, idOf(c, "viewId"));
-    const table = await tableIn(deps.db, me.workspaceId, row.id, view.tableId);
+    const table = await tableIn(deps.db, viewer, row.id, view.tableId);
     const input = await readBody(
       c,
       z
@@ -497,25 +527,28 @@ export function registerBases(app: Hono<AppEnv>) {
         })
         .strict(),
     );
-    return c.json(toView(await updateView(deps, row, view, table, input)));
+    return c.json(toView(await updateView(deps, row, view, table, input, viewer)));
   });
 
   app.delete(`${B}/:baseId/views/:viewId`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
     const view = await viewIn(deps.db, row, idOf(c, "viewId"));
-    await deleteView(deps, row, view);
+    await tableIn(deps.db, viewer, row.id, view.tableId);
+    await deleteView(deps, row, view, viewer);
     return c.body(null, 204);
   });
 
   app.post(`${B}/:baseId/tables/:tableId/import`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
-    const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    const table = await tableIn(deps.db, viewer, row.id, idOf(c, "tableId"));
     const input = await readBody(c, z.object({ csv }).strict(), CSV_BODY_LIMIT);
-    const r = await importCsv(deps, table, input.csv, me$(me));
+    const r = await importCsv(deps, table, input.csv, me$(me), viewer, row.id);
     return c.json({
       created: r.created,
       skipped: r.skipped,
@@ -528,10 +561,11 @@ export function registerBases(app: Hono<AppEnv>) {
   app.post(`${B}/:baseId/tables/:tableId/import.xlsx`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
-    const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    const table = await tableIn(deps.db, viewer, row.id, idOf(c, "tableId"));
     const bytes = await readXlsxBinaryBody(c);
-    const r = await importXlsx(deps, table, bytes, me$(me));
+    const r = await importXlsx(deps, table, bytes, me$(me), viewer, row.id);
     return c.json({
       created: r.created,
       skipped: r.skipped,
@@ -544,25 +578,27 @@ export function registerBases(app: Hono<AppEnv>) {
   app.post(`${B}/:baseId/tables/:tableId/export`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
-    const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    const table = await tableIn(deps.db, viewer, row.id, idOf(c, "tableId"));
     const { viewId } = await readBody(c, z.object({ viewId: id.optional() }).strict());
     const view = viewId ? await viewIn(deps.db, row, viewId) : null;
     if (view && view.tableId !== table.id)
       throw new HttpError(400, "base.view_table", "This view shows another table");
-    return c.json(await exportCsv(deps, table, view, me$(me)));
+    return c.json(await exportCsv(deps, table, view, me$(me), viewer));
   });
 
   app.get(`${B}/:baseId/tables/:tableId/export.xlsx`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
     const row = await database(c, me);
-    const table = await tableIn(deps.db, me.workspaceId, row.id, idOf(c, "tableId"));
+    const table = await tableIn(deps.db, viewer, row.id, idOf(c, "tableId"));
     const { viewId } = readQuery(c, z.object({ viewId: id.optional() }));
     const view = viewId ? await viewIn(deps.db, row, viewId) : null;
     if (view && view.tableId !== table.id)
       throw new HttpError(400, "base.view_table", "This view shows another table");
-    const out = await exportXlsx(deps, table, view, me$(me));
+    const out = await exportXlsx(deps, table, view, me$(me), viewer);
     const bodyBytes = new Uint8Array(out.bytes.byteLength);
     bodyBytes.set(out.bytes);
     return new Response(bodyBytes, {

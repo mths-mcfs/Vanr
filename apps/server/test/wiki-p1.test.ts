@@ -174,11 +174,12 @@ describe("per-page access", () => {
       const inline = await anaBases.create(workspaceId, { title: "Targets", pageSlug: secret.slug });
       const { slug } = await ana.api.wiki.setWikiPageAccess(workspaceId, secret.slug, restrictPrivate);
 
-      const pageOf = async (api: typeof anaBases) =>
-        (await api.list(workspaceId)).bases.find((b) => b.id === inline.id)?.page;
-      expect(await pageOf(betoBases)).toBeNull();
-      expect((await betoBases.get(workspaceId, inline.id)).page).toBeNull();
-      expect(await pageOf(anaBases)).toEqual({ slug, title: "Acquisition" });
+      expect((await betoBases.list(workspaceId)).bases.find((b) => b.id === inline.id)).toBeUndefined();
+      expect((await baseError(betoBases.get(workspaceId, inline.id))).status).toBe(404);
+      expect((await anaBases.list(workspaceId)).bases.find((b) => b.id === inline.id)?.page).toEqual({
+        slug,
+        title: "Acquisition",
+      });
       expect((await anaBases.get(workspaceId, inline.id)).page).toEqual({ slug, title: "Acquisition" });
 
       const before = (await betoBases.list(workspaceId)).bases.length;

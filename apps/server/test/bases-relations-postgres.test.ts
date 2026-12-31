@@ -336,4 +336,70 @@ describe.skipIf(!TEST_POSTGRES_URL)(onPostgres("bases relations on Postgres"), (
     },
     SERVER_TEST_MS,
   );
+
+  test(
+    "recalculation serializes against schema save removing the last relation so cleared derived values cannot be restored",
+    async () => {
+      const { ws, api } = await owner("Recalc schema race");
+      const { tasks, projects } = await projectsAndTasks(api, ws);
+      const t = await api.createRow(ws, tasks.id, tasks.tableId, { props: { hours: 99 } });
+      const p = await api.createRow(ws, projects.id, projects.tableId, { props: { rel: [t.id] } });
+      await settle(pg);
+      const db = pg.deps.db;
+      const beforeTable = (await api.get(ws, projects.id)).tables[0];
+      if (!beforeTable) throw new Error("missing projects table");
+      await db.execute(sql`update db_rows set calc_version = calc_version - 1 where id = ${p.id}`);
+      await db.execute(
+        sql`update db_tables set calc_done_version = calc_version - 1 where id = ${projects.tableId}`,
+      );
+      await db.execute(
+        sql.raw(
+          `create function hold_recalc_schema() returns trigger language plpgsql as $$begin if new.id = '${p.id}' then perform pg_advisory_xact_lock(53931); end if; return new; end$$`,
+        ),
+      );
+      await db.execute(
+        sql`create trigger hold_recalc_schema before update on db_rows for each row execute function hold_recalc_schema()`,
+      );
+      const gate = Promise.withResolvers<void>();
+      const ready = Promise.withResolvers<number>();
+      const holder = db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(53931)`);
+        ready.resolve(pidIn(rowsOf(await tx.execute(sql`select pg_backend_pid() as pid`))));
+        await gate.promise;
+      });
+      const pid = await ready.promise;
+      const signal = { stop: false };
+      const recalc = runRecalc(pg.deps, projects.tableId);
+      let schemaSave!: Promise<unknown>;
+      try {
+        expect(await blockedBy(pid, signal)).toBe(true);
+        const recalcWaiters = rowsOf(
+          await db.execute(
+            sql`select pid from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid)) limit 1`,
+          ),
+        );
+        const recalcPid = pidIn(recalcWaiters);
+        schemaSave = api.saveSchema(ws, projects.id, projects.tableId, {
+          parentVersion: beforeTable.schemaVersion,
+          defs: [
+            { id: projects.titleId, name: "Name", type: "text" },
+            { id: "sum", name: "Sum", type: "formula", formula: { expression: "42", resultType: "number" } },
+          ],
+        });
+        expect(await blockedBy(recalcPid, signal)).toBe(true);
+      } finally {
+        signal.stop = true;
+        gate.resolve();
+        await holder;
+        await Promise.all([recalc, schemaSave]);
+        await db.execute(sql`drop trigger hold_recalc_schema on db_rows`);
+        await db.execute(sql`drop function hold_recalc_schema()`);
+      }
+      await settle(pg);
+      const finalRow = await api.getRow(ws, projects.id, p.id);
+      expect(finalRow.computed.sum).toBe(42);
+      expect(finalRow.computed.sum).not.toBe(99);
+    },
+    SERVER_TEST_MS,
+  );
 });

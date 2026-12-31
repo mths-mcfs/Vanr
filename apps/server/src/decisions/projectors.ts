@@ -148,6 +148,9 @@ export const fromPremiseChallenged = (p: {
   sectorId: string | null;
   watcherId: string;
   pageId: string;
+  databaseId?: string | null;
+  sourceDatabaseId?: string | null;
+  depDatabaseIds?: string[] | null;
   hostPageId?: string | null;
   sourceHostPageId?: string | null;
   title: string;
@@ -164,6 +167,9 @@ export const fromPremiseChallenged = (p: {
   payload: {
     watcherId: p.watcherId,
     eventId: p.eventId,
+    ...(p.databaseId ? { databaseId: p.databaseId } : {}),
+    ...(p.sourceDatabaseId ? { sourceDatabaseId: p.sourceDatabaseId } : {}),
+    depDatabaseIds: [...new Set(p.depDatabaseIds ?? [])],
     ...(p.hostPageId ? { hostPageId: p.hostPageId } : {}),
     ...(p.sourceHostPageId ? { sourceHostPageId: p.sourceHostPageId } : {}),
   },

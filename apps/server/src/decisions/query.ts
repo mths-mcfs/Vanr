@@ -1,6 +1,7 @@
 import { can, type DecisionItem, type DecisionKind } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, count, eq, inArray, isNull, type SQL, sql } from "drizzle-orm";
+import { readableDecisionBasesSql, viewerOfMember } from "../bases/access";
 import { readableChannelsSql } from "../channels";
 import type { WorkspaceMember } from "../context";
 import type { ApprovalRow } from "../control";
@@ -39,6 +40,11 @@ export function visibleSql(me: WorkspaceMember): SQL {
   const readsPage = sql`(${decisionItems.subjectKind} is distinct from 'page' or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.subjectId} and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${knowledgePages.deletedAt} is null and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
   const readsHostPage = sql`(${decisionItems.payload}->>'hostPageId' is null or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.payload}->>'hostPageId' and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${knowledgePages.deletedAt} is null and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
   const readsSourceHostPage = sql`(${decisionItems.payload}->>'sourceHostPageId' is null or exists (select 1 from ${knowledgePages} where ${knowledgePages.id} = ${decisionItems.payload}->>'sourceHostPageId' and ${knowledgePages.workspaceId} = ${me.workspaceId} and ${knowledgePages.deletedAt} is null and ${readablePagesSql({ workspaceId: me.workspaceId, userId: me.userId })}))`;
+  const readsBases = readableDecisionBasesSql(
+    viewerOfMember(me),
+    sql`${decisionItems.kind}`,
+    sql`${decisionItems.payload}`,
+  );
   const ownerLeft = can(me.role, "manage_agents")
     ? sql`or not exists (select 1 from ${members} where ${members.workspaceId} = ${me.workspaceId} and ${members.userId} = ${agents.ownerUserId})`
     : sql``;
@@ -48,7 +54,7 @@ export function visibleSql(me: WorkspaceMember): SQL {
     : sql`(${approvals.channelId} is null and (${approvals.sectorId} is null or ${approvals.sectorId} in ${mySectors}))`;
   const readsApproval = sql`(${decides} or ${noChannel} or ${approvals.channelId} in ${readableChannelsSql(me)})`;
   const readsChannel = sql`(${decisionItems.payload}->>'channelId' is null or ${decisionItems.payload}->>'channelId' in ${readableChannelsSql(me)})`;
-  return sql`(case when ${decisionItems.kind} = 'action_approval' then coalesce(${readsApproval}, false) else (${inSector} and ${readsPage} and ${readsHostPage} and ${readsSourceHostPage} and ${readsChannel}) end)`;
+  return sql`(case when ${decisionItems.kind} = 'action_approval' then coalesce(${readsApproval}, false) else (${inSector} and ${readsPage} and ${readsHostPage} and ${readsSourceHostPage} and ${readsBases} and ${readsChannel}) end)`;
 }
 
 function seesWorkSql(me: WorkspaceMember): SQL {

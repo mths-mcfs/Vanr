@@ -9,14 +9,13 @@ import {
 } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, asc, desc, eq, ilike, inArray, isNull, or, type SQL, sql } from "drizzle-orm";
+import { readableDatabasesSql } from "../bases/access";
 import type { WorkspaceMember } from "../context";
-import { visibleFilesSql } from "../drive/drive";
 import { visibleIssuesSql } from "../work-access";
 import { readablePagesSql } from "./access";
 import { snapshot } from "./wiki";
 
-const { agents, dbDatabases, dbRows, dbTables, files, issues, knowledgePages, members, sectors, users } =
-  schema;
+const { agents, dbDatabases, dbRows, dbTables, issues, knowledgePages, members, sectors, users } = schema;
 
 export const DEFAULT_MENTIONS_LIMIT = 20;
 export const MAX_MENTIONS_LIMIT = 50;
@@ -62,23 +61,7 @@ function visibleAgentsSql(workspaceId: string, userId: string): SQL {
 }
 
 export function visibleDatabasesSql(viewer: { workspaceId: string; userId: string }): SQL {
-  return and(
-    eq(dbDatabases.workspaceId, viewer.workspaceId),
-    sql`(${dbDatabases.pageId} is null or exists (
-      select 1 from ${knowledgePages}
-      where ${knowledgePages.id} = ${dbDatabases.pageId}
-        and ${knowledgePages.workspaceId} = ${viewer.workspaceId}
-        and ${knowledgePages.deletedAt} is null
-        and ${readablePagesSql(viewer)}
-    ))`,
-    sql`(${dbDatabases.sourceFileId} is null or exists (
-      select 1 from ${files}
-      where ${files.id} = ${dbDatabases.sourceFileId}
-        and ${files.workspaceId} = ${viewer.workspaceId}
-        and ${files.deletedAt} is null
-        and ${visibleFilesSql({ type: "person", id: viewer.userId }, viewer.workspaceId)}
-    ))`,
-  ) as SQL;
+  return readableDatabasesSql(viewer);
 }
 
 function inaccessibleMention(ref: WikiMentionRef): WikiResolvedMention {

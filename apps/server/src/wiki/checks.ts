@@ -23,6 +23,7 @@ import {
 } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
+import { readableDatabasesSql } from "../bases/access";
 import type { AppDeps } from "../context";
 import {
   checkExternalFaqBudgetForPage,
@@ -687,7 +688,7 @@ async function neighborsOf(
   return { rows, unsearched: Number(unsearchedRow?.n ?? 0) };
 }
 
-async function impactedOf(db: Db, page: WikiRow) {
+async function impactedOf(db: Db, page: WikiRow, viewer: WikiViewer) {
   const governed = page.sectorId
     ? eq(processes.sectorId, page.sectorId)
     : page.docKind === "policy"
@@ -717,6 +718,7 @@ async function impactedOf(db: Db, page: WikiRow) {
     .where(
       and(
         eq(dbDatabases.workspaceId, page.workspaceId),
+        readableDatabasesSql(viewer),
         or(eq(knowledgeWatchers.pageId, page.id), eq(dbDatabases.pageId, page.id)),
       ),
     )
@@ -735,7 +737,7 @@ export async function checkWikiPromotion(
   const [brokenLinks, { rows: neighbors, unsearched }, impacted, lookup, faqBudget] = await Promise.all([
     brokenLinksOf(deps.db, page, viewer),
     neighborsOf(deps, page, viewer),
-    impactedOf(deps.db, page),
+    impactedOf(deps.db, page, viewer),
     opts.model(),
     checkExternalFaqBudgetForPage(deps.db, page),
   ]);

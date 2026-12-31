@@ -7,16 +7,23 @@ import { insertDomainEvent, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
-import { tableIn } from "../bases/core";
+import { type BaseViewer, readableDatabaseById, readableDatabasesSql, viewerOfMember } from "../bases/access";
+import { type TableRow, tableIn } from "../bases/core";
+import {
+  derivedDepDatabaseIds,
+  filterPropIds,
+  referencedDerivedDepTableIds,
+  unreadableDerivedPropIds,
+} from "../bases/derived-access";
 import { aggregateRows } from "../bases/query";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { forbidden, HttpError, notFound } from "../http";
 import { log } from "../logger";
-import { canReadPage, readablePagesSql, type WikiViewer } from "./access";
+import { canReadPage, readablePagesSql } from "./access";
 import { governs, requireSector } from "./official";
 import { memberLock, pageBySlug, snapshot, type Tx, viewerOf, type WikiRow, writeTx } from "./wiki";
 
-const { knowledgeWatchers, knowledgePages, dbDatabases, dbTables, sectorMembers } = schema;
+const { knowledgeWatchers, knowledgePages, dbDatabases, dbTables, dbViews, sectorMembers } = schema;
 type WatcherRow = typeof knowledgeWatchers.$inferSelect;
 
 export const watcherQuery = z
@@ -89,36 +96,20 @@ export function toWatcher(row: WatcherRow): KnowledgeWatcher {
   };
 }
 
-async function readableDatabase(tx: Tx, viewer: WikiViewer, databaseId: string) {
-  const [base] = await tx
-    .select()
-    .from(dbDatabases)
-    .where(and(eq(dbDatabases.workspaceId, viewer.workspaceId), eq(dbDatabases.id, databaseId)));
-  if (!base) throw notFound("Database not found");
-  if (base.pageId) {
-    const [host] = await tx.select().from(knowledgePages).where(eq(knowledgePages.id, base.pageId));
-    if (!host || host.deletedAt || !(await canReadPage(tx, viewer, host)))
-      throw notFound("Database not found");
-  }
-  return base;
+async function readableDatabase(tx: Tx, viewer: BaseViewer, databaseId: string) {
+  return readableDatabaseById(tx, viewer, databaseId);
 }
 
-/** Also enforces the source Base's page ACL on linked-view queries. */
-async function readableSource(tx: Tx, viewer: WikiViewer, databaseId: string, tableId: string | undefined) {
+async function readableSource(tx: Tx, viewer: BaseViewer, databaseId: string, tableId: string | undefined) {
   if (!tableId) return;
-  const [table] = await tx
-    .select({ databaseId: dbTables.databaseId })
-    .from(dbTables)
-    .where(and(eq(dbTables.workspaceId, viewer.workspaceId), eq(dbTables.id, tableId)));
-  if (!table || table.databaseId === databaseId) return;
-  await readableDatabase(tx, viewer, table.databaseId);
+  await tableIn(tx, viewer, databaseId, tableId);
 }
 
-async function tableOf(tx: Tx, workspaceId: string, databaseId: string, tableId: string | undefined) {
+async function tableOf(tx: Tx, viewer: BaseViewer, databaseId: string, tableId: string | undefined) {
   const own = await tx
     .select()
     .from(dbTables)
-    .where(and(eq(dbTables.workspaceId, workspaceId), eq(dbTables.databaseId, databaseId)))
+    .where(and(eq(dbTables.workspaceId, viewer.workspaceId), eq(dbTables.databaseId, databaseId)))
     .orderBy(asc(dbTables.createdAt), asc(dbTables.id));
   if (!tableId) {
     const first = own[0];
@@ -127,7 +118,7 @@ async function tableOf(tx: Tx, workspaceId: string, databaseId: string, tableId:
   }
   const mine = own.find((t) => t.id === tableId);
   if (mine) return mine;
-  return tableIn(tx, workspaceId, databaseId, tableId);
+  return tableIn(tx, viewer, databaseId, tableId);
 }
 
 async function sectorFor(
@@ -173,11 +164,52 @@ async function requireManager(tx: Tx, row: WatcherRow, me: WorkspaceMember) {
   );
 }
 
-async function readsWatcher(tx: Tx, viewer: WikiViewer, row: WatcherRow): Promise<boolean> {
+function watcherReferencedProps(query: WatcherQuery): string[] {
+  return [...(query.prop ? [query.prop] : []), ...filterPropIds(query.filter)];
+}
+
+async function areDerivedDepsReadable(
+  tx: Tx,
+  viewer: BaseViewer,
+  table: TableRow,
+  refProps: readonly string[],
+): Promise<boolean> {
+  const depTableIds = referencedDerivedDepTableIds(table, refProps);
+  if (!depTableIds.length) return true;
+  const rows = await tx
+    .select({ id: dbTables.id })
+    .from(dbTables)
+    .innerJoin(dbDatabases, eq(dbDatabases.id, dbTables.databaseId))
+    .where(
+      and(
+        eq(dbTables.workspaceId, viewer.workspaceId),
+        inArray(dbTables.id, depTableIds),
+        readableDatabasesSql(viewer),
+      ),
+    );
+  return rows.length === depTableIds.length;
+}
+
+async function watcherDepsReadable(
+  tx: Tx,
+  viewer: BaseViewer,
+  table: TableRow,
+  query: WatcherQuery,
+): Promise<boolean> {
+  const refProps = watcherReferencedProps(query);
+  const hiddenProps = await unreadableDerivedPropIds(tx, table, viewer);
+  if (refProps.some((p) => hiddenProps.has(p))) return false;
+  return areDerivedDepsReadable(tx, viewer, table, refProps);
+}
+
+async function readsWatcher(tx: Tx, viewer: BaseViewer, row: WatcherRow): Promise<boolean> {
+  const parsed = watcherQuery.safeParse(row.query);
+  if (!parsed.success) return false;
   try {
     await readableDatabase(tx, viewer, row.databaseId);
-    const tableId = row.query.tableId;
-    await readableSource(tx, viewer, row.databaseId, typeof tableId === "string" ? tableId : undefined);
+    await readableSource(tx, viewer, row.databaseId, parsed.data.tableId);
+    const table = await tableOf(tx, viewer, row.databaseId, parsed.data.tableId);
+    if (!(await watcherDepsReadable(tx, viewer, table, parsed.data))) return false;
   } catch (err) {
     if (err instanceof HttpError && err.status === 404) return false;
     throw err;
@@ -205,8 +237,9 @@ export async function createWatcher(deps: AppDeps, me: WorkspaceMember, input: W
     const base = await readableDatabase(tx, viewer, input.databaseId);
     const page = input.pageSlug ? await pageBySlug(tx, viewer, input.pageSlug) : null;
     const sectorId = await sectorFor(tx, me, input.sectorId, base, page);
-    await tableOf(tx, me.workspaceId, base.id, input.query.tableId);
+    const table = await tableOf(tx, viewer, base.id, input.query.tableId);
     await readableSource(tx, viewer, base.id, input.query.tableId);
+    if (!(await watcherDepsReadable(tx, viewer, table, input.query))) throw notFound("Table not found");
     const [row] = await tx
       .insert(knowledgeWatchers)
       .values({
@@ -254,8 +287,11 @@ export async function updateWatcher(
     const row = await visibleWatcher(tx, me, id, true);
     await requireManager(tx, row, me);
     if (patch.query) {
-      await tableOf(tx, row.workspaceId, row.databaseId, patch.query.tableId);
+      const table = await tableOf(tx, viewerOf(me), row.databaseId, patch.query.tableId);
       await readableSource(tx, viewerOf(me), row.databaseId, patch.query.tableId);
+      if (!(await watcherDepsReadable(tx, viewerOf(me), table, patch.query))) {
+        throw notFound("Table not found");
+      }
     }
     // Rearm only when condition changes or inactive watcher is re-enabled.
     const rearm =
@@ -309,54 +345,77 @@ export async function listWatchers(
       .limit(500);
     if (rows.length === 0) return [];
 
+    const viewerMember = viewerOfMember(me);
     const tableIds = new Set<string>();
+    const missingTableDbIds = new Set<string>();
     for (const r of rows) {
       const tableId = r.query.tableId;
       if (typeof tableId === "string" && tableId) tableIds.add(tableId);
+      else missingTableDbIds.add(r.databaseId);
     }
-    const tableDbById = new Map<string, string>();
-    if (tableIds.size > 0) {
+    const tableById = new Map<string, TableRow>();
+    const firstTableByDb = new Map<string, TableRow>();
+    if (tableIds.size > 0 || missingTableDbIds.size > 0) {
       const tables = await tx
-        .select({ id: dbTables.id, databaseId: dbTables.databaseId })
+        .select()
         .from(dbTables)
-        .where(and(eq(dbTables.workspaceId, viewer.workspaceId), inArray(dbTables.id, [...tableIds])));
-      for (const t of tables) tableDbById.set(t.id, t.databaseId);
+        .where(
+          and(
+            eq(dbTables.workspaceId, viewer.workspaceId),
+            or(
+              tableIds.size > 0 ? inArray(dbTables.id, [...tableIds]) : undefined,
+              missingTableDbIds.size > 0 ? inArray(dbTables.databaseId, [...missingTableDbIds]) : undefined,
+            ),
+          ),
+        )
+        .orderBy(asc(dbTables.createdAt), asc(dbTables.id));
+      for (const t of tables) {
+        tableById.set(t.id, t);
+        if (!firstTableByDb.has(t.databaseId)) firstTableByDb.set(t.databaseId, t);
+      }
     }
 
     const databaseIds = new Set<string>();
+    const linkedDbIds = new Set<string>();
+    const linkedTableIds = new Set<string>();
     for (const r of rows) {
       databaseIds.add(r.databaseId);
       const tableId = r.query.tableId;
       if (typeof tableId === "string" && tableId) {
-        const sourceDbId = tableDbById.get(tableId);
-        if (sourceDbId && sourceDbId !== r.databaseId) databaseIds.add(sourceDbId);
+        const sourceDbId = tableById.get(tableId)?.databaseId;
+        if (sourceDbId && sourceDbId !== r.databaseId) {
+          databaseIds.add(sourceDbId);
+          linkedDbIds.add(r.databaseId);
+          linkedTableIds.add(tableId);
+        }
       }
     }
-    const basePageById = new Map<string, string | null>();
+    const readableDatabaseIds = new Set<string>();
     if (databaseIds.size > 0) {
       const bases = await tx
-        .select({ id: dbDatabases.id, pageId: dbDatabases.pageId })
+        .select({ id: dbDatabases.id })
         .from(dbDatabases)
+        .where(and(inArray(dbDatabases.id, [...databaseIds]), readableDatabasesSql(viewerMember)));
+      for (const b of bases) readableDatabaseIds.add(b.id);
+    }
+    const linkedViews = new Set<string>();
+    if (linkedDbIds.size > 0 && linkedTableIds.size > 0) {
+      const views = await tx
+        .select({ databaseId: dbViews.databaseId, tableId: dbViews.tableId })
+        .from(dbViews)
         .where(
-          and(eq(dbDatabases.workspaceId, viewer.workspaceId), inArray(dbDatabases.id, [...databaseIds])),
+          and(
+            eq(dbViews.workspaceId, viewer.workspaceId),
+            inArray(dbViews.databaseId, [...linkedDbIds]),
+            inArray(dbViews.tableId, [...linkedTableIds]),
+          ),
         );
-      for (const b of bases) basePageById.set(b.id, b.pageId);
+      for (const v of views) linkedViews.add(`${v.databaseId}:${v.tableId}`);
     }
 
-    // Batch-validate watcher, base, and linked-source page ACLs in this snapshot.
     const pageIds = new Set<string>();
     for (const r of rows) {
       if (r.pageId) pageIds.add(r.pageId);
-      const basePageId = basePageById.get(r.databaseId);
-      if (basePageId) pageIds.add(basePageId);
-      const tableId = r.query.tableId;
-      if (typeof tableId === "string" && tableId) {
-        const sourceDbId = tableDbById.get(tableId);
-        if (sourceDbId && sourceDbId !== r.databaseId) {
-          const sourcePageId = basePageById.get(sourceDbId);
-          if (sourcePageId) pageIds.add(sourcePageId);
-        }
-      }
     }
     const readablePageIds = new Set<string>();
     if (pageIds.size > 0) {
@@ -374,24 +433,33 @@ export async function listWatchers(
       for (const p of readablePages) readablePageIds.add(p.id);
     }
 
-    return rows.filter((r) => {
-      if (!basePageById.has(r.databaseId)) return false;
-      const basePageId = basePageById.get(r.databaseId);
-      if (basePageId && !readablePageIds.has(basePageId)) return false;
+    const hiddenByTable = new Map<string, Set<string>>();
+    const out: WatcherRow[] = [];
+    for (const r of rows) {
+      if (!readableDatabaseIds.has(r.databaseId)) continue;
+      const parsed = watcherQuery.safeParse(r.query);
+      if (!parsed.success) continue;
 
-      const tableId = r.query.tableId;
-      if (typeof tableId === "string" && tableId) {
-        const sourceDbId = tableDbById.get(tableId);
-        if (sourceDbId && sourceDbId !== r.databaseId) {
-          if (!basePageById.has(sourceDbId)) return false;
-          const sourcePageId = basePageById.get(sourceDbId);
-          if (sourcePageId && !readablePageIds.has(sourcePageId)) return false;
-        }
+      const tableId = parsed.data.tableId;
+      const table = tableId ? tableById.get(tableId) : firstTableByDb.get(r.databaseId);
+      if (!table) continue;
+      if (tableId && table.databaseId !== r.databaseId) {
+        if (!readableDatabaseIds.has(table.databaseId)) continue;
+        if (!linkedViews.has(`${r.databaseId}:${tableId}`)) continue;
       }
 
-      if (r.pageId && !readablePageIds.has(r.pageId)) return false;
-      return true;
-    });
+      if (r.pageId && !readablePageIds.has(r.pageId)) continue;
+      let hidden = hiddenByTable.get(table.id);
+      if (!hidden) {
+        hidden = await unreadableDerivedPropIds(tx, table, viewerMember);
+        hiddenByTable.set(table.id, hidden);
+      }
+      const refProps = watcherReferencedProps(parsed.data);
+      if (refProps.some((p) => hidden.has(p))) continue;
+      if (!(await areDerivedDepsReadable(tx, viewerMember, table, refProps))) continue;
+      out.push(r);
+    }
+    return out;
   });
 }
 
@@ -403,12 +471,16 @@ export interface WatcherCheck {
   skipped?: "inactive" | "no_access";
 }
 
+function creatorViewerOf(row: WatcherRow): BaseViewer {
+  const creator = row.createdBy;
+  return creator.type === "person"
+    ? { workspaceId: row.workspaceId, userId: creator.id }
+    : { workspaceId: row.workspaceId, agentId: creator.id, sectorIds: row.sectorId ? [row.sectorId] : [] };
+}
+
 async function stillReadable(tx: Tx, row: WatcherRow): Promise<boolean> {
   const creator = row.createdBy;
-  const viewer: WikiViewer =
-    creator.type === "person"
-      ? { workspaceId: row.workspaceId, userId: creator.id }
-      : { workspaceId: row.workspaceId, agentId: creator.id };
+  const viewer = creatorViewerOf(row);
   if (creator.type === "person" && !(await memberLock.role(tx, row.workspaceId, creator.id))) return false;
   const [base] = await tx.select().from(dbDatabases).where(eq(dbDatabases.id, row.databaseId));
   if (!base || (base.sectorId && base.sectorId !== row.sectorId)) return false;
@@ -419,14 +491,23 @@ async function checkLocked(tx: Tx, row: WatcherRow, at: Date): Promise<WatcherCh
   if (row.status !== "active") return { row, value: null, holds: null, fired: false, skipped: "inactive" };
   if (!(await stillReadable(tx, row)))
     return { row, value: null, holds: null, fired: false, skipped: "no_access" };
+  const viewer = creatorViewerOf(row);
   const query = watcherQuery.parse(row.query);
   const assertion = watcherAssertion.parse(row.assertion);
-  const table = await tableOf(tx, row.workspaceId, row.databaseId, query.tableId);
+  const table = await tableOf(tx, viewer, row.databaseId, query.tableId);
+  const refProps = watcherReferencedProps(query);
+  const hiddenProps = await unreadableDerivedPropIds(tx, table, viewer);
+  if (
+    refProps.some((p) => hiddenProps.has(p)) ||
+    !(await areDerivedDepsReadable(tx, viewer, table, refProps))
+  ) {
+    return { row, value: null, holds: null, fired: false, skipped: "no_access" };
+  }
   const result = await aggregateRows(
     tx,
     table,
     { filter: query.filter ?? null, agg: query.agg, y: query.prop ?? null },
-    { now: at.getTime(), me: row.createdBy as ActorRef },
+    { now: at.getTime(), me: row.createdBy as ActorRef, hiddenProps },
   );
   const raw = result.groups[0]?.value;
   const value = typeof raw === "number" ? raw : null;
@@ -434,7 +515,10 @@ async function checkLocked(tx: Tx, row: WatcherRow, at: Date): Promise<WatcherCh
   const before = (row.lastValue as LastValue | null)?.holds ?? null;
   const fired = nowHolds === false && before !== false;
   const fireCount = fired ? row.fireCount + 1 : row.fireCount;
-  if (fired)
+  if (fired) {
+    const depDatabaseIds = (await derivedDepDatabaseIds(tx, table, refProps)).filter(
+      (id) => id !== row.databaseId && id !== table.databaseId,
+    );
     await insertDomainEvent(tx, {
       workspaceId: row.workspaceId,
       sectorId: row.sectorId,
@@ -451,9 +535,11 @@ async function checkLocked(tx: Tx, row: WatcherRow, at: Date): Promise<WatcherCh
         prop: query.prop ?? null,
         value,
         assertion,
+        ...(depDatabaseIds.length ? { depDatabaseIds } : {}),
       },
       dedupeKey: `knowledge.premise_challenged:${row.id}:${fireCount}`,
     });
+  }
   const lastValue: LastValue = { value, holds: nowHolds === null ? before : nowHolds };
   const [updated] = await tx
     .update(knowledgeWatchers)
