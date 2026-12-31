@@ -162,6 +162,7 @@ describe("desk queue cursor codec and serializer", () => {
       b64u({ v: 1, d: "sideways", t: "2026-06-15T12:34:56.789Z", id: "ecv_1" }),
       b64u({ v: 1, d: "asc", t: "2026-06-15T12:34:56Z", id: "ecv_1" }),
       b64u({ v: 1, d: "asc", t: "2026-02-31T00:00:00.000Z", id: "ecv_1" }),
+      b64u({ v: 1, d: "asc", t: "0000-01-01T00:00:00.000Z", id: "ecv_1" }),
       b64u({ v: 1, d: "asc", t: "not-a-date", id: "ecv_1" }),
       b64u({ v: 1, d: "asc", t: "2026-06-15T12:34:56.789Z", id: "" }),
       b64u({ v: 1, d: "asc", t: "2026-06-15T12:34:56.789Z", id: "x".repeat(129) }),
@@ -172,12 +173,11 @@ describe("desk queue cursor codec and serializer", () => {
     }
 
     const validJson = b64u({ v: 1, d: "asc", t: "2026-06-15T12:34:56.789Z", id: "ecv_1" });
-    if (validJson.length % 4 === 3) {
-      const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-      const lastChar = validJson.at(-1) as string;
-      const tampered = validJson.slice(0, -1) + chars[(chars.indexOf(lastChar) ^ 1) % 64];
-      expectBadCursor(tampered, "asc");
-    }
+    expect(validJson.length % 4 === 2 || validJson.length % 4 === 3).toBe(true);
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const lastChar = validJson.at(-1) as string;
+    const tampered = validJson.slice(0, -1) + chars[(chars.indexOf(lastChar) ^ 1) % 64];
+    expectBadCursor(tampered, "asc");
   });
 
   test("serializes dates and strips internal fields in toDeskConversation", () => {
@@ -625,8 +625,7 @@ describe("GET /api/v1/workspaces/:workspaceId/desk/conversations queue", () => {
         "?platform=telegram",
         "?mine=yes",
         "?unassigned=1",
-        "?limit=0",
-        "?limit=201",
+        "?limit=",
         "?limit=abc",
         "?limit=1.5",
         "?cursor=",
@@ -634,6 +633,7 @@ describe("GET /api/v1/workspaces/:workspaceId/desk/conversations queue", () => {
         `?cursor=${encodeURIComponent(b64u({ bad: true }))}`,
         `?cursor=${encodeURIComponent(b64u({ v: 2, d: "desc", t: "2026-03-01T12:00:00.000Z", id: "ecv_1" }))}`,
         `?cursor=${encodeURIComponent(b64u({ v: 1, d: "desc", t: "2026-02-31T00:00:00.000Z", id: "ecv_1" }))}`,
+        `?cursor=${encodeURIComponent(b64u({ v: 1, d: "desc", t: "0000-01-01T00:00:00.000Z", id: "ecv_1" }))}`,
         `?status=open&cursor=${encodeURIComponent(pendingCursor)}`,
         `?status=resolved&cursor=${encodeURIComponent(pendingCursor)}`,
         `?cursor=${encodeURIComponent(pendingCursor)}`,
@@ -642,6 +642,148 @@ describe("GET /api/v1/workspaces/:workspaceId/desk/conversations queue", () => {
       for (const qs of badQueries) {
         const res = await call(admin, "GET", `${w}/desk/conversations${qs}`);
         expect(res.status).toBe(400);
+      }
+
+      for (const qs of ["?limit=0", "?limit=-5"]) {
+        const res = await call(admin, "GET", `${w}/desk/conversations${qs}`);
+        expect(res.status).toBe(200);
+        const body = res.body as DeskQueuePage;
+        expect(body.conversations).toHaveLength(1);
+        expect(typeof body.nextCursor).toBe("string");
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "clamps large integer limit values to 200",
+    async () => {
+      const tag = newId("qcl").slice(-6);
+      const admin = await signedIn(server, "Admin", `qcl-admin-${tag}@desk.test`);
+      const { workspaceId } = await seedWorkspace(server, admin, "QueueClamp");
+      const w = ws(workspaceId);
+      const sector = await seedDeskSector(server, workspaceId, { name: "Clamp" });
+      const bridge = await createBridge(admin, w, {
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "WA Clamp",
+        sectorId: sector,
+      });
+      const baseMs = Date.parse("2026-04-01T00:00:00.000Z");
+      await server.deps.db.insert(externalConversations).values(
+        Array.from({ length: 205 }, (_, i) => {
+          const id = `ecv_clamp_${String(i).padStart(3, "0")}`;
+          const at = new Date(baseMs + i * 1000);
+          return {
+            id,
+            workspaceId,
+            bridgeId: bridge.id,
+            platform: bridge.platform,
+            destinationEpoch: bridge.destinationEpoch,
+            externalKey: `key:${id}`,
+            contactHandle: `handle-${id}`,
+            status: "open" as const,
+            lastMessageAt: at,
+            createdAt: at,
+            updatedAt: at,
+          };
+        }),
+      );
+      for (const qs of ["?limit=201", "?limit=250"]) {
+        const res = await call(admin, "GET", `${w}/desk/conversations${qs}`);
+        expect(res.status).toBe(200);
+        const body = res.body as DeskQueuePage;
+        expect(body.conversations).toHaveLength(200);
+        expect(typeof body.nextCursor).toBe("string");
+      }
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "emits sector.updated for the previous sector without sending desk.bridge_updated to former sector members on rebind or unbind",
+    async () => {
+      const tag = newId("qre").slice(-6);
+      const admin = await signedIn(server, "Admin", `qre-admin-${tag}@desk.test`);
+      const { workspaceId } = await seedWorkspace(server, admin, "QueueRebind");
+      const memberA = await memberOf(server, workspaceId, "MemA", `qre-a-${tag}@desk.test`);
+      const memberB = await memberOf(server, workspaceId, "MemB", `qre-b-${tag}@desk.test`);
+      const memberC = await memberOf(server, workspaceId, "MemC", `qre-c-${tag}@desk.test`);
+      const w = ws(workspaceId);
+      const sectorA = await seedDeskSector(server, workspaceId, { name: "Sector A" });
+      const sectorB = await seedDeskSector(server, workspaceId, { name: "Sector B" });
+      const sectorC = await seedDeskSector(server, workspaceId, { name: "Sector C" });
+      await server.deps.db.insert(sectorMembers).values([
+        { workspaceId, sectorId: sectorA, userId: memberA.user.id },
+        { workspaceId, sectorId: sectorB, userId: memberB.user.id },
+        { workspaceId, sectorId: sectorC, userId: memberC.user.id },
+      ]);
+      const bridge = await createBridge(admin, w, {
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "WA Rebind",
+        sectorId: sectorA,
+      });
+
+      const deliveredToUser: Array<{ workspaceId: string; userId: string; type: string }> = [];
+      const deliveredToWorkspace: Array<{ workspaceId: string; type: string; sectorId?: string }> = [];
+      const originalToUser = server.deps.hub.toUser.bind(server.deps.hub);
+      const originalToWorkspace = server.deps.hub.toWorkspace.bind(server.deps.hub);
+      server.deps.hub.toUser = (wsId, userId, event) => {
+        deliveredToUser.push({ workspaceId: wsId, userId, type: event.type });
+        originalToUser(wsId, userId, event);
+      };
+      server.deps.hub.toWorkspace = (wsId, event) => {
+        deliveredToWorkspace.push({
+          workspaceId: wsId,
+          type: event.type,
+          ...("sectorId" in event && typeof event.sectorId === "string" ? { sectorId: event.sectorId } : {}),
+        });
+        originalToWorkspace(wsId, event);
+      };
+      try {
+        const rebindRes = await call(admin, "PATCH", `${w}/desk/bridges/${bridge.id}`, {
+          sectorId: sectorB,
+        });
+        expect(rebindRes.status).toBe(200);
+        const rebindRecipients = new Set(
+          deliveredToUser
+            .filter((e) => e.workspaceId === workspaceId && e.type === "desk.bridge_updated")
+            .map((e) => e.userId),
+        );
+        expect(rebindRecipients.has(admin.user.id)).toBe(true);
+        expect(rebindRecipients.has(memberB.user.id)).toBe(true);
+        expect(rebindRecipients.has(memberA.user.id)).toBe(false);
+        expect(rebindRecipients.has(memberC.user.id)).toBe(false);
+        expect(
+          deliveredToWorkspace.some(
+            (e) => e.workspaceId === workspaceId && e.type === "sector.updated" && e.sectorId === sectorA,
+          ),
+        ).toBe(true);
+
+        deliveredToUser.length = 0;
+        deliveredToWorkspace.length = 0;
+        const unbindRes = await call(admin, "PATCH", `${w}/desk/bridges/${bridge.id}`, {
+          sectorId: null,
+        });
+        expect(unbindRes.status).toBe(200);
+        const unbindRecipients = new Set(
+          deliveredToUser
+            .filter((e) => e.workspaceId === workspaceId && e.type === "desk.bridge_updated")
+            .map((e) => e.userId),
+        );
+        expect(unbindRecipients.has(admin.user.id)).toBe(true);
+        expect(unbindRecipients.has(memberB.user.id)).toBe(false);
+        expect(unbindRecipients.has(memberA.user.id)).toBe(false);
+        expect(unbindRecipients.has(memberC.user.id)).toBe(false);
+        expect(
+          deliveredToWorkspace.some(
+            (e) => e.workspaceId === workspaceId && e.type === "sector.updated" && e.sectorId === sectorB,
+          ),
+        ).toBe(true);
+      } finally {
+        server.deps.hub.toUser = originalToUser;
+        server.deps.hub.toWorkspace = originalToWorkspace;
       }
     },
     SERVER_TEST_MS,

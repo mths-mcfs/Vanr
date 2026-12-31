@@ -23,8 +23,9 @@ const deskQueueCursorSchema = z
       .string()
       .regex(CURSOR_TIMESTAMP)
       .refine((value) => {
+        const year = Number(value.slice(0, 4));
         const ms = Date.parse(value);
-        return !Number.isNaN(ms) && new Date(ms).toISOString() === value;
+        return year >= 1 && !Number.isNaN(ms) && new Date(ms).toISOString() === value;
       }),
     id: z.string().min(1).max(128),
   })

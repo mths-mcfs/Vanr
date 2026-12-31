@@ -57,6 +57,7 @@ import {
   runPluginDeskOutbound,
 } from "../plugins/desk-adapter";
 import { openPluginSecretValues } from "../plugins/secrets";
+import { sectorChanged } from "../realtime/signals";
 import { sectorStopped } from "../sectors";
 import {
   checkOpenDailyContactCap,
@@ -933,6 +934,7 @@ export async function updateDeskBridge(
       response: { bridge: toDeskBridge(deps, updated, nextSec), ...extra },
       reason,
       destChanged,
+      previousSectorId: curRow.sectorId,
       nextSectorId: updated.sectorId,
       replanned: reconciled.replanned,
     };
@@ -942,6 +944,9 @@ export async function updateDeskBridge(
   cancelDeskBridgeTurns(deps, bridgeId, res.reason);
   if (res.replanned > 0) nudgeDeskBridgeTurns(deps);
   await emitDeskBridgeEvent(deps, me.workspaceId, bridgeId);
+  if (res.previousSectorId && res.previousSectorId !== res.response.bridge.sectorId) {
+    await sectorChanged(deps, me.workspaceId, res.previousSectorId);
+  }
   const [hydrated] = await attachDeskBridgeFilterDrift(deps.db, me.workspaceId, [res.response.bridge]);
   return { ...res.response, bridge: hydrated ?? res.response.bridge };
 }

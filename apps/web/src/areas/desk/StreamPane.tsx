@@ -57,11 +57,13 @@ export function StreamPane({
   conversationId,
   role,
   bridges,
+  backSearch,
 }: {
   workspaceId: string;
   conversationId: string;
   role: T.Role;
   bridges: readonly T.DeskBridge[] | undefined;
+  backSearch?: Record<string, string | undefined>;
 }) {
   const t = useMessages("desk");
   const common = useMessages("common");
@@ -562,6 +564,7 @@ export function StreamPane({
     ],
   ];
 
+  const backOpts = backSearch && Object.keys(backSearch).length > 0 ? { search: backSearch } : {};
   return (
     <>
       <section className="desk-convo" aria-label={contactTitle ?? t("title")}>
@@ -572,7 +575,7 @@ export function StreamPane({
             size="sm"
             icon={<UI.Icon icon={ArrowLeft} size="sm" />}
             aria-label={t("stream.back")}
-            onClick={() => void go("desk", { workspaceId })}
+            onClick={() => void go("desk", { workspaceId }, backOpts)}
           />
           <h2 className="desk-convo__name">{contactTitle}</h2>
           {handover && (

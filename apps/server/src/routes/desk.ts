@@ -107,7 +107,13 @@ const listConvsQuery = z.object({
   pauseReason: z.enum(DESK_PAUSE_REASONS).optional(),
   q: z.string().trim().max(200).optional(),
   cursor: z.string().trim().min(1).max(256).optional(),
-  limit: z.coerce.number().int().min(1).max(200).default(50),
+  limit: z
+    .string()
+    .trim()
+    .regex(/^-?\d+$/)
+    .transform((v) => Number(v))
+    .refine((v) => Number.isSafeInteger(v))
+    .optional(),
 });
 const listMsgsQuery = z.object({
   before: z.string().trim().min(1).max(80).optional(),

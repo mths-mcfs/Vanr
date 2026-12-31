@@ -61,7 +61,7 @@ function cleanSearch(state: QueueSearchState): Record<string, string | undefined
   if (state.assignee) next.assignee = state.assignee;
   if (state.sectorId) next.sectorId = state.sectorId;
   if (state.pauseReason) next.pauseReason = state.pauseReason;
-  if (state.q && state.q.trim() !== "") next.q = state.q;
+  if (state.q && state.q.trim() !== "") next.q = state.q.slice(0, 200);
   return next;
 }
 
@@ -89,13 +89,31 @@ export function DeskScreen() {
   const prevUrlQRef = useRef(urlSearch.q);
   const prevWorkspaceRef = useRef(workspaceId);
   const pendingQsRef = useRef<(string | undefined)[]>([]);
+  const pendingSearchRef = useRef<QueueSearchState>(urlSearch);
+  const pendingKeysRef = useRef<string[]>([]);
+  const urlSearchKey = JSON.stringify(cleanSearch(urlSearch));
+  const prevUrlSearchKeyRef = useRef(urlSearchKey);
   useEffect(() => {
     if (prevWorkspaceRef.current !== workspaceId) {
       prevWorkspaceRef.current = workspaceId;
       prevUrlQRef.current = urlSearch.q;
+      prevUrlSearchKeyRef.current = urlSearchKey;
+      pendingSearchRef.current = urlSearch;
+      pendingKeysRef.current.length = 0;
       pendingQsRef.current.length = 0;
       setSearchDraft(urlSearch.q ?? "");
       return;
+    }
+    if (urlSearchKey !== prevUrlSearchKeyRef.current) {
+      prevUrlSearchKeyRef.current = urlSearchKey;
+      const keyIdx = pendingKeysRef.current.lastIndexOf(urlSearchKey);
+      if (keyIdx !== -1) {
+        pendingKeysRef.current.splice(0, keyIdx + 1);
+        if (pendingKeysRef.current.length === 0) pendingSearchRef.current = urlSearch;
+      } else {
+        pendingKeysRef.current.length = 0;
+        pendingSearchRef.current = urlSearch;
+      }
     }
     if (urlSearch.q === prevUrlQRef.current) return;
     prevUrlQRef.current = urlSearch.q;
@@ -106,18 +124,23 @@ export function DeskScreen() {
     }
     pendingQsRef.current.length = 0;
     setSearchDraft(urlSearch.q ?? "");
-  }, [workspaceId, urlSearch.q]);
+  }, [workspaceId, urlSearch, urlSearchKey]);
 
   const updateFilters = (patch: Partial<QueueFilters>) => {
     const hasQ = "q" in patch;
-    const nextQ = hasQ ? patch.q : searchDraft === "" ? undefined : searchDraft;
-    const next = cleanSearch({ ...urlSearch, ...patch, q: nextQ });
+    const rawQ = hasQ ? patch.q : searchDraft === "" ? undefined : searchDraft;
+    const nextQ = rawQ?.slice(0, 200);
+    const merged: QueueSearchState = { ...pendingSearchRef.current, ...patch, q: nextQ };
+    const next = cleanSearch(merged);
+    pendingSearchRef.current = merged;
+    pendingKeysRef.current.push(JSON.stringify(next));
     void go("desk", { workspaceId }, { search: next, replace: true });
   };
 
   const handleSearchChange = (value: string) => {
-    setSearchDraft(value);
-    const normalized = value.trim() === "" ? undefined : value;
+    const clamped = value.slice(0, 200);
+    setSearchDraft(clamped);
+    const normalized = clamped.trim() === "" ? undefined : clamped;
     pendingQsRef.current.push(normalized);
     updateFilters({ q: normalized });
   };
@@ -146,12 +169,12 @@ export function DeskScreen() {
     { workspaceId, query: {} },
     { enabled: !healthView && !conversationId },
   ).data;
-  const queue = useDeskQueue(workspaceId, resolved, canConfigure, !healthView, filters, (err) => {
+  const queue = useDeskQueue(workspaceId, resolved, !healthView, filters, (err) => {
     toast.push({ tone: "danger", title: describe(err) });
   });
   const filtered = Boolean(
     filters.platform ||
-      (canConfigure && filters.bridgeId) ||
+      filters.bridgeId ||
       filters.assignee ||
       filters.sectorId ||
       filters.pauseReason ||
@@ -193,6 +216,7 @@ export function DeskScreen() {
           conversationId={conversationId}
           role={role}
           bridges={canConfigure ? bridges : undefined}
+          backSearch={convSearch}
         />
       </div>
     );
@@ -239,6 +263,7 @@ export function DeskScreen() {
             )}
             <Input
               type="search"
+              maxLength={200}
               className="desk-queue__search"
               aria-label={t("queue.search")}
               placeholder={t("queue.search")}
@@ -431,7 +456,7 @@ function ConversationRow({
 }) {
   const t = useMessages("desk");
   const ago = useRelativeTime();
-  const when = c.lastMessageAt ?? c.updatedAt;
+  const when = c.lastMessageAt ?? c.createdAt;
   return (
     <Row
       className="desk-conversation"
@@ -486,7 +511,7 @@ function SideList({
       <h2 className="desk-side__label">{label}</h2>
       <ul className="desk-side__list">
         {rows.map((c) => {
-          const when = c.lastMessageAt ?? c.updatedAt;
+          const when = c.lastMessageAt ?? c.createdAt;
           return (
             <li key={c.id}>
               <AppLink
