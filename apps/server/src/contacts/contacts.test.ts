@@ -42,6 +42,7 @@ const {
   externalConversations,
   externalMessages,
   knowledgePages,
+  notifications,
   pageRevisions,
   sectorMembers,
 } = schema;
@@ -2422,6 +2423,115 @@ describe("desk contacts Round 2 regression fixes", () => {
           ),
         );
       expect(created).toHaveLength(0);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "skips persisting desk notifications when erasure commits right before the notification transaction",
+    async () => {
+      const t = await setupTeam("r3notify");
+      const bridge = await createBridge(t.admin, t.w, {
+        platform: "whatsapp",
+        provider: "uazapi",
+        label: "WA Notify Race",
+        sectorId: t.sectorA,
+      });
+
+      const cases: readonly {
+        name: string;
+        type: string;
+        payload: Record<string, unknown>;
+        run: (deps: typeof server.deps, ev: BusEvent) => Promise<void>;
+      }[] = [
+        {
+          name: "handoff",
+          type: DESK_HANDOFF_REQUESTED,
+          payload: { reason: "customer_request", summary: "Private handoff summary" },
+          run: (deps, ev) => deskOutcomes(deps, {} as T.ProcessLaunchPort).handle(ev),
+        },
+        {
+          name: "gap",
+          type: DESK_KNOWLEDGE_GAP,
+          payload: { question: "Private gap question", summary: "Private gap summary" },
+          run: (deps, ev) => deskOutcomes(deps, {} as T.ProcessLaunchPort).handle(ev),
+        },
+        {
+          name: "consult",
+          type: DESK_TEAM_CONSULT_REQUESTED,
+          payload: { question: "Private consult question", summary: "Private consult summary" },
+          run: (deps, ev) => handleDeskTeamConsultRequested(deps, ev),
+        },
+      ];
+
+      for (const item of cases) {
+        const convId = await seedConv(t.workspaceId, bridge, {
+          contactName: `Secret ${item.name}`,
+          contactHandle: `551197777000${cases.indexOf(item)}`,
+        });
+        const eventId = newId("evt");
+        const ev: BusEvent = {
+          id: eventId,
+          workspaceId: t.workspaceId,
+          sectorId: t.sectorA,
+          type: item.type,
+          subjectKind: "desk_conversation",
+          subjectId: convId,
+          payload: { bridgeId: bridge.id, ...item.payload },
+          actor: null,
+          untrusted: true,
+          source: `desk:${bridge.id}`,
+          occurredAt: new Date("2026-06-21T12:00:00.000Z").toISOString(),
+          dedupeKey: null,
+          attempt: 1,
+        };
+        await server.deps.db.insert(domainEvents).values({
+          id: ev.id,
+          workspaceId: ev.workspaceId,
+          sectorId: ev.sectorId,
+          type: ev.type,
+          subjectKind: ev.subjectKind,
+          subjectId: ev.subjectId,
+          actor: null,
+          source: ev.source,
+          untrusted: true,
+          payload: ev.payload,
+        });
+
+        let txCount = 0;
+        let erased = false;
+        const racingDb = new Proxy(server.deps.db, {
+          get(target, prop, receiver) {
+            if (prop === "transaction") {
+              return async (...args: Parameters<Db["transaction"]>) => {
+                txCount += 1;
+                if (txCount === 2 && !erased) {
+                  erased = true;
+                  const del = await call(t.admin, "DELETE", `${t.w}/desk/conversations/${convId}`);
+                  expect(del.status).toBe(200);
+                }
+                return target.transaction(...args);
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        const racingDeps = { ...server.deps, db: racingDb };
+        await item.run(racingDeps, ev);
+        expect(erased).toBe(true);
+
+        const rows = await server.deps.db
+          .select({ id: notifications.id, groupKey: notifications.groupKey })
+          .from(notifications)
+          .where(
+            and(
+              eq(notifications.workspaceId, t.workspaceId),
+              inArray(notifications.groupKey, [`desk_handoff:${convId}`, `desk_gap:${convId}`]),
+            ),
+          );
+        expect(rows).toHaveLength(0);
+      }
     },
     SERVER_TEST_MS,
   );

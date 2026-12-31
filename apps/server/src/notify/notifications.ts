@@ -174,6 +174,7 @@ export interface NotifyInput {
   remindAt?: Date | null;
   autoReminder?: boolean;
   replaceSource?: boolean;
+  guardInTx?: (tx: Db) => Promise<boolean>;
 }
 
 function classifyFor(input: NotifyInput, waiting: boolean, settings: NotificationSettings) {
@@ -238,6 +239,7 @@ export async function notify(deps: AppDeps, input: NotifyInput): Promise<void> {
         .for("share");
       if (!live || live.deletedAt) return null;
     }
+    if (input.guardInTx && !(await input.guardInTx(tx as unknown as Db))) return null;
     for (let attempt = 0; attempt < 2; attempt++) {
       const [old] = await tx.select().from(notifications).where(key).for("update");
       if (
