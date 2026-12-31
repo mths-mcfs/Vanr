@@ -16,6 +16,7 @@ import {
   getRun,
   getVersion,
   listProcesses,
+  listRunArtifacts,
   listRuns,
   listVersions,
   pauseProcess,
@@ -338,6 +339,13 @@ export function registerProcesses(app: Hono<AppEnv>, ports: ProcessRoutePorts) {
     const { db } = c.get("deps");
     const run = await getRun(db, a, param(c, "runId"));
     return c.json({ steps: (await runSteps(db, run)).map(toStep) });
+  });
+
+  app.get(`${RUN}/artifacts`, async (c) => {
+    const a = await access(c);
+    const { db } = c.get("deps");
+    const run = await getRun(db, a, param(c, "runId"));
+    return c.json({ artifacts: await listRunArtifacts(db, run.workspaceId, run.id) });
   });
 
   app.post(`${RUN}/cancel`, async (c) => {

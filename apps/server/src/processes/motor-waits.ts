@@ -7,6 +7,8 @@ import type { AppDeps } from "../context";
 import { fromProcessAsk } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
 import { sectorStopped } from "../sectors";
+import { recordStepArtifacts } from "./artifacts";
+import { riskBefore } from "./motor-policies";
 import {
   errorText,
   isWaitKind,
@@ -19,7 +21,7 @@ import {
   stepOf,
   TERMINAL,
 } from "./motor-ports";
-import { decisionOf, lockLiveRun } from "./motor-read";
+import { decisionOf, latestSteps, lockLiveRun } from "./motor-read";
 import { discardStaging } from "./motor-staged";
 import { pinOf } from "./runner-port";
 import type { Tx } from "./service";
@@ -153,13 +155,21 @@ export async function settleWait(
         row,
         new StepError("debate.blocked", `${step.title}: a consulted sector is paused or out of budget`),
       );
-    else
-      await succeedWait(deps, run, row, {
-        ...row.output,
-        outcome: "approved",
-        objection: outcomeOf(row.output),
-        note: d.resolution?.note ?? null,
-      });
+    else {
+      const untrusted = await waitUntrusted(deps, cfg, run, spec, row);
+      await succeedWait(
+        deps,
+        run,
+        row,
+        {
+          ...row.output,
+          outcome: "approved",
+          objection: outcomeOf(row.output),
+          note: d.resolution?.note ?? null,
+        },
+        untrusted,
+      );
+    }
     return null;
   }
 
@@ -183,6 +193,7 @@ export async function settleWait(
     const d = await decisionOf(db, run, row.decisionItemId);
     if (!d || d.status === "pending") {
       if (until !== null && now < until) return waitFor("decision");
+      const untrusted = await waitUntrusted(deps, cfg, run, spec, row);
       await db.transaction(async (tx) => {
         if (row.decisionItemId) {
           const [expired] = await tx
@@ -192,12 +203,13 @@ export async function settleWait(
             .returning({ id: decisionItems.id });
           if (!expired) return;
         }
-        await timeoutWait(tx, deps, run, spec, row);
+        await timeoutWait(tx, deps, run, spec, row, untrusted);
       });
       return null;
     }
     if (d.status === "expired") {
-      await db.transaction((tx) => timeoutWait(tx, deps, run, spec, row));
+      const untrusted = await waitUntrusted(deps, cfg, run, spec, row);
+      await db.transaction((tx) => timeoutWait(tx, deps, run, spec, row, untrusted));
       return null;
     }
     const outcome = d.status === "resolved" ? (d.resolution?.choice ?? "resolved") : d.status;
@@ -210,7 +222,8 @@ export async function settleWait(
       );
       return null;
     }
-    await succeedWait(deps, run, row, { outcome, note: d.resolution?.note ?? null });
+    const untrusted = await waitUntrusted(deps, cfg, run, spec, row);
+    await succeedWait(deps, run, row, { outcome, note: d.resolution?.note ?? null }, untrusted);
     return null;
   }
 
@@ -254,12 +267,25 @@ const reopenStep = (deps: AppDeps, run: RunRow, row: StepRow) =>
       .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
   });
 
+async function waitUntrusted(
+  deps: AppDeps,
+  cfg: MotorConfig,
+  run: RunRow,
+  spec: ProcessSpec,
+  row: StepRow,
+): Promise<boolean> {
+  if (!row.decisionItemId) return false;
+  const risk = await riskBefore(deps, cfg, run, spec, await latestSteps(deps.db, run));
+  return risk.flags.has("A");
+}
+
 async function succeedWaitIn(
   tx: Tx,
   deps: AppDeps,
   run: RunRow,
   row: StepRow,
   output: Record<string, unknown>,
+  untrusted: boolean,
 ) {
   const at = deps.now();
   const [done] = await tx
@@ -272,14 +298,36 @@ async function succeedWaitIn(
     .update(processRuns)
     .set({ status: "running", wait: null, waitUntil: null, updatedAt: at })
     .where(and(eq(processRuns.id, run.id), eq(processRuns.status, "waiting")));
+  if (row.decisionItemId) {
+    await recordStepArtifacts(tx, {
+      run,
+      step: { id: row.stepId, kind: row.kind },
+      output,
+      decisionItemId: row.decisionItemId,
+      untrusted,
+      at,
+    });
+  }
 }
 
-const succeedWait = (deps: AppDeps, run: RunRow, row: StepRow, output: Record<string, unknown>) =>
-  deps.db.transaction((tx) => succeedWaitIn(tx, deps, run, row, output));
+const succeedWait = (
+  deps: AppDeps,
+  run: RunRow,
+  row: StepRow,
+  output: Record<string, unknown>,
+  untrusted = false,
+) => deps.db.transaction((tx) => succeedWaitIn(tx, deps, run, row, output, untrusted));
 
-async function timeoutWait(tx: Tx, deps: AppDeps, run: RunRow, spec: ProcessSpec, row: StepRow) {
+async function timeoutWait(
+  tx: Tx,
+  deps: AppDeps,
+  run: RunRow,
+  spec: ProcessSpec,
+  row: StepRow,
+  untrusted = false,
+) {
   if (hasEdgeFor(spec, row.stepId, "timeout"))
-    await succeedWaitIn(tx, deps, run, row, { outcome: "timeout" });
+    await succeedWaitIn(tx, deps, run, row, { outcome: "timeout" }, untrusted);
   else
     await failStepIn(
       tx,

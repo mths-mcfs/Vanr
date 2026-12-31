@@ -133,9 +133,14 @@ export async function stepNext(deps: AppDeps, cfg: MotorConfig, runId: string): 
     const next = walk(spec, states);
     if (next.skipped.length > 0) await recordSkips(deps, run, spec, next.skipped);
     if (!next.ready) {
-      if (next.complete)
-        await finishRun(deps, run, "succeeded", { output: { steps: Object.fromEntries(outputsOf(latest)) } });
-      else await finishRun(deps, run, "failed", { errorCode: "process.stuck", error: "No step can run" });
+      if (next.complete) {
+        await finishRun(deps, run, "succeeded", {
+          output: { steps: Object.fromEntries(outputsOf(latest)) },
+          spec,
+        });
+      } else {
+        await finishRun(deps, run, "failed", { errorCode: "process.stuck", error: "No step can run" });
+      }
       continue;
     }
     if (isWaitKind(next.ready)) {

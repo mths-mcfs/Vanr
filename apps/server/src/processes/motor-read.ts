@@ -7,6 +7,12 @@ import type { DecisionInput } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
 import { sectorStopped } from "../sectors";
 import {
+  listRunArtifacts,
+  resolveTerminalCustomerReturn,
+  runCompletedEventExtras,
+  summarizeDeliverables,
+} from "./artifacts";
+import {
   estimateUsd,
   isTerminal,
   type MotorAction,
@@ -80,7 +86,11 @@ export const RUN_EVENT = {
   canceled: "process.run_canceled",
 } as const;
 
-export function runEvent(run: RunRow, type: string): DomainEventInput {
+export function runEvent(
+  run: RunRow,
+  type: string,
+  extraPayload?: Record<string, unknown>,
+): DomainEventInput {
   return {
     workspaceId: run.workspaceId,
     sectorId: run.sectorId,
@@ -89,6 +99,7 @@ export function runEvent(run: RunRow, type: string): DomainEventInput {
     subjectId: run.id,
     actor: run.startedBy ?? null,
     payload: {
+      ...(extraPayload ?? {}),
       processRunId: run.id,
       processId: run.processId,
       version: run.version,
@@ -112,21 +123,64 @@ export async function finishRun(
     error?: string | null;
     errorCode?: string | null;
     wouldDo?: RunRow["wouldDo"];
+    spec?: ProcessSpec;
   } = {},
 ): Promise<boolean> {
   const at = deps.now();
   return deps.db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(processRuns)
+      .where(eq(processRuns.id, run.id))
+      .for("no key update");
+    if (!current || isTerminal(current.status)) return false;
+    let finalStatus: "canceled" | "failed" | "succeeded" = status;
+    let finalOutput = extra.output ?? null;
+    let finalError = extra.error ?? null;
+    let finalErrorCode = extra.errorCode ?? null;
+    let eventPayloadExtra: Record<string, unknown> | undefined;
+    if (status === "succeeded" && current.mode === "live") {
+      const artifacts = await listRunArtifacts(tx, current.workspaceId, current.id);
+      const deliverables = extra.spec ? summarizeDeliverables(extra.spec, artifacts) : undefined;
+      const stepOutputs =
+        finalOutput &&
+        typeof finalOutput.steps === "object" &&
+        finalOutput.steps !== null &&
+        !Array.isArray(finalOutput.steps)
+          ? (finalOutput.steps as Record<string, Record<string, unknown>>)
+          : {};
+      const resolved = extra.spec
+        ? resolveTerminalCustomerReturn(extra.spec, current, stepOutputs)
+        : ({ ok: true, value: undefined } as const);
+      const baseOutput: Record<string, unknown> = finalOutput ? { ...finalOutput } : { steps: stepOutputs };
+      if (artifacts.length > 0) baseOutput.artifacts = artifacts;
+      if (deliverables) baseOutput.deliverables = deliverables;
+      if (!resolved.ok) {
+        finalStatus = "failed";
+        finalErrorCode = resolved.errorCode;
+        finalError = resolved.error;
+        finalOutput = baseOutput;
+      } else {
+        if (resolved.value) baseOutput.customerReturn = resolved.value;
+        finalOutput = baseOutput;
+        eventPayloadExtra = runCompletedEventExtras({
+          artifacts,
+          deliverables,
+          customerReturn: resolved.value,
+        });
+      }
+    }
     const [row] = await tx
       .update(processRuns)
       .set({
-        status,
+        status: finalStatus,
         finishedAt: at,
         updatedAt: at,
         wait: null,
         waitUntil: null,
-        output: extra.output ?? null,
-        error: extra.error ?? null,
-        errorCode: extra.errorCode ?? null,
+        output: finalOutput,
+        error: finalError,
+        errorCode: finalErrorCode,
         ...(extra.wouldDo !== undefined ? { wouldDo: extra.wouldDo } : {}),
       })
       .where(and(eq(processRuns.id, run.id), notInArray(processRuns.status, [...TERMINAL])))
@@ -142,7 +196,9 @@ export async function finishRun(
           eq(decisionItems.status, "pending"),
         ),
       );
-    if (row.mode !== "dry_run") await insertDomainEvent(tx, runEvent(row, RUN_EVENT[status]));
+    if (row.mode !== "dry_run") {
+      await insertDomainEvent(tx, runEvent(row, RUN_EVENT[finalStatus], eventPayloadExtra));
+    }
     return true;
   });
 }

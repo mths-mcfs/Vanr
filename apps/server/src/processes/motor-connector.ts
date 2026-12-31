@@ -3,6 +3,7 @@ import type { ProcessSpec, ProcessStep } from "@vanr/core/process-spec";
 import { schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
 import type { AppDeps } from "../context";
+import { recordStepArtifacts } from "./artifacts";
 import {
   effectKeyOf,
   effectUnknown,
@@ -79,20 +80,29 @@ export async function connectorEffect(
     const [prior] = await db.select().from(effectKeys).where(eq(effectKeys.key, key));
     if (prior?.status === "done") {
       const output = fromKey(prior.output);
-      if (step.config.service.startsWith("plugin:")) {
-        const cachedRisk = readStepRisk(output);
-        if (cachedRisk || readSources.length > 0) {
-          return {
-            output,
-            risk: {
+      const cachedRisk = step.config.service.startsWith("plugin:") ? readStepRisk(output) : null;
+      const replayRisk =
+        step.config.service.startsWith("plugin:") && (cachedRisk || readSources.length > 0)
+          ? {
               ...cachedRisk,
               ...(cachedRisk?.readExternal || readSources.length > 0 ? { readExternal: true } : {}),
               sources: [...(cachedRisk?.sources ?? []), ...readSources],
-            },
-          };
-        }
-      }
-      return { output };
+            }
+          : undefined;
+      const finalOutput = withServerRisk(output, replayRisk);
+      tooLarge(finalOutput);
+      await db.transaction(async (tx) => {
+        await recordStepArtifacts(tx, {
+          run,
+          step,
+          output: finalOutput,
+          untrusted: ctx.untrusted,
+          effect: call.effect,
+          at: deps.now(),
+        });
+        await writeSuccess(tx, deps, run, row, { output: finalOutput });
+      });
+      return "recorded";
     }
     throw effectUnknown();
   }
@@ -139,7 +149,17 @@ export async function connectorEffect(
       .update(effectKeys)
       .set({ status: "done", output: keyOutput(big ? { truncated: true } : persistedOutput) })
       .where(eq(effectKeys.key, key));
-    if (!big) await writeSuccess(tx, deps, run, row, persistedResult);
+    if (!big) {
+      await recordStepArtifacts(tx, {
+        run,
+        step,
+        output: persistedOutput,
+        untrusted: ctx.untrusted,
+        effect: call.effect,
+        at: deps.now(),
+      });
+      await writeSuccess(tx, deps, run, row, persistedResult);
+    }
   });
   if (big) tooLarge(persistedOutput);
   return "recorded";

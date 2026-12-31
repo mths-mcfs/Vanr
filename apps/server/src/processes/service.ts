@@ -21,6 +21,8 @@ import type { WorkspaceMember } from "../context";
 import { pgCode } from "../db-errors";
 import { badRequest, conflict, forbidden, HttpError, notFound } from "../http";
 
+export { listRunArtifacts } from "./artifacts";
+
 const { processes, processVersions, processRuns, processRunSteps, sectors, sectorMembers, members } = schema;
 
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];

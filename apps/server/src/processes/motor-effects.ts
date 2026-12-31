@@ -13,6 +13,7 @@ import { fromProcessAsk } from "../decisions/projectors";
 import { conflict } from "../http";
 import { ProjectLockRetryError } from "../issues";
 import { log } from "../logger";
+import { recordStepArtifacts } from "./artifacts";
 import { effectContextFor, toolPoliciesFor } from "./motor-policies";
 import {
   type EffectStep,
@@ -240,6 +241,13 @@ export async function workspaceEffect(
           result = { output: fromKey(prior.output) };
         }
         await tx.update(processRunSteps).set({ effectKey: key }).where(eq(processRunSteps.id, row.id));
+        await recordStepArtifacts(tx, {
+          run,
+          step,
+          output: result.output,
+          untrusted: ctx.untrusted,
+          at: deps.now(),
+        });
         await writeSuccess(tx, deps, run, row, result);
         return commit;
       });
