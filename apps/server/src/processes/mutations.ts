@@ -55,20 +55,11 @@ import {
 } from "../wiki/wiki";
 import { assertTaskAccess } from "../work-access";
 import { type StepContext, StepError, type WorkspaceMutationPort } from "./motor";
+import { applySectorMutation, baseWritable, requireActiveActor, wikiTrustFields } from "./mutations-sector";
 import type { Tx } from "./service";
 
-const {
-  agents,
-  calendarEntries,
-  dbDatabases,
-  dbTables,
-  knowledgePages,
-  members,
-  memories,
-  pageRevisions,
-  sectorGrants,
-  workspaces,
-} = schema;
+const { agents, calendarEntries, dbTables, knowledgePages, members, memories, pageRevisions, workspaces } =
+  schema;
 const id = z.string().trim().min(1).max(64);
 const wikiCreateInput = z
   .object({
@@ -148,71 +139,10 @@ function parse<T>(schemaOf: z.ZodType<T>, input: unknown): T {
     throw new StepError("process.mutation_invalid", "Text with a NUL or a broken character");
   return parsed.data;
 }
-async function baseWritable(
-  tx: Tx,
-  where: { workspaceId: string; sectorId: string },
-  databaseId: string,
-): Promise<boolean> {
-  const [base] = await tx
-    .select({ sectorId: dbDatabases.sectorId, pageId: dbDatabases.pageId })
-    .from(dbDatabases)
-    .where(and(eq(dbDatabases.workspaceId, where.workspaceId), eq(dbDatabases.id, databaseId)))
-    .for("share");
-  if (!base) return false;
-  if (base.pageId) {
-    const [page] = await tx
-      .select({ access: knowledgePages.access, deletedAt: knowledgePages.deletedAt })
-      .from(knowledgePages)
-      .where(and(eq(knowledgePages.workspaceId, where.workspaceId), eq(knowledgePages.id, base.pageId)))
-      .for("share");
-    if (!page || page.deletedAt || page.access !== null) return false;
-  }
-  if (base.sectorId === where.sectorId) return true;
-  const [grant] = await tx
-    .select({ id: sectorGrants.id })
-    .from(sectorGrants)
-    .where(
-      and(
-        eq(sectorGrants.workspaceId, where.workspaceId),
-        eq(sectorGrants.sectorId, where.sectorId),
-        eq(sectorGrants.resourceKind, "database"),
-        eq(sectorGrants.resourceId, databaseId),
-        eq(sectorGrants.mode, "write"),
-        isNull(sectorGrants.revokedAt),
-      ),
-    )
-    .limit(1)
-    .for("share");
-  return !!grant;
-}
-async function actorActive(tx: Tx, workspaceId: string, actor: ActorRef): Promise<boolean> {
-  if (actor.type === "person") {
-    // Lock order: workspaces -> members (matches members.ts#lockedRoles).
-    await tx
-      .select({ id: workspaces.id })
-      .from(workspaces)
-      .where(eq(workspaces.id, workspaceId))
-      .for("key share");
-    const [m] = await tx
-      .select({ id: members.userId })
-      .from(members)
-      .where(and(eq(members.workspaceId, workspaceId), eq(members.userId, actor.id)))
-      .for("share");
-    return !!m;
-  }
-  const [a] = await tx
-    .select({ id: agents.id })
-    .from(agents)
-    .where(and(eq(agents.workspaceId, workspaceId), eq(agents.id, actor.id), isNull(agents.archivedAt)))
-    .for("share");
-  return !!a;
-}
-async function requireActiveActor(tx: Tx, ctx: StepContext, actor: ActorRef) {
-  if (!(await actorActive(tx, ctx.workspaceId, actor)))
-    throw new StepError("process.mutation_actor", "Whoever started the run is no longer in the workspace");
-}
 async function deleteWikiPage(tx: Tx, deps: AppDeps, ctx: StepContext, actor: ActorRef) {
   const input = parse(wikiDeleteInput, ctx.input);
+  if (ctx.untrusted)
+    throw new StepError("process.untrusted_delete_denied", "An untrusted run cannot delete a wiki page");
   if (actor.type !== "person")
     throw new StepError("process.mutation_actor", "Only a person can send a page to the trash");
   const at = deps.now();
@@ -390,21 +320,61 @@ async function lockBaseTable(tx: Tx, ctx: StepContext, input: { baseId: string; 
   return table;
 }
 type RowInput = { baseId: string; tableId?: string };
-async function mutableRow(tx: Tx, ctx: StepContext, actor: ActorRef, input: RowInput) {
+async function mutableRow(
+  tx: Tx,
+  ctx: StepContext,
+  actor: ActorRef,
+  input: RowInput,
+  skipActorCheck = false,
+) {
+  if (!skipActorCheck) await requireActiveActor(tx, ctx, actor);
   if (!(await baseWritable(tx, ctx, input.baseId)))
     throw new StepError("process.base_not_writable", "The sector may not write this Base");
-  await requireActiveActor(tx, ctx, actor);
   return lockBaseTable(tx, ctx, input);
 }
-async function updateProcessRow(tx: Tx, deps: AppDeps, ctx: StepContext, actor: ActorRef) {
+async function createProcessRow(
+  tx: Tx,
+  deps: AppDeps,
+  ctx: StepContext,
+  actor: ActorRef,
+  skipActorCheck = false,
+) {
+  const input = parse(rowCreateInput, ctx.input);
+  const table = await mutableRow(tx, ctx, actor, input, skipActorCheck);
+  const created = await createRowTx(deps, tx, table.id, {
+    props: rowProps(table.defs, input.props),
+    ...(input.body !== undefined ? { body: input.body } : {}),
+    actor,
+    processRunId: ctx.runId,
+    ...(ctx.untrusted ? { untrusted: true } : {}),
+  });
+  return {
+    output: { id: created.row.id, baseId: input.baseId, tableId: table.id },
+    afterCommit: created.afterCommit,
+  };
+}
+async function updateProcessRow(
+  tx: Tx,
+  deps: AppDeps,
+  ctx: StepContext,
+  actor: ActorRef,
+  skipActorCheck = false,
+) {
   const input = parse(rowUpdateInput, ctx.input);
-  const table = await mutableRow(tx, ctx, actor, input);
+  const table = await mutableRow(tx, ctx, actor, input, skipActorCheck);
   const patch = input.props ? rowProps(table.defs, input.props) : undefined;
   const at = deps.now();
-  const w: WriteCtx = { actor, names: await namesOf(tx, table.workspaceId), at, processRunId: ctx.runId };
+  const w: WriteCtx = {
+    actor,
+    names: await namesOf(tx, table.workspaceId),
+    at,
+    processRunId: ctx.runId,
+    ...(ctx.untrusted ? { untrusted: true } : {}),
+  };
   const write = {
     ...(patch !== undefined ? { props: patch } : {}),
     ...(input.body !== undefined ? { body: input.body } : {}),
+    ...(ctx.untrusted ? { untrusted: true } : {}),
   };
   const { row: saved } = await updateRowTx(tx, table, input.rowId, write, w);
   return {
@@ -421,7 +391,7 @@ async function deleteProcessRow(tx: Tx, deps: AppDeps, ctx: StepContext, actor: 
   const input = parse(rowDeleteInput, ctx.input);
   const table = await mutableRow(tx, ctx, actor, input);
   const at = deps.now();
-  const gone = await deleteRowsTx(tx, table, [input.rowId], actor, ctx.runId);
+  const gone = await deleteRowsTx(tx, table, [input.rowId], actor, ctx.runId, ctx.untrusted);
   const row = gone[0];
   if (!row) throw notFound("Row not found");
   return {
@@ -694,8 +664,15 @@ export function mutationPort(getDeps: () => AppDeps): WorkspaceMutationPort {
     async apply(tx, ctx) {
       const deps = getDeps();
       const actor = ctx.actor;
-      if (!actor) throw new StepError("process.mutation_actor", "A run nobody started writes nothing");
       try {
+        if (!actor) {
+          return await applySectorMutation(tx, deps, ctx, {
+            parseWiki: (op, raw) =>
+              op === "update" ? parse(wikiUpdateInput, raw) : parse(wikiCreateInput, raw),
+            createRow: createProcessRow,
+            updateRow: updateProcessRow,
+          });
+        }
         if (ctx.target === "wiki_page") {
           if (ctx.operation === "create" || ctx.operation === "update") {
             const update = ctx.operation === "update";
@@ -711,6 +688,7 @@ export function mutationPort(getDeps: () => AppDeps): WorkspaceMutationPort {
               body: input.body,
               ...(input.docKind ? { docKind: input.docKind } : {}),
               ...(input.version !== undefined ? { version: input.version } : {}),
+              ...wikiTrustFields(ctx),
             });
             return { output: { ...page.value }, afterCommit: page.afterCommit };
           }
@@ -751,23 +729,7 @@ export function mutationPort(getDeps: () => AppDeps): WorkspaceMutationPort {
           if (ctx.operation === "delete") return await deleteProcessIssue(tx, deps, ctx, actor);
         }
         if (ctx.target === "base_row") {
-          if (ctx.operation === "create") {
-            const input = parse(rowCreateInput, ctx.input);
-            if (!(await baseWritable(tx, ctx, input.baseId)))
-              throw new StepError("process.base_not_writable", "The sector may not write this Base");
-            await requireActiveActor(tx, ctx, actor);
-            const table = await lockBaseTable(tx, ctx, input);
-            const created = await createRowTx(deps, tx, table.id, {
-              props: rowProps(table.defs, input.props),
-              ...(input.body !== undefined ? { body: input.body } : {}),
-              actor,
-              processRunId: ctx.runId,
-            });
-            return {
-              output: { id: created.row.id, baseId: input.baseId, tableId: table.id },
-              afterCommit: created.afterCommit,
-            };
-          }
+          if (ctx.operation === "create") return await createProcessRow(tx, deps, ctx, actor);
           if (ctx.operation === "update") return await updateProcessRow(tx, deps, ctx, actor);
           if (ctx.operation === "delete") return await deleteProcessRow(tx, deps, ctx, actor);
         }
