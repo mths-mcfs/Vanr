@@ -133,16 +133,19 @@ const STEP_TEXT_MAX = 500;
 const clipValue = (v: unknown): unknown =>
   typeof v === "string" && v.length > STEP_TEXT_MAX ? `${v.slice(0, STEP_TEXT_MAX)}…` : v;
 
-const entryShotKey = (workspaceId: string, agentId: string, entryId: string) =>
-  `browser-log/${workspaceId}/${agentId}/${entryId}.jpg`;
+const entryShotKey = (workspaceId: string, ownerSegment: string, entryId: string) =>
+  `browser-log/${workspaceId}/${ownerSegment}/${entryId}.jpg`;
 
-interface StepInput {
+export interface StepInput {
   workspaceId: string;
-  agentId: string;
+  agentId: string | null;
   sectorId: string | null;
   runnerId: string;
   runId: string | null;
   channelId: string | null;
+  processRunId?: string | null;
+  stepId?: string | null;
+  profileId?: string | null;
   tool: string;
   action: Record<string, unknown>;
   url: string | null;
@@ -153,16 +156,29 @@ interface StepInput {
   shot?: string;
 }
 
-export async function recordStep(deps: AppDeps, input: StepInput): Promise<boolean> {
+export async function recordStep(
+  deps: Pick<AppDeps, "db" | "now"> & { blobs?: AppDeps["blobs"] },
+  input: StepInput,
+): Promise<boolean> {
+  if (input.agentId === null && (input.sectorId === null || input.sectorId.trim().length === 0)) {
+    log.error("browser.log_entry_missing_owner", { tool: input.tool });
+    return false;
+  }
   const id = newId("bs");
   let shotKey: string | null = null;
-  if (input.shot) {
+  if (input.shot && deps.blobs) {
     try {
-      const key = entryShotKey(input.workspaceId, input.agentId, id);
+      const ownerSegment = input.agentId ?? `sector-${input.sectorId}`;
+      const key = entryShotKey(input.workspaceId, ownerSegment, id);
       await deps.blobs.put(key, new Uint8Array(Buffer.from(input.shot, "base64")), "image/jpeg");
       shotKey = key;
     } catch (err) {
-      log.error("browser.log_entry_shot_failed", { err, agentId: input.agentId, tool: input.tool });
+      log.error("browser.log_entry_shot_failed", {
+        err,
+        agentId: input.agentId,
+        sectorId: input.sectorId,
+        tool: input.tool,
+      });
     }
   }
   try {
@@ -174,6 +190,9 @@ export async function recordStep(deps: AppDeps, input: StepInput): Promise<boole
       runnerId: input.runnerId,
       runId: input.runId,
       channelId: input.channelId,
+      processRunId: input.processRunId ?? null,
+      stepId: input.stepId ?? null,
+      profileId: input.profileId ?? null,
       tool: input.tool,
       action: Object.fromEntries(Object.entries(input.action).map(([k, v]) => [k, clipValue(v)])),
       url: input.url ? (clipValue(input.url) as string) : null,
@@ -186,7 +205,12 @@ export async function recordStep(deps: AppDeps, input: StepInput): Promise<boole
     });
     return true;
   } catch (err) {
-    log.error("browser.log_entry_record_failed", { err, agentId: input.agentId, tool: input.tool });
+    log.error("browser.log_entry_record_failed", {
+      err,
+      agentId: input.agentId,
+      sectorId: input.sectorId,
+      tool: input.tool,
+    });
     return false;
   }
 }

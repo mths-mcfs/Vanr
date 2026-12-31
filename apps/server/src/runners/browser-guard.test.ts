@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
+import { eq } from "drizzle-orm";
 import { swapPrincipal } from "../../test/principal";
 import type { AppDeps } from "../context";
 import { createWorkspace } from "../members";
@@ -119,4 +120,79 @@ test("a sector's browser steps list only in that sector", async () => {
   expect(await site(A)).toContain("api.example.com");
   expect(await site(B)).not.toContain("example.com");
   expect(await site(null)).toContain("agent.example.com");
+});
+
+test("process browser steps record with null agentId when sectorId is present and fail closed without an owner", async () => {
+  expect(
+    await recordStep(deps, {
+      workspaceId,
+      agentId: null,
+      sectorId: null,
+      runnerId,
+      runId: null,
+      channelId: null,
+      processRunId: "pr_no_owner",
+      stepId: "st_1",
+      profileId: "bp_1",
+      tool: "browser.read",
+      action: { url: "https://api.example.com" },
+      url: "https://api.example.com",
+      outcome: "ok",
+      message: null,
+      blocked: [],
+    }),
+  ).toBe(false);
+  expect(
+    await recordStep(deps, {
+      workspaceId,
+      agentId: null,
+      sectorId: "   ",
+      runnerId,
+      runId: null,
+      channelId: null,
+      processRunId: "pr_blank_owner",
+      tool: "browser.read",
+      action: { url: "https://api.example.com" },
+      url: "https://api.example.com",
+      outcome: "ok",
+      message: null,
+      blocked: [],
+    }),
+  ).toBe(false);
+  expect(
+    await recordStep(deps, {
+      workspaceId,
+      agentId: null,
+      sectorId: A,
+      runnerId,
+      runId: null,
+      channelId: null,
+      processRunId: "pr_1",
+      stepId: "step_read",
+      profileId: "bp_portal",
+      tool: "browser.read",
+      action: { url: "https://api.example.com/invoices" },
+      url: "https://api.example.com/invoices",
+      outcome: "ok",
+      message: null,
+      blocked: [],
+    }),
+  ).toBe(true);
+  const rows = await opened.db
+    .select()
+    .from(schema.browserLogEntries)
+    .where(eq(schema.browserLogEntries.processRunId, "pr_1"));
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({
+    workspaceId,
+    agentId: null,
+    sectorId: A,
+    runnerId,
+    processRunId: "pr_1",
+    stepId: "step_read",
+    profileId: "bp_portal",
+    tool: "browser.read",
+    url: "https://api.example.com/invoices",
+    outcome: "ok",
+  });
 });
