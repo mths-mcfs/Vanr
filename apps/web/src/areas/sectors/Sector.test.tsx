@@ -285,6 +285,72 @@ describe("a sector's knowledge", () => {
     const row = await knowledge.findByRole("link", { name: /Discount policy/ });
     expect(within(row).getByText("Policy in review (official v1)")).toBeDefined();
   });
+
+  test("shows sector bases even when the sector has no wiki pages and avoids flashing empty while loading", async () => {
+    const { server, sectors } = setup();
+    const heldBases = server.hold("listBases");
+    sectors.bases.push(
+      {
+        id: "base_shipping_rates",
+        createdBy: { type: "person", id: "usr_ana" },
+        icon: null,
+        kind: "database",
+        page: null,
+        rowCount: 7,
+        sectorId: "sec_shipping",
+        tableId: "tbl_shipping_rates",
+        title: "Shipping rates",
+        updatedAt: "2026-11-10T09:00:00.000Z",
+      },
+      {
+        id: "base_other_sector",
+        createdBy: { type: "person", id: "usr_ana" },
+        icon: null,
+        kind: "database",
+        page: null,
+        rowCount: 3,
+        sectorId: "sec_print",
+        tableId: "tbl_other",
+        title: "Press log",
+        updatedAt: "2026-11-10T09:00:00.000Z",
+      },
+    );
+    await renderApp({ path: `${LIST}/sec_shipping`, signedInAs: "usr_ana", server });
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "Knowledge" }).getAttribute("aria-busy")).toBe("true"),
+    );
+    expect(screen.queryByText(/No pages belong to this sector yet\./)).toBeNull();
+    heldBases.release();
+
+    const knowledge = await group("Knowledge");
+    const shippingBase = await knowledge.findByRole("link", { name: /Shipping rates/ });
+    expect(within(shippingBase).getByText("Base with 7 rows")).toBeDefined();
+    expect(shippingBase.getAttribute("href")).toBe(`/workspace/${WORKSPACE}/bases/base_shipping_rates`);
+    expect(knowledge.queryByText("Press log")).toBeNull();
+    expect(screen.queryByText(/No pages belong to this sector yet\./)).toBeNull();
+  });
+
+  test("deduplicates a base both owned by the sector and embedded on a sector wiki page", async () => {
+    const { server, sectors } = setup();
+    const stock = sectors.bases.find((each) => each.id === "base_stock");
+    if (stock === undefined) throw new Error("missing base_stock");
+    stock.sectorId = "sec_print";
+    await renderApp({ path: PRINT, signedInAs: "usr_ana", server });
+    const knowledge = await group("Knowledge");
+    expect(await knowledge.findAllByRole("link", { name: /Paper stock/ })).toHaveLength(1);
+  });
+
+  test("shows empty knowledge note only after bases finish loading with no pages or sector bases", async () => {
+    const { server } = setup();
+    const heldBases = server.hold("listBases");
+    await renderApp({ path: `${LIST}/sec_shipping`, signedInAs: "usr_ana", server });
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "Knowledge" }).getAttribute("aria-busy")).toBe("true"),
+    );
+    expect(screen.queryByText(/No pages belong to this sector yet\./)).toBeNull();
+    heldBases.release();
+    expect(await screen.findByText(/No pages belong to this sector yet\./)).toBeDefined();
+  });
 });
 
 describe("a sector's settings", () => {

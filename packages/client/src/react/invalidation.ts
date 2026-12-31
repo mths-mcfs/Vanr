@@ -1,6 +1,3 @@
-// Maps every server realtime event to the cache keys it invalidates (or an explicit `{ none }` reason).
-// High-frequency message events (`message.posted`, `message.updated`, `message.deleted`) patch matching
-// message pages in place while invalidating derived lists; tests enforce full coverage of the server event table.
 import type { QueryClient } from "@tanstack/react-query";
 import type { Message } from "@vanr/contract";
 import type { MethodName } from "../api/index.ts";
@@ -413,6 +410,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       const sectorId = p.sectorId;
       return [
         k("listSectors"),
+        k("listSectorSummaries"),
         k("getSector", { sectorId }),
         k("getSectorBudget", { sectorId }),
         k("listSectorMembers", { sectorId }),

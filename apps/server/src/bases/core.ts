@@ -185,6 +185,7 @@ export async function toSummaries(db: Db, rows: DatabaseRow[], viewer: WikiViewe
     title: r.title,
     icon: r.icon,
     kind: r.kind,
+    sectorId: r.sectorId,
     tableId: tables.find((t) => t.databaseId === r.id)?.id ?? null,
     page: pageOf(pages, r.pageId),
     rowCount: byDb.get(r.id) ?? 0,

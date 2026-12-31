@@ -42,6 +42,30 @@
     min-height: 4rem;
   }
 
+  .sectors__summary {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--vr-space-3);
+    font-variant-numeric: tabular-nums;
+    white-space: normal;
+  }
+
+  .sectors__signal {
+    white-space: nowrap;
+  }
+
+  .sectors__signal[data-tone="danger"] {
+    color: var(--vr-danger-fg);
+    font-weight: var(--vr-weight-medium);
+  }
+
+  .sectors__signal[data-tone="decision"] {
+    color: var(--vr-decision);
+    font-weight: var(--vr-weight-medium);
+  }
+
   .sector-new__field {
     padding: var(--vr-space-4) 1.125rem;
   }

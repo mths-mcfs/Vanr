@@ -23,6 +23,7 @@ export type FakeMethod = MethodName | AuthMethod;
 
 const NONE_YET: Partial<Record<FakeMethod, unknown>> = {
   listSectors: { sectors: [] },
+  listSectorSummaries: { summaries: [] },
   listSectorMembers: { members: [] },
   listDecisions: { decisions: [], nextCursor: null },
 };
@@ -96,7 +97,6 @@ const reply = (status: number, body: unknown, extra: Partial<Reply> = {}): Reply
   body,
   ...extra,
 });
-// The envelope of the routes this file adds; the routes the client's fake has answer with its own.
 const envelope = (status: number, code: string, message: string, params?: Record<string, unknown>) =>
   reply(status, { error: params ? { code, message, params } : { code, message } });
 const authError = (status: number, code: string, message: string) => reply(status, { code, message });

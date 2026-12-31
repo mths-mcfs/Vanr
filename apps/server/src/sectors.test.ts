@@ -840,3 +840,151 @@ describe("sectors: the budget in the ledger", () => {
     );
   });
 });
+
+describe("sectors: summary route", () => {
+  test("returns batched activity, restricts spend to view_usage, hides non-member sectors, and validates window", async () => {
+    const visible = await sector("Summary visible", { budgetPerMonthUsd: 100 });
+    const hidden = await sector("Summary hidden", { budgetPerMonthUsd: 80 });
+    const archived = await sector("Summary archived", { budgetPerMonthUsd: 50 });
+    await call(ana, "POST", `${ws}/sectors/${archived.id}/archive`, {});
+    await call(ana, "PUT", `${ws}/sectors/${visible.id}/members/${bia.id}`, { role: "member" });
+
+    const procId = newId("prc");
+    await opened.db.insert(schema.processes).values({
+      id: procId,
+      workspaceId: ws,
+      sectorId: visible.id,
+      name: "Refunds",
+    });
+    await opened.db.insert(schema.processVersions).values({
+      id: newId("prcv"),
+      workspaceId: ws,
+      processId: procId,
+      n: 1,
+      spec: {
+        schema: "vanr.process/v1",
+        name: "Refunds",
+        steps: [],
+      },
+      specHash: "hash",
+      author: { type: "person", id: ana.id },
+      createdAt: at,
+    });
+    const oneDayAgo = new Date(at.getTime() - 86_400_000);
+    const fifteenDaysAgo = new Date(at.getTime() - 15 * 86_400_000);
+    await opened.db.insert(schema.processRuns).values([
+      {
+        id: newId("prun"),
+        workspaceId: ws,
+        sectorId: visible.id,
+        processId: procId,
+        version: 1,
+        status: "running",
+        mode: "live",
+        trigger: "manual",
+        startedAt: oneDayAgo,
+      },
+      {
+        id: newId("prun"),
+        workspaceId: ws,
+        sectorId: visible.id,
+        processId: procId,
+        version: 1,
+        status: "failed",
+        mode: "live",
+        trigger: "manual",
+        startedAt: oneDayAgo,
+        finishedAt: oneDayAgo,
+      },
+      {
+        id: newId("prun"),
+        workspaceId: ws,
+        sectorId: visible.id,
+        processId: procId,
+        version: 1,
+        status: "succeeded",
+        mode: "live",
+        trigger: "manual",
+        startedAt: fifteenDaysAgo,
+        finishedAt: fifteenDaysAgo,
+      },
+    ]);
+    await opened.db.insert(schema.decisionItems).values([
+      {
+        id: newId("dec"),
+        workspaceId: ws,
+        sectorId: visible.id,
+        kind: "knowledge_gap",
+        status: "pending",
+        title: "Gap visible",
+        createdAt: oneDayAgo,
+      },
+      {
+        id: newId("dec"),
+        workspaceId: ws,
+        sectorId: hidden.id,
+        kind: "knowledge_gap",
+        status: "pending",
+        title: "Gap hidden",
+        createdAt: oneDayAgo,
+      },
+    ]);
+    await ledger.record(modelCall({ sectorId: visible.id, usd: 12.5 }), []);
+
+    const admin7d = await call(ana, "GET", `${ws}/sectors/summary`);
+    expect(admin7d.status).toBe(200);
+    const adminSummaries = admin7d.json.summaries as Array<Record<string, unknown>>;
+    expect(adminSummaries.some((item) => item.sectorId === archived.id)).toBe(false);
+    expect(adminSummaries.find((item) => item.sectorId === hidden.id)).toMatchObject({
+      sectorId: hidden.id,
+      pendingDecisions: 1,
+      spendUsd: 0,
+      capUsd: 80,
+    });
+    expect(adminSummaries.find((item) => item.sectorId === visible.id)).toMatchObject({
+      sectorId: visible.id,
+      name: "Summary visible",
+      status: "active",
+      activeRuns: 1,
+      succeeded: 0,
+      failed: 1,
+      pendingDecisions: 1,
+      pendingDecisionsMore: false,
+      spendUsd: 12.5,
+      capUsd: 100,
+      coverage: {
+        sectorId: visible.id,
+        window: "7d",
+        gaps: 1,
+      },
+    });
+
+    const admin30d = await call(ana, "GET", `${ws}/sectors/summary?window=30d`);
+    expect(admin30d.status).toBe(200);
+    const visible30d = (admin30d.json.summaries as Array<Record<string, unknown>>).find(
+      (item) => item.sectorId === visible.id,
+    );
+    expect(visible30d).toMatchObject({
+      succeeded: 1,
+      failed: 1,
+      coverage: { window: "30d" },
+    });
+
+    const member = await call(bia, "GET", `${ws}/sectors/summary`);
+    expect(member.status).toBe(200);
+    const memberSummaries = member.json.summaries as Array<Record<string, unknown>>;
+    expect(memberSummaries.some((item) => item.sectorId === hidden.id)).toBe(false);
+    const memberVisible = memberSummaries.find((item) => item.sectorId === visible.id);
+    expect(memberVisible).toMatchObject({
+      sectorId: visible.id,
+      activeRuns: 1,
+      failed: 1,
+      pendingDecisions: 1,
+    });
+    expect(memberVisible).not.toHaveProperty("spendUsd");
+    expect(memberVisible).not.toHaveProperty("capUsd");
+
+    expect((await call(ana, "GET", `${ws}/sectors/summary?window=90d`)).status).toBe(400);
+    expect((await call(caio, "GET", `${ws}/sectors/summary`)).status).toBe(404);
+  });
+});

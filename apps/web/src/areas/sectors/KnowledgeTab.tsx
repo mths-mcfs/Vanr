@@ -5,14 +5,12 @@ import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import type { SectorTabProps } from "./access.ts";
 import { sectorPages } from "./shared.ts";
-import { SheetNote, TabState } from "./TabState.tsx";
+import { SheetNote, TabLoading, TabState } from "./TabState.tsx";
 
 export function KnowledgeGroup({ workspaceId, sector }: SectorTabProps) {
   const t = useMessages("sectors");
   const when = useRelativeTime();
   const list = useApiQuery("listWikiPages", { workspaceId });
-  // A base belongs to the sector through the page that holds it. Bases that could not be read leave the
-  // pages on their own.
   const bases = useApiQuery("listBases", { workspaceId });
   const label = t("knowledge.title");
   return (
@@ -21,16 +19,20 @@ export function KnowledgeGroup({ workspaceId, sector }: SectorTabProps) {
         const pages = sectorPages(all, sector.id);
         const slugs = new Set(pages.map((page) => page.slug));
         const held = (bases.data ?? [])
-          .filter((base) => base.page !== null && slugs.has(base.page.slug))
+          .filter((base) => base.sectorId === sector.id || (base.page !== null && slugs.has(base.page.slug)))
           .sort((a, b) => a.title.localeCompare(b.title));
-        return pages.length === 0 ? (
-          <SheetNote label={label}>
-            {t("knowledge.empty")}{" "}
-            <AppLink route="wiki" params={{ workspaceId }}>
-              {t("knowledge.wiki")}
-            </AppLink>
-          </SheetNote>
-        ) : (
+        if (pages.length === 0 && held.length === 0) {
+          if (bases.data === undefined && !bases.isError) return <TabLoading label={label} />;
+          return (
+            <SheetNote label={label}>
+              {t("knowledge.empty")}{" "}
+              <AppLink route="wiki" params={{ workspaceId }}>
+                {t("knowledge.wiki")}
+              </AppLink>
+            </SheetNote>
+          );
+        }
+        return (
           <Group label={label}>
             {pages.map((page) => {
               const kind = page.docKind ?? "doc";

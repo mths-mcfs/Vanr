@@ -99,6 +99,101 @@ describe("the sectors list", () => {
     await app.user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("list", { name: "Sectors" })).toBeDefined();
   });
+
+  test("shows exception summaries from one batched request and hides noise on calm sectors", async () => {
+    const { server, sectors } = setup();
+    const baseRun = sectors.runs[0];
+    const baseDecision = sectors.decisions[0];
+    if (!baseRun || !baseDecision) throw new Error("missing fake seed");
+    sectors.runs.push(
+      { ...baseRun, id: "prun_fail_1", status: "failed", wait: null, finishedAt: "2026-11-09T09:00:00.000Z" },
+      { ...baseRun, id: "prun_fail_2", status: "failed", wait: null, finishedAt: "2026-11-09T10:00:00.000Z" },
+    );
+    sectors.budgets.set("sec_print", {
+      limitUsd: 200,
+      spentUsd: 250,
+      reservedUsd: 0,
+      remainingUsd: 0,
+      paused: false,
+      period: "2026-11",
+    });
+    sectors.budgets.set("sec_shipping", {
+      limitUsd: null,
+      spentUsd: 0,
+      reservedUsd: 0,
+      remainingUsd: null,
+      paused: false,
+      period: "2026-11",
+    });
+    for (let i = 0; i < 101; i++) {
+      sectors.decisions.push({ ...baseDecision, id: `dec_bulk_${i}`, title: `Gap ${i}` });
+    }
+    await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+    const live = await screen.findByRole("list", { name: "Sectors" });
+    const print = within(live).getByRole("link", { name: /Print/ });
+    expect(await within(print).findByText("2 failed")).toBeDefined();
+    expect(within(print).getByText("2 failed").getAttribute("data-tone")).toBe("danger");
+    expect(within(print).getByText("100+ waiting").getAttribute("data-tone")).toBe("decision");
+    expect(within(print).getByText("$250 of $200").getAttribute("data-tone")).toBe("danger");
+    expect(within(print).queryByText(/running/i)).toBeNull();
+    expect(within(print).queryByText(/a month/)).toBeNull();
+
+    const shipping = within(live).getByRole("link", { name: /Shipping/ });
+    expect(shipping.querySelector(".sectors__summary")).toBeNull();
+    expect(server.calls.filter((call) => call.method === "listSectorSummaries")).toHaveLength(1);
+  });
+
+  test("shows spend without cap for admins, hides spend for members, and degrades cleanly on summary error", async () => {
+    const { server, sectors } = setup();
+    sectors.budgets.set("sec_shipping", {
+      limitUsd: null,
+      spentUsd: 35,
+      reservedUsd: 0,
+      remainingUsd: null,
+      paused: false,
+      period: "2026-11",
+    });
+    const adminView = await renderApp({ path: LIST, signedInAs: "usr_ana", server });
+    const liveAdmin = await screen.findByRole("list", { name: "Sectors" });
+    expect(
+      await within(within(liveAdmin).getByRole("link", { name: /Shipping/ })).findByText("$35"),
+    ).toBeDefined();
+    expect(server.calls.filter((call) => call.method === "listSectorSummaries")).toHaveLength(1);
+    adminView.unmount();
+
+    const memberServer = newServer();
+    const memberSectors = new FakeSectors(memberServer);
+    memberSectors.members.push({
+      sectorId: "sec_shipping",
+      userId: "usr_tomas",
+      role: "member",
+      createdAt: "",
+    });
+    memberSectors.budgets.set("sec_shipping", {
+      limitUsd: null,
+      spentUsd: 35,
+      reservedUsd: 0,
+      remainingUsd: null,
+      paused: false,
+      period: "2026-11",
+    });
+    const memberView = await renderApp({ path: LIST, signedInAs: "usr_tomas", server: memberServer });
+    const liveMember = await screen.findByRole("list", { name: "Sectors" });
+    expect(within(within(liveMember).getByRole("link", { name: /Shipping/ })).queryByText("$35")).toBeNull();
+    expect(memberServer.calls.filter((call) => call.method === "listSectorSummaries")).toHaveLength(1);
+    memberView.unmount();
+
+    const failingServer = newServer();
+    new FakeSectors(failingServer);
+    failingServer.force("listSectorSummaries", { kind: "error", status: 500, code: "internal" }, 1);
+    await renderApp({ path: LIST, signedInAs: "usr_ana", server: failingServer });
+    const liveFallback = await screen.findByRole("list", { name: "Sectors" });
+    expect(rowNames(liveFallback)).toEqual(["Print", "Shipping", "Support"]);
+    expect(
+      within(within(liveFallback).getByRole("link", { name: /Support/ })).getByText("paused"),
+    ).toBeDefined();
+    expect(failingServer.calls.filter((call) => call.method === "listSectorSummaries")).toHaveLength(1);
+  });
 });
 
 describe("creating a sector", () => {
