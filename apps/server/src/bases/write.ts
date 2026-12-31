@@ -1489,9 +1489,9 @@ async function recalcBatch(
   names: Names,
 ): Promise<{ done: boolean; changed: RowRow[]; busy?: boolean }> {
   const { db } = deps;
-  return writeTx(db, async (tx) => {
-    const [table] = await tx.select().from(dbTables).where(eq(dbTables.id, tableId));
-    if (!table) return { done: true, changed: [] };
+  const step = await writeTx(db, async (tx) => {
+    const [table] = await tx.select().from(dbTables).where(eq(dbTables.id, tableId)).for("share");
+    if (!table) return { done: true, changed: [] as RowRow[] };
     const stale = await tx
       .select()
       .from(dbRows)
@@ -1500,24 +1500,7 @@ async function recalcBatch(
       .limit(BATCH)
       .for("update", { skipLocked: true });
     if (!stale.length) {
-      // Only mark done if no row is stale in the same statement (don't undo concurrent `least()`).
-      const [ok] = await tx
-        .update(dbTables)
-        .set({ calcDoneVersion: table.calcVersion })
-        .where(
-          and(
-            eq(dbTables.id, tableId),
-            eq(dbTables.calcVersion, table.calcVersion),
-            sql`not exists (select 1 from ${dbRows} where ${dbRows.tableId} = ${tableId} and ${dbRows.calcVersion} < ${table.calcVersion})`,
-          ),
-        )
-        .returning({ id: dbTables.id });
-      if (ok) return { done: true, changed: [] };
-      const [again] = await tx
-        .select({ v: dbTables.calcVersion })
-        .from(dbTables)
-        .where(eq(dbTables.id, tableId));
-      return { done: false, changed: [], busy: again?.v === table.calcVersion };
+      return { done: false, changed: [] as RowRow[], checkDone: table.calcVersion };
     }
     const now = deps.now().getTime();
     const normalized = stale.map((r) => ({ ...r, props: normalizeRowProps(table.defs, r.props) }));
@@ -1553,6 +1536,21 @@ async function recalcBatch(
     }));
     return { done: false, changed };
   });
+  if (step.checkDone === undefined) return step;
+  const [ok] = await db
+    .update(dbTables)
+    .set({ calcDoneVersion: step.checkDone })
+    .where(
+      and(
+        eq(dbTables.id, tableId),
+        eq(dbTables.calcVersion, step.checkDone),
+        sql`not exists (select 1 from ${dbRows} where ${dbRows.tableId} = ${tableId} and ${dbRows.calcVersion} < ${step.checkDone})`,
+      ),
+    )
+    .returning({ id: dbTables.id });
+  if (ok) return { done: true, changed: [] };
+  const [again] = await db.select({ v: dbTables.calcVersion }).from(dbTables).where(eq(dbTables.id, tableId));
+  return { done: false, changed: [], busy: again?.v === step.checkDone };
 }
 
 export async function runRecalc(deps: AppDeps, tableId: string): Promise<void> {

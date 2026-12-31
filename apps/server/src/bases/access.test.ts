@@ -1913,6 +1913,22 @@ describe("bases unified access guard", () => {
       });
       expect(redacted?.computed.p_roll).toBeUndefined();
       expect(redacted?.computed.p_f1).toBeUndefined();
+
+      await adminApi.saveSchema(f.workspaceId, f.bases.open.id, openTable.id, {
+        defs: [
+          { id: openTable.titlePropId, name: "Name", type: "text" },
+          {
+            id: "p_f1",
+            name: "Derived",
+            type: "formula",
+            formula: { expression: "42", resultType: "number" },
+          },
+        ],
+        parentVersion: openSchema.schemaVersion,
+      });
+      const [afterRemoveRel] = await db.select().from(schema.dbRows).where(eq(schema.dbRows.id, openRow.id));
+      expect(afterRemoveRel?.computed.p_roll).toBeUndefined();
+      expect(afterRemoveRel?.computed.p_f1).not.toBe(543211);
     },
     SERVER_TEST_MS,
   );
