@@ -94,6 +94,11 @@ export const bases = {
   updateBaseRow: e("PATCH", "/api/v1/workspaces/:workspaceId/bases/:baseId/rows/:rowId", C.BaseRow).body<
     BaseRowBody & { parentVersion?: number }
   >(),
+  promoteBaseRowTrust: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/bases/:baseId/rows/:rowId/promote-trust",
+    C.BaseRow,
+  ).body<{ parentVersion: number; note?: string }>(),
   deleteBaseRow: e("DELETE", "/api/v1/workspaces/:workspaceId/bases/:baseId/rows/:rowId", NOTHING),
   createBaseView: e("POST", "/api/v1/workspaces/:workspaceId/bases/:baseId/views", C.BaseView).body<{
     tableId: string;

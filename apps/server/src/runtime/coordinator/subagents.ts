@@ -4,28 +4,21 @@ import { effectiveFilter, type Filter, type Sort } from "@vanr/core/bases/view";
 import { resolveProp } from "@vanr/core/formula/index";
 import { injectionNotice } from "@vanr/core/injection";
 import { isStorable, type PropDef } from "@vanr/core/props";
-import { schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import type { ModelContent, ModelMessage, ToolSpec } from "@vanr/engine/models/types";
 import { and, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { workspaceBudgetScope } from "../../agents";
-import {
-  cellText,
-  type DatabaseRow,
-  linkedTitles,
-  namesOf,
-  normalizeRowProps,
-  rowCounts,
-  type TableRow,
-} from "../../bases/core";
-import { redactRowComputed, unreadableDerivedPropIds } from "../../bases/derived-access";
-import { type InMemoryRow, queryRows } from "../../bases/query";
+import { canReadDatabase } from "../../bases/access";
+import { type DatabaseRow, rowCounts, type TableRow, type Tx } from "../../bases/core";
+import { untrustedBaseReads } from "../../bases/trust";
 import { canSeeFile, contentOf, textOf, versionOf, visibleFilesSql } from "../../drive/drive";
 import { HttpError } from "../../http";
 import { pluginProvisionedSkillIds } from "../../plugins/skills";
 import { canReadPage, readablePagesSql } from "../../wiki/access";
+import { wikiUntrustedReadReasons } from "../../wiki/trust";
 import { excerptOf } from "../../wiki/wiki";
-import { toFilter } from "../base-tools";
+import { formatBaseRowLine, queryBaseDisplayRows, toFilter } from "../base-tools";
 import { SKILL_PART_CHARS, TOOL_OUTPUT_MAX, type ToolContext, ToolInputError } from "../tools";
 import { coordinatorViewer, findBase, reachesBase } from "./knowledge";
 import { coordinatorRequester, type Requester, scoped, short } from "./requester";
@@ -99,60 +92,26 @@ function propOf(table: TableRow, ref: string): PropDef {
   return def;
 }
 
-function baseRowLine(
-  table: TableRow,
-  row: InMemoryRow,
-  names: Awaited<ReturnType<typeof namesOf>>,
-  linked: Record<string, BaseLinkedRow>,
-  mask: (s: string) => string,
-): string {
-  const values: Record<string, string> = {};
-  for (const def of table.defs) {
-    const ids = def.type === "relation" ? row.props[def.id] : undefined;
-    const targetTableId = def.type === "relation" ? def.relation?.tableId : undefined;
-    const rawText = Array.isArray(ids)
-      ? ids
-          .filter((id) => {
-            const entry = linked[String(id)];
-            return Boolean(entry && (!targetTableId || entry.tableId === targetTableId));
-          })
-          .map((id) => `${linked[String(id)]?.title} [${id}]`)
-          .join(", ")
-      : cellText(def, row, names);
-    const text = rawText ? mask(rawText) : "";
-    if (text) values[def.name] = text.length > 500 ? `${text.slice(0, 499)}…` : text;
-  }
-  return JSON.stringify({ id: row.id, parentVersion: row.version, values });
-}
-
 async function filterReachableLinked(
+  db: Db | Tx,
   ctx: ToolContext,
   r: Requester,
   linked: Record<string, BaseLinkedRow>,
 ): Promise<Record<string, BaseLinkedRow>> {
-  const dbIds = [
-    ...new Set(
-      Object.values(linked)
-        .map((entry) => entry.databaseId)
-        .filter(Boolean),
-    ),
-  ];
+  const dbIds = [...new Set(Object.values(linked).map((e) => e.databaseId))];
   if (dbIds.length === 0) return linked;
-  const targetDbs = await ctx.deps.db
+  const targetDbs = await db
     .select()
     .from(dbDatabases)
     .where(and(eq(dbDatabases.workspaceId, ctx.workspaceId), inArray(dbDatabases.id, dbIds)));
   const byId = new Map<string, DatabaseRow>(targetDbs.map((d) => [d.id, d]));
+  const viewer = coordinatorViewer(ctx, r);
   const allowed = new Set<string>();
   for (const id of dbIds) {
-    const dbRow = byId.get(id);
-    if (dbRow && (await reachesBase(ctx, r, dbRow))) allowed.add(id);
+    const dbRow = id ? byId.get(id) : undefined;
+    if (ctx.agent.archivedAt === null && dbRow && (await canReadDatabase(db, viewer, dbRow))) allowed.add(id);
   }
-  const out: Record<string, BaseLinkedRow> = {};
-  for (const [rowId, entry] of Object.entries(linked)) {
-    if (allowed.has(entry.databaseId)) out[rowId] = entry;
-  }
-  return out;
+  return Object.fromEntries(Object.entries(linked).filter(([, entry]) => allowed.has(entry.databaseId)));
 }
 
 interface SubagentTool<I = unknown> {
@@ -223,8 +182,12 @@ const searchWikiTool: SubagentTool<{ query: string; limit: number }> = {
       if (await canReadPage(db, viewer, page)) readable.push(page);
     }
     if (readable.length === 0) return "No wiki pages found.";
+    for (const p of readable) for (const reason of wikiUntrustedReadReasons(p)) ctx.risk.raise(reason);
     return readable
-      .map((p) => `${p.slug} · "${mask(p.title)}" · ${short(mask(excerptOf(p.body)), 200)}`)
+      .map(
+        (p) =>
+          `${p.slug}${p.untrusted ? " [untrusted]" : ""} · "${mask(p.title)}" · ${short(mask(excerptOf(p.body)), 200)}`,
+      )
       .join("\n");
   },
 };
@@ -250,7 +213,8 @@ const readWikiPageTool: SubagentTool<{ slug: string }> = {
     if (!page || !(await canReadPage(db, { workspaceId: ctx.workspaceId, userId: r.userId }, page))) {
       throw new ToolInputError(`Page "${input.slug}" not found.`);
     }
-    return `# ${mask(page.title)} (${page.slug}, version ${page.version})\n\n${short(mask(page.body), 8_000)}`;
+    for (const reason of wikiUntrustedReadReasons(page)) ctx.risk.raise(reason);
+    return `# ${mask(page.title)} (${page.slug}, version ${page.version}${page.untrusted ? ", untrusted" : ""})\n\n${short(mask(page.body), 8_000)}`;
   },
 };
 
@@ -456,28 +420,26 @@ const queryBaseTool: SubagentTool<{
       filter = effectiveFilter(view.config, table.defs, filter);
       sorts ??= view.config.sorts;
     }
-    const v = coordinatorViewer(ctx, r);
-    const [names, hiddenProps] = await Promise.all([
-      namesOf(db, ctx.workspaceId),
-      unreadableDerivedPropIds(db, table, v),
-    ]);
     const q = { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null };
-    const page = await domain(
-      queryRows(db, table, q, { now: nowDate.getTime(), me: personOf(r), hiddenProps }),
+    const snap = await queryBaseDisplayRows(db, table, base.id, coordinatorViewer(ctx, r), q, {
+      nowDate,
+      me: personOf(r),
+      signal: ctx.signal,
+      normalizeStale: true,
+      filterLinked: (tx, linked) => filterReachableLinked(tx, ctx, r, linked),
+    });
+    const untrustedLinkedBases = [...snap.lt.untrustedRowIds].flatMap((id) =>
+      snap.linked[id]?.databaseId ? [snap.linked[id].databaseId] : [],
     );
-    const linked = await filterReachableLinked(ctx, r, await linkedTitles(db, table, page.rows, v));
-    const stale = table.calcDoneVersion < table.calcVersion;
-    const displayRows = page.rows.map((row) =>
-      redactRowComputed(
-        stale && row.calcVersion < table.calcVersion
-          ? { ...row, props: normalizeRowProps(table.defs, row.props) }
-          : row,
-        hiddenProps,
-        table,
+    const reads = untrustedBaseReads(base.id, snap.page.rows, untrustedLinkedBases);
+    for (const reason of reads) ctx.risk.raise(reason);
+    const head = `${snap.page.total} rows match${snap.page.nextCursor ? ` (next cursor: ${snap.page.nextCursor})` : ""}.${reads.length ? " [untrusted content present]" : ""}`;
+    return [
+      head,
+      ...snap.displayRows.map((row) =>
+        formatBaseRowLine(snap.table, row, snap.names, snap.linked, mask, snap.lt.untrustedRowIds),
       ),
-    );
-    const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.`;
-    return [head, ...displayRows.map((row) => baseRowLine(table, row, names, linked, mask))].join("\n");
+    ].join("\n");
   },
 };
 

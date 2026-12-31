@@ -62,6 +62,7 @@ import {
   promotePage,
   requireGovernorOf,
 } from "../wiki/official";
+import { promoteTrustInputSchema, promoteWikiPageTrust, restoreWikiPageVersion } from "../wiki/trust";
 import { attachmentsOf, exportVault, importVault, unzipVault } from "../wiki/vault";
 import {
   checkWatcher,
@@ -309,6 +310,7 @@ export function registerWiki(app: Hono<AppEnv>) {
           favorited: proj.favorites.has(row.id),
           parentId: row.parentId && proj.readableParents.has(row.parentId) ? row.parentId : null,
           cover: projectCover(row.cover, proj.visibleCoverFiles),
+          untrustedReason: proj.untrustedReasons.get(row.id) ?? null,
         }),
       );
     });
@@ -548,6 +550,13 @@ export function registerWiki(app: Hono<AppEnv>) {
         page: await pageView(c, me, out.page.slug),
       });
     return c.json(out);
+  });
+
+  app.post(`${WORKSPACE}/wiki/pages/:pageId/promote-trust`, async (c) => {
+    const me = requireMember(c);
+    const input = await readWikiJson(c, promoteTrustInputSchema);
+    const saved = await promoteWikiPageTrust(c.get("deps"), me, param(c, "pageId"), input);
+    return c.json(await pageView(c, me, saved.slug));
   });
 
   app.post(`${WORKSPACE}/wiki/pages/:pageId/rename`, async (c) => {
@@ -933,18 +942,14 @@ export function registerWiki(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/wiki/pages/:pageId/versions/:versionId/restore`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await page(c, me);
-    const v = await versionRow(deps.db, row, Number(param(c, "versionId")));
     const { parentVersion } = await readWikiJson(c, z.object({ parentVersion: version }).strict());
-    const saved = await savePage(deps, {
-      row,
-      author: me$(me),
-      canBypassLock: isAdmin(me),
+    const saved = await restoreWikiPageVersion(
+      deps,
+      me,
+      param(c, "pageId"),
+      Number(param(c, "versionId")),
       parentVersion,
-      body: v.body,
-      props: v.props ?? undefined,
-      note: `restore:v${v.version}`,
-    });
+    );
     return c.json(await pageView(c, me, saved.slug));
   });
 

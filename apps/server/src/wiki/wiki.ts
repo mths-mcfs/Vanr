@@ -23,7 +23,7 @@ import {
   type RevisionSnapshot,
 } from "@vanr/core/wiki/provenance";
 import type { BlobStore } from "@vanr/engine/blobs";
-import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -45,6 +45,9 @@ import {
 } from "./access";
 import { logChange } from "./changes";
 import { checkLinks, inboundFor, namesOf, normalizeTags, reresolveLinks, syncLinks } from "./links";
+import * as wikiTrust from "./trust";
+
+export { recordPageUpdated } from "./trust";
 
 const {
   domainEvents,
@@ -391,6 +394,7 @@ export interface ReaderProjection {
   favorites: Set<string>;
   readableParents: Set<string>;
   visibleCoverFiles: Set<string>;
+  untrustedReasons: Map<string, string | null>;
 }
 
 export function projectCover(
@@ -406,12 +410,13 @@ export function projectCover(
 export async function projectForReader(
   db: Db | Tx,
   reader: Reader,
-  rows: readonly { id: string; parentId: string | null; cover: WikiCover | null }[],
+  rows: readonly wikiTrust.ProjectableWikiRow[],
 ): Promise<ReaderProjection> {
   const favorites = new Set<string>();
   const readableParents = new Set<string>();
   const visibleCoverFiles = new Set<string>();
-  if (rows.length === 0) return { favorites, readableParents, visibleCoverFiles };
+  if (rows.length === 0)
+    return { favorites, readableParents, visibleCoverFiles, untrustedReasons: new Map() };
   const pageIds = rows.map((r) => r.id);
   const parentIds = [...new Set(rows.flatMap((r) => (r.parentId ? [r.parentId] : [])))];
   const coverFileIds = [...new Set(rows.flatMap((r) => (r.cover?.kind === "file" ? [r.cover.fileId] : [])))];
@@ -474,14 +479,16 @@ export async function projectForReader(
     }
   };
 
-  await Promise.all([favTask(), parentTask(), coverTask()]);
-  return { favorites, readableParents, visibleCoverFiles };
+  const [, , , untrustedReasons] = await Promise.all([
+    favTask(),
+    parentTask(),
+    coverTask(),
+    wikiTrust.projectUntrustedReasons(db, reader, rows),
+  ]);
+  return { favorites, readableParents, visibleCoverFiles, untrustedReasons };
 }
 
-export function toSummary(
-  row: WikiRow,
-  projection?: { favorited?: boolean; parentId?: string | null; cover?: WikiCover | null },
-): WikiPageSummary {
+export function toSummary(row: WikiRow, projection?: wikiTrust.SummaryProjection): WikiPageSummary {
   return {
     id: row.id,
     slug: row.slug,
@@ -509,6 +516,8 @@ export function toSummary(
     cover: projection ? (projection.cover ?? null) : projectCover(row.cover),
     isTemplate: row.isTemplate,
     favorited: projection?.favorited ?? false,
+    untrusted: row.untrusted,
+    untrustedReason: row.untrusted ? (projection?.untrustedReason ?? null) : null,
   };
 }
 
@@ -620,6 +629,8 @@ export async function listPageSummaries(
         icon: knowledgePages.icon,
         cover: knowledgePages.cover,
         isTemplate: knowledgePages.isTemplate,
+        untrusted: knowledgePages.untrusted,
+        untrustedReason: knowledgePages.untrustedReason,
       })
       .from(knowledgePages)
       .where(
@@ -691,6 +702,8 @@ export async function listPageSummaries(
       cover: projectCover(row.cover, proj.visibleCoverFiles),
       isTemplate: row.isTemplate,
       favorited: proj.favorites.has(row.id),
+      untrusted: row.untrusted,
+      untrustedReason: proj.untrustedReasons.get(row.id) ?? null,
     }));
   });
 }
@@ -1106,6 +1119,7 @@ export async function toPage(db: Db, row: WikiRow, me: WorkspaceMember | null): 
       favorited: projection.favorites.has(row.id),
       parentId: row.parentId && projection.readableParents.has(row.parentId) ? row.parentId : null,
       cover: projectCover(row.cover, projection.visibleCoverFiles),
+      untrustedReason: projection.untrustedReasons.get(row.id) ?? null,
     }),
     body: row.body,
     authors,
@@ -1184,33 +1198,6 @@ export interface DocFields {
   policySpec?: WikiPolicySpec | null;
 }
 
-/** Records `wiki.page_updated` in-tx with IDs and doc fields only (no title/body leak). */
-export async function recordPageUpdated(
-  tx: Tx,
-  page: WikiRow,
-  action: "created" | "updated" | "promoted",
-  actor: ActorRef,
-  extra: Record<string, unknown> = {},
-) {
-  await insertDomainEvent(tx, {
-    workspaceId: page.workspaceId,
-    sectorId: page.sectorId,
-    type: "wiki.page_updated",
-    subjectKind: "wiki_page",
-    subjectId: page.id,
-    actor: { type: actor.type, id: actor.id },
-    payload: {
-      ...extra,
-      pageId: page.id,
-      version: page.version,
-      action,
-      docKind: page.docKind,
-      docStatus: page.docStatus,
-    },
-    dedupeKey: `wiki.page_updated:${page.id}:v${page.version}`,
-  });
-}
-
 export interface NewPage {
   workspaceId: string;
   title: string;
@@ -1229,6 +1216,8 @@ export interface NewPage {
   icon?: string | null;
   cover?: WikiCover | null;
   isTemplate?: boolean;
+  untrusted?: boolean;
+  untrustedReason?: string | null;
 }
 
 export async function createPage(
@@ -1342,6 +1331,7 @@ export async function createPageFromRoute(
     let resolvedBody = input.body;
     let resolvedIcon = checkedIcon;
     let resolvedCover = input.cover;
+    let inheritedTrust: ReturnType<typeof wikiTrust.templateTrust>;
 
     if (input.fromTemplateId) {
       const [tmpl] = await tx
@@ -1384,6 +1374,7 @@ export async function createPageFromRoute(
       if (resolvedBody === undefined) {
         resolvedBody = tmpl.body;
         checkLinks(resolvedBody);
+        inheritedTrust = wikiTrust.templateTrust(tmpl);
       }
       if (resolvedIcon === undefined) resolvedIcon = tmpl.icon;
       if (resolvedCover === undefined) {
@@ -1413,6 +1404,7 @@ export async function createPageFromRoute(
         icon: resolvedIcon ?? null,
         cover: resolvedCover ?? null,
         isTemplate: input.isTemplate ?? false,
+        ...inheritedTrust,
       },
       at,
     );
@@ -1430,6 +1422,7 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
   checkCoverShape(input.cover);
   const docStatus = input.doc?.docStatus ?? "draft";
   const officialVersion = docStatus === "official" ? 1 : null;
+  const trust = wikiTrust.resolveNewPageTrust({ ...input, docStatus });
   const [created] = await tx
     .insert(knowledgePages)
     .values({
@@ -1455,6 +1448,7 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
       icon: icon ?? null,
       cover: input.cover ?? null,
       isTemplate: input.isTemplate ?? false,
+      ...trust,
       updatedBy: input.author,
       createdAt: at,
       updatedAt: at,
@@ -1478,7 +1472,7 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
   await syncLinks(tx, created);
   await reresolveLinks(tx, created.workspaceId, namesOf(created));
   await logChange(tx, { page: created, action: "create", author: input.author, at });
-  await recordPageUpdated(tx, created, "created", input.author);
+  await wikiTrust.recordPageUpdated(tx, created, "created", input.author);
   return created;
 }
 
@@ -1705,6 +1699,9 @@ export interface VersionInput {
   bodyFor?: (tx: Tx, page: WikiRow) => Promise<string | null>;
   event?: { action: "promoted"; extra?: Record<string, unknown> };
   promotionMeta?: WikiPromotionMeta | null;
+  untrusted?: boolean;
+  untrustedReason?: string | null;
+  clearUntrusted?: boolean;
 }
 
 export async function savePage(
@@ -1820,6 +1817,7 @@ export async function writeVersion(
       props,
       docStatus: nextDocStatus,
       officialVersion: nextOfficialVersion,
+      ...wikiTrust.resolveNextPageTrust(row, { ...input, nextDocStatus }),
       updatedBy: input.author,
       updatedAt: at,
       ...(input.folder !== undefined ? { folder: normalizeFolder(input.folder) } : {}),
@@ -1869,7 +1867,13 @@ export async function writeVersion(
       at,
       detail: String(next),
     });
-  await recordPageUpdated(tx, updated, input.event?.action ?? "updated", input.author, input.event?.extra);
+  await wikiTrust.recordPageUpdated(
+    tx,
+    updated,
+    input.event?.action ?? "updated",
+    input.author,
+    input.event?.extra,
+  );
   return { saved: true, row: updated };
 }
 
@@ -2458,6 +2462,7 @@ export async function applyTemplate(
         icon: nextIcon,
         cover: nextCover,
         note: `applied template "${tmpl.title}"`,
+        ...wikiTrust.templateTrust(tmpl),
       },
       at,
     );

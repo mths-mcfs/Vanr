@@ -573,6 +573,7 @@ function wikiPageChunks(page: typeof knowledgePages.$inferSelect | undefined): C
     updatedAt: page.updatedAt.toISOString(),
     createdAt: page.createdAt.toISOString(),
     facets: { has: textFacets(page.body), is: page.pinned ? ["pinned"] : [] },
+    ...(page.untrusted ? { untrusted: `wiki:${page.slug}` } : {}),
   };
   // Strip opaque inline mentions before chunking so search never leaks raw IDs.
   const searchableBody = stripWikiMentions(page.body);
@@ -994,11 +995,25 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
       await deps.db.execute(sql`
         select t.id from ${dbRows} t
         where t.id > ${rowAfter}
-          and not exists (
-            select 1 from ${searchChunks} c
-            where c.source_kind = 'db_row'
-              and c.source_id = t.id
-              and c.is_facets @> array[${DB_ROW_CHUNK_MARKER}]::text[]
+          and (
+            not exists (
+              select 1 from ${searchChunks} c
+              where c.source_kind = 'db_row'
+                and c.source_id = t.id
+                and c.is_facets @> array[${DB_ROW_CHUNK_MARKER}]::text[]
+            )
+            or (
+              t.untrusted = true and exists (
+                select 1 from ${searchChunks} c
+                where c.source_kind = 'db_row' and c.source_id = t.id and c.untrusted is null
+              )
+            )
+            or (
+              t.untrusted = false and exists (
+                select 1 from ${searchChunks} c
+                where c.source_kind = 'db_row' and c.source_id = t.id and c.untrusted is not null
+              )
+            )
           )
         order by t.id
         limit ${batch}`),

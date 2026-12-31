@@ -1593,9 +1593,19 @@
     },
     { "name": "postDraft", "verb": "POST", "path": "/api/v1/workspaces/:workspaceId/drafts/:draftId/post" },
     {
+      "name": "promoteBaseRowTrust",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/bases/:baseId/rows/:rowId/promote-trust"
+    },
+    {
       "name": "promoteWikiPage",
       "verb": "POST",
       "path": "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/promote"
+    },
+    {
+      "name": "promoteWikiPageTrust",
+      "verb": "POST",
+      "path": "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/promote-trust"
     },
     {
       "name": "proposeDebateDestination",

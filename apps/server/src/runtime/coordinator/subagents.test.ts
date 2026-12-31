@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { RiskTracker } from "@vanr/core/effects";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import {
@@ -14,7 +15,7 @@ import { swapPrincipal } from "../../../test/principal";
 import { memberOf, type Person, principalIn, seedChannel, seedWorkspace } from "../../../test/seed";
 import { seedAgent, toolRun } from "../../../test/tool-run";
 import { wikiApi } from "../../../test/wiki-api";
-import { createDatabase, newPropId, rewriteRows } from "../../bases/write";
+import { createDatabase, createRow, newPropId, rewriteRows } from "../../bases/write";
 import { openDm } from "../../channels";
 import { createFile } from "../../drive/drive";
 import type { RunningServer } from "../../server";
@@ -28,6 +29,7 @@ import {
 
 const {
   agents,
+  dbCalcDirty,
   dbRows,
   dbTables,
   knowledgePages,
@@ -724,6 +726,141 @@ describe("Principal Agent spawn_subagents", () => {
       expect(req?.system).toContain("spawn_subagents");
       expect(req?.system).toContain("Ad-hoc assistant");
       expect(req?.tools.map((t) => t.name)).toContain("spawn_subagents");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "spawn_subagents propagates Flag A from untrusted wiki/base reads and suppresses stale deleted-target rollups",
+    async () => {
+      const w = await world();
+      const wiki = wikiApi(w.ana.browser);
+      const untrustedPage = await wiki.createWikiPage(w.workspaceId, {
+        title: `SubUntrusted ${++seq}`,
+        body: "External note",
+      });
+      await db()
+        .update(knowledgePages)
+        .set({ untrusted: true, untrustedReason: "wiki:hidden-slug" })
+        .where(eq(knowledgePages.slug, untrustedPage.slug));
+
+      const targetBase = await createDatabase(server.deps, {
+        workspaceId: w.workspaceId,
+        title: `SubTarget ${++seq}`,
+        actor: { type: "person", id: w.ana.user.id },
+        titlePropId: "t_name",
+        defs: [
+          { id: "t_name", name: "Name", type: "text" },
+          { id: "t_hrs", name: "Hours", type: "number" },
+        ],
+      });
+      const [targetTable] = await db().select().from(dbTables).where(eq(dbTables.databaseId, targetBase.id));
+      if (!targetTable) throw new Error("missing target table");
+      const targetRow = await createRow(server.deps, targetTable, {
+        props: { t_name: "ExtItem", t_hrs: 9 },
+        actor: { type: "agent", id: w.lia.id },
+        untrusted: true,
+      });
+
+      const hostBase = await createDatabase(server.deps, {
+        workspaceId: w.workspaceId,
+        title: `SubHost ${++seq}`,
+        actor: { type: "person", id: w.ana.user.id },
+        titlePropId: "h_name",
+        defs: [
+          { id: "h_name", name: "Name", type: "text" },
+          { id: "h_rel", name: "Items", type: "relation", relation: { tableId: targetTable.id } },
+          {
+            id: "h_sum",
+            name: "HoursSum",
+            type: "rollup",
+            rollup: { relationPropId: "h_rel", targetPropId: "t_hrs", fn: "sum" },
+          },
+        ],
+      });
+      const [hostTable] = await db().select().from(dbTables).where(eq(dbTables.databaseId, hostBase.id));
+      if (!hostTable) throw new Error("missing host table");
+      await createRow(server.deps, hostTable, {
+        props: { h_name: "HostRow", h_rel: [targetRow.id] },
+        actor: { type: "person", id: w.ana.user.id },
+      });
+
+      let step = 0;
+      const seenToolResults: string[] = [];
+      activeHandler = (req) => {
+        for (const m of req.messages) {
+          for (const c of m.content) {
+            if (c.type === "tool_result") seenToolResults.push(c.content);
+          }
+        }
+        step++;
+        if (step === 1) {
+          return turnEvents(
+            [
+              {
+                type: "tool_use",
+                id: "tu_1",
+                name: "read_wiki_page",
+                input: { slug: untrustedPage.slug },
+              },
+              { type: "tool_use", id: "tu_2", name: "query_base", input: { base: hostBase.id } },
+            ],
+            "tool_use",
+          );
+        }
+        return turnEvents([{ type: "text", text: "done" }]);
+      };
+
+      const run = await w.session(w.ana);
+      const risk = new RiskTracker();
+      const first = await run.call(
+        "spawn_subagents",
+        {
+          tasks: [{ id: "t1", title: "Inspect", instructions: "Read wiki and base" }],
+          tools: ["read_wiki_page", "query_base"],
+          maxTurns: 3,
+        },
+        { risk },
+      );
+      expect(first.isError).toBe(false);
+      expect(risk.flags.has("A")).toBe(true);
+      expect(risk.reasons.some((r) => r.source === `wiki:${untrustedPage.slug}`)).toBe(true);
+      expect(risk.reasons.some((r) => r.source === `base:${targetBase.id}`)).toBe(true);
+
+      await db().delete(dbRows).where(eq(dbRows.id, targetRow.id));
+      await db()
+        .insert(dbCalcDirty)
+        .values({
+          id: newId("dcd"),
+          workspaceId: w.workspaceId,
+          tableId: targetTable.id,
+          rowIds: [targetRow.id],
+        });
+
+      step = 0;
+      seenToolResults.length = 0;
+      activeHandler = (req) => {
+        for (const m of req.messages) {
+          for (const c of m.content) {
+            if (c.type === "tool_result") seenToolResults.push(c.content);
+          }
+        }
+        step++;
+        if (step === 1) {
+          return turnEvents(
+            [{ type: "tool_use", id: "tu_3", name: "query_base", input: { base: hostBase.id } }],
+            "tool_use",
+          );
+        }
+        return turnEvents([{ type: "text", text: "checked" }]);
+      };
+      const second = await run.call("spawn_subagents", {
+        tasks: [{ id: "t2", title: "Check rollup", instructions: "Query host base" }],
+        tools: ["query_base"],
+        maxTurns: 3,
+      });
+      expect(second.isError).toBe(false);
+      expect(seenToolResults.join("\n")).not.toContain("HoursSum");
     },
     SERVER_TEST_MS,
   );

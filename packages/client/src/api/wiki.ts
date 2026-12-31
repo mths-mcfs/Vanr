@@ -246,6 +246,11 @@ export const wiki = {
     "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/promote",
     WikiPromotionOutcome,
   ).body<PromoteWikiPageBody>(),
+  promoteWikiPageTrust: e(
+    "POST",
+    "/api/v1/workspaces/:workspaceId/wiki/pages/:pageId/promote-trust",
+    C.WikiPage,
+  ).body<{ parentVersion: number; note?: string }>(),
   listWikiWatchers: e("GET", WATCHERS, s.field("watchers", s.array(C.KnowledgeWatcher))).query<{
     pageId?: string;
     databaseId?: string;

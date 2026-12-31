@@ -29,9 +29,16 @@ const idsOf = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x) => type
 export interface Linked {
   tables: Map<string, LinkedTable>;
   rows: Map<string, LinkedRow>;
+  untrustedIds: Set<string>;
+  tableDatabaseIds: Map<string, string>;
 }
 
-const EMPTY: Linked = { tables: new Map(), rows: new Map() };
+const EMPTY: Linked = {
+  tables: new Map(),
+  rows: new Map(),
+  untrustedIds: new Set(),
+  tableDatabaseIds: new Map(),
+};
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (!signal?.aborted) return;
@@ -63,13 +70,14 @@ export async function linkedTables(
   workspaceId: string,
   defs: readonly PropDef[],
   viewer?: BaseViewer,
-): Promise<Map<string, LinkedTable & { calcVersion?: number }>> {
+): Promise<Map<string, LinkedTable & { calcVersion?: number; databaseId: string }>> {
   const ids = relationTableIds(defs);
   if (!ids.length) return new Map();
   const rows = viewer
     ? await db
         .select({
           id: dbTables.id,
+          databaseId: dbTables.databaseId,
           defs: dbTables.defs,
           titlePropId: dbTables.titlePropId,
           calcVersion: dbTables.calcVersion,
@@ -82,6 +90,7 @@ export async function linkedTables(
     : await db
         .select({
           id: dbTables.id,
+          databaseId: dbTables.databaseId,
           defs: dbTables.defs,
           titlePropId: dbTables.titlePropId,
           calcVersion: dbTables.calcVersion,
@@ -102,11 +111,14 @@ export async function loadLinked(
   if (!rels.length) return EMPTY;
   throwIfAborted(signal);
   const tables = await linkedTables(db, table.workspaceId, table.defs, viewer);
+  const tableDatabaseIds = new Map<string, string>();
+  for (const [id, t] of tables) tableDatabaseIds.set(id, t.databaseId);
   const want = new Set<string>();
   for (const r of rows) for (const rel of rels) for (const id of idsOf(r.props[rel.id])) want.add(id);
   const out = new Map<string, LinkedRow>();
+  const untrustedIds = new Set<string>();
   const tableIds = [...tables.keys()];
-  if (!tableIds.length) return { tables, rows: out };
+  if (!tableIds.length) return { tables, rows: out, untrustedIds, tableDatabaseIds };
   for (const part of chunks([...want], CHUNK)) {
     throwIfAborted(signal);
     const found = await db
@@ -116,6 +128,7 @@ export async function loadLinked(
         props: dbRows.props,
         computed: dbRows.computed,
         calcVersion: dbRows.calcVersion,
+        untrusted: dbRows.untrusted,
         createdAt: dbRows.createdAt,
         editedAt: dbRows.editedAt,
         createdBy: dbRows.createdBy,
@@ -136,9 +149,10 @@ export async function loadLinked(
           ? normalizeRowProps(lt.defs, r.props)
           : r.props;
       out.set(r.id, asLinkedRow(props === r.props ? r : { ...r, props }));
+      if (r.untrusted) untrustedIds.add(r.id);
     }
   }
-  return { tables, rows: out };
+  return { tables, rows: out, untrustedIds, tableDatabaseIds };
 }
 
 function isTargetFormulaVolatile(defs: readonly PropDef[], targetId: string): boolean {
@@ -570,13 +584,19 @@ type SchemaProblem = { code: "bad_rollup" | "missing_relation"; propId: string }
 
 export async function withRollupTypes(
   db: Q,
-  self: Pick<TableRow, "id" | "workspaceId" | "titlePropId">,
+  self: Pick<TableRow, "id" | "workspaceId" | "titlePropId" | "databaseId">,
   defs: PropDef[],
   viewer?: BaseViewer,
 ): Promise<{ defs: PropDef[]; problems: SchemaProblem[] }> {
   const tables = await linkedTables(db, self.workspaceId, defs, viewer);
   if (relationTableIds(defs).includes(self.id))
-    tables.set(self.id, { id: self.id, defs, titlePropId: self.titlePropId, plan: planFormulas(defs) });
+    tables.set(self.id, {
+      id: self.id,
+      databaseId: self.databaseId,
+      defs,
+      titlePropId: self.titlePropId,
+      plan: planFormulas(defs),
+    });
   const problems: SchemaProblem[] = [];
   for (const d of defs) {
     if (d.type === "relation" && d.relation && !tables.has(d.relation.tableId))

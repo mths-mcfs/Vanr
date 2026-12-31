@@ -66,6 +66,8 @@ export interface WikiPageSummary {
   sourceType: "obsidian" | null;
   tags: string[];
   title: string;
+  untrusted?: boolean;
+  untrustedReason?: string | null;
   updatedAt: string;
   updatedBy: ActorRef & { actingFor?: string };
   version: number;

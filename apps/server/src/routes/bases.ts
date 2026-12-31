@@ -51,6 +51,7 @@ import {
 } from "../bases/io";
 import { aggregateRows, MAX_SUMMARIES, queryRows, summarizeRows } from "../bases/query";
 import { publishBase } from "../bases/realtime";
+import { promoteBaseRowTrust } from "../bases/trust";
 import {
   bulkRows,
   createDatabase,
@@ -474,6 +475,30 @@ export function registerBases(app: Hono<AppEnv>) {
     await touchDatabase(deps.db, table.databaseId, deps.now());
     const [safe] = await redactRowsSnapshot(deps.db, table.id, [saved], viewer);
     return c.json(toRow(safe ?? saved, table.databaseId));
+  });
+
+  app.post(`${B}/:baseId/rows/:rowId/promote-trust`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
+    const baseId = idOf(c, "baseId");
+    const rowId = idOf(c, "rowId");
+    const input = await readBody(
+      c,
+      z
+        .object({ parentVersion: z.number().int().min(1), note: z.string().trim().max(1000).optional() })
+        .strict(),
+    );
+    await promoteBaseRowTrust(deps, me, baseId, rowId, input);
+    const body = await deps.db.transaction(
+      async (tx) => {
+        const { row, table } = await rowIn(tx, viewer, baseId, rowId);
+        const hiddenProps = await unreadableDerivedPropIds(tx, table, viewer);
+        return toRow(redactRowComputed(row, hiddenProps, table), table.databaseId);
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+    return c.json(body);
   });
 
   app.delete(`${B}/:baseId/rows/:rowId`, async (c) => {
