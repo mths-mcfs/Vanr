@@ -134,11 +134,13 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
         : t("policy.secrets.tooMany", { max: MAX_SECTOR_SECRETS });
 
   const sandboxChanged = requireSandbox !== savedRequireSandbox;
-  const commandsChanged =
-    commandMode !== savedCommandMode || (commandMode !== UNSET && !sameRules(rules, savedRules));
+  const rulesChanged = commandMode !== UNSET && !sameRules(rules, savedRules);
+  const commandsChanged = commandMode !== savedCommandMode || rulesChanged;
   const secretsChanged = secrets.ok && !sameStrings(secrets.value, savedSecrets);
   const changed = sandboxChanged || commandsChanged || secretsChanged;
-  const ready = secrets.ok && !(commandMode !== UNSET && tooManyRules) && changed && !update.isPending;
+  const hasPendingRule = commandMode !== UNSET && prefix !== "";
+  const ready =
+    secrets.ok && !(commandMode !== UNSET && tooManyRules) && !hasPendingRule && changed && !update.isPending;
 
   const addRule = () => {
     if (!canAddRule) return;
@@ -213,6 +215,11 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
               ))}
             </Select>
           </Field>
+          {commandMode === UNSET && savedRules.length > 0 && (
+            <Callout tone="warning">
+              {t("policy.commands.removeOnDefault", { count: savedRules.length })}
+            </Callout>
+          )}
           {commandMode !== UNSET && (
             <>
               {rules.length === 0 ? (
@@ -310,6 +317,7 @@ export function SectorPolicyForm({ workspaceId, sector }: SectorTabProps) {
               onChange={(event) => setDraft((was) => ({ ...was, secretText: event.target.value }))}
             />
           </Field>
+          {hasPendingRule && <Callout tone="warning">{t("policy.commands.pendingRule")}</Callout>}
           {update.isError && <Callout tone="danger">{describe(update.error)}</Callout>}
         </div>
         <GroupActions>

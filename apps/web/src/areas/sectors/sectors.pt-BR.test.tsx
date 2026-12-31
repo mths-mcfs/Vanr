@@ -86,6 +86,10 @@ describe("os setores em português", () => {
 
     fireEvent.change(secrets, { target: { value: "GH_TOKEN" } });
     await chooseOption(app, form.getByRole("combobox", { name: /^Aprovação de comandos/ }), "Manual");
+    await app.user.type(form.getByRole("textbox", { name: /^Começa com/ }), "git push");
+    expect(form.getByText("Adicione ou limpe a regra de comando pendente antes de salvar.")).toBeDefined();
+    expect(form.getByRole("button", { name: "Salvar política" }).hasAttribute("disabled")).toBe(true);
+    await app.user.clear(form.getByRole("textbox", { name: /^Começa com/ }));
     await app.user.click(form.getByRole("button", { name: "Salvar política" }));
     await waitFor(() =>
       expect(sectors.sectors[0]?.policy).toEqual({

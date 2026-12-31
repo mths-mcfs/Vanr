@@ -107,7 +107,7 @@ export default {
   "policy.requireSandbox.hint": "Toda execução deste setor em runners precisa rodar dentro de um sandbox.",
   "policy.commands.mode": "Aprovação de comandos",
   "policy.commands.mode.hint":
-    "No padrão do runner, os comandos rodam a menos que o espaço exija aprovação. No manual, esperam uma pessoa.",
+    "No padrão do runner, vale o mesmo que Automático sem regras. Exclusões, comandos opacos e execuções sem sandbox ainda pedem confirmação, salvo se o espaço exigir aprovação para tudo.",
   "policy.commands.mode.default": "Padrão do runner",
   "policy.commands.mode.manual": "Manual",
   "policy.commands.mode.auto": "Automático",
@@ -130,6 +130,11 @@ export default {
   "policy.commands.singleLine": "Escreva o prefixo em uma única linha, sem caracteres de controle.",
   "policy.commands.duplicate": "Já existe uma regra para esse tipo e prefixo.",
   "policy.commands.tooMany": "Até {max} regras de comando.",
+  "policy.commands.pendingRule": "Adicione ou limpe a regra de comando pendente antes de salvar.",
+  "policy.commands.removeOnDefault": {
+    one: "Salvar com Padrão do runner remove {count} regra de comando.",
+    other: "Salvar com Padrão do runner remove {count} regras de comando.",
+  },
   "policy.secrets.label": "Segredos permitidos",
   "policy.secrets.hint":
     "Um nome de segredo por linha, até {max} nomes com no máximo {maxLength} caracteres. Em branco: nenhum.",

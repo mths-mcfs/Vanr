@@ -105,7 +105,7 @@ export default {
   "policy.requireSandbox.hint": "Every runner execution of this sector must run inside a sandbox.",
   "policy.commands.mode": "Command approval",
   "policy.commands.mode.hint":
-    "Runner default lets commands run unless the workspace requires approval. Manual waits for a person.",
+    "Runner default matches Auto with no rules. Deletes, opaque commands and unsandboxed runs still ask unless the workspace requires approval for all commands.",
   "policy.commands.mode.default": "Runner default",
   "policy.commands.mode.manual": "Manual",
   "policy.commands.mode.auto": "Auto",
@@ -128,6 +128,11 @@ export default {
   "policy.commands.singleLine": "Write the prefix on a single line without control characters.",
   "policy.commands.duplicate": "A rule for this kind and prefix already exists.",
   "policy.commands.tooMany": "Up to {max} command rules.",
+  "policy.commands.pendingRule": "Add or clear the pending command rule before saving.",
+  "policy.commands.removeOnDefault": {
+    one: "Saving with Runner default removes {count} command rule.",
+    other: "Saving with Runner default removes {count} command rules.",
+  },
   "policy.secrets.label": "Allowed secrets",
   "policy.secrets.hint":
     "One secret name per line, up to {max} names of {maxLength} characters. Blank: none.",

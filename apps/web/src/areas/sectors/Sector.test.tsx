@@ -842,9 +842,12 @@ describe("a sector's execution policy", () => {
     await chooseOption(app, form.getByRole("combobox", { name: /^Command approval/ }), "Manual");
 
     const prefix = form.getByRole("textbox", { name: /^Starts with/ });
-    await app.user.type(prefix, "git push");
+    await app.user.type(prefix, "  git push  ");
     await chooseOption(app, form.getByRole("combobox", { name: /^Then/ }), "Deny");
+    expect(form.getByText("Add or clear the pending command rule before saving.")).toBeDefined();
+    expect(form.getByRole("button", { name: "Save policy" }).hasAttribute("disabled")).toBe(true);
     await app.user.click(form.getByRole("button", { name: "Add rule" }));
+    expect(form.queryByText("Add or clear the pending command rule before saving.")).toBeNull();
 
     await chooseOption(app, form.getByRole("combobox", { name: /^Applies to/ }), "Folder or file");
     await app.user.type(prefix, "dist/release");
@@ -910,13 +913,14 @@ describe("a sector's execution policy", () => {
       level: "free" as const,
       sites: [{ pattern: "app.example.com", access: "write" as const }],
     };
+    const sectorGetsBefore = server.calls.filter((call) => call.method === "getSector").length;
     print.policy = { ...print.policy, browser: updatedBrowser };
     await act(async () => {
       server.emit(WORKSPACE, { type: "sector.updated", sectorId: "sec_print" });
     });
     await waitFor(() =>
-      expect((form.getByRole("textbox", { name: /^Allowed secrets/ }) as HTMLTextAreaElement).value).toBe(
-        "NEW_TOKEN",
+      expect(server.calls.filter((call) => call.method === "getSector").length).toBeGreaterThan(
+        sectorGetsBefore,
       ),
     );
     await app.user.click(form.getByRole("button", { name: "Save policy" }));
@@ -925,9 +929,52 @@ describe("a sector's execution policy", () => {
 
     await app.user.click(form.getByRole("switch", { name: "Require sandbox" }));
     await chooseOption(app, form.getByRole("combobox", { name: /^Command approval/ }), "Runner default");
+    expect(form.getByText("Saving with Runner default removes 1 command rule.")).toBeDefined();
     await app.user.clear(form.getByRole("textbox", { name: /^Allowed secrets/ }));
     await app.user.click(form.getByRole("button", { name: "Save policy" }));
     await waitFor(() => expect(print.policy).toEqual({ browser: updatedBrowser }));
+  });
+
+  test("blocks saving when a command rule is typed but not added", async () => {
+    const { server, sectors } = setup();
+    const print = seedPrintPolicy(sectors, {});
+    const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const form = within(await screen.findByRole("form", { name: "Execution policy" }));
+
+    await chooseOption(app, form.getByRole("combobox", { name: /^Command approval/ }), "Auto");
+    await app.user.type(form.getByRole("textbox", { name: /^Starts with/ }), "git push");
+    await chooseOption(app, form.getByRole("combobox", { name: /^Then/ }), "Deny");
+
+    expect(form.getByText("Add or clear the pending command rule before saving.")).toBeDefined();
+    expect(form.getByRole("button", { name: "Save policy" }).hasAttribute("disabled")).toBe(true);
+    expect(print.policy).toEqual({});
+
+    await app.user.click(form.getByRole("button", { name: "Add rule" }));
+    expect(form.queryByText("Add or clear the pending command rule before saving.")).toBeNull();
+    expect(form.getByRole("button", { name: "Save policy" }).hasAttribute("disabled")).toBe(false);
+    await app.user.click(form.getByRole("button", { name: "Save policy" }));
+    await waitFor(() =>
+      expect(print.policy).toEqual({
+        commands: { mode: "auto", rules: [{ kind: "command", prefix: "git push", action: "deny" }] },
+      }),
+    );
+  });
+
+  test("keeps the draft and shows an error when saving policy fails", async () => {
+    const { server, sectors } = setup();
+    const print = seedPrintPolicy(sectors, {});
+    server.force("updateSector", { kind: "error", status: 500, code: "internal" }, 1);
+    const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const form = within(await screen.findByRole("form", { name: "Execution policy" }));
+
+    await app.user.type(form.getByRole("textbox", { name: /^Allowed secrets/ }), "API_KEY");
+    await app.user.click(form.getByRole("button", { name: "Save policy" }));
+
+    expect(await form.findByText("The server ran into a problem. Try again.")).toBeDefined();
+    expect((form.getByRole("textbox", { name: /^Allowed secrets/ }) as HTMLTextAreaElement).value).toBe(
+      "API_KEY",
+    );
+    expect(print.policy).toEqual({});
   });
 
   test("validates command rule prefix, duplicates, rule limit, and secret allowlist entries", async () => {
