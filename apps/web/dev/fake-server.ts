@@ -1274,7 +1274,6 @@ export class FakeServer {
       if (signal?.aborted) return Promise.reject(aborted());
       const answer = this.respond(url, init, jar);
       if (signal === undefined) return answer;
-      // The browser gives up the moment it is told to; the server carries on with what it received.
       answer.catch(() => {});
       return new Promise<Response>((resolve, reject) => {
         signal.addEventListener("abort", () => reject(aborted()), { once: true });
@@ -1286,11 +1285,9 @@ export class FakeServer {
   private async respond(url: string, init: RequestInit, jar: CookieJar): Promise<Response> {
     const target = new URL(url, "http://vanr.test");
     const verb = (init.method ?? "GET").toUpperCase();
-    // A fixed segment wins over a parameter, as on the server: `/files/trash` is not file "trash".
     const route = ROUTES.filter(
       (candidate) => candidate.verb === verb && candidate.pattern.test(target.pathname),
     ).sort((a, b) => a.names.length - b.names.length)[0];
-    // An address outside the table gets the client fake's own "no such route".
     if (route === undefined) return this.inner.fetch(url, init);
     const params: Record<string, unknown> = Object.fromEntries(target.searchParams);
     let json: Record<string, unknown> = {};
@@ -1308,8 +1305,6 @@ export class FakeServer {
     }
     const match = route.pattern.exec(target.pathname);
     route.names.forEach((name, index) => {
-      // A JSON field named like a path one (a blocker's `issueId`) stays readable as `body.<name>`, and only
-      // from the JSON: a query value doesn't stand in for it.
       delete params[`body.${name}`];
       if (Object.hasOwn(json, name)) params[`body.${name}`] = json[name];
       params[name] = decodeURIComponent(match?.[index + 1] ?? "");
@@ -1385,6 +1380,10 @@ export class FakeServer {
   private id(prefix: string): string {
     this.counter += 1;
     return `${prefix}_${this.counter.toString(36).padStart(4, "0")}`;
+  }
+
+  private approvalCount(workspaceId: string, userId: string): number {
+    return (this.approvals.get(workspaceId) ?? []).filter((id) => id === userId).length;
   }
 
   private memberOf(workspaceId: string, userId: string) {
@@ -1744,6 +1743,12 @@ export class FakeServer {
 
     getOverview: (params, session) => this.overviewReply(params, session),
     getWorkspaceReadiness: (params, session) => this.overviewReply(params, session),
+    getActionableDecisionSummary: (params, session) => {
+      const scope = this.scope(params, session);
+      if ("status" in scope) return scope;
+      const n = this.approvalCount(scope.workspaceId, scope.user.id);
+      return reply(200, { actionable: n, urgent: n, approvals: n, other: 0 });
+    },
     listNotificationCounts: (params, session) => {
       const scope = this.scope(params, session);
       if ("status" in scope) return scope;

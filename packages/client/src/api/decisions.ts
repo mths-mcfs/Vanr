@@ -1,7 +1,7 @@
 import type * as T from "@vanr/contract";
 import * as C from "../contract-schemas.ts";
 import { endpoint as e } from "../endpoint.ts";
-import { DecisionPage } from "./shapes.ts";
+import { ActionableDecisionSummary, DecisionPage } from "./shapes.ts";
 
 const W = "/api/v1/workspaces/:workspaceId/decisions" as const;
 const D = `${W}/:decisionId` as const;
@@ -37,6 +37,7 @@ export const decisions = {
     cursor?: string;
     limit?: number;
   }>(),
+  getActionableDecisionSummary: e("GET", `${W}/actionable-summary`, ActionableDecisionSummary),
   getDecisionCoverage: e("GET", `${W}/coverage`, C.KnowledgeCoverage).query<{
     window?: T.CoverageWindow;
     sectorId?: string;

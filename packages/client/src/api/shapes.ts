@@ -294,6 +294,14 @@ export const DecisionPage = s.object({
 });
 export type DecisionPage = Infer<typeof DecisionPage>;
 
+export const ActionableDecisionSummary = s.object({
+  actionable: s.number,
+  urgent: s.number,
+  approvals: s.number,
+  other: s.number,
+});
+export type ActionableDecisionSummary = Infer<typeof ActionableDecisionSummary>;
+
 const PageRefShape = { slug: s.string, title: s.string };
 
 export const WikiPromotionReport = s.object({

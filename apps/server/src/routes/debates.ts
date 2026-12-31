@@ -1,5 +1,4 @@
 // Debates: visibility uses visibleDebates/canSeeDebate (404 otherwise); open debates mask agent authors and runs with pseudonyms.
-import { createHash } from "node:crypto";
 import type {
   AcceptedDebateSuggestion,
   ActorRef,
@@ -77,26 +76,21 @@ import {
 import { debateEstimate, speakerAgents, speakerSectors } from "../estimates";
 import { badRequest, conflict, forbidden, HttpError, notFound, param, readJson, readQuery } from "../http";
 import { createIssue, issueSeenBy, visibleIssuesSql } from "../issues";
-import { type MessageRow, messageInWorkspace } from "../messages";
 import { closeNotifications } from "../notify/notifications";
 import { readsSector } from "../routines";
 import { requirePlanOwners } from "../runners/plans";
 import { createPage } from "../wiki/wiki";
 import { canDelegateToAgent, projectAudienceUserIds, requireProjectAccess } from "../work-access";
 import { requireMember, WORKSPACE } from "../workspace-scope";
+import {
+  claimSuggestion,
+  releaseSuggestion,
+  settleSuggestion,
+  suggestionDebateId,
+  suggestionMessage,
+} from "./debate-suggestions";
 
-const {
-  debates,
-  debatePosts,
-  agents,
-  members,
-  messages,
-  runs,
-  issues,
-  sectors,
-  projects,
-  channelMemberships,
-} = schema;
+const { debates, debatePosts, agents, members, runs, issues, sectors, projects, channelMemberships } = schema;
 const person = (me: WorkspaceMember): ActorRef => ({ type: "person", id: me.userId });
 const ids = z.array(z.string().min(1).max(64)).max(20);
 export const DEBATE_SECTORS_MAX = 8;
@@ -398,90 +392,6 @@ const overridesBody = z
   .strict() satisfies z.ZodType<DebateSuggestionOverrides>;
 
 const issueOrigin = z.object({ issueId: z.string() });
-
-const suggestionMeta = z.object({
-  title: z.string(),
-  goal: z.string().optional(),
-  agentIds: z.array(z.string()),
-  state: z.enum(["accepted", "dismissed", "pending"]).optional(),
-  debateId: z.string().nullable().optional(),
-});
-
-function suggestionOf(row: MessageRow): DebateSuggestion {
-  const parsed = suggestionMeta.safeParse(row.meta.debateSuggestion);
-  if (!parsed.success) throw notFound("Suggestion not found");
-  const s = parsed.data;
-  return {
-    messageId: row.id,
-    title: s.title,
-    goal: s.goal ?? s.title,
-    agentIds: s.agentIds,
-    state: s.state ?? "pending",
-    debateId: s.debateId ?? null,
-    proposerAgentId: row.authorId,
-  };
-}
-
-async function suggestionMessage(c: Ctx, me: WorkspaceMember) {
-  const { db } = c.get("deps");
-  const row = await messageInWorkspace(db, me.workspaceId, param(c, "messageId"));
-  if (!row) throw notFound("Message not found");
-  await readableChannel(db, { workspaceId: me.workspaceId, userId: me.userId, channelId: row.channelId });
-  const suggestion = suggestionOf(row);
-  if (suggestion.state !== "pending")
-    throw conflict("debate.suggestion_closed", "This suggestion was already answered");
-  return { row, suggestion };
-}
-
-/**
- * Closes the suggestion before acting, in a conditional swap (it leaves "pending" only once): two clicks on
- * "Open" at the same time (two tabs, two people) would open two debates.
- */
-async function claimSuggestion(deps: AppDeps, messageId: string, state: "accepted" | "dismissed") {
-  const [claimed] = await deps.db
-    .update(messages)
-    .set({
-      meta: sql`jsonb_set(${messages.meta}, '{debateSuggestion,state}', ${JSON.stringify(state)}::jsonb)`,
-    })
-    .where(
-      and(
-        eq(messages.id, messageId),
-        sql`coalesce(${messages.meta}->'debateSuggestion'->>'state', 'pending') = 'pending'`,
-      ),
-    )
-    .returning({ id: messages.id });
-  if (!claimed) throw conflict("debate.suggestion_closed", "This suggestion was already answered");
-}
-
-async function releaseSuggestion(deps: AppDeps, messageId: string) {
-  await deps.db
-    .update(messages)
-    .set({ meta: sql`jsonb_set(${messages.meta}, '{debateSuggestion,state}', '"pending"'::jsonb)` })
-    .where(eq(messages.id, messageId));
-}
-
-const suggestionDebateId = (messageId: string) =>
-  `deb_${createHash("sha256").update(`debate-suggestion:${messageId}`).digest("hex").slice(0, 16)}`;
-
-async function settleSuggestion(
-  deps: AppDeps,
-  row: MessageRow,
-  suggestion: DebateSuggestion,
-  extra: { debate?: { debateId: string; title: string } } = {},
-) {
-  const patch = {
-    title: suggestion.title,
-    goal: suggestion.goal,
-    agentIds: suggestion.agentIds,
-    state: suggestion.state,
-    debateId: suggestion.debateId,
-  };
-  const set = extra.debate
-    ? sql`jsonb_set(${messages.meta}, '{debateSuggestion}', coalesce(${messages.meta}->'debateSuggestion', '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb) || ${JSON.stringify({ debate: extra.debate })}::jsonb`
-    : sql`jsonb_set(${messages.meta}, '{debateSuggestion}', coalesce(${messages.meta}->'debateSuggestion', '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb)`;
-  await deps.db.update(messages).set({ meta: set }).where(eq(messages.id, row.id));
-  deps.hub.toChannel(row.channelId, { type: "debate.suggestion_updated", messageId: row.id, suggestion });
-}
 
 export function registerDebates(app: Hono<AppEnv>) {
   app.get(`${WORKSPACE}/debates`, async (c) => {
@@ -1193,20 +1103,30 @@ export function registerDebates(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/debate-suggestions/:messageId/accept`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const { row, suggestion } = await suggestionMessage(c, me);
+    const { row, suggestion, sectorIds } = await suggestionMessage(c, me);
     const overrides = await readJson(c, overridesBody);
     const agentIds = overrides.agentIds ?? suggestion.agentIds;
+    await checkSectors(deps, me, sectorIds);
+    if (sectorIds.length > DEBATE_SECTORS_MAX)
+      throw new HttpError(400, "debate.too_many_sectors", `Seat at most ${DEBATE_SECTORS_MAX} sectors`, {
+        field: "sectorIds",
+      });
+    const principal = sectorIds.length ? await principalOf(deps.db, me.workspaceId) : null;
+    if (sectorIds.length && !principal) throw notFound("The workspace has no Principal Agent");
+    if (agentIds.length + sectorIds.length === 0)
+      throw badRequest("Pick at least one participant", { field: "agentIds" });
     await checkAgents(deps, me, agentIds, me.userId);
     await claimSuggestion(deps, row.id, "accepted");
     let debate: DebateRow;
     try {
       debate = await openDebate(deps, {
-        // One debate per suggestion: an accept retried after a failure past the insert finds the same debate.
         id: suggestionDebateId(row.id),
         workspaceId: me.workspaceId,
         title: overrides.title ?? suggestion.title,
         goal: overrides.goal ?? suggestion.goal,
         agentIds,
+        sectorIds,
+        ...(principal && agentIds.length === 0 ? { leadAgentId: principal.id } : {}),
         roundLimit: overrides.rounds,
         createdBy: { type: "agent", id: suggestion.proposerAgentId },
         requesterUserId: me.userId,

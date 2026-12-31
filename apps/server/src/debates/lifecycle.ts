@@ -10,7 +10,7 @@ import {
 import { schema } from "@vanr/engine/db";
 import { newId, randomId } from "@vanr/engine/ids";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentBudgetScope } from "../agents";
+import { agentBudgetScope, principalOf } from "../agents";
 import type { AppDeps } from "../context";
 import { canUseDurable } from "../durable";
 import { reindex } from "../search-index";
@@ -190,7 +190,11 @@ export async function openDebate(deps: AppDeps, input: NewDebate): Promise<Debat
   const sectorIds = [
     ...new Set([...(input.sectorIds ?? []), ...speakers.filter((s) => s.type === "sector").map((s) => s.id)]),
   ];
-  const leadAgentId = input.leadAgentId ?? agentIds[0] ?? null;
+  const principal =
+    sectorIds.length > 0 && agentIds.length === 0 && !input.leadAgentId
+      ? await principalOf(deps.db, input.workspaceId)
+      : null;
+  const leadAgentId = input.leadAgentId ?? agentIds[0] ?? principal?.id ?? null;
   const roles: Record<string, DebateRole> = {};
   for (const { speaker, role } of input.roles ?? []) {
     if (role === "debater" || !speakers.some((s) => same(s, speaker))) continue;

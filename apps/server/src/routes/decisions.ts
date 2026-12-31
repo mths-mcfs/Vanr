@@ -2,6 +2,10 @@ import { can, type DecisionItem, type KnowledgeCoverage } from "@vanr/contract";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppEnv, Ctx } from "../context";
+import {
+  type ActionableDecisionSummary,
+  getActionableDecisionSummary,
+} from "../decisions/actionable-summary";
 import { coverageFor } from "../decisions/coverage";
 import {
   type DecisionPorts,
@@ -125,6 +129,11 @@ export function registerDecisions(app: Hono<AppEnv>, ports: DecisionPorts) {
     );
   });
 
+  app.get(`${WORKSPACE}/decisions/actionable-summary`, async (c) => {
+    const me = requireMember(c);
+    const { db, now } = c.get("deps");
+    return c.json((await getActionableDecisionSummary(db, me, now())) satisfies ActionableDecisionSummary);
+  });
   app.get(`${WORKSPACE}/decisions/coverage`, async (c) => {
     const me = requireMember(c);
     const { db, now } = c.get("deps");

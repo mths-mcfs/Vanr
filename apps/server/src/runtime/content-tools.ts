@@ -1,6 +1,5 @@
 import type { ActorRef, CalendarEvent, IssueStage, RoutineTrigger } from "@vanr/contract";
 import { injectionNotice } from "@vanr/core/injection";
-import { untrustedSources } from "@vanr/core/memory";
 import { localParts } from "@vanr/core/recurrence";
 import { parseSchedulePhrase } from "@vanr/core/recurrence-text";
 import { applyEdits, editFailureMessage } from "@vanr/core/wiki-edit";
@@ -26,15 +25,6 @@ import { freeImports, googleBusyOf } from "../calendar/google";
 import { unreadOutside } from "../calendar/ics";
 import { canReadChannel, channelInWorkspace } from "../channels";
 import type { WorkspaceMember } from "../context";
-import {
-  agentCanSeeDebate,
-  canSeeDebate,
-  debateById,
-  insertPost,
-  isAnonymous,
-  openDebate,
-  toPost,
-} from "../debates";
 import { artifactSpecSchema, generateAndStoreArtifact } from "../drive/artifacts";
 import {
   addVersion,
@@ -79,22 +69,13 @@ import { missingTargets } from "../wiki/links";
 import { createPage, MAX_BODY, pageBySlug, recordRead, savePage } from "../wiki/wiki";
 import { BASE_TOOLS, defineStored } from "./base-tools";
 import { CODE_MODE_TOOLS } from "./code-mode/tool";
+import { DEBATE_TOOLS } from "./debate-tools";
 import { MEMORY_TOOLS } from "./memory-tool";
 import { lineDiff, linksIn } from "./preview";
 import { BUILTIN_TOOLS, type ToolContext, type ToolDef, ToolInputError } from "./tools";
 
-const {
-  boardColumns,
-  files,
-  issues,
-  issueTimeline,
-  routines,
-  calendarEntries,
-  calendarProposals,
-  members,
-  agents,
-  debatePosts,
-} = schema;
+const { boardColumns, files, issues, issueTimeline, routines, calendarEntries, calendarProposals, members } =
+  schema;
 const short = (s: string, n = 300) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 const escapeLike = (s: string) => s.replace(/[%_\\]/g, "\\$&");
 export const self = (ctx: ToolContext): ActorRef => ({ type: "agent", id: ctx.agent.id });
@@ -1356,135 +1337,6 @@ const updateRoutineTool = defineStored({
   },
 });
 
-async function agentIdsByHandle(ctx: ToolContext, handles: string[]): Promise<string[]> {
-  const out: string[] = [];
-  for (const h of handles) {
-    const handle = h.replace(/^@/, "").toLowerCase();
-    const [a] = await ctx.deps.db
-      .select({ id: agents.id })
-      .from(agents)
-      .where(
-        and(eq(agents.workspaceId, ctx.workspaceId), eq(agents.handle, handle), isNull(agents.archivedAt)),
-      );
-    if (!a) throw new ToolInputError(`No agent @${handle}`);
-    out.push(a.id);
-  }
-  return out;
-}
-
-const openDebateTool = defineStored({
-  name: "open_debate",
-  description:
-    "Propose a debate between agents (by @handle) about a goal. Each agent answers blind first; extra challenge rounds (`rounds`, 0 = just vote) run only while they disagree. By default it posts a suggestion the person accepts; use open: true only when the person explicitly asked to start it now.",
-  effect: "K1",
-  input: z.object({
-    title: z.string().trim().min(1).max(200),
-    goal: z.string().trim().min(1).max(4000),
-    agents: z.array(z.string()).min(1).max(8),
-    rounds: z.number().int().min(0).max(10).optional(),
-    open: z.boolean().default(false),
-  }),
-  async run(ctx, input) {
-    const agentIds = [...new Set([...(await agentIdsByHandle(ctx, input.agents))])];
-    if (!input.open) {
-      await ctx.postCard(input.title, {
-        debateSuggestion: {
-          title: input.title,
-          goal: input.goal,
-          agentIds,
-          state: "pending",
-          debateId: null,
-        },
-      });
-      return "Posted the suggestion; the person can open it.";
-    }
-    const debate = await domain(
-      openDebate(ctx.deps, {
-        workspaceId: ctx.workspaceId,
-        title: input.title,
-        goal: input.goal,
-        agentIds,
-        roundLimit: input.rounds,
-        createdBy: self(ctx),
-        requesterUserId: ctx.trigger?.authorId ?? null,
-        channelId: ctx.channel.id,
-        // Tainted run opens an untrusted debate (Flag A).
-        origin: {
-          kind: "manual",
-          agentId: ctx.agent.id,
-          ...(untrustedSources(ctx.risk).length ? { untrusted: untrustedSources(ctx.risk).join(", ") } : {}),
-        },
-      }),
-    );
-    await ctx.postCard(debate.title, { debate: { debateId: debate.id, title: debate.title } });
-    return `Opened debate ${debate.id}.`;
-  },
-});
-
-async function debateFor(ctx: ToolContext, debateId: string) {
-  const { db } = ctx.deps;
-  const debate = await domain(debateById(db, ctx.workspaceId, debateId));
-  const who = requester(ctx);
-  if (
-    !(await agentCanSeeDebate(db, debate, ctx.agent.id)) ||
-    (who && !(await canSeeDebate(db, debate, who.id)))
-  )
-    throw new ToolInputError("Debate not found");
-  return debate;
-}
-
-const readDebate = defineStored({
-  name: "read_debate",
-  description: "Read a debate: its goal, status and what each participant said.",
-  effect: "K0",
-  input: z.object({ debateId: z.string().min(1) }),
-  async run(ctx, input) {
-    const { db } = ctx.deps;
-    const debate = await debateFor(ctx, input.debateId);
-    // Hide in-progress round and show pseudonyms while debate is open (blind round).
-    const posts = await db
-      .select()
-      .from(debatePosts)
-      .where(and(eq(debatePosts.debateId, debate.id), eq(debatePosts.hiddenUntilRoundEnd, false)))
-      .orderBy(asc(debatePosts.createdAt), asc(debatePosts.id));
-    const lines = posts
-      .map((p) => toPost(p, debate))
-      .map((p) => {
-        const who = p.author ? `${p.author.type}:${p.author.id}` : `participant ${p.pseudonym ?? "?"}`;
-        const answer = p.claimData ? ` [answer: ${p.claimData.answer}]` : "";
-        return `[round ${p.round}] ${who}${answer}: ${short(p.body, 1500)}`;
-      });
-    return `# ${debate.title} (${debate.status}, round ${debate.round}/${debate.roundLimit})\nGoal: ${debate.goal}\n\n${lines.join("\n\n") || "(no posts yet)"}`;
-  },
-});
-
-const postInDebate = defineStored({
-  name: "post_in_debate",
-  description:
-    "Add a contribution to a debate you are a speaker at, outside the rounds. Not available while the debate runs its blind, anonymous rounds.",
-  effect: "K1",
-  input: z.object({ debateId: z.string().min(1), body: z.string().trim().min(1).max(20_000) }),
-  async run(ctx, input) {
-    const debate = await debateFor(ctx, input.debateId);
-    if (debate.status === "done" || debate.status === "canceled")
-      throw new ToolInputError("This debate is closed");
-    if (!debate.agentIds.includes(ctx.agent.id))
-      throw new ToolInputError("You are not at this debate's table; ask whoever opened it to add you");
-    // Block signed off-turn posts while open so blind rounds aren't deanonymized.
-    if (isAnonymous(debate))
-      throw new ToolInputError("This debate is in blind rounds; give your position when the round asks you");
-    const post = await domain(
-      insertPost(ctx.deps, debate, {
-        author: self(ctx),
-        kind: "free",
-        round: debate.round,
-        body: input.body,
-      }),
-    );
-    return `Posted in "${debate.title}" (${post.id}).`;
-  },
-});
-
 export const CONTENT_TOOLS: readonly ToolDef<unknown>[] = [
   listFiles,
   readFile,
@@ -1508,9 +1360,7 @@ export const CONTENT_TOOLS: readonly ToolDef<unknown>[] = [
   createRoutineTool,
   listRoutinesTool,
   updateRoutineTool,
-  openDebateTool,
-  readDebate,
-  postInDebate,
+  ...DEBATE_TOOLS,
 ];
 
 export const AGENT_TOOLS: readonly ToolDef<unknown>[] = [

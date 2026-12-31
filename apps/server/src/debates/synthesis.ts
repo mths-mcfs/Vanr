@@ -51,6 +51,8 @@ function buildSynthesis(
   };
 }
 
+const NO_LEAD = "No active lead agent to write the synthesis";
+
 class NotSigner extends Error {}
 
 export async function synthesize(
@@ -63,9 +65,23 @@ export async function synthesize(
   const [lead] = leadId ? await liveAgents(db, [leadId]) : [];
   await publishRevealed(deps, row, await revealHidden(db, deps, row.id));
   const posts = await postsOf(db, row.id);
-  const onVotes = (on: DebateRow): DivergenceSynthesis => {
+  const voted = (on: DebateRow): DivergenceSynthesis | null => {
     const final = buildSynthesis(on, posts, { summary: "" }, null).final;
-    return final ? voteSynthesis(final) : { summary: "" };
+    return final ? voteSynthesis(final) : null;
+  };
+  const onVotes = (on: DebateRow): DivergenceSynthesis => voted(on) ?? { summary: "" };
+  const isSector = row.sectorIds.length > 0;
+  const stall = async (reason: string): Promise<string[]> => {
+    await changeDebate(deps, row.id, (fresh) =>
+      fresh.status === "open" && fresh.phase === "concluding" && fresh.round === row.round
+        ? {
+            status: "stalled",
+            phase: null,
+            stallInfo: { agentId: leadId ?? "", round: row.round, reason, synthesis: true },
+          }
+        : null,
+    );
+    return [];
   };
   let structured: DivergenceSynthesis;
   let fallback: "budget" | null = null;
@@ -110,30 +126,23 @@ export async function synthesize(
       drafts = destinations ?? [];
       runId = result.runId;
       leadWrote = true;
+    } else if (!(await liveAgents(db, [lead.id])).length) {
+      if (!voted(row) && isSector) return stall(NO_LEAD);
+      structured = onVotes(row);
     } else if (result.code === "budget") {
       structured = onVotes(row);
       fallback = "budget";
-    } else if (!(await liveAgents(db, [lead.id])).length) {
-      structured = onVotes(row);
     } else {
-      const reason = result.error.slice(0, 300);
-      const agentId = lead.id;
-      await changeDebate(deps, row.id, (fresh) =>
-        fresh.status === "open" && fresh.phase === "concluding" && fresh.round === row.round
-          ? {
-              status: "stalled",
-              phase: null,
-              stallInfo: { agentId, round: row.round, reason, synthesis: true },
-            }
-          : null,
-      );
-      return [];
+      return stall(result.error.slice(0, 300));
     }
   } else {
-    structured = leadId ? onVotes(row) : { summary: "" };
+    const fromVotes = voted(row);
+    if (!fromVotes && isSector) return stall(NO_LEAD);
+    structured = fromVotes ?? { summary: "" };
   }
   let signer: string | null = null;
   let post: DebatePostRow | null = null;
+  let stalled = false;
   const privateDebate = await isPrivateDebate(db, row);
   const done = await changeDebate(deps, row.id, async (fresh, tx) => {
     if (!(fresh.status === "open" && fresh.phase === "concluding" && fresh.round === row.round)) return null;
@@ -153,18 +162,34 @@ export async function synthesize(
         throw err;
       }
     };
-    if (lead && leadWrote) {
-      if (await holds(lead.id)) signer = lead.id;
-      else {
-        structured = onVotes(fresh);
-        fallback = null;
-        runId = null;
+    const freshPeopleOnly = fresh.agentIds.length === 0 && fresh.sectorIds.length === 0;
+    const freshSector = fresh.sectorIds.length > 0;
+    let leadLive = false;
+    if (lead) {
+      leadLive = await holds(lead.id);
+      if (leadLive) {
+        if (leadWrote) signer = lead.id;
+      } else {
+        const fromVotes = voted(fresh);
+        if (!fromVotes && freshSector) {
+          stalled = true;
+          return {
+            status: "stalled" as const,
+            phase: null,
+            stallInfo: { agentId: lead.id, round: row.round, reason: NO_LEAD, synthesis: true as const },
+          };
+        }
+        if (leadWrote) {
+          structured = fromVotes ?? { summary: "" };
+          fallback = null;
+          runId = null;
+        }
       }
     }
     const candidates = fresh.agentIds.length ? fresh.agentIds : leadId ? [leadId] : [];
     if (!signer)
       for (const id of candidates)
-        if (id !== lead?.id || !leadWrote)
+        if (id !== lead?.id || leadLive)
           if (await holds(id)) {
             signer = id;
             break;
@@ -174,8 +199,7 @@ export async function synthesize(
       lead && signer === lead.id && drafts.length && !privateDebate
         ? drafts.map((d) => newDestination(d, { type: "agent", id: lead.id }))
         : [];
-    const peopleOnly = fresh.agentIds.length === 0 && fresh.sectorIds.length === 0;
-    if (signer || peopleOnly) {
+    if (signer || freshPeopleOnly) {
       const [inserted] = await tx
         .insert(debatePosts)
         .values({
@@ -223,7 +247,7 @@ export async function synthesize(
     };
   });
   if (claimedSynth) await forget(db, synthKey);
-  if (!done) return [];
+  if (!done || stalled) return [];
   if (post) {
     await publishPost(deps, done, post);
     await reindex(deps, { kind: "debate", id: done.id });

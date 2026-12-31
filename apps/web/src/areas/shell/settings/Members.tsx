@@ -188,6 +188,7 @@ function MemberList({ manage, labelledBy }: { manage: boolean; labelledBy: strin
       { method: "listMembers", args: { workspaceId } },
       { method: "getPeople", args: { workspaceId } },
       { method: "getOverview", args: { workspaceId } },
+      { method: "getActionableDecisionSummary", args: { workspaceId } },
     ],
   });
 

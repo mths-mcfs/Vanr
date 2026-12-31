@@ -28,6 +28,7 @@ export function staleAfter(workspaceId: string, item: StaleItem): KeyPrefix[] {
     { method: "getDecision", args: { workspaceId, decisionId: item.id } },
     { method: "listDecisions", args: { workspaceId } },
     { method: "getDecisionCoverage", args: { workspaceId } },
+    { method: "getActionableDecisionSummary", args: { workspaceId } },
     ...(item.approvalId === null
       ? []
       : [
