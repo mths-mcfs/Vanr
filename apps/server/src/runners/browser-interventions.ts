@@ -43,6 +43,7 @@ const openSchema = scopeS.extend({
   effectClass: z.enum(EFFECTS).optional(),
   instructions: z.string().trim().min(1).max(4000),
   actionLabel: z.string().trim().min(1).max(200).nullable().optional(),
+  selector: z.string().trim().min(1).max(2000).nullable().optional(),
   url: z.string().trim().min(1).max(4000).nullable().optional(),
   pageFingerprint: z.string().nullable().optional(),
   humanWaitMs: msS.optional(),
@@ -400,7 +401,12 @@ export async function openProcessBrowserIntervention(
       effect,
       subjectKind: "browser_intervention",
       subjectId: id,
-      payload: { ...payload, options: ["approve", "reject"], allowFreeText: false },
+      payload: {
+        ...payload,
+        ...(d.selector ? { selector: d.selector } : {}),
+        options: ["approve", "reject"],
+        allowFreeText: false,
+      },
       dedupeKey: `browser_intervention:${lId}:${lease.generation}`,
       dueAt: due,
       createdBy: null,
@@ -612,9 +618,20 @@ export async function resumeProcessBrowserIntervention(
   );
   if (lRow && lRow.fp !== p.pageFingerprint) return fR("invalid_payload", M.leaseMis);
   const expPage = d.currentUrl !== undefined || d.currentPageFingerprint !== undefined;
+  const savedSelector =
+    typeof activeDec.payload.selector === "string" &&
+    activeDec.payload.selector.length > 0 &&
+    activeDec.payload.selector.length <= 2000
+      ? activeDec.payload.selector
+      : undefined;
   const { currentUrl, currentPageFingerprint } = expPage
     ? { currentUrl: d.currentUrl ?? null, currentPageFingerprint: d.currentPageFingerprint ?? null }
-    : await inspectLiveInterventionPage(deps, d, p, profile.profileKey);
+    : await inspectLiveInterventionPage(
+        deps,
+        { ...d, inspectSelector: d.inspectSelector ?? savedSelector },
+        p,
+        profile.profileKey,
+      );
   return deps.db.transaction<ResumeProcessBrowserInterventionResult>(async (tx) => {
     const lk = await lockAll(tx, w, p.runnerId, s, true, p.profileId, p.leaseId, true);
     const li = await one(intRow(tx, intW(w, s, id)).for("update"));

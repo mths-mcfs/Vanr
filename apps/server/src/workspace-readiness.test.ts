@@ -559,6 +559,13 @@ describe("workspace readiness and first-credential activation", () => {
           handle: "owner",
         };
         const runnerId = newId("rnr");
+        const usableAccess = {
+          folders: [],
+          tools: { claude: true, codex: false, commands: false, browser: false },
+        };
+        const usableCli = {
+          claude_code: { version: "1.0.0", login: "subscription" as const, plan: "max" },
+        };
         await server.deps.db.insert(schema.runners).values({
           id: runnerId,
           workspaceId,
@@ -567,6 +574,10 @@ describe("workspace readiness and first-credential activation", () => {
           storeKey: `key_${runnerId}`,
           pairedByUserId: owner.user.id,
           scope: "workspace",
+          paused: false,
+          executors: ["claude_code"],
+          access: usableAccess,
+          cli: usableCli,
         });
 
         const fakeSocket = {
@@ -646,6 +657,61 @@ describe("workspace readiness and first-credential activation", () => {
           });
 
           server.deps.runners.register(runnerId, fakeSocket, []);
+          expect((await call(owner, "GET", `${w}/overview`)).body.readiness.aiReady).toBe(true);
+
+          await server.deps.db
+            .update(schema.runners)
+            .set({ paused: true })
+            .where(eq(schema.runners.id, runnerId));
+          expect(await resolveWorkspaceReadiness(server.deps, ownerMember)).toMatchObject({
+            aiReady: false,
+            issue: "no_credential",
+            aiRouteKind: "none",
+          });
+
+          await server.deps.db
+            .update(schema.runners)
+            .set({
+              paused: false,
+              access: {
+                folders: [],
+                tools: { claude: false, codex: false, commands: false, browser: false },
+              },
+            })
+            .where(eq(schema.runners.id, runnerId));
+          expect(await resolveWorkspaceReadiness(server.deps, ownerMember)).toMatchObject({
+            aiReady: false,
+            issue: "no_credential",
+            aiRouteKind: "none",
+          });
+
+          await server.deps.db
+            .update(schema.runners)
+            .set({ access: usableAccess, executors: [] })
+            .where(eq(schema.runners.id, runnerId));
+          expect(await resolveWorkspaceReadiness(server.deps, ownerMember)).toMatchObject({
+            aiReady: false,
+            issue: "no_credential",
+            aiRouteKind: "none",
+          });
+
+          await server.deps.db
+            .update(schema.runners)
+            .set({
+              executors: ["claude_code"],
+              cli: { claude_code: { version: "1.0.0", login: "none", plan: null } },
+            })
+            .where(eq(schema.runners.id, runnerId));
+          expect(await resolveWorkspaceReadiness(server.deps, ownerMember)).toMatchObject({
+            aiReady: false,
+            issue: "no_credential",
+            aiRouteKind: "none",
+          });
+
+          await server.deps.db
+            .update(schema.runners)
+            .set({ cli: usableCli })
+            .where(eq(schema.runners.id, runnerId));
           expect((await call(owner, "GET", `${w}/overview`)).body.readiness.aiReady).toBe(true);
 
           await revokeAiExecutionGrant(server.deps.db, {

@@ -41,8 +41,10 @@ export const browserFeaturesOf = (hasBrowser: boolean, headedDisplay?: boolean):
       ]
     : [];
 
-export const hasHeadedDisplay = (browser: BrowserDriver | null, deps?: DisplayDetectDeps): boolean =>
-  browser !== null && (browser.capabilities?.().headed ?? detectDisplay(deps).available);
+export const hasHeadedDisplay = (
+  browser: BrowserDriver | null | undefined,
+  deps?: DisplayDetectDeps,
+): boolean => browser != null && (browser.capabilities?.().headed ?? detectDisplay(deps).available);
 
 export const featuresOf = (hasBrowser: boolean, codeMode = true, headedDisplay?: boolean): string[] => [
   ...browserFeaturesOf(hasBrowser, headedDisplay),

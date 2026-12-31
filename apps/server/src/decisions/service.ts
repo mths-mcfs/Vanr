@@ -575,7 +575,6 @@ export async function resolveDecision(
         sectorId: next.sectorId,
         interventionId: next.subjectId,
         decisionItemId: next.id,
-        now: deps.now(),
       });
       if (!resumed.ok && resumed.reason !== "decision_rejected") {
         log.warn("decision.browser_intervention_resume_failed", {

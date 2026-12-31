@@ -1107,4 +1107,79 @@ describe("CdpBrowser profile isolation, concurrency, leases, timeout and display
       await browser.close();
     }
   }, 15_000);
+
+  test("stale browser.close without driver rejects mismatched leaseOwner even across async waits", async () => {
+    clearSpawns();
+    process.env.FAKE_SLOW_SIGTERM_MS = "250";
+    const { browser } = makeBrowser({ maxConcurrentBrowsers: 2 });
+    try {
+      const sec = sectorPrincipal(scope("sec_a"));
+      await browser.handle(
+        "live_view.start",
+        sec,
+        { fps: 1, policy: policy(), profileId: "crm", leaseOwner: "bsl_1" },
+        () => true,
+      );
+      const firstPid = spawnRecords()[0]?.pid as number;
+
+      expect(
+        await codeOf(
+          browser.handle("browser.close", sec, { profileId: "crm", leaseOwner: "bsl_old" }, () => true),
+        ),
+      ).toBe("no_slot");
+      expect(pidRunning(firstPid)).toBe(true);
+
+      const pool = (
+        Reflect.get(browser, "getPool") as () => { waitClosing: (k: string) => Promise<void> }
+      ).call(browser);
+      const origWaitClosing = pool.waitClosing.bind(pool);
+      let releaseDelayed!: () => void;
+      const holdDelayed = new Promise<void>((resolve) => {
+        releaseDelayed = resolve;
+      });
+      let held = false;
+      pool.waitClosing = async (k: string) => {
+        await origWaitClosing(k);
+        if (!held) {
+          held = true;
+          await holdDelayed;
+        }
+      };
+
+      const firstClose = browser.handle(
+        "browser.close",
+        sec,
+        { profileId: "crm", leaseOwner: "bsl_1" },
+        () => true,
+      );
+      await Promise.resolve();
+      const delayedStaleClose = codeOf(
+        browser.handle("browser.close", sec, { profileId: "crm", leaseOwner: "bsl_1" }, () => true),
+      );
+      await firstClose;
+      await browser.handle(
+        "live_view.start",
+        sec,
+        { fps: 1, policy: policy(), profileId: "crm", leaseOwner: "bsl_next" },
+        () => true,
+      );
+      releaseDelayed();
+      expect(await delayedStaleClose).toBe("no_slot");
+      expect(pidRunning(firstPid)).toBe(false);
+      expect(spawnRecords().filter((r) => pidRunning(r.pid))).toHaveLength(1);
+      expect(
+        await codeOf(
+          browser.handle(
+            "browser.inspect",
+            sec,
+            { action: "click", policy: policy(), profileId: "crm", leaseOwner: "bsl_next" },
+            () => true,
+          ),
+        ),
+      ).toBe("ok");
+    } finally {
+      delete process.env.FAKE_SLOW_SIGTERM_MS;
+      await browser.close();
+    }
+  }, 15_000);
 });

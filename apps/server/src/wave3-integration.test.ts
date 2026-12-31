@@ -140,6 +140,10 @@ describe("Wave 3 end-to-end integration", () => {
         pairedByUserId: owner.user.id,
         scope: "workspace",
         browser: true,
+        paused: false,
+        executors: ["claude_code"],
+        access: { folders: [], tools: { claude: true, codex: false, commands: false, browser: true } },
+        cli: { claude_code: { version: "1.0.0", login: "subscription", plan: "max" } },
       });
       await server.deps.db.insert(schema.sectors).values({
         id: sectorId,
@@ -233,9 +237,23 @@ describe("Wave 3 end-to-end integration", () => {
 
       const inspectUrl = "https://portal.example.com/submit";
       let inspectFingerprint = "fp_confirm_1";
+      let onInspect: (() => void) | null = null;
+      const profileOwners = new Map<string, string>();
+      const keyOf = (req: CapturedRequest) =>
+        `${req.scope?.workspaceId}/${req.scope?.sectorId}:${String(req.args.profileId)}`;
+      const assertOwner = (key: string, ownerId: string | undefined) => {
+        const current = profileOwners.get(key);
+        if (current && ownerId && current !== ownerId) {
+          throw new Error(`no_slot: profile ${key} locked by ${current}`);
+        }
+      };
 
       const fakeRunner = attachFakeRunner(runnerId, workspaceId, headlessFeatures, (req) => {
+        const key = keyOf(req);
+        const ownerId = typeof req.args.leaseOwner === "string" ? req.args.leaseOwner : undefined;
         if (req.op === "browser.open") {
+          assertOwner(key, ownerId);
+          if (ownerId) profileOwners.set(key, ownerId);
           return {
             ok: true,
             url: String(req.args.url ?? inspectUrl),
@@ -244,6 +262,8 @@ describe("Wave 3 end-to-end integration", () => {
           };
         }
         if (req.op === "browser.inspect") {
+          assertOwner(key, ownerId);
+          onInspect?.();
           return {
             url: inspectUrl,
             allowed: true,
@@ -255,12 +275,16 @@ describe("Wave 3 end-to-end integration", () => {
               inForm: true,
               disabled: false,
             },
-            fingerprint: inspectFingerprint,
+            fingerprint:
+              req.args.selector === "button[type=submit]" ? inspectFingerprint : "fp_untargeted_page",
           };
         }
         if (req.op === "browser.close") {
+          assertOwner(key, ownerId);
+          profileOwners.delete(key);
           return { closed: true };
         }
+        assertOwner(key, ownerId);
         return { ok: true, url: inspectUrl, title: "Portal" };
       });
 
@@ -325,6 +349,28 @@ describe("Wave 3 end-to-end integration", () => {
             profileId: "portal_crm",
           },
         });
+        expect(fakeRunner.requests[1]).toMatchObject({
+          op: "browser.close",
+          agent: null,
+          scope: { workspaceId, sectorId },
+          args: {
+            profileId: "portal_crm",
+            leaseOwner: fakeRunner.requests[0]?.args.leaseOwner,
+          },
+        });
+
+        const secondNavOk = await port.executeTask({
+          ctx: taskCtx("step_nav_2"),
+          profileId: profile.id,
+          action: "navigate",
+          url: "https://portal.example.com/orders",
+          idempotencyKey: "process:wave3:step_nav_2",
+        });
+        expect(secondNavOk).toMatchObject({
+          kind: "completed",
+          url: "https://portal.example.com/orders",
+        });
+        expect(fakeRunner.requests[2]?.args.leaseOwner).not.toBe(fakeRunner.requests[0]?.args.leaseOwner);
 
         const confirmPause = await port.executeTask({
           ctx: taskCtx("step_approve"),
@@ -379,6 +425,46 @@ describe("Wave 3 end-to-end integration", () => {
           .update(schema.browserSessions)
           .set({ state: "released", releasedAt: currentNow })
           .where(eq(schema.browserSessions.id, confirmPause.payload.leaseId));
+        profileOwners.delete(`${workspaceId}/${sectorId}:portal_crm`);
+
+        inspectFingerprint = "fp_confirm_deadline";
+        const deadlinePause = await port.executeTask({
+          ctx: taskCtx("step_deadline"),
+          profileId: profile.id,
+          action: "click",
+          url: "https://portal.example.com/submit",
+          selector: "button[type=submit]",
+          idempotencyKey: "process:wave3:step_deadline",
+        });
+        expect(deadlinePause.kind).toBe("intervention_required");
+        if (deadlinePause.kind !== "intervention_required") return;
+
+        const [deadlineDecision] = await server.deps.db
+          .select()
+          .from(schema.decisionItems)
+          .where(eq(schema.decisionItems.subjectId, deadlinePause.payload.interventionId));
+        expect(deadlineDecision).toBeDefined();
+        if (!deadlineDecision) return;
+
+        onInspect = () => {
+          currentNow = new Date(currentNow.getTime() + 20 * 60_000);
+          onInspect = null;
+        };
+        const lateApproveRes = await api(owner, "POST", `${base}/decisions/${deadlineDecision.id}/resolve`, {
+          choice: "approve",
+        });
+        expect(lateApproveRes.status).toBe(200);
+        const [lateLease] = await server.deps.db
+          .select()
+          .from(schema.browserSessions)
+          .where(eq(schema.browserSessions.id, deadlinePause.payload.leaseId));
+        expect(lateLease?.state).toBe("expired");
+        const [lateInt] = await server.deps.db
+          .select()
+          .from(schema.browserInterventions)
+          .where(eq(schema.browserInterventions.id, deadlinePause.payload.interventionId));
+        expect(lateInt?.status).not.toBe("done");
+        profileOwners.delete(`${workspaceId}/${sectorId}:portal_crm`);
 
         inspectFingerprint = "fp_confirm_2";
         const rejectPause = await port.executeTask({
@@ -514,10 +600,15 @@ describe("Wave 3 end-to-end integration", () => {
           idempotencyKey: "process:wave3:step_headed_ok",
         });
         expect(headedOk).toMatchObject({ kind: "completed" });
-        expect(fakeRunner.requests.at(-1)).toMatchObject({
+        expect(fakeRunner.requests.at(-2)).toMatchObject({
           op: "browser.open",
           agent: null,
           args: { headed: true, profileId: "portal_crm" },
+        });
+        expect(fakeRunner.requests.at(-1)).toMatchObject({
+          op: "browser.close",
+          agent: null,
+          args: { profileId: "portal_crm" },
         });
 
         fakeRunner.disconnect();

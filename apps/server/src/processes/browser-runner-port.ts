@@ -39,11 +39,11 @@ import {
   type ResumeProcessBrowserInterventionResult,
   resumeProcessBrowserIntervention,
 } from "../runners/browser-interventions";
+import { finalizeTaskBrowserLease } from "../runners/browser-interventions-runner";
 import {
   type AcquireBrowserSessionLeaseResult,
   acquireBrowserSessionLease,
   getBrowserProfile,
-  releaseBrowserSessionLease,
 } from "../runners/browser-profiles";
 import { RunnerCallError, type RunnerHub } from "../runners/hub";
 import {
@@ -131,6 +131,7 @@ interface LeasedTask {
   profile: BrowserProfile;
   lease: BrowserSessionLease;
   url: string;
+  markRunnerUsed?: () => void;
 }
 
 interface RunnableTask extends LeasedTask {
@@ -363,6 +364,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     timeoutMs = task.input.timeoutMs,
   ): Promise<T> {
     const { scope, policy } = await prepareDispatch(task, targetUrl, task.input.action);
+    task.markRunnerUsed?.();
     return hub.call<T>(
       task.profile.runnerId,
       op,
@@ -478,6 +480,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
       effectClass: pauseInput.effectClass,
       instructions: (input.instructions?.trim() || pauseInput.instructions).slice(0, INSTRUCTIONS_MAX),
       actionLabel: input.action,
+      ...(input.selector ? { selector: input.selector } : {}),
       url: pauseInput.page.url,
       pageFingerprint: pauseInput.page.fingerprint,
       ...(pauseInput.summary ? { summary: pauseInput.summary.slice(0, SUMMARY_MAX) } : {}),
@@ -683,7 +686,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
   async function withLease(
     input: BrowserTaskInput,
     profile: BrowserProfile,
-    run: (lease: BrowserSessionLease) => Promise<BrowserTaskOutcome>,
+    run: (lease: BrowserSessionLease, markRunnerUsed: () => void) => Promise<BrowserTaskOutcome>,
   ): Promise<BrowserTaskOutcome> {
     const { workspaceId, sectorId, runId } = input.ctx;
     const acquired = await acquireBrowserSessionLease(deps.db, {
@@ -701,19 +704,23 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     if (!acquired.ok) return acquireRefusal(acquired);
     const { lease } = acquired;
     let handoffToHuman = false;
+    let runnerUsed = false;
     try {
-      const outcome = await run(lease);
+      const outcome = await run(lease, () => {
+        runnerUsed = true;
+      });
       handoffToHuman = outcome.kind === "intervention_required";
       return outcome;
     } finally {
       if (!handoffToHuman) {
-        await releaseBrowserSessionLease(deps.db, {
+        await finalizeTaskBrowserLease(interventionDeps, {
           workspaceId,
           sectorId,
-          leaseId: lease.id,
-          expectedGeneration: lease.generation,
+          profile,
+          lease,
+          runnerUsed,
           now: getNow(),
-        }).catch((err) => log.warn("process_browser.lease_release_failed", { err, leaseId: lease.id }));
+        });
       }
     }
   }
@@ -771,8 +778,8 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     });
     const call = gateCallOf(input, url, effectClass);
     const decision = evaluateEffect(riskOf(ctx), call);
-    return withLease(input, profile, (lease) => {
-      const task = { ...base, lease, headed: precond.headed };
+    return withLease(input, profile, (lease, markRunnerUsed) => {
+      const task = { ...base, lease, headed: precond.headed, markRunnerUsed };
       return runGated(task, call, decision).catch((err) => settleRefusedDispatch(task, err));
     });
   }

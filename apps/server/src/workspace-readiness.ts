@@ -2,7 +2,7 @@ import { type CredentialProvider, can } from "@vanr/contract";
 import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { advisorPairOk, DEFAULT_MODEL, findModel, utilityModel } from "@vanr/engine/models/catalog";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { lockPrincipal, principalOf } from "./agents";
 import type { AppDeps, WorkspaceMember } from "./context";
 import {
@@ -20,6 +20,7 @@ import {
   platformKeyAvailable,
 } from "./models";
 import { listEligibleAccountsForPurpose } from "./runners/ai-accounts";
+import { executorProblem } from "./runners/plans";
 
 const { agents, credentials, workspaces } = schema;
 
@@ -170,14 +171,36 @@ export async function hasWorkspaceHarnessRoute(deps: AppDeps, workspaceId: strin
     workspaceId,
     purpose: "principal",
   });
-  return eligible.some(
+  const candidates = eligible.filter(
     ({ account, grant }) =>
       account.kind === "runner_harness" &&
       account.sharing === "workspace" &&
       grant !== null &&
       account.runnerId !== null &&
+      account.executor !== null &&
       deps.runners?.isOnline(account.runnerId) === true,
   );
+  if (candidates.length === 0) return false;
+  const runnerIds = [...new Set(candidates.map(({ account }) => account.runnerId as string))];
+  const runnerRows = await deps.db
+    .select()
+    .from(schema.runners)
+    .where(
+      and(
+        eq(schema.runners.workspaceId, workspaceId),
+        inArray(schema.runners.id, runnerIds),
+        isNull(schema.runners.revokedAt),
+        isNull(schema.runners.removedAt),
+      ),
+    );
+  const byId = new Map(runnerRows.map((row) => [row.id, row]));
+  return candidates.some(({ account }) => {
+    const runner = account.runnerId ? (byId.get(account.runnerId) ?? null) : null;
+    if (!runner || runner.paused || !account.executor) return false;
+    return (
+      executorProblem(runner, account.executor, (feature) => deps.runners.has(runner.id, feature)) === null
+    );
+  });
 }
 
 export async function resolveWorkspaceReadiness(

@@ -441,11 +441,11 @@ export class CdpBrowser implements BrowserDriver {
     switch (op) {
       case "browser.close": {
         const by = (args as OpArgs<"browser.close">).driver;
-        if (by === "agent")
-          pool.preflightAgentAccess(key, profileId, owner, this.sessions.get(key)?.policy.driver);
+        const guardClose = pool.closeGuard(key, profileId, owner, leaseOwner, by);
+        guardClose(this.sessions.get(key)?.policy.driver);
         await this.closeSession(key, "closed", signal, (s) => {
           sameScope(s.agent, agent);
-          if (by === "agent") pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
+          guardClose(s.policy.driver);
         });
         return { closed: true };
       }

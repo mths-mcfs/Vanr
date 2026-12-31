@@ -1,9 +1,10 @@
-import type { BrowserInterventionDecisionPayload } from "@vanr/contract";
+import type { BrowserInterventionDecisionPayload, BrowserProfile, BrowserSessionLease } from "@vanr/contract";
 import type { BrowserInspectResult, OpArgs } from "@vanr/core/runner-protocol";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray } from "drizzle-orm";
 import { log } from "../logger";
 import { resolveSectorProcessBrowserPolicy } from "../processes/browser-step";
+import { releaseBrowserSessionLease } from "./browser-profiles";
 import type { RunnerHub } from "./hub";
 import {
   type AuthorizedSectorScope,
@@ -72,6 +73,75 @@ export interface LiveInspectScope {
   interventionId: string;
   inspectAction?: InspectAction;
   inspectSelector?: string;
+}
+
+export async function closeRunnerLeaseSession(
+  deps: BrowserInterventionRunnerDeps,
+  target: {
+    workspaceId: string;
+    sectorId: string;
+    runnerId: string;
+    profileKey: string;
+    leaseId: string;
+  },
+  timeoutMs = 10_000,
+): Promise<boolean> {
+  if (!deps.runners) return false;
+  const hub = adaptBrowserRunnerHub(deps.runners as HubLike);
+  if (!hub.isOnline(target.runnerId)) return false;
+  try {
+    const scope = await removalSectorScope(deps.db, {
+      workspaceId: target.workspaceId,
+      sectorId: target.sectorId,
+      agentId: null,
+      runnerId: target.runnerId,
+    });
+    if (!scope) return false;
+    await hub.call(
+      target.runnerId,
+      "browser.close",
+      { profileId: target.profileKey, leaseOwner: target.leaseId },
+      { agent: null, sector: scope, timeoutMs },
+    );
+    return true;
+  } catch (err) {
+    log.warn("process_browser.close_session_failed", {
+      runnerId: target.runnerId,
+      profileKey: target.profileKey,
+      leaseId: target.leaseId,
+      err,
+    });
+    return false;
+  }
+}
+
+export async function finalizeTaskBrowserLease(
+  deps: BrowserInterventionRunnerDeps,
+  input: {
+    workspaceId: string;
+    sectorId: string;
+    profile: Pick<BrowserProfile, "runnerId" | "profileKey">;
+    lease: Pick<BrowserSessionLease, "id" | "generation">;
+    runnerUsed: boolean;
+    now: Date;
+  },
+): Promise<void> {
+  if (input.runnerUsed) {
+    await closeRunnerLeaseSession(deps, {
+      workspaceId: input.workspaceId,
+      sectorId: input.sectorId,
+      runnerId: input.profile.runnerId,
+      profileKey: input.profile.profileKey,
+      leaseId: input.lease.id,
+    });
+  }
+  await releaseBrowserSessionLease(deps.db, {
+    workspaceId: input.workspaceId,
+    sectorId: input.sectorId,
+    leaseId: input.lease.id,
+    expectedGeneration: input.lease.generation,
+    now: input.now,
+  }).catch((err) => log.warn("process_browser.lease_release_failed", { err, leaseId: input.lease.id }));
 }
 
 export async function closeRunnerProfileIfIdle(

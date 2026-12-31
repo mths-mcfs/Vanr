@@ -365,7 +365,7 @@ export class RunnerClient {
   }
 
   private hasHeadedDisplay(): boolean {
-    return hasHeadedDisplay(this.browser, this.opts.browserTest?.displayDeps);
+    return hasHeadedDisplay(this.browser, this.opts?.browserTest?.displayDeps);
   }
 
   private send(frame: RunnerFrame, masks: Masks = [], onSent?: (() => void) | Sent): boolean {
