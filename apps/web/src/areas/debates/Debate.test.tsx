@@ -435,7 +435,7 @@ describe("a debate that can't be read", () => {
   test("one that doesn't exist", async () => {
     await renderApp({ path: PAGE("deb_nope"), signedInAs: "usr_ana" });
     expect(await screen.findByText("This debate isn't here")).toBeDefined();
-    expect(screen.getByRole("link", { name: "All debates" })).toBeDefined();
+    expect(within(screen.getByRole("main")).getByRole("link", { name: "All debates" })).toBeDefined();
   });
 
   test("one in a channel the person doesn't read is the same as one that doesn't exist", async () => {
