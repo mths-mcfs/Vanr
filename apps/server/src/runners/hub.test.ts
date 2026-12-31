@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { getEventListeners } from "node:events";
 import {
+  BROWSER_HEADED_FEATURE,
   INTERACTIVE_TERMINAL_FEATURE,
   MAX_INFLIGHT,
   opArgs,
   type RunnerOp,
+  SECTOR_BROWSER_FEATURE,
   SECTOR_PRINCIPAL_FEATURE,
   SECTOR_SCOPE_FEATURE,
   STAGING_OVERLAY_FEATURE,
@@ -1503,8 +1505,9 @@ describe("the sector itself, with no agent", () => {
     }
   });
 
-  test("a cleanup scope goes only with an op that removes", async () => {
-    const r = await runner("cleanup-runner", ALL);
+  test("a cleanup scope goes only with an op that removes, including browser.close", async () => {
+    const r = await runner("cleanup-runner", [...ALL, SECTOR_BROWSER_FEATURE]);
+    const policy = { driver: "agent" as const, level: "free" as const, sites: [], privateRanges: [] };
     const cleanup = {
       frame: { ...frame, folders: [] },
       agentId: null,
@@ -1516,16 +1519,139 @@ describe("the sector itself, with no agent", () => {
         hub.call("cleanup-runner", "staging.promote", promote, { sector: cleanup }),
         hub.call("cleanup-runner", "validate.run", { argv: ["true"], path: "/srv/app" }, { sector: cleanup }),
         hub.call("cleanup-runner", "staging.create", { path: "/srv/app" }, { sector: cleanup }),
+        hub.call(
+          "cleanup-runner",
+          "browser.open",
+          { url: "https://portal.example.com", policy, profileId: "crm" },
+          { sector: cleanup },
+        ),
+        hub.call(
+          "cleanup-runner",
+          "browser.act",
+          { action: "read", policy, profileId: "crm" },
+          { sector: cleanup },
+        ),
+        hub.call(
+          "cleanup-runner",
+          "browser.inspect",
+          { action: "click", policy, profileId: "crm" },
+          { sector: cleanup },
+        ),
       ];
       for (const out of await Promise.all(refused.map(failure))) expect(out.code).toBe("bad_request");
-      const call = hub.call("cleanup-runner", "staging.discard", promote, { sector: cleanup });
-      const [request] = await r.until(1);
-      expect(request).toMatchObject({ op: "staging.discard", agent: null, args: promote });
-      hub.onResult(socketOf("cleanup-runner"), { id: request?.id as string, ok: true, data: {} });
-      expect(await call).toEqual({});
-      expect(r.frames).toHaveLength(1);
+      const discardCall = hub.call("cleanup-runner", "staging.discard", promote, { sector: cleanup });
+      const [discardReq] = await r.until(1);
+      expect(discardReq).toMatchObject({ op: "staging.discard", agent: null, args: promote });
+      hub.onResult(socketOf("cleanup-runner"), { id: discardReq?.id as string, ok: true, data: {} });
+      expect(await discardCall).toEqual({});
+
+      const closeCall = hub.call(
+        "cleanup-runner",
+        "browser.close",
+        { profileId: "crm", leaseOwner: "bsl_1" },
+        { sector: cleanup },
+      );
+      const frames = await r.until(2);
+      const closeReq = frames[1];
+      expect(closeReq).toMatchObject({
+        op: "browser.close",
+        agent: null,
+        args: { profileId: "crm", leaseOwner: "bsl_1" },
+      });
+      hub.onResult(socketOf("cleanup-runner"), {
+        id: closeReq?.id as string,
+        ok: true,
+        data: { closed: true },
+      });
+      expect(await closeCall).toEqual({ closed: true });
+      expect(r.frames).toHaveLength(2);
     } finally {
       r.ws.close();
+    }
+  });
+
+  test("sector principal browser ops enforce sector.browser.1 and browser.headed.1 capabilities", async () => {
+    const policy = { driver: "agent" as const, level: "free" as const, sites: [], privateRanges: [] };
+    const noBrowser = await runner("sector-no-browser", ALL);
+    const headless = await runner("sector-headless-browser", [...ALL, SECTOR_BROWSER_FEATURE]);
+    const headed = await runner("sector-headed-browser", [
+      ...ALL,
+      SECTOR_BROWSER_FEATURE,
+      BROWSER_HEADED_FEATURE,
+    ]);
+    try {
+      expect(
+        await failure(
+          hub.call(
+            "sector-no-browser",
+            "browser.open",
+            { url: "https://portal.example.com", policy, profileId: "crm" },
+            { sector: self("sector-no-browser") },
+          ),
+        ),
+      ).toMatchObject({ code: "not_allowed" });
+
+      expect(
+        await failure(
+          hub.call(
+            "sector-headless-browser",
+            "browser.open",
+            { url: "https://portal.example.com", policy, profileId: "crm", headed: true },
+            { sector: self("sector-headless-browser") },
+          ),
+        ),
+      ).toMatchObject({ code: "not_allowed" });
+
+      expect(
+        await failure(
+          hub.call(
+            "sector-headless-browser",
+            "browser.open",
+            { url: "https://portal.example.com", policy, profileId: "crm", headless: false },
+            { sector: self("sector-headless-browser") },
+          ),
+        ),
+      ).toMatchObject({ code: "not_allowed" });
+
+      const headlessOpen = hub.call(
+        "sector-headless-browser",
+        "browser.open",
+        { url: "https://portal.example.com", policy, profileId: "crm", leaseOwner: "bsl_1" },
+        { sector: self("sector-headless-browser") },
+      );
+      const [headlessReq] = await headless.until(1);
+      expect(headlessReq).toMatchObject({
+        op: "browser.open",
+        agent: null,
+        scope: frame,
+        args: { url: "https://portal.example.com", profileId: "crm", leaseOwner: "bsl_1" },
+      });
+      hub.onResult(socketOf("sector-headless-browser"), {
+        id: headlessReq?.id as string,
+        ok: true,
+        data: { ok: true, url: "https://portal.example.com", title: "Portal" },
+      });
+      expect(await headlessOpen).toMatchObject({ ok: true });
+
+      const headedOpen = hub.call(
+        "sector-headed-browser",
+        "browser.open",
+        { url: "https://portal.example.com", policy, profileId: "crm", headed: true },
+        { sector: self("sector-headed-browser") },
+      );
+      const [headedReq] = await headed.until(1);
+      expect(headedReq).toMatchObject({ op: "browser.open", agent: null, args: { headed: true } });
+      hub.onResult(socketOf("sector-headed-browser"), {
+        id: headedReq?.id as string,
+        ok: true,
+        data: { ok: true, url: "https://portal.example.com", title: "Portal" },
+      });
+      expect(await headedOpen).toMatchObject({ ok: true });
+      expect(noBrowser.frames).toEqual([]);
+    } finally {
+      noBrowser.ws.close();
+      headless.ws.close();
+      headed.ws.close();
     }
   });
 

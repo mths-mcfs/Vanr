@@ -34,6 +34,7 @@ import { createMailer, type Mailer } from "./mailer";
 import { metrics } from "./metrics";
 import { createProviderLookup, testModelCheck } from "./models";
 import { loadVapid, webPushSender } from "./notify/push";
+import { createSectorBrowserPort } from "./processes/browser-runner-port";
 import { processExecutors } from "./processes/executors";
 import { ProcessMotor, type ProcessMotorOptions } from "./processes/motor";
 import { type AsyncRateLimitStore, createPostgresRateLimitStore } from "./rate-limit";
@@ -443,6 +444,12 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
   });
   const ledger = postgresLedger(db, PRICES);
   const budget = sectorBudget(db);
+  const sectorBrowser = createSectorBrowserPort({
+    db,
+    runners: runnersHub,
+    now,
+    blobs,
+  });
   const { executors, effects } = processExecutors(() => deps, budget);
   const motor = new ProcessMotor(() => deps, {
     budget,
@@ -496,6 +503,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     ),
     ...(opts.assignmentVerifier ? { assignmentVerifier: opts.assignmentVerifier } : {}),
     processes: motor,
+    sectorBrowser,
     ...(rateLimitResource ? { rateLimitStore: rateLimitResource.store } : {}),
   };
   const lookup = createProviderLookup(deps, {
@@ -537,6 +545,7 @@ async function boot(opts: StartOptions, undo: Undo): Promise<RunningServer> {
     { name: "extractPending", run: () => extractPending(deps) },
     { name: "backfillSearch", run: () => backfillSearch(deps) },
     { name: "searchTick", run: () => searchTick(deps) },
+    { name: "expireProcessBrowserInterventions", run: () => sectorBrowser.expireInterventions() },
   ];
   function cycle() {
     work = (async () => {

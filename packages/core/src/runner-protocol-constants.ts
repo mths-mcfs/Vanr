@@ -126,6 +126,15 @@ export const IDEMPOTENT_OPS = [
   "staging.promote",
   "staging.discard",
 ] as const;
+export const SECTOR_BROWSER_OPS = [
+  "browser.open",
+  "browser.act",
+  "browser.inspect",
+  "browser.close",
+] as const;
+export const BROWSER_PROFILE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+export const BROWSER_LEASE_OWNER_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
+export const BROWSER_HUMAN_WAIT_MAX_MS = 2_147_483_647;
 export const SECTOR_PRINCIPAL_OPS = [
   "validate.run",
   "staging.create",
@@ -137,6 +146,7 @@ export const SECTOR_PRINCIPAL_OPS = [
   "inference.start",
   "inference.status",
   "inference.cancel",
+  ...SECTOR_BROWSER_OPS,
 ] as const;
 export const INFERENCE_REQUEST_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 export const INFERENCE_TERMINAL_STATUSES = ["completed", "failed", "canceled", "interrupted"] as const;

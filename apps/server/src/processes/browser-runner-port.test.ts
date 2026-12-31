@@ -291,7 +291,7 @@ describe("executeTask on an allowed portal", () => {
     });
     const [lease] = await leasesOf(fix);
     expect(lease).toMatchObject({ state: "released", holderRunId: fix.runId });
-    expect(ops()).toEqual(["browser.open", "browser.act"]);
+    expect(ops()).toEqual(["browser.open", "browser.act", "browser.close"]);
     expect(calls[1]?.args).toEqual({
       action: "read",
       selector: "#balance",
@@ -299,7 +299,8 @@ describe("executeTask on an allowed portal", () => {
       profileId: fix.profile.profileKey,
       leaseOwner: lease?.id,
     });
-    for (const call of calls) {
+    expect(calls[2]?.args).toEqual({ profileId: fix.profile.profileKey, leaseOwner: lease?.id });
+    for (const call of calls.slice(0, 2)) {
       expect(call.runnerId).toBe(fix.runnerId);
       expect(call.args.profileId).toBe(fix.profile.profileKey);
       expect(call.opts).toMatchObject({
@@ -333,7 +334,7 @@ describe("executeTask on an allowed portal", () => {
       taskOf(fix, { action: "navigate", profileId: profile.id }),
     );
     expect(outcome.kind).toBe("completed");
-    expect(ops()).toEqual(["browser.open"]);
+    expect(ops()).toEqual(["browser.open", "browser.close"]);
     expect(calls[0]?.args).toMatchObject({ url: PORTAL, headed: true, profileId: profile.profileKey });
     expect((await leasesOf(fix))[0]).toMatchObject({ headed: true, state: "released" });
   });
@@ -353,7 +354,7 @@ describe("executeTask on an allowed portal", () => {
     );
     const outcome = await portWith(hub).executeTask(taskOf(fix));
     expect(outcome).toMatchObject({ kind: "refused", code: "site_not_allowed" });
-    expect(ops()).toEqual(["browser.open"]);
+    expect(ops()).toEqual(["browser.open", "browser.close"]);
     const [step] = await stepsOf(fix);
     expect(step?.outcome).toBe("blocked");
     expect(step?.signals.map((signal) => signal.kind)).toContain("override");
@@ -627,7 +628,7 @@ describe("inspection before acting", () => {
     const { hub, calls, ops } = makeHub(inspecting({}));
     const outcome = await portWith(hub).executeTask(taskOf(fix, { action: "click", selector: "#more" }));
     expect(outcome).toMatchObject({ kind: "completed", result: { risk: { readExternal: true } } });
-    expect(ops()).toEqual(["browser.open", "browser.inspect", "browser.act"]);
+    expect(ops()).toEqual(["browser.open", "browser.inspect", "browser.act", "browser.close"]);
     expect(calls[2]?.args).toMatchObject({ action: "click", selector: "#more", expect: "fp_before" });
     await expectReleased(fix);
   });
@@ -660,7 +661,7 @@ describe("inspection before acting", () => {
       kind: "refused",
       code: "site_not_allowed",
     });
-    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect(ops()).toEqual(["browser.open", "browser.inspect", "browser.close"]);
     expect((await stepsOf(fix)).map((step) => step.outcome)).toEqual(["blocked"]);
     await expectReleased(fix);
   });
@@ -707,7 +708,7 @@ describe("inspection before acting", () => {
       code: "site_not_allowed",
     });
     expect(effects).toEqual(["K2", "K3"]);
-    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect(ops()).toEqual(["browser.open", "browser.inspect", "browser.close"]);
     expect((await stepsOf(fix)).map((step) => step.outcome)).toEqual(["blocked"]);
     await expectReleased(fix);
   });
@@ -721,7 +722,7 @@ describe("inspection before acting", () => {
     expect(guarded.calls[2]?.args.expect).toBe("fp_before");
     const older = makeHub(inspecting({}));
     expect((await portWith(older.hub).executeTask(task)).kind).toBe("completed");
-    expect(older.ops()).toEqual(["browser.open", "browser.act"]);
+    expect(older.ops()).toEqual(["browser.open", "browser.act", "browser.close"]);
     expect(older.calls[1]?.args).not.toHaveProperty("expect");
   });
 });
@@ -832,7 +833,7 @@ describe("revalidation before every dispatch", () => {
   ])("never acts when $name during inspection", async ({ interfere, code, logged, lease }) => {
     const { fix, ops, outcome } = await runInterfered("browser.inspect", interfere);
     expect(outcome).toMatchObject({ kind: "refused", code });
-    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect(ops()).toEqual(["browser.open", "browser.inspect", "browser.close"]);
     expect((await stepsOf(fix)).map((step) => step.outcome as string)).toEqual([logged]);
     expect((await leasesOf(fix)).map((row) => row.state as string)).toEqual([lease]);
     expect(await interventionsOf(fix)).toEqual([]);
@@ -844,7 +845,7 @@ describe("revalidation before every dispatch", () => {
   ])("never inspects after an open with the $name", async ({ interfere }) => {
     const { ops, outcome } = await runInterfered("browser.open", interfere);
     expect(outcome).toMatchObject({ kind: "refused", code: "runner_error" });
-    expect(ops()).toEqual(["browser.open"]);
+    expect(ops()).toEqual(["browser.open", "browser.close"]);
   });
 
   test("never opens when the lease expires right after it is acquired", async () => {
@@ -910,7 +911,7 @@ describe("revalidation before every dispatch", () => {
       code: "runner_error",
       message: "Browser inspection did not return a page fingerprint",
     });
-    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect(ops()).toEqual(["browser.open", "browser.inspect", "browser.close"]);
     expect((await stepsOf(fix)).map((step) => step.outcome)).toEqual(["error"]);
     expect((await leasesOf(fix)).map((lease) => lease.state)).toEqual(["released"]);
   });
@@ -939,7 +940,7 @@ describe("revalidation before every dispatch", () => {
       code: "runner_error",
       message: "Browser inspection did not return a page fingerprint",
     });
-    expect(ops()).toEqual(["browser.open", "browser.inspect"]);
+    expect(ops()).toEqual(["browser.open", "browser.inspect", "browser.close"]);
     expect(await interventionsOf(fix)).toEqual([]);
     expect(
       await opened.db

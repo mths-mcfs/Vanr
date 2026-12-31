@@ -4,14 +4,10 @@ import { join } from "node:path";
 import type { HarnessExecutor, RunnerAccess } from "@vanr/contract";
 import {
   type AgentRef,
-  BROWSER_FILL_EXPECT_FEATURE,
-  BROWSER_GUARD_FEATURE,
   type CliStates,
-  CODE_MODE_FEATURE,
   connectUrl,
   HEARTBEAT_MS,
   IDEMPOTENT_OPS,
-  INTERACTIVE_TERMINAL_FEATURE,
   opArgs,
   type RejectReason,
   RUNNER_PROTOCOL,
@@ -27,8 +23,8 @@ import { compareVersions } from "@vanr/engine/runner-update";
 import { z } from "zod";
 import { Access, type Principal, RunnerError, reduceRunnerAccess, scopeKey, sectorPrincipal } from "./access";
 import { detectAcpExecutors } from "./acp-presets";
-import type { BrowserDriver } from "./browser";
-import { CdpBrowser, type CdpBrowserOptions, sentHook } from "./cdp";
+import type { BrowserDriver, BrowserTestOptions } from "./browser";
+import { CdpBrowser, sentHook } from "./cdp";
 import { BROWSER_NO_SANDBOX_ENV, findChrome } from "./chrome";
 import { type CliBins, CliWatch } from "./cli";
 import {
@@ -51,7 +47,6 @@ import {
   type InteractiveTerminalHandle,
   listOp,
   type OpContext,
-  ptyAvailable,
   readOp,
   stagingCreateOp,
   stagingDiffOp,
@@ -73,9 +68,18 @@ import {
 } from "./outbound";
 import { type CommandSandbox, defaultPolicyContext, openSandbox, type PolicyContext } from "./sandbox";
 import { maskSecrets, SecretStore } from "./secrets";
-import { claimSlot, hasSlotFor, heldFrameKey, RUNNER_BASE_FEATURES, RUNNER_SECTOR_OPS } from "./slot-pools";
+import {
+  claimSlot,
+  featuresOf,
+  hasHeadedDisplay,
+  hasSlotFor,
+  heldFrameKey,
+  RUNNER_SECTOR_OPS,
+} from "./slot-pools";
 import { runningBundle, UpdateError, update } from "./update";
 import { openValidator, type Validator } from "./validate-run";
+
+export { featuresOf };
 
 export type ExitReason = "stopped" | "updated" | RejectReason;
 
@@ -96,7 +100,7 @@ export interface RunnerClientOptions {
   home: string;
   executors?: HarnessExecutor[];
   browser?: BrowserDriver | null;
-  browserTest?: Pick<CdpBrowserOptions, "resolve" | "insecureTls">;
+  browserTest?: BrowserTestOptions;
   log?: (line: string) => void;
   bins?: Partial<CliBins>;
   backoffBaseMs?: number;
@@ -112,12 +116,6 @@ export interface RunnerClientOptions {
 const SECTOR_OPS = RUNNER_SECTOR_OPS;
 const SECTOR_SELF_OPS: ReadonlySet<string> = new Set(SECTOR_PRINCIPAL_OPS);
 const IDEMPOTENT: ReadonlySet<string> = new Set(IDEMPOTENT_OPS);
-export const featuresOf = (hasBrowser: boolean, codeMode = true) => [
-  ...(hasBrowser ? [BROWSER_GUARD_FEATURE, BROWSER_FILL_EXPECT_FEATURE] : []),
-  ...RUNNER_BASE_FEATURES,
-  ...(codeMode ? [CODE_MODE_FEATURE] : []),
-  ...(ptyAvailable() ? [INTERACTIVE_TERMINAL_FEATURE] : []),
-];
 
 const UPDATE_RETRY_MS = 30 * 60_000;
 
@@ -366,6 +364,10 @@ export class RunnerClient {
     this.exit(reason);
   }
 
+  private hasHeadedDisplay(): boolean {
+    return hasHeadedDisplay(this.browser, this.opts?.browserTest?.displayDeps);
+  }
+
   private send(frame: RunnerFrame, masks: Masks = [], onSent?: (() => void) | Sent): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     const sent = typeof onSent === "function" ? { ws: this.ws, run: onSent } : onSent;
@@ -375,7 +377,10 @@ export class RunnerClient {
         const hello = assemble(frame, []);
         if (hello?.type !== "hello") return false;
         this.helloNeutral = true;
-        return this.write(serialize(neutralHello(hello, featuresOf(true, this.codeModeEnabled)), []), frame);
+        return this.write(
+          serialize(neutralHello(hello, featuresOf(true, this.codeModeEnabled, true)), []),
+          frame,
+        );
       }
       if (frame.type !== "pong") {
         this.hold(frame, masks, sent);
@@ -497,7 +502,7 @@ export class RunnerClient {
         jobs: known ? this.helloJobs() : [],
         sandbox: this.sandbox.status(),
         ...(this.codeModeEnabled ? { codeMode: true } : {}),
-        features: featuresOf(!!this.browser, this.codeModeEnabled),
+        features: featuresOf(!!this.browser, this.codeModeEnabled, this.hasHeadedDisplay()),
       });
     };
     let welcomed = false;

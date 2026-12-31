@@ -513,6 +513,19 @@ export class BrowserPool {
     this.assertLease(key, profileId, owner);
   }
 
+  closeGuard(
+    key: string,
+    profileId: string | undefined,
+    owner: string,
+    leaseOwner: string | undefined,
+    by: "agent" | undefined,
+  ): (driver: "agent" | "person" | undefined) => void {
+    return (driver) => {
+      if (by === "agent") this.preflightAgentAccess(key, profileId, owner, driver);
+      else if (leaseOwner !== undefined) this.assertLease(key, profileId, leaseOwner);
+    };
+  }
+
   timeoutEvent(key: string, agent: Principal): HumanTimeoutEvent {
     return {
       sessionKey: key,

@@ -126,19 +126,73 @@ describe("Wave 0 runner capability constants and no_slot error code", () => {
 });
 
 describe("durable inference and sector harness protocol", () => {
-  test("includes harness.turn and inference ops in SECTOR_PRINCIPAL_OPS", () => {
+  test("includes harness.turn, inference, and sector browser ops in SECTOR_PRINCIPAL_OPS", () => {
     expect(SECTOR_PRINCIPAL_OPS).toContain("harness.turn");
     expect(SECTOR_PRINCIPAL_OPS).toContain("inference.start");
     expect(SECTOR_PRINCIPAL_OPS).toContain("inference.status");
     expect(SECTOR_PRINCIPAL_OPS).toContain("inference.cancel");
+    expect(SECTOR_PRINCIPAL_OPS).toContain("browser.open");
+    expect(SECTOR_PRINCIPAL_OPS).toContain("browser.act");
+    expect(SECTOR_PRINCIPAL_OPS).toContain("browser.inspect");
+    expect(SECTOR_PRINCIPAL_OPS).toContain("browser.close");
   });
 
-  test("maps feature gates for harness.turn and durable inference ops", () => {
+  test("maps feature gates for harness.turn, durable inference, and sector browser ops", () => {
     expect(featureFor("harness.turn")).toBeNull();
     expect(featureFor("harness.turn", { sector: true })).toBe(SECTOR_HARNESS_FEATURE);
     expect(featureFor("inference.start")).toBe(INFERENCE_DURABLE_FEATURE);
     expect(featureFor("inference.status")).toBe(INFERENCE_DURABLE_FEATURE);
     expect(featureFor("inference.cancel")).toBe(INFERENCE_DURABLE_FEATURE);
+    expect(featureFor("browser.open")).toBeNull();
+    expect(featureFor("browser.open", { sector: true })).toBeNull();
+    expect(featureFor("browser.open", { sector: true, sectorPrincipal: true })).toBe(SECTOR_BROWSER_FEATURE);
+    expect(featureFor("browser.act", { sector: true, sectorPrincipal: true })).toBe(SECTOR_BROWSER_FEATURE);
+    expect(featureFor("browser.inspect", { sector: true, sectorPrincipal: true })).toBe(
+      SECTOR_BROWSER_FEATURE,
+    );
+    expect(featureFor("browser.close", { sector: true, sectorPrincipal: true })).toBe(SECTOR_BROWSER_FEATURE);
+  });
+
+  test("preserves sector browser session and launch fields in browser opArgs", () => {
+    const policy = { driver: "agent" as const, level: "free" as const, sites: [], privateRanges: [] };
+    const openParsed = opArgs["browser.open"].safeParse({
+      url: "https://portal.example.com",
+      policy,
+      profileId: "crm_portal",
+      leaseOwner: "bsl_12345",
+      headless: false,
+      humanWaitTimeoutMs: 120_000,
+    });
+    expect(openParsed.success).toBe(true);
+    if (openParsed.success) {
+      expect(openParsed.data).toMatchObject({
+        profileId: "crm_portal",
+        leaseOwner: "bsl_12345",
+        headless: false,
+        humanWaitTimeoutMs: 120_000,
+      });
+    }
+
+    const closeParsed = opArgs["browser.close"].safeParse({
+      profileId: "crm_portal",
+      leaseOwner: "bsl_12345",
+    });
+    expect(closeParsed.success).toBe(true);
+    if (closeParsed.success) {
+      expect(closeParsed.data).toEqual({ profileId: "crm_portal", leaseOwner: "bsl_12345" });
+    }
+
+    expect(
+      opArgs["browser.open"].safeParse({ url: "https://portal.example.com", policy, profileId: "../bad" })
+        .success,
+    ).toBe(false);
+    expect(
+      opArgs["browser.open"].safeParse({
+        url: "https://portal.example.com",
+        policy,
+        humanWaitTimeoutMs: 0,
+      }).success,
+    ).toBe(false);
   });
 
   test("validates inference opArgs and enforces hasTools when tools are non-empty", () => {

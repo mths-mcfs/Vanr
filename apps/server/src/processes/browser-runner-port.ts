@@ -40,23 +40,33 @@ import {
   resumeProcessBrowserIntervention,
 } from "../runners/browser-interventions";
 import {
-  type AcquireBrowserSessionLeaseResult,
-  acquireBrowserSessionLease,
-  getBrowserProfile,
-  releaseBrowserSessionLease,
-} from "../runners/browser-profiles";
+  clearProfilePendingCloses,
+  finalizeTaskBrowserLease,
+  reconcileStrandedRunnerLeases,
+  recoverStrandedRunnerLeases,
+} from "../runners/browser-interventions-runner";
+import { acquireBrowserSessionLease, getBrowserProfile } from "../runners/browser-profiles";
 import { RunnerCallError, type RunnerHub } from "../runners/hub";
 import {
   type AuthorizedSectorScope,
   authorizeSectorPrincipal,
-  type SectorScopeRefusal,
   sectorPolicyOf,
 } from "../runners/sector-scope";
+import {
+  AUTH_MESSAGES,
+  acquireRefusal,
+  httpUrl,
+  mapRunnerError,
+  type Refused,
+  readableUrl,
+  refused,
+  SITE_REFUSALS,
+  validFingerprint,
+} from "./browser-runner-helpers";
 import {
   type BrowserTaskAction,
   type BrowserTaskInput,
   type BrowserTaskOutcome,
-  type BrowserTaskRefusalCode,
   classifyBrowserTaskEffect,
   resolveSectorProcessBrowserPolicy,
   type SectorBrowserPort,
@@ -68,36 +78,12 @@ type RunnerHubLike = Pick<RunnerHub, "isOnline" | "has" | "call">;
 type InspectAction = AimedAction | "fill";
 type PageResult = BrowserActResult & { fingerprint?: unknown; pageFingerprint?: unknown };
 type PageState = { url: string; fingerprint: string | null };
-type Refused = Extract<BrowserTaskOutcome, { kind: "refused" }>;
 type ActionCheck = { ok: true; url: string; expect?: string } | { ok: false; outcome: BrowserTaskOutcome };
 
 const MAX_WAIT_ACTION_MS = 30_000;
 const WAIT_CALL_ALLOWANCE_MS = 10_000;
 const INSTRUCTIONS_MAX = 4_000;
 const SUMMARY_MAX = 4_000;
-
-const AUTH_MESSAGES: Record<SectorScopeRefusal, string> = {
-  not_found: "Sector was not found",
-  archived: "Sector is archived",
-  paused: "Sector is paused",
-  no_runner_grant: "Runner is not granted to this sector",
-  runner_gone: "Assigned runner is no longer available",
-  no_folder_grant: "Runner folder is not granted to this sector",
-  too_many_grants: "Sector has too many runner grants",
-};
-
-const refused = (code: BrowserTaskRefusalCode, message: string): Refused => ({
-  kind: "refused",
-  code,
-  message,
-});
-
-const SITE_REFUSALS = {
-  private_network: refused("private_network_blocked", "Private network addresses are blocked"),
-  scheme: refused("scheme_blocked", "Only http and https URLs are allowed"),
-  not_allowed: refused("site_not_allowed", "Site is not allowed by the sector browser policy"),
-  read_only: refused("read_only", "Site is read-only under the sector browser policy"),
-};
 
 class DispatchRefusedError extends Error {
   constructor(
@@ -117,10 +103,16 @@ export interface SectorBrowserPortDeps {
   leaseTtlMs?: number;
   humanWaitMs?: number;
   evaluateEffect?: (run: RunRisk, call: GateCall) => GateDecision;
+  onInterventionResumed?: (
+    resumed: Extract<ResumeProcessBrowserInterventionResult, { ok: true }>,
+  ) => Promise<void>;
 }
 
 export interface SectorBrowserRuntimePort extends SectorBrowserPort {
   resumeIntervention(
+    input: ResumeProcessBrowserInterventionInput,
+  ): Promise<ResumeProcessBrowserInterventionResult>;
+  settleInterventionDecision(
     input: ResumeProcessBrowserInterventionInput,
   ): Promise<ResumeProcessBrowserInterventionResult>;
   expireInterventions(input?: ExpireProcessBrowserInterventionsInput): Promise<ExpiredBrowserIntervention[]>;
@@ -131,6 +123,7 @@ interface LeasedTask {
   profile: BrowserProfile;
   lease: BrowserSessionLease;
   url: string;
+  markRunnerUsed?: () => void;
 }
 
 interface RunnableTask extends LeasedTask {
@@ -146,44 +139,6 @@ interface PauseInput {
 }
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
-
-function acquireRefusal(result: Extract<AcquireBrowserSessionLeaseResult, { ok: false }>): Refused {
-  switch (result.reason) {
-    case "no_slot":
-      return refused(
-        "no_slot",
-        `Browser concurrency limit reached (${result.activeCount}/${result.maxConcurrentBrowsers})`,
-      );
-    case "profile_busy":
-      return refused("profile_busy", "Browser profile is in use by another session");
-    case "profile_not_found":
-      return refused("profile_missing", "Browser profile was not found");
-    case "profile_inactive":
-      return refused("profile_inactive", `Browser profile is not active (${result.status})`);
-    case "runner_unavailable":
-      return refused("runner_offline", "Assigned runner is unavailable");
-    case "sector_unavailable":
-      return refused("runner_error", "Sector is unavailable");
-    case "no_runner_grant":
-      return refused("runner_error", AUTH_MESSAGES.no_runner_grant);
-  }
-}
-
-function mapRunnerError(err: unknown): BrowserTaskRefusalCode {
-  if (!(err instanceof RunnerCallError)) return "runner_error";
-  switch (err.code) {
-    case "offline":
-      return "runner_offline";
-    case "no_slot":
-      return "no_slot";
-    case "not_allowed":
-      return "site_not_allowed";
-    case "unsupported":
-      return "missing_browser_feature";
-    default:
-      return "runner_error";
-  }
-}
 
 function isAimed(action: BrowserTaskAction): action is AimedAction {
   switch (action) {
@@ -206,24 +161,6 @@ function consequenceDetailOf(input: BrowserTaskInput): string | undefined {
   return input.action === "select" ? input.text : undefined;
 }
 
-function httpUrl(raw: unknown): URL | null {
-  if (typeof raw !== "string") return null;
-  try {
-    const url = new URL(raw);
-    return url.protocol === "http:" || url.protocol === "https:" ? url : null;
-  } catch {
-    return null;
-  }
-}
-
-function readableUrl(url: string): string {
-  try {
-    return decodeURIComponent(url);
-  } catch {
-    return url;
-  }
-}
-
 function sensitiveHit(res: PageResult): string | null {
   const landed = httpUrl(res.url);
   const category = landed ? sensitiveCategory(landed.hostname) : null;
@@ -231,9 +168,6 @@ function sensitiveHit(res: PageResult): string | null {
   const hit = res.blocked?.find((load) => load.reason === "sensitive" && !load.before);
   return hit ? (hit.detail ?? "sensitive") : null;
 }
-
-const validFingerprint = (value: unknown): string | null =>
-  typeof value === "string" && value.trim().length > 0 ? value : null;
 
 const fingerprintOf = (res: PageResult): string | null =>
   validFingerprint(res.fingerprint) ?? validFingerprint(res.pageFingerprint);
@@ -363,27 +297,56 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     timeoutMs = task.input.timeoutMs,
   ): Promise<T> {
     const { scope, policy } = await prepareDispatch(task, targetUrl, task.input.action);
-    return hub.call<T>(
-      task.profile.runnerId,
-      op,
-      {
-        ...args,
-        policy,
-        profileId: task.profile.profileKey,
-        ...(task.headed ? { headed: true } : {}),
-        leaseOwner: task.lease.id,
-      },
-      {
-        agent: null,
-        sector: scope,
-        signal: task.input.ctx.signal,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      },
-    );
+    try {
+      const res = await hub.call<T>(
+        task.profile.runnerId,
+        op,
+        {
+          ...args,
+          policy,
+          profileId: task.profile.profileKey,
+          ...(task.headed ? { headed: true } : {}),
+          leaseOwner: task.lease.id,
+        },
+        {
+          agent: null,
+          sector: scope,
+          signal: task.input.ctx.signal,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        },
+      );
+      task.markRunnerUsed?.();
+      return res;
+    } catch (err) {
+      if (!(err instanceof RunnerCallError && !err.reached)) task.markRunnerUsed?.();
+      throw err;
+    }
   }
 
-  const openPage = (task: RunnableTask) =>
-    callRunner<PageResult>(task, "browser.open", task.url, { url: task.url });
+  async function openPage(task: RunnableTask): Promise<PageResult> {
+    const { workspaceId, sectorId } = task.input.ctx;
+    const { runnerId, profileKey } = task.profile;
+    try {
+      const res = await callRunner<PageResult>(task, "browser.open", task.url, { url: task.url });
+      clearProfilePendingCloses(deps.db, { workspaceId, sectorId, runnerId, profileKey });
+      return res;
+    } catch (err) {
+      if (!(err instanceof RunnerCallError) || err.code !== "no_slot" || !(await holdsLease(task))) throw err;
+      const recovered = await recoverStrandedRunnerLeases(interventionDeps, {
+        workspaceId,
+        sectorId,
+        runnerId,
+        profileId: task.profile.id,
+        profileKey,
+        currentLeaseId: task.lease.id,
+        currentGeneration: task.lease.generation,
+      });
+      if (!recovered) throw err;
+      const res = await callRunner<PageResult>(task, "browser.open", task.url, { url: task.url });
+      clearProfilePendingCloses(deps.db, { workspaceId, sectorId, runnerId, profileKey });
+      return res;
+    }
+  }
 
   function actOnPage(task: RunnableTask, targetUrl: string, expect?: string): Promise<PageResult> {
     const { action, selector, text, key, timeoutMs } = task.input;
@@ -478,6 +441,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
       effectClass: pauseInput.effectClass,
       instructions: (input.instructions?.trim() || pauseInput.instructions).slice(0, INSTRUCTIONS_MAX),
       actionLabel: input.action,
+      ...(input.selector ? { selector: input.selector } : {}),
       url: pauseInput.page.url,
       pageFingerprint: pauseInput.page.fingerprint,
       ...(pauseInput.summary ? { summary: pauseInput.summary.slice(0, SUMMARY_MAX) } : {}),
@@ -683,7 +647,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
   async function withLease(
     input: BrowserTaskInput,
     profile: BrowserProfile,
-    run: (lease: BrowserSessionLease) => Promise<BrowserTaskOutcome>,
+    run: (lease: BrowserSessionLease, markRunnerUsed: () => void) => Promise<BrowserTaskOutcome>,
   ): Promise<BrowserTaskOutcome> {
     const { workspaceId, sectorId, runId } = input.ctx;
     const acquired = await acquireBrowserSessionLease(deps.db, {
@@ -701,20 +665,23 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     if (!acquired.ok) return acquireRefusal(acquired);
     const { lease } = acquired;
     let handoffToHuman = false;
+    let runnerUsed = false;
     try {
-      const outcome = await run(lease);
+      const outcome = await run(lease, () => {
+        runnerUsed = true;
+      });
       handoffToHuman = outcome.kind === "intervention_required";
       return outcome;
     } finally {
-      if (!handoffToHuman) {
-        await releaseBrowserSessionLease(deps.db, {
+      if (!handoffToHuman)
+        await finalizeTaskBrowserLease(interventionDeps, {
           workspaceId,
           sectorId,
-          leaseId: lease.id,
-          expectedGeneration: lease.generation,
+          profile,
+          lease,
+          runnerUsed,
           now: getNow(),
-        }).catch((err) => log.warn("process_browser.lease_release_failed", { err, leaseId: lease.id }));
-      }
+        });
     }
   }
 
@@ -771,16 +738,47 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     });
     const call = gateCallOf(input, url, effectClass);
     const decision = evaluateEffect(riskOf(ctx), call);
-    return withLease(input, profile, (lease) => {
-      const task = { ...base, lease, headed: precond.headed };
+    return withLease(input, profile, (lease, markRunnerUsed) => {
+      const task = { ...base, lease, headed: precond.headed, markRunnerUsed };
       return runGated(task, call, decision).catch((err) => settleRefusedDispatch(task, err));
     });
+  }
+
+  async function settleInterventionDecision(
+    input: ResumeProcessBrowserInterventionInput,
+  ): Promise<ResumeProcessBrowserInterventionResult> {
+    const resumed = await resumeProcessBrowserIntervention(interventionDeps, input);
+    if (!resumed.ok) return resumed;
+    try {
+      await deps.onInterventionResumed?.(resumed);
+    } finally {
+      await finalizeTaskBrowserLease(interventionDeps, {
+        workspaceId: input.workspaceId,
+        sectorId: input.sectorId,
+        profile: resumed.profile,
+        lease: resumed.lease,
+        runnerUsed: true,
+        now: getNow(),
+      });
+    }
+    return resumed;
   }
 
   return {
     executeTask,
     verifyResume: async (input) => verifyBrowserResumeState(input),
     resumeIntervention: (input) => resumeProcessBrowserIntervention(interventionDeps, input),
-    expireInterventions: (input) => expireProcessBrowserInterventions(interventionDeps, input),
+    settleInterventionDecision,
+    expireInterventions: async (input) => {
+      const expired = await expireProcessBrowserInterventions(interventionDeps, input);
+      await reconcileStrandedRunnerLeases(interventionDeps, {
+        workspaceId: input?.workspaceId,
+        sectorId: input?.sectorId,
+        runnerId: input?.runnerId,
+        now: input?.now ?? getNow(),
+        closeTimeoutMs: input?.closeTimeoutMs,
+      });
+      return expired;
+    },
   };
 }
