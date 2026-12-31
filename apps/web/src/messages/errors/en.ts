@@ -34,4 +34,11 @@ export default {
   "desk.retry_not_allowed": "Only failed messages can be retried.",
   "desk.no_agent": "Assign an agent to this conversation or bridge to suggest a draft.",
   "desk.mail_required": "Connect an active IMAP mailbox in Data sources first.",
+  "ai_account.not_shared": "Offer this personal account to the workspace before granting access.",
+  "ai_account.inactive": "This AI execution account is inactive.",
+  "ai_account.owner_consent_required": "The account owner must consent before an admin can grant access.",
+  "ai_account.owner_consent_revoked": "The account owner revoked workspace consent.",
+  "ai_account.grant_exists": "An active grant already exists for this account and sector scope.",
+  "ai_account.backing_resource_unavailable": "The linked credential or runner is no longer available.",
+  "ai_account.no_active_grant": "No active workspace grant allows this usage.",
 } as const satisfies Catalog;
