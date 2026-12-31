@@ -24,8 +24,8 @@
     display: inline-flex;
     align-items: center;
     padding: var(--vr-space-1) var(--vr-space-3);
-    border: 1px solid var(--vr-border-subtle);
-    border-radius: var(--vr-radius-sm);
+    border: 1px solid var(--vr-line);
+    border-radius: var(--vr-radius-1);
     background-color: var(--vr-bg-raised);
     color: var(--vr-fg);
     font-size: var(--vr-text-sm);
