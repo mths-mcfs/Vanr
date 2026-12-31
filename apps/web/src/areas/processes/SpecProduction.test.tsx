@@ -520,6 +520,57 @@ describe("step input bindings and runner exclusion", () => {
     if (payStep?.kind !== "mutate_workspace") throw new Error("expected mutate_workspace step");
     expect(payStep.config.input?.body).toBe("First\nSecond updated");
   });
+
+  test.each([
+    {
+      name: "reply binding default",
+      customerReturn: {
+        kind: "reply" as const,
+        text: { fromStep: "pay", path: "summary", default: "First\nSecond" },
+      },
+      textbox: "Fallback value for Reply text",
+      extract: (spec: ProcessSpec) =>
+        spec.customerReturn?.kind === "reply" && typeof spec.customerReturn.text !== "string"
+          ? spec.customerReturn.text.default
+          : undefined,
+    },
+    {
+      name: "none reason",
+      customerReturn: { kind: "none" as const, reason: "First\nSecond" },
+      textbox: "Reason",
+      extract: (spec: ProcessSpec) =>
+        spec.customerReturn?.kind === "none" ? spec.customerReturn.reason : undefined,
+    },
+    {
+      name: "handoff reason",
+      customerReturn: { kind: "handoff" as const, reason: "First\nSecond" },
+      textbox: "Reason",
+      extract: (spec: ProcessSpec) =>
+        spec.customerReturn?.kind === "handoff" ? spec.customerReturn.reason : undefined,
+    },
+  ])(
+    "customerReturn $name preserves line breaks across edits",
+    async ({ customerReturn, textbox, extract }) => {
+      const { app } = await openEditor((fake) => {
+        const spec: ProcessSpec = {
+          ...invoiceSpec(),
+          version: 2,
+          triggers: [{ kind: "desk" }],
+          customerReturn,
+        };
+        setPublishedSpec(fake, spec);
+      });
+
+      const ret = within(await screen.findByRole("group", { name: "Customer return" }));
+      const field = ret.getByRole("textbox", { name: textbox });
+      expect(field).toHaveProperty("value", "First\nSecond");
+      await app.user.type(field, " updated");
+      expect(field).toHaveProperty("value", "First\nSecond updated");
+
+      await openCode(app);
+      expect(extract(codeSpec())).toBe("First\nSecond updated");
+    },
+  );
 });
 
 describe("readOnly SpecProduction and BindingInputEditor", () => {

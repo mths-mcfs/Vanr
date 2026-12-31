@@ -198,6 +198,7 @@ export function SpecProduction({
             <TextField
               label={t("doc.customerReturn.reason")}
               hint={t("doc.customerReturn.noneReasonHint")}
+              multiline
               maxLength={2000}
               value={ret.reason ?? ""}
               onChange={(reason) =>
@@ -220,6 +221,7 @@ export function SpecProduction({
             <>
               <TextOrBindingField
                 label={t("doc.customerReturn.reason")}
+                multiline
                 value={ret.reason}
                 steps={stepChoices}
                 onChange={(next) =>

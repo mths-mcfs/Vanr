@@ -270,6 +270,7 @@ function BindingSourceFields({
       {textDefault ? (
         <TextField
           label={t("binding.defaultFor", { field })}
+          multiline
           value={typeof binding.default === "string" ? binding.default : ""}
           onChange={(def) => emitDefault(def.trim() === "" ? undefined : def)}
         />
