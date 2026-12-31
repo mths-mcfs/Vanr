@@ -149,6 +149,8 @@ const deletedPage = z.object({
     .nullable()
     .default(null),
   agentEdits: z.enum(["direct", "propose"]).default("direct"),
+  untrusted: z.boolean().default(false),
+  untrustedReason: z.string().nullable().default(null),
   author: z
     .object({ type: z.enum(["person", "agent"]), id: z.string(), actingFor: z.string().optional() })
     .optional(),
@@ -399,6 +401,8 @@ export const CONTENT_UNDOERS: Record<
         props: page.props,
         access: page.access ?? null,
         agentEdits: page.agentEdits,
+        untrusted: page.untrusted,
+        untrustedReason: page.untrustedReason ?? null,
         author: first?.author,
         createdAt: page.createdAt.toISOString(),
       };
@@ -430,6 +434,8 @@ export const CONTENT_UNDOERS: Record<
             props: p.props,
             access: p.access,
             agentEdits: p.agentEdits,
+            untrusted: p.untrusted,
+            untrustedReason: p.untrusted ? p.untrustedReason : null,
             version: 1,
             updatedBy: author,
             createdAt: new Date(p.createdAt),

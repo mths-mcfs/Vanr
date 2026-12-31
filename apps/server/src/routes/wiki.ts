@@ -62,6 +62,7 @@ import {
   promotePage,
   requireGovernorOf,
 } from "../wiki/official";
+import { promoteWikiPageTrust } from "../wiki/trust";
 import { attachmentsOf, exportVault, importVault, unzipVault } from "../wiki/vault";
 import {
   checkWatcher,
@@ -548,6 +549,13 @@ export function registerWiki(app: Hono<AppEnv>) {
         page: await pageView(c, me, out.page.slug),
       });
     return c.json(out);
+  });
+
+  app.post(`${WORKSPACE}/wiki/pages/:pageId/promote-trust`, async (c) => {
+    const me = requireMember(c);
+    const input = await readWikiJson(c, z.object({ note: z.string().trim().max(1000).optional() }).strict());
+    const saved = await promoteWikiPageTrust(c.get("deps"), me, param(c, "pageId"), input);
+    return c.json(await pageView(c, me, saved.slug));
   });
 
   app.post(`${WORKSPACE}/wiki/pages/:pageId/rename`, async (c) => {

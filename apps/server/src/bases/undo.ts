@@ -36,7 +36,9 @@ const params = z.object({
   updated: z.array(
     z.object({ id: z.string(), before: propsSchema, after: propsSchema, version: z.number().int() }),
   ),
-  removed: z.array(z.object({ props: propsSchema, body: z.string().nullable() })).optional(),
+  removed: z
+    .array(z.object({ props: propsSchema, body: z.string().nullable(), untrusted: z.boolean().optional() }))
+    .optional(),
 });
 type Params = z.infer<typeof params>;
 
@@ -149,7 +151,7 @@ export const BASE_UNDOERS: Record<"base_rows_upserted", Undoer> = {
           await setParams(ops.tx, row, {
             updated,
             created: [],
-            removed: made.map((r) => ({ props: r.props, body: r.body })),
+            removed: made.map((r) => ({ props: r.props, body: r.body, untrusted: r.untrusted })),
           });
         },
         viewer,
@@ -167,7 +169,11 @@ export const BASE_UNDOERS: Record<"base_rows_upserted", Undoer> = {
           const created: string[] = [];
           for (const r of p.removed ?? []) {
             const made = await ops
-              .create({ props: r.props, ...(r.body ? { body: r.body } : {}) })
+              .create({
+                props: r.props,
+                ...(r.body ? { body: r.body } : {}),
+                ...(r.untrusted ? { untrusted: true } : {}),
+              })
               .catch(asChanged);
             created.push(made.id);
           }

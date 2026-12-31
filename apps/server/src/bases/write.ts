@@ -60,6 +60,7 @@ import {
   publishBaseRecalc,
   publishRows,
 } from "./realtime";
+import { resolveRowUntrusted } from "./trust";
 import { pruneConfig, validateViewConfig } from "./view-config";
 
 const {
@@ -501,6 +502,7 @@ export interface RowWrite {
   body?: string;
   afterId?: string | null;
   beforeId?: string | null;
+  untrusted?: boolean;
 }
 
 export interface WriteCtx {
@@ -510,6 +512,7 @@ export interface WriteCtx {
   processRunId?: string;
   viewer?: BaseViewer;
   databaseId?: string;
+  untrusted?: boolean;
 }
 
 const revalidate = (tx: Tx, table: TableRow, viewer?: BaseViewer, databaseId?: string) =>
@@ -558,9 +561,10 @@ async function rowEvents(
   tx: Tx,
   table: TableRow,
   type: RowEventType,
-  rows: readonly { row: Pick<RowRow, "id" | "version">; props?: string[] }[],
+  rows: readonly { row: Pick<RowRow, "id" | "version" | "untrusted">; props?: string[] }[],
   actor: ActorRef,
   processRunId?: string,
+  untrusted?: boolean,
 ) {
   if (!rows.length) return;
   const sectorId = await sectorOf(tx, table);
@@ -579,7 +583,7 @@ async function rowEvents(
       ...(processRunId ? { processRunId } : {}),
     },
     actor,
-    untrusted: false,
+    untrusted: Boolean(row.untrusted || untrusted),
     source: null,
     dedupeKey: type === "base.row_deleted" ? `${type}:${row.id}` : `${type}:${row.id}@${row.version}`,
   }));
@@ -607,6 +611,7 @@ async function addRowTx(tx: Tx, table: TableRow, input: RowWrite, w: WriteCtx): 
     { id, props, createdAt: w.at, createdBy: w.actor, editedAt: w.at, editedBy: w.actor },
     { now: w.at.getTime(), names: w.names, linked: await loadLinked(tx, table, [{ props }]) },
   );
+  const untrusted = resolveRowUntrusted(false, input.untrusted || w.untrusted);
   const [created] = await tx
     .insert(dbRows)
     .values({
@@ -618,6 +623,7 @@ async function addRowTx(tx: Tx, table: TableRow, input: RowWrite, w: WriteCtx): 
       computed,
       body: input.body ?? null,
       calcVersion: table.calcVersion,
+      untrusted,
       createdBy: w.actor,
       editedBy: w.actor,
       createdAt: w.at,
@@ -625,7 +631,15 @@ async function addRowTx(tx: Tx, table: TableRow, input: RowWrite, w: WriteCtx): 
     })
     .returning();
   await noteChanged(tx, table, [id]);
-  await rowEvents(tx, table, "base.row_created", [{ row: created as RowRow }], w.actor, w.processRunId);
+  await rowEvents(
+    tx,
+    table,
+    "base.row_created",
+    [{ row: created as RowRow }],
+    w.actor,
+    w.processRunId,
+    untrusted,
+  );
   return created as RowRow;
 }
 
@@ -670,6 +684,7 @@ export async function createRowTx(
     names: await namesOf(tx, table.workspaceId),
     at: deps.now(),
     ...(input.processRunId ? { processRunId: input.processRunId } : {}),
+    ...(input.untrusted ? { untrusted: true } : {}),
   };
   const row = await addRowTx(tx, table, input, w);
   const afterCommit = async () => {
@@ -723,12 +738,14 @@ export async function updateRowTx(
     },
     { now: w.at.getTime(), names: w.names, linked: await loadLinked(tx, fresh, [{ props }]) },
   );
+  const untrusted = resolveRowUntrusted(current.untrusted, input.untrusted || w.untrusted);
   const [saved] = await tx
     .update(dbRows)
     .set({
       props,
       computed,
       position,
+      untrusted,
       ...(input.body !== undefined ? { body: input.body || null } : {}),
       version: current.version + 1,
       calcVersion: fresh.calcVersion,
@@ -749,6 +766,7 @@ export async function updateRowTx(
     [{ row: saved as RowRow, props: [...new Set(changed)].sort() }],
     w.actor,
     input.processRunId ?? w.processRunId,
+    untrusted,
   );
   return { row: saved as RowRow, before: current };
 }
@@ -838,7 +856,7 @@ async function indexRows(deps: AppDeps, rows: readonly Pick<RowRow, "id">[]) {
 async function insertRowsTx(
   tx: Tx,
   table: TableRow,
-  rows: { props: Props; body?: string | null }[],
+  rows: { props: Props; body?: string | null; untrusted?: boolean }[],
   w: WriteCtx,
 ): Promise<RowRow[]> {
   if (!rows.length) return [];
@@ -870,6 +888,7 @@ async function insertRowsTx(
         ),
         body: r.body ?? null,
         calcVersion: table.calcVersion,
+        untrusted: resolveRowUntrusted(false, r.untrusted || w.untrusted),
         createdBy: w.actor,
         editedBy: w.actor,
         createdAt: w.at,
@@ -890,6 +909,7 @@ async function insertRowsTx(
     subjectKind: "base_table",
     subjectId: table.id,
     actor: w.actor,
+    untrusted: inserted.some((r) => r.untrusted) || Boolean(w.untrusted),
     payload: { databaseId: table.databaseId, tableId: table.id, count: inserted.length },
   });
   return inserted;
@@ -937,8 +957,10 @@ export async function rewriteRows(
   }) => Promise<void>,
   viewer?: BaseViewer,
   databaseId?: string,
+  opts?: { untrusted?: boolean },
 ): Promise<RowRow[]> {
-  const w = await makeWriteCtx(deps, table, actor, undefined, viewer, databaseId);
+  const baseCtx = await makeWriteCtx(deps, table, actor, undefined, viewer, databaseId);
+  const w: WriteCtx = opts?.untrusted ? { ...baseCtx, untrusted: true } : baseCtx;
   const touched: RowRow[] = [];
   const gone: string[] = [];
   await writeTx(deps.db, async (tx) => {
@@ -975,6 +997,7 @@ export interface BulkOp {
   parentVersion?: number;
   props?: Record<string, unknown>;
   text?: Record<string, string>;
+  untrusted?: boolean;
 }
 
 const badBulk = (message: string, params?: Record<string, unknown>) => bad("base.bad_bulk", message, params);
@@ -1136,6 +1159,7 @@ export async function bulkRows(
   actor: ActorRef,
   viewer?: BaseViewer,
   databaseId?: string,
+  opts?: { untrusted?: boolean },
 ): Promise<{ rows: RowRow[]; skipped: number }> {
   if (ops.length > MAX_BULK_ROWS) throw badBulk("Too many rows", { max: MAX_BULK_ROWS });
   const cells = ops.reduce(
@@ -1149,7 +1173,12 @@ export async function bulkRows(
 
   // Fast path strictly for create-only bulks: batched inserts and events in one tx.
   if (ops.length > 0 && ids.length === 0) {
-    const w: WriteCtx = { actor, names: await namesOf(deps.db, table.workspaceId), at: deps.now() };
+    const w: WriteCtx = {
+      actor,
+      names: await namesOf(deps.db, table.workspaceId),
+      at: deps.now(),
+      ...(opts?.untrusted ? { untrusted: true } : {}),
+    };
     const { created, skipped } = await writeTx(deps.db, async (tx) => {
       const fresh = await lockTable(tx, table.id);
       await revalidate(tx, fresh, viewer, databaseId);
@@ -1174,6 +1203,7 @@ export async function bulkRows(
         );
         const chunk = slice.map((props, j) => {
           const id = newId("dbr");
+          const op = ops[i + j];
           return {
             id,
             workspaceId: fresh.workspaceId,
@@ -1187,6 +1217,7 @@ export async function bulkRows(
             ),
             body: null,
             calcVersion: fresh.calcVersion,
+            untrusted: resolveRowUntrusted(false, op?.untrusted || w.untrusted),
             createdBy: w.actor,
             editedBy: w.actor,
             createdAt: w.at,
@@ -1212,6 +1243,7 @@ export async function bulkRows(
         inserted.map((row) => ({ row })),
         w.actor,
         w.processRunId,
+        w.untrusted,
       );
       return { created: inserted, skipped };
     });
@@ -1236,12 +1268,14 @@ export async function bulkRows(
           await update(op.rowId, {
             props: parsed.write,
             ...(op.parentVersion !== undefined ? { parentVersion: op.parentVersion } : {}),
+            ...(op.untrusted ? { untrusted: true } : {}),
           });
-        else await create({ props: parsed.write });
+        else await create({ props: parsed.write, ...(op.untrusted ? { untrusted: true } : {}) });
       }
     },
     viewer,
     databaseId,
+    opts,
   );
   return { rows, skipped };
 }

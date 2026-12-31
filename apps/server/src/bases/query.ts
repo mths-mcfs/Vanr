@@ -82,6 +82,7 @@ export interface QueryCtx {
   now: number;
   me: ActorRef;
   hiddenProps?: ReadonlySet<string>;
+  trustedOnly?: boolean;
 }
 
 type SqlCtx = QueryCtx & { calcVersion?: number };
@@ -379,6 +380,7 @@ function rowsWhere(table: TableRow, q: Narrowing, ctx: QueryCtx): SQL {
   validateFilter(q.within, table.defs);
   const sctx: SqlCtx = { ...ctx, calcVersion: staleCalcVersionFor(table) };
   const conds: SQL[] = [sql`${R.tableId} = ${table.id}`];
+  if (ctx.trustedOnly) conds.push(eq(R.untrusted, false));
   if (q.filter) conds.push(filterSql(q.filter, table.defs, sctx));
   if (q.within) conds.push(filterSql(q.within, table.defs, sctx));
   const search = q.search?.trim();

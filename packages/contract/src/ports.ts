@@ -184,6 +184,8 @@ export interface WikiTxPageWrite {
   policySpec?: WikiPolicySpec | null;
   sectorId?: string | null;
   title: string;
+  untrusted?: boolean;
+  untrustedReason?: string | null;
   /** The version the edit was made over: another edit first fails the write. */
   version?: number;
   workspaceId: string;

@@ -37,6 +37,7 @@ import {
   officialSnapshot,
   type PromotionReport,
 } from "./checks";
+import { recordWikiTrustPromoted } from "./trust";
 import {
   afterWrite,
   bypassesLock,
@@ -378,6 +379,7 @@ export async function promotePage(
       throw promotionChanged();
     if (expect && !sameFaqBudget(liveFaqBudget, report.faqBudget)) throw promotionChanged();
     warnExternalFaqBudget(locked, liveFaqBudget);
+    const at = deps.now();
     const { row: updated } = await writeVersion(
       tx,
       locked.id,
@@ -385,6 +387,7 @@ export async function promotePage(
       {
         author: who,
         canBypassLock: true,
+        clearUntrusted: true,
         note: blocked ? "promoted with an exception" : "promoted",
         doc: { docStatus: "official" },
         event: { action: "promoted", extra: { exception: blocked } },
@@ -397,9 +400,19 @@ export async function promotePage(
           testModel: report.testModel,
         },
       },
-      deps.now(),
+      at,
     );
-    closed = await closeConflicts(tx, updated, me, blocked ? reason : null, deps.now());
+    if (locked.untrusted) {
+      const note = blocked && reason ? { note: reason.slice(0, 1000) } : {};
+      await recordWikiTrustPromoted(
+        tx,
+        updated,
+        who,
+        { promotedByUserId: me.userId, promotedAt: at.toISOString(), ...note },
+        locked.untrustedReason ?? null,
+      );
+    }
+    closed = await closeConflicts(tx, updated, me, blocked ? reason : null, at);
     if (blocked)
       await insertDomainEvent(tx, {
         workspaceId: updated.workspaceId,
@@ -408,6 +421,7 @@ export async function promotePage(
         subjectKind: "wiki_page",
         subjectId: updated.id,
         actor: who,
+        untrusted: updated.untrusted,
         payload: {
           pageId: updated.id,
           version: updated.version,
@@ -646,6 +660,10 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
       ) {
         await lockWorkspaceWikiPromotions(tx, input.workspaceId);
       }
+      const trust = {
+        ...(input.untrusted !== undefined ? { untrusted: input.untrusted } : {}),
+        ...(input.untrustedReason !== undefined ? { untrustedReason: input.untrustedReason } : {}),
+      };
       let row: WikiRow;
       if (input.pageId === null) {
         checkVersion({ ...version, title: input.title }, { title: "" });
@@ -657,7 +675,14 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
         await checkDocChange(tx, input.workspaceId, null, doc, input.actor, input.requesterUserId ?? null);
         row = await insertPage(
           tx,
-          { workspaceId: input.workspaceId, title: input.title, body: input.body, author: input.actor, doc },
+          {
+            workspaceId: input.workspaceId,
+            title: input.title,
+            body: input.body,
+            author: input.actor,
+            doc,
+            ...trust,
+          },
           at,
         );
       } else {
@@ -676,6 +701,7 @@ export function wikiTxWriter(deps: AppDeps): WikiTxWriterPort<Tx> {
           input.version ?? current.version,
           {
             ...version,
+            ...trust,
             title: input.title,
             doc,
             ...(doc.docStatus === "official" ? { event: { action: "promoted" as const } } : {}),

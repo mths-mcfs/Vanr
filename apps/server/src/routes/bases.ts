@@ -51,6 +51,7 @@ import {
 } from "../bases/io";
 import { aggregateRows, MAX_SUMMARIES, queryRows, summarizeRows } from "../bases/query";
 import { publishBase } from "../bases/realtime";
+import { promoteBaseRowTrust } from "../bases/trust";
 import {
   bulkRows,
   createDatabase,
@@ -474,6 +475,16 @@ export function registerBases(app: Hono<AppEnv>) {
     await touchDatabase(deps.db, table.databaseId, deps.now());
     const [safe] = await redactRowsSnapshot(deps.db, table.id, [saved], viewer);
     return c.json(toRow(safe ?? saved, table.databaseId));
+  });
+
+  app.post(`${B}/:baseId/rows/:rowId/promote-trust`, async (c) => {
+    const me = requireMember(c);
+    const deps = c.get("deps");
+    const viewer = viewerOfMember(me);
+    const input = await readBody(c, z.object({ note: z.string().trim().max(1000).optional() }).strict());
+    const saved = await promoteBaseRowTrust(deps, me, idOf(c, "baseId"), idOf(c, "rowId"), input);
+    const [safe] = await redactRowsSnapshot(deps.db, saved.table.id, [saved.row], viewer);
+    return c.json(toRow(safe ?? saved.row, saved.table.databaseId));
   });
 
   app.delete(`${B}/:baseId/rows/:rowId`, async (c) => {

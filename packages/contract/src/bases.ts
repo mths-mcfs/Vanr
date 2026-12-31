@@ -220,6 +220,7 @@ export interface BaseRow {
   position: string;
   props: Record<string, unknown>;
   tableId: string;
+  untrusted?: boolean;
   version: number;
 }
 

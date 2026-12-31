@@ -23,7 +23,7 @@ import {
   type RevisionSnapshot,
 } from "@vanr/core/wiki/provenance";
 import type { BlobStore } from "@vanr/engine/blobs";
-import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
+import { type Db, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, type SQL, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -45,6 +45,9 @@ import {
 } from "./access";
 import { logChange } from "./changes";
 import { checkLinks, inboundFor, namesOf, normalizeTags, reresolveLinks, syncLinks } from "./links";
+import { recordPageUpdated, resolveNewPageTrust, resolveNextPageTrust, templateTrust } from "./trust";
+
+export { recordPageUpdated };
 
 const {
   domainEvents,
@@ -509,6 +512,8 @@ export function toSummary(
     cover: projection ? (projection.cover ?? null) : projectCover(row.cover),
     isTemplate: row.isTemplate,
     favorited: projection?.favorited ?? false,
+    untrusted: row.untrusted,
+    untrustedReason: row.untrustedReason ?? null,
   };
 }
 
@@ -620,6 +625,8 @@ export async function listPageSummaries(
         icon: knowledgePages.icon,
         cover: knowledgePages.cover,
         isTemplate: knowledgePages.isTemplate,
+        untrusted: knowledgePages.untrusted,
+        untrustedReason: knowledgePages.untrustedReason,
       })
       .from(knowledgePages)
       .where(
@@ -691,6 +698,8 @@ export async function listPageSummaries(
       cover: projectCover(row.cover, proj.visibleCoverFiles),
       isTemplate: row.isTemplate,
       favorited: proj.favorites.has(row.id),
+      untrusted: row.untrusted,
+      untrustedReason: row.untrustedReason ?? null,
     }));
   });
 }
@@ -1184,33 +1193,6 @@ export interface DocFields {
   policySpec?: WikiPolicySpec | null;
 }
 
-/** Records `wiki.page_updated` in-tx with IDs and doc fields only (no title/body leak). */
-export async function recordPageUpdated(
-  tx: Tx,
-  page: WikiRow,
-  action: "created" | "updated" | "promoted",
-  actor: ActorRef,
-  extra: Record<string, unknown> = {},
-) {
-  await insertDomainEvent(tx, {
-    workspaceId: page.workspaceId,
-    sectorId: page.sectorId,
-    type: "wiki.page_updated",
-    subjectKind: "wiki_page",
-    subjectId: page.id,
-    actor: { type: actor.type, id: actor.id },
-    payload: {
-      ...extra,
-      pageId: page.id,
-      version: page.version,
-      action,
-      docKind: page.docKind,
-      docStatus: page.docStatus,
-    },
-    dedupeKey: `wiki.page_updated:${page.id}:v${page.version}`,
-  });
-}
-
 export interface NewPage {
   workspaceId: string;
   title: string;
@@ -1229,6 +1211,8 @@ export interface NewPage {
   icon?: string | null;
   cover?: WikiCover | null;
   isTemplate?: boolean;
+  untrusted?: boolean;
+  untrustedReason?: string | null;
 }
 
 export async function createPage(
@@ -1342,6 +1326,7 @@ export async function createPageFromRoute(
     let resolvedBody = input.body;
     let resolvedIcon = checkedIcon;
     let resolvedCover = input.cover;
+    let inheritedTrust: ReturnType<typeof templateTrust>;
 
     if (input.fromTemplateId) {
       const [tmpl] = await tx
@@ -1384,6 +1369,7 @@ export async function createPageFromRoute(
       if (resolvedBody === undefined) {
         resolvedBody = tmpl.body;
         checkLinks(resolvedBody);
+        inheritedTrust = templateTrust(tmpl);
       }
       if (resolvedIcon === undefined) resolvedIcon = tmpl.icon;
       if (resolvedCover === undefined) {
@@ -1413,6 +1399,7 @@ export async function createPageFromRoute(
         icon: resolvedIcon ?? null,
         cover: resolvedCover ?? null,
         isTemplate: input.isTemplate ?? false,
+        ...inheritedTrust,
       },
       at,
     );
@@ -1430,6 +1417,7 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
   checkCoverShape(input.cover);
   const docStatus = input.doc?.docStatus ?? "draft";
   const officialVersion = docStatus === "official" ? 1 : null;
+  const trust = resolveNewPageTrust({ ...input, docStatus });
   const [created] = await tx
     .insert(knowledgePages)
     .values({
@@ -1455,6 +1443,7 @@ export async function insertPage(tx: Tx, input: NewPage, at: Date): Promise<Wiki
       icon: icon ?? null,
       cover: input.cover ?? null,
       isTemplate: input.isTemplate ?? false,
+      ...trust,
       updatedBy: input.author,
       createdAt: at,
       updatedAt: at,
@@ -1705,6 +1694,9 @@ export interface VersionInput {
   bodyFor?: (tx: Tx, page: WikiRow) => Promise<string | null>;
   event?: { action: "promoted"; extra?: Record<string, unknown> };
   promotionMeta?: WikiPromotionMeta | null;
+  untrusted?: boolean;
+  untrustedReason?: string | null;
+  clearUntrusted?: boolean;
 }
 
 export async function savePage(
@@ -1820,6 +1812,7 @@ export async function writeVersion(
       props,
       docStatus: nextDocStatus,
       officialVersion: nextOfficialVersion,
+      ...resolveNextPageTrust(row, { ...input, nextDocStatus }),
       updatedBy: input.author,
       updatedAt: at,
       ...(input.folder !== undefined ? { folder: normalizeFolder(input.folder) } : {}),
@@ -2458,6 +2451,7 @@ export async function applyTemplate(
         icon: nextIcon,
         cover: nextCover,
         note: `applied template "${tmpl.title}"`,
+        ...templateTrust(tmpl),
       },
       at,
     );

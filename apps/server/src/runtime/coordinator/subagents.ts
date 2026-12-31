@@ -10,22 +10,23 @@ import { and, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { workspaceBudgetScope } from "../../agents";
 import {
-  cellText,
   type DatabaseRow,
-  linkedTitles,
+  linkedTitlesWithTrust,
   namesOf,
   normalizeRowProps,
   rowCounts,
   type TableRow,
 } from "../../bases/core";
 import { redactRowComputed, unreadableDerivedPropIds } from "../../bases/derived-access";
-import { type InMemoryRow, queryRows } from "../../bases/query";
+import { queryRows } from "../../bases/query";
+import { untrustedBaseReads } from "../../bases/trust";
 import { canSeeFile, contentOf, textOf, versionOf, visibleFilesSql } from "../../drive/drive";
 import { HttpError } from "../../http";
 import { pluginProvisionedSkillIds } from "../../plugins/skills";
 import { canReadPage, readablePagesSql } from "../../wiki/access";
+import { wikiUntrustedReadReasons } from "../../wiki/trust";
 import { excerptOf } from "../../wiki/wiki";
-import { toFilter } from "../base-tools";
+import { formatBaseRowLine, toFilter } from "../base-tools";
 import { SKILL_PART_CHARS, TOOL_OUTPUT_MAX, type ToolContext, ToolInputError } from "../tools";
 import { coordinatorViewer, findBase, reachesBase } from "./knowledge";
 import { coordinatorRequester, type Requester, scoped, short } from "./requester";
@@ -97,32 +98,6 @@ function propOf(table: TableRow, ref: string): PropDef {
   const def = resolveProp(table.defs, ref);
   if (!def) throw new ToolInputError(`Unknown property "${ref}".`);
   return def;
-}
-
-function baseRowLine(
-  table: TableRow,
-  row: InMemoryRow,
-  names: Awaited<ReturnType<typeof namesOf>>,
-  linked: Record<string, BaseLinkedRow>,
-  mask: (s: string) => string,
-): string {
-  const values: Record<string, string> = {};
-  for (const def of table.defs) {
-    const ids = def.type === "relation" ? row.props[def.id] : undefined;
-    const targetTableId = def.type === "relation" ? def.relation?.tableId : undefined;
-    const rawText = Array.isArray(ids)
-      ? ids
-          .filter((id) => {
-            const entry = linked[String(id)];
-            return Boolean(entry && (!targetTableId || entry.tableId === targetTableId));
-          })
-          .map((id) => `${linked[String(id)]?.title} [${id}]`)
-          .join(", ")
-      : cellText(def, row, names);
-    const text = rawText ? mask(rawText) : "";
-    if (text) values[def.name] = text.length > 500 ? `${text.slice(0, 499)}…` : text;
-  }
-  return JSON.stringify({ id: row.id, parentVersion: row.version, values });
 }
 
 async function filterReachableLinked(
@@ -223,8 +198,12 @@ const searchWikiTool: SubagentTool<{ query: string; limit: number }> = {
       if (await canReadPage(db, viewer, page)) readable.push(page);
     }
     if (readable.length === 0) return "No wiki pages found.";
+    for (const p of readable) for (const reason of wikiUntrustedReadReasons(p)) ctx.risk.raise(reason);
     return readable
-      .map((p) => `${p.slug} · "${mask(p.title)}" · ${short(mask(excerptOf(p.body)), 200)}`)
+      .map(
+        (p) =>
+          `${p.slug}${p.untrusted ? " [untrusted]" : ""} · "${mask(p.title)}" · ${short(mask(excerptOf(p.body)), 200)}`,
+      )
       .join("\n");
   },
 };
@@ -250,7 +229,8 @@ const readWikiPageTool: SubagentTool<{ slug: string }> = {
     if (!page || !(await canReadPage(db, { workspaceId: ctx.workspaceId, userId: r.userId }, page))) {
       throw new ToolInputError(`Page "${input.slug}" not found.`);
     }
-    return `# ${mask(page.title)} (${page.slug}, version ${page.version})\n\n${short(mask(page.body), 8_000)}`;
+    for (const reason of wikiUntrustedReadReasons(page)) ctx.risk.raise(reason);
+    return `# ${mask(page.title)} (${page.slug}, version ${page.version}${page.untrusted ? ", untrusted" : ""})\n\n${short(mask(page.body), 8_000)}`;
   },
 };
 
@@ -465,7 +445,13 @@ const queryBaseTool: SubagentTool<{
     const page = await domain(
       queryRows(db, table, q, { now: nowDate.getTime(), me: personOf(r), hiddenProps }),
     );
-    const linked = await filterReachableLinked(ctx, r, await linkedTitles(db, table, page.rows, v));
+    const lt = await linkedTitlesWithTrust(db, table, page.rows, v);
+    const linked = await filterReachableLinked(ctx, r, lt.linked);
+    const untrustedLinkedBases = [...lt.untrustedRowIds].flatMap((id) =>
+      linked[id]?.databaseId ? [linked[id].databaseId] : [],
+    );
+    const reads = untrustedBaseReads(base.id, page.rows, untrustedLinkedBases);
+    for (const reason of reads) ctx.risk.raise(reason);
     const stale = table.calcDoneVersion < table.calcVersion;
     const displayRows = page.rows.map((row) =>
       redactRowComputed(
@@ -476,8 +462,11 @@ const queryBaseTool: SubagentTool<{
         table,
       ),
     );
-    const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.`;
-    return [head, ...displayRows.map((row) => baseRowLine(table, row, names, linked, mask))].join("\n");
+    const head = `${page.total} rows match${page.nextCursor ? ` (next cursor: ${page.nextCursor})` : ""}.${reads.length ? " [untrusted content present]" : ""}`;
+    return [
+      head,
+      ...displayRows.map((row) => formatBaseRowLine(table, row, names, linked, mask, lt.untrustedRowIds)),
+    ].join("\n");
   },
 };
 

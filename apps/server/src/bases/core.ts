@@ -146,6 +146,7 @@ export function toRow(r: RowRow, databaseId: string): BaseRow {
     computed: r.computed,
     version: r.version,
     hasBody: Boolean(r.body),
+    untrusted: r.untrusted,
     createdAt: iso(r.createdAt),
     createdBy: r.createdBy,
     editedAt: iso(r.editedAt),
@@ -266,12 +267,16 @@ async function relationTargets(
 
 const LOOKUP_CHUNK = 500;
 
-export async function linkedTitles(
+export async function linkedTitlesWithTrust(
   db: Db | Tx,
   table: TableRow,
   rows: readonly Pick<RowRow, "props">[],
   viewer: BaseViewer,
-): Promise<Record<string, BaseLinkedRow>> {
+): Promise<{
+  linked: Record<string, BaseLinkedRow>;
+  untrustedBaseIds: string[];
+  untrustedRowIds: Set<string>;
+}> {
   const want = new Map<string, Set<string>>();
   for (const rel of table.defs) {
     if (rel.type !== "relation" || !rel.relation) continue;
@@ -282,7 +287,9 @@ export async function linkedTitles(
     }
     want.set(rel.relation.tableId, set);
   }
-  const out: Record<string, BaseLinkedRow> = {};
+  const linked: Record<string, BaseLinkedRow> = {};
+  const untrustedBases = new Set<string>();
+  const untrustedRowIds = new Set<string>();
   for (const [tableId, idSet] of want) {
     const ids = [...idSet];
     if (!ids.length) continue;
@@ -300,7 +307,11 @@ export async function linkedTitles(
     if (!t) continue;
     for (let i = 0; i < ids.length; i += LOOKUP_CHUNK) {
       const found = await db
-        .select({ id: dbRows.id, title: sql<string | null>`${dbRows.props} ->> ${t.titlePropId}::text` })
+        .select({
+          id: dbRows.id,
+          title: sql<string | null>`${dbRows.props} ->> ${t.titlePropId}::text`,
+          untrusted: dbRows.untrusted,
+        })
         .from(dbRows)
         .where(
           and(
@@ -309,10 +320,25 @@ export async function linkedTitles(
             inArray(dbRows.id, ids.slice(i, i + LOOKUP_CHUNK)),
           ),
         );
-      for (const f of found) out[f.id] = { title: f.title ?? "", tableId, databaseId: t.databaseId };
+      for (const f of found) {
+        linked[f.id] = { title: f.title ?? "", tableId, databaseId: t.databaseId };
+        if (f.untrusted) {
+          untrustedBases.add(t.databaseId);
+          untrustedRowIds.add(f.id);
+        }
+      }
     }
   }
-  return out;
+  return { linked, untrustedBaseIds: [...untrustedBases], untrustedRowIds };
+}
+
+export async function linkedTitles(
+  db: Db | Tx,
+  table: TableRow,
+  rows: readonly Pick<RowRow, "props">[],
+  viewer: BaseViewer,
+): Promise<Record<string, BaseLinkedRow>> {
+  return (await linkedTitlesWithTrust(db, table, rows, viewer)).linked;
 }
 
 export type Names = (a: PropActor) => string;
@@ -357,7 +383,7 @@ export function rowChunks(
   row: Pick<
     RowRow,
     "id" | "workspaceId" | "props" | "computed" | "body" | "createdAt" | "createdBy" | "editedAt" | "editedBy"
-  > & { calcVersion?: number },
+  > & { calcVersion?: number; untrusted?: boolean },
   names: Names,
   skipPropIds?: ReadonlySet<string>,
 ): ChunkInput[] {
@@ -384,6 +410,7 @@ export function rowChunks(
       updatedAt: row.editedAt.toISOString(),
       createdAt: row.createdAt.toISOString(),
       facets: { has: textFacets(`${title}\n${text}`), is: [DB_ROW_CHUNK_MARKER as never] },
+      ...(row.untrusted ? { untrusted: `base:${table.databaseId}` } : {}),
     },
   ];
 }

@@ -497,6 +497,7 @@ export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
           eq(knowledgePages.workspaceId, workspaceId),
           hasActiveOfficialSql(),
           officialDocKindIs("policy"),
+          eq(knowledgePages.untrusted, false),
           isNull(knowledgePages.deletedAt),
           scope,
         ),
@@ -560,7 +561,7 @@ export function liveBaseFacts(db: Db): BusinessCIPorts["baseFacts"] {
           db,
           table,
           { agg: q.agg, y: q.y ?? null, filter: q.filter ?? null },
-          { now: at.getTime(), me: actor },
+          { now: at.getTime(), me: actor, trustedOnly: true },
         );
         const value = res.groups[0]?.value;
         if (typeof value === "number" && Number.isFinite(value)) out[q.name] = value;
