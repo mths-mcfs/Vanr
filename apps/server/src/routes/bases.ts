@@ -38,7 +38,7 @@ import {
   toTable,
   toView,
 } from "../bases/core";
-import { redactRowComputed, unreadableDerivedPropIds } from "../bases/derived-access";
+import { redactRowComputed, redactRowsSnapshot, unreadableDerivedPropIds } from "../bases/derived-access";
 import {
   createFromCsv,
   createFromXlsx,
@@ -410,8 +410,8 @@ export function registerBases(app: Hono<AppEnv>) {
     const input = await readBody(c, z.object(rowInput).strict());
     const created = await createRow(deps, table, { ...input, actor: me$(me) }, undefined, viewer, row.id);
     await touchDatabase(deps.db, table.databaseId, deps.now());
-    const hiddenProps = await unreadableDerivedPropIds(deps.db, table, viewer);
-    return c.json(toRow(redactRowComputed(created, hiddenProps, table), table.databaseId), 201);
+    const [safe] = await redactRowsSnapshot(deps.db, table.id, [created], viewer);
+    return c.json(toRow(safe ?? created, table.databaseId), 201);
   });
 
   app.post(`${B}/:baseId/tables/:tableId/rows/bulk`, async (c) => {
@@ -431,9 +431,9 @@ export function registerBases(app: Hono<AppEnv>) {
     const input = await readBody(c, z.object({ ops: z.array(op).min(1).max(MAX_BULK_ROWS) }).strict());
     const out = await bulkRows(deps, table, input.ops, me$(me), viewer, row.id);
     await touchDatabase(deps.db, table.databaseId, deps.now());
-    const hiddenProps = await unreadableDerivedPropIds(deps.db, table, viewer);
+    const safeRows = await redactRowsSnapshot(deps.db, table.id, out.rows, viewer);
     return c.json({
-      rows: out.rows.map((r) => toRow(redactRowComputed(r, hiddenProps, table), table.databaseId)),
+      rows: safeRows.map((r) => toRow(r, table.databaseId)),
       skipped: out.skipped,
     } satisfies BaseBulkResult);
   });
@@ -472,8 +472,8 @@ export function registerBases(app: Hono<AppEnv>) {
       db.id,
     );
     await touchDatabase(deps.db, table.databaseId, deps.now());
-    const hiddenProps = await unreadableDerivedPropIds(deps.db, table, viewer);
-    return c.json(toRow(redactRowComputed(saved, hiddenProps, table), table.databaseId));
+    const [safe] = await redactRowsSnapshot(deps.db, table.id, [saved], viewer);
+    return c.json(toRow(safe ?? saved, table.databaseId));
   });
 
   app.delete(`${B}/:baseId/rows/:rowId`, async (c) => {

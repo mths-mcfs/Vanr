@@ -21,7 +21,7 @@ import {
 } from "../mcp-domains";
 import { coordinatorViewer, findBase, reachesBase } from "../runtime/coordinator/knowledge";
 import type { ToolContext } from "../runtime/tools";
-import { dbAccess } from "../search-index";
+import { backfillSearch, dbAccess } from "../search-index";
 import type { RunningServer } from "../server";
 import { resolveWikiMentions, searchWikiMentions } from "../wiki/mentions";
 import { checkWatchersForDatabase, createWatcher, listWatchers } from "../wiki/watchers";
@@ -29,13 +29,14 @@ import {
   type BaseViewer,
   canReadBaseForSectors,
   canReadDatabase,
+  DB_ROW_CHUNK_MARKER,
   isPublicDatabase,
   publicDatabasesSql,
   publicDbRowSql,
   readableDatabasesSql,
 } from "./access";
 import { rowChunks } from "./core";
-import { unreadableDerivedPropIds } from "./derived-access";
+import { redactRowsSnapshot, unreadableDerivedPropIds } from "./derived-access";
 import { exportCsv, exportXlsx, XLSX_MIME } from "./export";
 import { linkedRollupStatus } from "./links";
 import { baseAudience, emitBaseEvent } from "./realtime";
@@ -1741,6 +1742,160 @@ describe("bases unified access guard", () => {
         .where(eq(schema.dbRows.id, tmpOpenRow.id));
       const recalcedDetail = await adminApi.getRow(f.workspaceId, tmpOpen.id, tmpOpenRow.id);
       expect(recalcedDetail.computed.p_rs).toEqual({ err: "bad_rollup" });
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "legacy premise decisions, pre-upgrade db_row chunks, stale formula replacement, and snapshot redaction fail closed",
+    async () => {
+      const f = await seedFixture();
+      const db = server.deps.db;
+      const adminApi = basesApi(f.admin.browser);
+      const outApi = basesApi(f.outsideMember.browser);
+
+      const secTable = f.bases.sector.tables[0];
+      const openTable = f.bases.open.tables[0];
+      if (!secTable || !openTable) throw new Error("missing tables");
+
+      await adminApi.saveSchema(f.workspaceId, f.bases.sector.id, secTable.id, {
+        defs: [...secTable.defs, { id: "p_amt", name: "Amount", type: "number" }],
+        parentVersion: secTable.schemaVersion,
+      });
+      const secRow = await adminApi.createRow(f.workspaceId, f.bases.sector.id, secTable.id, {
+        props: { [secTable.titlePropId]: "HiddenDeal", p_amt: 543210 },
+      });
+      const openSchema = await adminApi.saveSchema(f.workspaceId, f.bases.open.id, openTable.id, {
+        defs: [
+          ...openTable.defs,
+          { id: "p_rel", name: "Deals", type: "relation", relation: { tableId: secTable.id } },
+          {
+            id: "p_roll",
+            name: "Total",
+            type: "rollup",
+            rollup: { relationPropId: "p_rel", targetPropId: "p_amt", fn: "sum" },
+          },
+          {
+            id: "p_f1",
+            name: "Derived",
+            type: "formula",
+            formula: { expression: 'prop("p_roll") + 1', resultType: "number" },
+          },
+        ],
+        parentVersion: openTable.schemaVersion,
+      });
+      const openRow = await adminApi.createRow(f.workspaceId, f.bases.open.id, openTable.id, {
+        props: { [openTable.titlePropId]: "LegacyChunkHolder", p_rel: [secRow.id] },
+      });
+
+      const adminMe = {
+        workspaceId: f.workspaceId,
+        userId: f.admin.user.id,
+        role: "admin" as const,
+        handle: "ana",
+      };
+      const outMe = {
+        workspaceId: f.workspaceId,
+        userId: f.outsideMember.user.id,
+        role: "member" as const,
+        handle: "caio",
+      };
+      const wRow = await createWatcher(server.deps, adminMe, {
+        name: "Legacy Rollup Watcher",
+        databaseId: f.bases.open.id,
+        query: { tableId: openTable.id, agg: "sum", prop: "p_roll" },
+        assertion: { op: "lt", value: 10 },
+      });
+      const legacyDecision = (
+        await enqueueDecision(db, {
+          workspaceId: f.workspaceId,
+          kind: "premise_challenged",
+          title: "Legacy Rollup Watcher",
+          summary: "Sum is 543210",
+          sectorId: null,
+          subjectKind: null,
+          subjectId: null,
+          payload: { watcherId: wRow.id, databaseId: f.bases.open.id, eventId: newId("evt") },
+          dedupeKey: `legacy-dep-${newId("d")}`,
+          createdBy: null,
+        })
+      ).row;
+      expect((await listDecisions(db, outMe)).decisions.some((d) => d.id === legacyDecision.id)).toBe(false);
+      expect((await listDecisions(db, adminMe)).decisions.some((d) => d.id === legacyDecision.id)).toBe(true);
+
+      await db
+        .update(schema.searchChunks)
+        .set({
+          text: "Total: 543210 LegacyPreUpgradeToken",
+          tsv: sql`to_tsvector('simple', 'LegacyChunkHolder Total 543210 LegacyPreUpgradeToken')`,
+          isFacets: [],
+        })
+        .where(
+          and(eq(schema.searchChunks.sourceKind, "db_row"), eq(schema.searchChunks.sourceId, openRow.id)),
+        );
+      const beforeBackfill = await server.deps.search.search(
+        { workspaceId: f.workspaceId, userId: f.outsideMember.user.id },
+        "LegacyPreUpgradeToken",
+        { kinds: ["db_row"] },
+      );
+      expect(beforeBackfill).toHaveLength(0);
+      await backfillSearch(server.deps);
+      const [rebuiltChunk] = await db
+        .select()
+        .from(schema.searchChunks)
+        .where(
+          and(eq(schema.searchChunks.sourceKind, "db_row"), eq(schema.searchChunks.sourceId, openRow.id)),
+        );
+      expect(rebuiltChunk?.isFacets).toContain(DB_ROW_CHUNK_MARKER);
+      expect(rebuiltChunk?.text).not.toContain("543210");
+      expect(rebuiltChunk?.text).not.toContain("LegacyPreUpgradeToken");
+      const afterBackfill = await server.deps.search.search(
+        { workspaceId: f.workspaceId, userId: f.outsideMember.user.id },
+        "LegacyChunkHolder",
+        { kinds: ["db_row"] },
+      );
+      expect(afterBackfill.map((h) => h.source.id)).toContain(openRow.id);
+
+      await db
+        .update(schema.dbTables)
+        .set({
+          defs: openSchema.defs.map((d) =>
+            d.id === "p_f1"
+              ? {
+                  id: "p_f1",
+                  name: "Derived",
+                  type: "formula",
+                  formula: { expression: "42", resultType: "number" },
+                }
+              : d,
+          ),
+          calcVersion: openSchema.recalc.version + 1,
+          calcDoneVersion: openSchema.recalc.version,
+        })
+        .where(eq(schema.dbTables.id, openTable.id));
+      const staleGet = await outApi.getRow(f.workspaceId, f.bases.open.id, openRow.id);
+      expect(staleGet.computed.p_f1).toBeUndefined();
+      const staleProbe = await outApi.query(f.workspaceId, f.bases.open.id, openTable.id, {
+        filter: { prop: "p_f1", op: "eq", value: 543211 },
+      });
+      expect(staleProbe.total).toBe(0);
+
+      await db
+        .update(schema.dbTables)
+        .set({
+          defs: openSchema.defs,
+          calcVersion: openSchema.recalc.version,
+          calcDoneVersion: openSchema.recalc.version,
+        })
+        .where(eq(schema.dbTables.id, openTable.id));
+      const [dbRow] = await db.select().from(schema.dbRows).where(eq(schema.dbRows.id, openRow.id));
+      if (!dbRow) throw new Error("missing dbRow");
+      const [redacted] = await redactRowsSnapshot(db, openTable.id, [dbRow], {
+        workspaceId: f.workspaceId,
+        userId: f.outsideMember.user.id,
+      });
+      expect(redacted?.computed.p_roll).toBeUndefined();
+      expect(redacted?.computed.p_f1).toBeUndefined();
     },
     SERVER_TEST_MS,
   );

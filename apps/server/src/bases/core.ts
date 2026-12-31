@@ -22,6 +22,7 @@ import { log } from "../logger";
 import { readablePagesSql, type WikiViewer } from "../wiki/access";
 import {
   type BaseViewer,
+  DB_ROW_CHUNK_MARKER,
   publicDatabasesSql,
   readableDatabaseById,
   readableDatabasesSql,
@@ -381,7 +382,7 @@ export function rowChunks(
       authorId: actorKey(row.createdBy),
       updatedAt: row.editedAt.toISOString(),
       createdAt: row.createdAt.toISOString(),
-      facets: { has: textFacets(`${title}\n${text}`) },
+      facets: { has: textFacets(`${title}\n${text}`), is: [DB_ROW_CHUNK_MARKER as never] },
     },
   ];
 }

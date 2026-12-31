@@ -4,7 +4,7 @@ import type { PropDef } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { type BaseViewer, publicDatabasesSql, readableDatabasesSql } from "./access";
-import { relationTableIds, type TableRow, type Tx } from "./core";
+import { type RowRow, relationTableIds, type TableRow, type Tx } from "./core";
 
 const { dbCalcDirty, dbDatabases, dbRows: R, dbTables } = schema;
 
@@ -190,11 +190,14 @@ export function nonPublicDerivedPropIds(db: Queryable, table: TableRow): Promise
   return computeHiddenDerivedPropIds(db, table, publicDatabasesSql(table.workspaceId));
 }
 
-export function redactRowComputed<T extends { computed: Record<string, unknown> }>(
+export function redactRowComputed<T extends { computed: Record<string, unknown>; calcVersion?: number }>(
   row: T,
   hiddenProps?: ReadonlySet<string>,
   table?: Pick<TableRow, "defs" | "calcVersion">,
 ): T {
+  if (table && row.calcVersion !== undefined && row.calcVersion < table.calcVersion) {
+    return Object.keys(row.computed).length ? { ...row, computed: {} } : row;
+  }
   let next: Record<string, unknown> | null = null;
   const drop = (id: string) => {
     if (id in row.computed && (!next || id in next)) {
@@ -216,12 +219,50 @@ export function redactRowComputed<T extends { computed: Record<string, unknown> 
   return next ? { ...row, computed: next } : row;
 }
 
-export function derivedCellSql(def: PropDef, hiddenProps?: ReadonlySet<string>): SQL {
+export async function redactRowsSnapshot(
+  db: Db,
+  tableId: string,
+  rows: readonly RowRow[],
+  viewer: BaseViewer,
+): Promise<RowRow[]> {
+  if (!rows.length) return [];
+  return db.transaction(
+    async (tx) => {
+      const [freshTable] = await tx
+        .select()
+        .from(dbTables)
+        .where(and(eq(dbTables.id, tableId), eq(dbTables.workspaceId, viewer.workspaceId)))
+        .limit(1);
+      if (!freshTable) return rows.map((r) => ({ ...r, computed: {} }));
+      const hiddenProps = await unreadableDerivedPropIds(tx, freshTable, viewer);
+      const currentRows = await tx
+        .select()
+        .from(R)
+        .where(
+          and(
+            eq(R.tableId, freshTable.id),
+            eq(R.workspaceId, viewer.workspaceId),
+            inArray(
+              R.id,
+              rows.map((r) => r.id),
+            ),
+          ),
+        );
+      const byId = new Map(currentRows.map((r) => [r.id, r]));
+      return rows.map((r) => redactRowComputed(byId.get(r.id) ?? r, hiddenProps, freshTable));
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
+}
+
+export function derivedCellSql(def: PropDef, hiddenProps?: ReadonlySet<string>, calcVersion?: number): SQL {
   if (hiddenProps?.has(def.id)) return sql`null::jsonb`;
   switch (def.type) {
     case "formula":
     case "rollup":
-      return sql`(case when (${R.computed} -> ${def.id}::text) ->> 'err' is not null then null else ${R.computed} -> ${def.id}::text end)`;
+      return calcVersion !== undefined
+        ? sql`(case when ${R.calcVersion} < ${calcVersion} or (${R.computed} -> ${def.id}::text) ->> 'err' is not null then null else ${R.computed} -> ${def.id}::text end)`
+        : sql`(case when (${R.computed} -> ${def.id}::text) ->> 'err' is not null then null else ${R.computed} -> ${def.id}::text end)`;
     case "creator":
       return sql`${R.createdBy}`;
     case "editor":
@@ -251,18 +292,18 @@ function dayOfTextSql(text: SQL): SQL {
   return sql`(case when strpos(${text}, 'T') = 0 then left(${text}, 10) else to_char(${instantOfSql(text)} at time zone 'UTC', 'YYYY-MM-DD') end)`;
 }
 
-export function dayOfSql(def: PropDef, hidden?: ReadonlySet<string>): SQL {
+export function dayOfSql(def: PropDef, hidden?: ReadonlySet<string>, calcVersion?: number): SQL {
   if (def.type === "created_time") return sql`to_char(${R.createdAt} at time zone 'UTC', 'YYYY-MM-DD')`;
   if (def.type === "edited_time") return sql`to_char(${R.editedAt} at time zone 'UTC', 'YYYY-MM-DD')`;
-  return dayOfTextSql(sql`(${derivedCellSql(def, hidden)} ->> 'start')`);
+  return dayOfTextSql(sql`(${derivedCellSql(def, hidden, calcVersion)} ->> 'start')`);
 }
 
-export function endDayOfSql(def: PropDef, hidden?: ReadonlySet<string>): SQL {
+export function endDayOfSql(def: PropDef, hidden?: ReadonlySet<string>, calcVersion?: number): SQL {
   if (def.type === "created_time" || def.type === "edited_time") return sql`null::text`;
-  return sql`nullif(${dayOfTextSql(sql`(${derivedCellSql(def, hidden)} ->> 'end')`)}, '')`;
+  return sql`nullif(${dayOfTextSql(sql`(${derivedCellSql(def, hidden, calcVersion)} ->> 'end')`)}, '')`;
 }
 
-export function isEmptyPropSql(def: PropDef, hidden?: ReadonlySet<string>): SQL {
+export function isEmptyPropSql(def: PropDef, hidden?: ReadonlySet<string>, calcVersion?: number): SQL {
   if (def.type === "created_time" || def.type === "edited_time") return sql`false`;
-  return emptyOfSql(derivedCellSql(def, hidden));
+  return emptyOfSql(derivedCellSql(def, hidden, calcVersion));
 }

@@ -208,7 +208,7 @@ export async function queryBaseRead(
   const allColumns: ColumnMeta[] = table.defs.map((d) => ({ id: d.id, name: d.name, type: d.type }));
   const allItems: QueryRowItem[] = page.rows.map((r) => ({
     id: r.id,
-    values: rowValues(table, redactRowComputed(r, hiddenProps), names, linked),
+    values: rowValues(table, redactRowComputed(r, hiddenProps, table), names, linked),
   }));
   const serializeWithColumns = (
     columns: ColumnMeta[],
@@ -323,7 +323,8 @@ export async function readBaseMarkdown(
     return `## Columns\n${lines.join("\n")}${note}`;
   };
   const allRowLines = page.rows.map(
-    (r) => `- ${r.id}: ${JSON.stringify(rowValues(table, redactRowComputed(r, hiddenProps), names, linked))}`,
+    (r) =>
+      `- ${r.id}: ${JSON.stringify(rowValues(table, redactRowComputed(r, hiddenProps, table), names, linked))}`,
   );
   const fullColsSection = formatColsSection(allColLines, false);
   const fullRowsSection = allRowLines.length
@@ -352,7 +353,7 @@ export async function readBaseMarkdown(
     const first = page.rows[0];
     const rowHeader = `${prefix}\n\n## Rows (showing 1 of ${page.total})\n- ${first.id}: `;
     const budget = Math.max(0, MAX_TEXT - rowHeader.length);
-    const values = rowValues(table, redactRowComputed(first, hiddenProps), names, linked);
+    const values = rowValues(table, redactRowComputed(first, hiddenProps, table), names, linked);
     const kept: Record<string, string> = {};
     for (const [k, v] of Object.entries(values)) {
       const short = v.length > 60 ? `${v.slice(0, 59)}…` : v;

@@ -17,10 +17,13 @@ const {
   knowledgeWatchers,
   members,
   projects,
+  searchChunks,
   sectorGrants,
   sectorMembers,
   sectors,
 } = schema;
+
+export const DB_ROW_CHUNK_MARKER = "db_row_v2";
 
 type DatabaseRow = typeof dbDatabases.$inferSelect;
 type TableRow = typeof dbTables.$inferSelect;
@@ -466,6 +469,12 @@ export function readableDbRowSql(viewer: BaseViewer, sourceId: SQL): SQL {
     where "acl_db_row"."id" = ${sourceId}
       and "acl_db_row"."workspace_id" = ${viewer.workspaceId}
       and ${readableDatabasesSql(viewer)}
+      and exists (
+        select 1 from ${searchChunks} "acl_db_chunk"
+        where "acl_db_chunk"."source_kind" = 'db_row'
+          and "acl_db_chunk"."source_id" = "acl_db_row"."id"
+          and "acl_db_chunk"."is_facets" @> array[${DB_ROW_CHUNK_MARKER}]::text[]
+      )
   )`;
 }
 
@@ -480,6 +489,12 @@ export function publicDbRowSql(sourceId: SQL): SQL {
       and ${dbDatabases.workspaceId} = "acl_db_row"."workspace_id"
     where "acl_db_row"."id" = ${sourceId}
       and ${publicDatabasesSql()}
+      and exists (
+        select 1 from ${searchChunks} "acl_db_chunk"
+        where "acl_db_chunk"."source_kind" = 'db_row'
+          and "acl_db_chunk"."source_id" = "acl_db_row"."id"
+          and "acl_db_chunk"."is_facets" @> array[${DB_ROW_CHUNK_MARKER}]::text[]
+      )
   )`;
 }
 
@@ -508,7 +523,10 @@ export function readableDecisionBasesSql(viewer: BaseViewer, kindCol: SQL, paylo
   )`;
   const readsLegacyPremise = sql`(
     ${kindCol} is distinct from 'premise_challenged'
-    or ${payloadCol}->>'databaseId' is not null
+    or (
+      ${payloadCol}->>'databaseId' is not null
+      and jsonb_typeof(${payloadCol}->'depDatabaseIds') = 'array'
+    )
     or (
       ${payloadCol}->>'watcherId' is not null
       and exists (
@@ -520,15 +538,27 @@ export function readableDecisionBasesSql(viewer: BaseViewer, kindCol: SQL, paylo
             where ${dbDatabases.id} = kw.database_id
               and ${accessSql}
           )
-          and (
-            kw.query_json->>'tableId' is null
-            or exists (
-              select 1 from ${dbTables} t
-              inner join ${dbDatabases} on ${dbDatabases.id} = t.database_id
-              where t.id = kw.query_json->>'tableId'
-                and t.workspace_id = ${viewer.workspaceId}
-                and ${accessSql}
-            )
+          and exists (
+            select 1 from ${dbTables} t
+            inner join ${dbDatabases} on ${dbDatabases.id} = t.database_id
+            where t.workspace_id = ${viewer.workspaceId}
+              and (
+                (kw.query_json->>'tableId' is not null and t.id = kw.query_json->>'tableId')
+                or (kw.query_json->>'tableId' is null and t.database_id = kw.database_id)
+              )
+              and ${accessSql}
+              and not exists (
+                select 1 from jsonb_array_elements(t.defs) as def_el(d)
+                where def_el.d->>'type' = 'relation'
+                  and def_el.d->'relation'->>'tableId' is not null
+                  and not exists (
+                    select 1 from ${dbTables} rt
+                    inner join ${dbDatabases} on ${dbDatabases.id} = rt.database_id
+                    where rt.id = def_el.d->'relation'->>'tableId'
+                      and rt.workspace_id = ${viewer.workspaceId}
+                      and ${accessSql}
+                  )
+              )
           )
       )
     )

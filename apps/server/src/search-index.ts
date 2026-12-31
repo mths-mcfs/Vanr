@@ -24,6 +24,7 @@ import { type Db, schema } from "@vanr/engine/db";
 import type { GraphEdge } from "@vanr/engine/search-graph";
 import { PgSearchIndex, type UpsertEntry } from "@vanr/engine/search-pg";
 import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { DB_ROW_CHUNK_MARKER } from "./bases/access";
 import { type Names, namesOf, type RowRow, rowChunks, type TableRow } from "./bases/core";
 import type { Config } from "./config";
 import type { AppDeps } from "./context";
@@ -993,7 +994,12 @@ export async function backfillSearch(deps: Pick<AppDeps, "db" | "search">, batch
       await deps.db.execute(sql`
         select t.id from ${dbRows} t
         where t.id > ${rowAfter}
-          and not exists (select 1 from ${searchChunks} c where c.source_kind = 'db_row' and c.source_id = t.id)
+          and not exists (
+            select 1 from ${searchChunks} c
+            where c.source_kind = 'db_row'
+              and c.source_id = t.id
+              and c.is_facets @> array[${DB_ROW_CHUNK_MARKER}]::text[]
+          )
         order by t.id
         limit ${batch}`),
     ).map((r) => String(r.id));

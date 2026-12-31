@@ -169,7 +169,7 @@ export const fromPremiseChallenged = (p: {
     eventId: p.eventId,
     ...(p.databaseId ? { databaseId: p.databaseId } : {}),
     ...(p.sourceDatabaseId ? { sourceDatabaseId: p.sourceDatabaseId } : {}),
-    ...(p.depDatabaseIds?.length ? { depDatabaseIds: [...new Set(p.depDatabaseIds)] } : {}),
+    depDatabaseIds: [...new Set(p.depDatabaseIds ?? [])],
     ...(p.hostPageId ? { hostPageId: p.hostPageId } : {}),
     ...(p.sourceHostPageId ? { sourceHostPageId: p.sourceHostPageId } : {}),
   },

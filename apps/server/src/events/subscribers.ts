@@ -218,7 +218,7 @@ export function premiseChallengedDecisions(deps: AppDeps): Subscriber {
                 eventId: event.id,
                 databaseId: watcher.databaseId,
                 ...(sourceDatabaseId ? { sourceDatabaseId } : {}),
-                ...(depDatabaseIds.length ? { depDatabaseIds } : {}),
+                depDatabaseIds,
               },
               dedupeKey,
               createdBy: null,
