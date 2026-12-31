@@ -1334,6 +1334,63 @@ describe("browser session lease concurrency and lifecycle", () => {
     if (!delayedAcquire.ok) return;
     expect(acquireTxEnteredAt).toBeGreaterThan(0);
     expect(new Date(delayedAcquire.lease.acquiredAt).getTime()).toBeGreaterThanOrEqual(acquireTxEnteredAt);
+
+    let sessionLockFinishedAt = 0;
+    const dbWithDelayedSessionLock = new Proxy(opened.db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return (cb: (tx: Parameters<Parameters<OpenDb["db"]["transaction"]>[0]>[0]) => Promise<unknown>) =>
+            target.transaction((tx) => {
+              const wrappedTx = new Proxy(tx, {
+                get(txTarget, txProp, txReceiver) {
+                  if (txProp === "select") {
+                    return (...selectArgs: unknown[]) => {
+                      const builder = (
+                        txTarget.select as unknown as (...a: unknown[]) => Record<string, unknown>
+                      )(...selectArgs);
+                      const origFrom = builder.from as (tbl: unknown) => Record<string, unknown>;
+                      builder.from = (tbl: unknown) => {
+                        const q = origFrom.call(builder, tbl);
+                        if (tbl === schema.browserSessions && typeof q.for === "function") {
+                          const origFor = q.for as (...fArgs: unknown[]) => PromiseLike<unknown>;
+                          q.for = (...fArgs: unknown[]) => {
+                            const p = origFor.apply(q, fArgs);
+                            return Promise.resolve(p).then(async (rows) => {
+                              await Bun.sleep(120);
+                              sessionLockFinishedAt = Date.now();
+                              return rows;
+                            });
+                          };
+                        }
+                        return q;
+                      };
+                      return builder;
+                    };
+                  }
+                  return Reflect.get(txTarget, txProp, txReceiver);
+                },
+              });
+              return cb(wrappedTx);
+            });
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const p3 = await createSampleProfile(fix);
+    const delayedOnSessionLock = await acquireBrowserSessionLease(dbWithDelayedSessionLock, {
+      workspaceId: wsA,
+      sectorId: fix.sectorId,
+      profileId: p3.id,
+      ttlMs: 80,
+      maxConcurrentBrowsers: 4,
+    });
+    expect(delayedOnSessionLock.ok).toBe(true);
+    if (!delayedOnSessionLock.ok) return;
+    expect(sessionLockFinishedAt).toBeGreaterThan(0);
+    expect(new Date(delayedOnSessionLock.lease.acquiredAt).getTime()).toBeGreaterThanOrEqual(
+      sessionLockFinishedAt,
+    );
+    expect(new Date(delayedOnSessionLock.lease.expiresAt).getTime()).toBeGreaterThan(sessionLockFinishedAt);
   });
 
   test.skipIf(!process.env.VANR_TEST_POSTGRES_URL)(
@@ -1486,6 +1543,135 @@ describe("browser session lease concurrency and lifecycle", () => {
           404,
           "not_found",
         );
+
+        const sweepRace = await seedScenario("sweep_race");
+        const sweepP2 = await createBrowserProfile(pgA.db, {
+          workspaceId,
+          sectorId: sweepRace.sectorId,
+          runnerId,
+          profileKey: "pg_sweep_race_2",
+          label: "PG sweep race 2",
+        });
+        const oldAcquire = await acquireBrowserSessionLease(pgA.db, {
+          workspaceId,
+          sectorId: sweepRace.sectorId,
+          profileId: sweepRace.profile.id,
+          ttlMs: 40,
+          now: new Date(Date.now() - 10_000),
+        });
+        expect(oldAcquire.ok).toBe(true);
+        if (!oldAcquire.ok) return;
+        let markSessionLocked!: () => void;
+        let markSessionLockFailed!: (err: unknown) => void;
+        const sessionLocked = new Promise<void>((resolve, reject) => {
+          markSessionLocked = resolve;
+          markSessionLockFailed = reject;
+        });
+        let acqAfterSweepDone = false;
+        let sweepCommittedAt = 0;
+        let acqAfterSweepPromise: Promise<Awaited<ReturnType<typeof acquireBrowserSessionLease>>> | undefined;
+        const sweepHoldPromise = pgB.db.transaction(async (tx) => {
+          try {
+            await tx
+              .select({ id: schema.browserSessions.id })
+              .from(schema.browserSessions)
+              .where(eq(schema.browserSessions.id, oldAcquire.lease.id))
+              .for("update");
+            markSessionLocked();
+          } catch (err) {
+            markSessionLockFailed(err);
+            throw err;
+          }
+          const deadline = Date.now() + 5_000;
+          while (!acqAfterSweepDone && Date.now() < deadline) {
+            const rows = await tx.execute(sql`
+              select pid
+              from pg_stat_activity
+              where datname = current_database()
+                and pid <> pg_backend_pid()
+                and wait_event_type = 'Lock'
+            `);
+            if (Array.isArray(rows) && rows.length > 0) break;
+            await Bun.sleep(10);
+          }
+          await Bun.sleep(200);
+          await tx
+            .update(schema.browserSessions)
+            .set({ state: "expired", releasedAt: new Date() })
+            .where(eq(schema.browserSessions.id, oldAcquire.lease.id));
+          sweepCommittedAt = Date.now();
+        });
+        try {
+          await sessionLocked;
+          acqAfterSweepPromise = acquireBrowserSessionLease(pgA.db, {
+            workspaceId,
+            sectorId: sweepRace.sectorId,
+            profileId: sweepP2.id,
+            ttlMs: 120,
+          }).finally(() => {
+            acqAfterSweepDone = true;
+          });
+          const [sweepAcqResult] = await Promise.all([acqAfterSweepPromise, sweepHoldPromise]);
+          expect(sweepAcqResult.ok).toBe(true);
+          if (sweepAcqResult.ok) {
+            expect(new Date(sweepAcqResult.lease.acquiredAt).getTime()).toBeGreaterThanOrEqual(
+              sweepCommittedAt - 5,
+            );
+            expect(new Date(sweepAcqResult.lease.expiresAt).getTime()).toBeGreaterThan(Date.now() - 5);
+          }
+        } finally {
+          await Promise.allSettled([sweepHoldPromise, acqAfterSweepPromise]);
+        }
+
+        const wsDel = await seedScenario("ws_del");
+        let markWsLocked!: () => void;
+        let markWsLockFailed!: (err: unknown) => void;
+        const wsLocked = new Promise<void>((resolve, reject) => {
+          markWsLocked = resolve;
+          markWsLockFailed = reject;
+        });
+        let wsOpDone = false;
+        let wsOpPromise: Promise<Awaited<ReturnType<typeof acquireBrowserSessionLease>>> | undefined;
+        const wsDeletePromise = pgB.db.transaction(async (tx) => {
+          try {
+            await tx
+              .select({ id: schema.workspaces.id })
+              .from(schema.workspaces)
+              .where(eq(schema.workspaces.id, workspaceId))
+              .for("update");
+            markWsLocked();
+          } catch (err) {
+            markWsLockFailed(err);
+            throw err;
+          }
+          const deadline = Date.now() + 5_000;
+          while (!wsOpDone && Date.now() < deadline) {
+            const rows = await tx.execute(sql`
+              select pid
+              from pg_stat_activity
+              where datname = current_database()
+                and pid <> pg_backend_pid()
+                and wait_event_type = 'Lock'
+            `);
+            if (Array.isArray(rows) && rows.length > 0) break;
+            await Bun.sleep(10);
+          }
+          await tx.delete(schema.workspaces).where(eq(schema.workspaces.id, workspaceId));
+        });
+        try {
+          await wsLocked;
+          wsOpPromise = acquireBrowserSessionLease(pgA.db, {
+            workspaceId,
+            sectorId: wsDel.sectorId,
+            profileId: wsDel.profile.id,
+          }).finally(() => {
+            wsOpDone = true;
+          });
+          const [wsAcqResult] = await Promise.all([wsOpPromise, wsDeletePromise]);
+          expect(wsAcqResult).toEqual({ ok: false, reason: "profile_not_found" });
+        } finally {
+          await Promise.allSettled([wsDeletePromise, wsOpPromise]);
+        }
       } finally {
         await pgA.close();
         await pgB.close();

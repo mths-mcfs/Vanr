@@ -230,6 +230,15 @@ function isLeaseStale(lease: SessionRow, now: Date): boolean {
   );
 }
 
+async function lockWorkspace(tx: Tx, workspaceId: string): Promise<boolean> {
+  const [row] = await tx
+    .select({ id: workspaces.id })
+    .from(workspaces)
+    .where(eq(workspaces.id, workspaceId))
+    .for("key share");
+  return !!row;
+}
+
 async function lockRunner(
   tx: Tx,
   workspaceId: string,
@@ -350,30 +359,23 @@ async function checkOpenLeaseTransition(
   return null;
 }
 
-async function ensureNoOpenSessionsForProfile(
+async function lockAndExpireOpenSessions(
   tx: Tx,
-  workspaceId: string,
-  profileId: string,
-  now: Date,
-  message: string,
-): Promise<void> {
-  await expireSessionsWhere(
-    tx,
-    and(eq(sessions.workspaceId, workspaceId), eq(sessions.profileId, profileId), staleOpenSessionWhere(now)),
-    now,
-  );
-  const [open] = await tx
-    .select({ id: sessions.id })
+  scopeWhere: SQL | undefined,
+  explicitNow: Date | undefined,
+): Promise<{ now: Date; open: SessionRow[]; expired: SessionRow[] }> {
+  const locked = await tx
+    .select()
     .from(sessions)
-    .where(
-      and(
-        eq(sessions.workspaceId, workspaceId),
-        eq(sessions.profileId, profileId),
-        inArray(sessions.state, OPEN_LEASE_STATES),
-      ),
-    )
+    .where(and(scopeWhere, inArray(sessions.state, OPEN_LEASE_STATES)))
+    .orderBy(asc(sessions.id))
     .for("update");
-  if (open) throw conflict("browser_profile.lease_active", message);
+  const now = resolveNow(explicitNow);
+  const staleIds = locked.filter((row) => isLeaseStale(row, now)).map((row) => row.id);
+  const expired =
+    staleIds.length > 0 ? await expireSessionsWhere(tx, inArray(sessions.id, staleIds), now) : [];
+  const staleSet = new Set(staleIds);
+  return { now, open: locked.filter((row) => !staleSet.has(row.id)), expired };
 }
 
 export async function createBrowserProfile(
@@ -383,13 +385,9 @@ export async function createBrowserProfile(
   const data = parseInput(createBrowserProfileSchema, input);
   const createdBy = data.createdBy ?? null;
   return db.transaction(async (tx) => {
-    const [workspace] = await tx
-      .select({ id: workspaces.id })
-      .from(workspaces)
-      .where(eq(workspaces.id, data.workspaceId))
-      .for("key share");
+    const workspaceExists = await lockWorkspace(tx, data.workspaceId);
     if (createdBy !== null) {
-      if (!workspace) throw forbidden("Creator must be a workspace member");
+      if (!workspaceExists) throw forbidden("Creator must be a workspace member");
       const [member] = await tx
         .select({ userId: members.userId })
         .from(members)
@@ -483,6 +481,7 @@ export async function updateBrowserProfile(
     .where(where);
   if (!target) throw notFound("Browser profile not found");
   return db.transaction(async (tx) => {
+    if (!(await lockWorkspace(tx, data.workspaceId))) throw notFound("Browser profile not found");
     const runner = await lockRunner(tx, data.workspaceId, target.runnerId, "share");
     const gov =
       data.status === "active"
@@ -492,7 +491,6 @@ export async function updateBrowserProfile(
     if (!runner || !profile || profile.runnerId !== runner.id || profile.sectorId !== target.sectorId) {
       throw notFound("Browser profile not found");
     }
-    const now = resolveNow(data.now);
     const isArchivedNoOp =
       data.status === "archived" &&
       data.label === undefined &&
@@ -502,14 +500,22 @@ export async function updateBrowserProfile(
       if (isArchivedNoOp) return toProfile(profile);
       throw conflict("browser_profile.archived", "Archived browser profiles cannot be modified");
     }
+    let now: Date;
     if (data.status === "disabled" || data.status === "archived") {
-      await ensureNoOpenSessionsForProfile(
+      const checked = await lockAndExpireOpenSessions(
         tx,
-        data.workspaceId,
-        profile.id,
-        now,
-        "Cannot disable or archive a browser profile with an active session lease",
+        and(eq(sessions.workspaceId, data.workspaceId), eq(sessions.profileId, profile.id)),
+        data.now,
       );
+      if (checked.open.length > 0) {
+        throw conflict(
+          "browser_profile.lease_active",
+          "Cannot disable or archive a browser profile with an active session lease",
+        );
+      }
+      now = checked.now;
+    } else {
+      now = resolveNow(data.now);
     }
     if (profile.status === "disabled" && data.status === "active") {
       if (!isRunnerLive(runner)) throw notFound("Runner not found");
@@ -570,6 +576,7 @@ export async function expireStaleBrowserSessions(
           )[0];
     if (!target || (data.runnerId !== undefined && target.runnerId !== data.runnerId)) return [];
     return db.transaction(async (tx) => {
+      if (!(await lockWorkspace(tx, target.workspaceId))) return [];
       const runner = await lockRunner(tx, target.workspaceId, target.runnerId, "update");
       if (!runner) return [];
       let profileId: string | undefined;
@@ -582,14 +589,13 @@ export async function expireStaleBrowserSessions(
         if (!profile || profile.runnerId !== runner.id) return [];
         profileId = profile.id;
       }
-      const now = resolveNow(data.now);
-      const where = and(
+      const scopeWhere = and(
         eq(sessions.workspaceId, target.workspaceId),
         eq(sessions.runnerId, runner.id),
         profileId !== undefined ? eq(sessions.profileId, profileId) : undefined,
-        staleOpenSessionWhere(now),
       );
-      return (await expireSessionsWhere(tx, where, now)).map(toLease);
+      const { expired } = await lockAndExpireOpenSessions(tx, scopeWhere, data.now);
+      return expired.map(toLease);
     });
   }
   return db.transaction(async (tx) => {
@@ -632,38 +638,23 @@ export async function acquireBrowserSessionLease(
   const [target] = await db.select({ runnerId: profiles.runnerId }).from(profiles).where(where);
   if (!target) return { ok: false, reason: "profile_not_found" };
   return db.transaction(async (tx) => {
+    if (!(await lockWorkspace(tx, data.workspaceId))) return { ok: false, reason: "profile_not_found" };
     const runner = await lockRunner(tx, data.workspaceId, target.runnerId, "update");
     if (!isRunnerLive(runner)) return { ok: false, reason: "runner_unavailable" };
     const govRefusal = govRefusalReason(
       await lockSectorAndGrant(tx, data.workspaceId, data.sectorId, runner.id),
     );
     const [profile] = await tx.select().from(profiles).where(where).for("update");
-    const now = resolveNow(data.now);
-    const expiresAt = addMs(now, data.ttlMs ?? DEFAULT_LEASE_TTL_MS);
     if (!profile) return { ok: false, reason: "profile_not_found" };
     if (profile.runnerId !== runner.id) return { ok: false, reason: "runner_unavailable" };
     if (profile.status !== "active") return { ok: false, reason: "profile_inactive", status: profile.status };
     if (govRefusal) return { ok: false, reason: govRefusal };
-    await expireSessionsWhere(
+    const { now, open: openSessions } = await lockAndExpireOpenSessions(
       tx,
-      and(
-        eq(sessions.workspaceId, data.workspaceId),
-        eq(sessions.runnerId, runner.id),
-        staleOpenSessionWhere(now),
-      ),
-      now,
+      and(eq(sessions.workspaceId, data.workspaceId), eq(sessions.runnerId, runner.id)),
+      data.now,
     );
-    const openSessions = await tx
-      .select()
-      .from(sessions)
-      .where(
-        and(
-          eq(sessions.workspaceId, data.workspaceId),
-          eq(sessions.runnerId, runner.id),
-          inArray(sessions.state, OPEN_LEASE_STATES),
-        ),
-      )
-      .orderBy(asc(sessions.acquiredAt), asc(sessions.id));
+    const expiresAt = addMs(now, data.ttlMs ?? DEFAULT_LEASE_TTL_MS);
     const existing = openSessions.find((row) => row.profileId === profile.id);
     if (existing) return { ok: false, reason: "profile_busy", lease: toLease(existing) };
     if (openSessions.length >= maxConcurrentBrowsers) {
