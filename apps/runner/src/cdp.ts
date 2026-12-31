@@ -34,6 +34,7 @@ import {
   resolveProfileRequest,
   sameScope,
   spawnChrome,
+  teardownChrome,
   terminateChrome,
 } from "./browser-profiles";
 import { Cdp, CdpTimeout, sleep, within } from "./cdp-connection";
@@ -417,7 +418,10 @@ export class CdpBrowser implements BrowserDriver {
       scopeKey(open.scope) !== scopeKey(agent.scope)
     ) {
       if (this.watchedOnly(key)) {
-        await this.closeSession(key, "closed", signal);
+        await this.closeSession(key, "closed", signal, (s) => {
+          if ((s.watchOnly !== true && !this.watching?.has(key)) || s.policy.driver === "person")
+            sameScope(s.agent, agent);
+        });
         open = this.sessions.get(key)?.agent ?? this.launching?.get(key);
       }
     }
@@ -472,6 +476,7 @@ export class CdpBrowser implements BrowserDriver {
         if (isStale(s))
           throw new RunnerError("browser_not_running", "The browser closed before live view started");
         if (leaseOwner !== undefined) pool.claimLease(key, profileId, leaseOwner);
+        s.send = send;
         if (watch) s.watchOnly = true;
         if (a.view !== undefined) s.view = a.view;
         this.setPolicy(s, a.policy);
@@ -508,6 +513,7 @@ export class CdpBrowser implements BrowserDriver {
           throw new RunnerError("browser_not_running", "The browser closed before the action ran");
         pool.preflightAgentAccess(key, profileId, owner, s.policy.driver);
         pool.claimLease(key, profileId, owner);
+        s.send = send;
         const run = s.lock.then(async () => {
           if (signal?.aborted) throw canceled();
           if (isStale(s))
@@ -555,7 +561,11 @@ export class CdpBrowser implements BrowserDriver {
 
   async close(): Promise<void> {
     this.closing = true;
-    for (const id of new Set([...this.sessions.keys(), ...this.starting.keys()]))
+    for (const id of new Set([
+      ...this.sessions.keys(),
+      ...this.starting.keys(),
+      ...this.getPool().closingKeys(),
+    ]))
       await this.closeSession(id, "closed");
   }
 
@@ -638,22 +648,23 @@ export class CdpBrowser implements BrowserDriver {
   ): Promise<Session> {
     if (this.closing) throw canceled();
     const pool = this.getPool();
+    await pool.waitClosing(key);
+    if (this.closing) throw canceled();
     const live = this.sessions.get(key);
     if (live && !live.cdp.closed) {
       sameScope(live.agent, agent);
       assertSessionMode(live.headed, mode);
-      live.send = send;
       return live;
     }
     if (live?.cdp.closed) {
       await this.closeSession(key, "error");
+      await pool.waitClosing(key);
       if (this.closing) throw canceled();
       const current = this.sessions.get(key);
       if (current && !current.cdp.closed) {
         sameScope(current.agent, agent);
         if (leaseOwner !== null) pool.assertLease(key, profileId, leaseOwner);
         assertSessionMode(current.headed, mode);
-        current.send = send;
         return current;
       }
     }
@@ -677,7 +688,6 @@ export class CdpBrowser implements BrowserDriver {
     if (this.closing) throw canceled();
     sameScope(s.agent, agent);
     assertSessionMode(s.headed, mode);
-    s.send = send;
     return s;
   }
 
@@ -742,9 +752,9 @@ export class CdpBrowser implements BrowserDriver {
       };
       ref = s;
       proc.on("exit", () => {
+        s.closed = true;
         guard.close();
         if (this.sessions.get(key) !== s) return;
-        s.closed = true;
         this.sessions.delete(key);
         this.getPool().release(key);
         const st = s.stream;
@@ -762,13 +772,15 @@ export class CdpBrowser implements BrowserDriver {
       });
       await this.firstPage(s);
       if (this.closing) throw canceled();
+      if (s.closed || proc.exitCode !== null || proc.signalCode !== null || cdp.closed)
+        throw new RunnerError("browser_not_running", "The browser closed while starting");
       this.sessions.set(key, s);
       if (s.policy.driver === "person") this.syncHumanTimer(s);
       return s;
     } catch (err) {
       cdp?.close();
       guard.close();
-      proc?.kill("SIGKILL");
+      if (proc) await terminateChrome(proc, true);
       throw err;
     }
   }
@@ -1058,6 +1070,8 @@ export class CdpBrowser implements BrowserDriver {
     signal?: AbortSignal,
     guard?: (s: Session) => void,
   ) {
+    const pool = this.getPool();
+    await pool.waitClosing(key);
     await this.starting?.get(key)?.catch(() => {});
     if (signal?.aborted) throw canceled();
     const s = this.sessions.get(key);
@@ -1065,15 +1079,11 @@ export class CdpBrowser implements BrowserDriver {
     guard?.(s);
     s.closed = true;
     this.sessions.delete(key);
-    this.getPool().release(key);
     const st = s.stream;
     s.stream = null;
     st?.gate.stop();
     if (st) s.send({ type: "live_view.stream_ended", agentId: s.agent.id, reason });
-    await s.cdp.send("Browser.close", {}, undefined, STOP_WAIT_MS).catch(() => {});
-    s.cdp.close();
-    s.guard.close();
-    terminateChrome(s.proc);
+    await pool.runTeardown(key, () => teardownChrome(s.cdp, s.guard, s.proc, STOP_WAIT_MS));
   }
 
   private top(s: Session, page = this.page(s)): At {

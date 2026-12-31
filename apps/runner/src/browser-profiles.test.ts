@@ -77,6 +77,12 @@ writeFileSync(
 writeFileSync(${JSON.stringify(spawnsDir)} + "/" + process.pid + ".json", JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }));
 const delay = Number(process.env.FAKE_LAUNCH_DELAY_MS ?? "0");
 const fail = process.env.FAKE_ATTACH === "fail";
+const slowTerm = Number(process.env.FAKE_SLOW_SIGTERM_MS ?? "0");
+if (slowTerm > 0) {
+  process.on("SIGTERM", () => {
+    setTimeout(() => process.exit(0), slowTerm);
+  });
+}
 const server = Bun.serve({
   port: 0,
   fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no")),
@@ -102,7 +108,7 @@ const server = Bun.serve({
       if (m.method === "Page.captureScreenshot") return reply({ result: { data: "" } });
       if (m.method === "Browser.close") {
         reply({ result: {} });
-        setTimeout(() => process.exit(0), 10);
+        if (slowTerm === 0) setTimeout(() => process.exit(0), 10);
         return;
       }
       reply({ result: {} });
@@ -251,6 +257,14 @@ describe("profileId, leaseOwner, sessionKey and directory isolation", () => {
       /leaves the browser root/,
     );
     expect(() => ensureProfileDir(home, sectorPrincipal(scope("sec_a"), "escaped"))).toThrow(
+      /leaves the browser root/,
+    );
+
+    symlinkSync(sectorCrm, join(escapeBase, "sales"));
+    expect(() => browserProfileDir(home, sectorPrincipal(scope("sec_a"), "sales"))).toThrow(
+      /leaves the browser root/,
+    );
+    expect(() => ensureProfileDir(home, sectorPrincipal(scope("sec_a"), "sales"))).toThrow(
       /leaves the browser root/,
     );
 
@@ -839,12 +853,163 @@ describe("CdpBrowser profile isolation, concurrency, leases, timeout and display
       expect(
         await codeOf(browser.handle("live_view.start", p, { fps: 1, policy: policy() }, () => true)),
       ).toBe("ok");
-      expect(events.slice(0, 2)).toEqual(["guard_closed", "replacement_launch"]);
+      expect(events.indexOf("guard_closed")).toBe(0);
+      expect(events.indexOf("replacement_launch")).toBeGreaterThan(events.lastIndexOf("guard_closed"));
       expect(streamEndedReasons).toContain("error");
       const exitDeadline = Date.now() + 2500;
       while (pidRunning(firstPid) && Date.now() < exitDeadline) await Bun.sleep(20);
       expect(pidRunning(firstPid)).toBe(false);
       expect(spawnRecords()).toHaveLength(2);
+    } finally {
+      await browser.close();
+    }
+  }, 15_000);
+
+  test("rejected explicit live_view.start claimant receives no live-view events", async () => {
+    clearSpawns();
+    const { browser } = makeBrowser({ maxConcurrentBrowsers: 1 });
+    try {
+      const ownerless = sectorPrincipal(scope("sec_a"), "crm");
+      await browser.handle("live_view.start", ownerless, { fps: 1, policy: policy("agent") }, () => true);
+
+      const framesA: string[] = [];
+      const framesB: string[] = [];
+      const claimantA: Principal = { ...agent, scope: scope("sec_a"), profileId: "crm", leaseOwner: "op_1" };
+      const claimantB: Principal = { ...agent2, scope: scope("sec_a"), profileId: "crm", leaseOwner: "op_2" };
+
+      const [resA, resB] = await Promise.all([
+        codeOf(
+          browser.handle("live_view.start", claimantA, { fps: 1, policy: policy("person") }, (f) => {
+            framesA.push(f.type);
+            return true;
+          }),
+        ),
+        codeOf(
+          browser.handle("live_view.start", claimantB, { fps: 1, policy: policy("person") }, (f) => {
+            framesB.push(f.type);
+            return true;
+          }),
+        ),
+      ]);
+      expect([resA, resB]).toEqual(["ok", "no_slot"]);
+
+      const sessions = Reflect.get(browser, "sessions") as Map<string, unknown>;
+      const session = sessions.get(sessionKey(ownerless));
+      const onEvent = Reflect.get(browser, "onEvent") as (...args: unknown[]) => void;
+      onEvent.call(browser, session, "Page.javascriptDialogOpening", {
+        type: "alert",
+        message: "hi",
+        url: "https://a.test/",
+      });
+      await browser.handle("browser.close", ownerless, {}, () => true);
+
+      expect(framesA).toContain("live_view.dialog");
+      expect(framesA).toContain("live_view.stream_ended");
+      expect(framesB).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 15_000);
+
+  test("watch-only replacement path does not close an unscoped person-driven launch", async () => {
+    clearSpawns();
+    process.env.FAKE_LAUNCH_DELAY_MS = "120";
+    const { browser } = makeBrowser({ maxConcurrentBrowsers: 2 });
+    try {
+      const personLive = browser.handle(
+        "live_view.start",
+        agent,
+        { fps: 1, policy: policy("person") },
+        () => true,
+      );
+      await Bun.sleep(20);
+      const sectorAction = codeOf(
+        browser.handle(
+          "browser.open",
+          { ...agent, scope: scope("sec_a") },
+          { url: "https://example.test", policy: policy("agent") },
+          () => true,
+        ),
+      );
+
+      expect(await personLive).toMatchObject({ streaming: true });
+      expect(await sectorAction).toBe("not_allowed");
+      const sessions = Reflect.get(browser, "sessions") as Map<string, { policy: BrowserPolicy }>;
+      expect(sessions.get(agent.id)?.policy.driver).toBe("person");
+    } finally {
+      delete process.env.FAKE_LAUNCH_DELAY_MS;
+      await browser.close();
+    }
+  }, 15_000);
+
+  test("slow-SIGTERM Chrome replacement retains slot until old process exits", async () => {
+    clearSpawns();
+    process.env.FAKE_SLOW_SIGTERM_MS = "300";
+    const { browser } = makeBrowser({ maxConcurrentBrowsers: 1 });
+    try {
+      const p1 = sectorPrincipal(scope("sec_a"), "crm");
+      const p2 = sectorPrincipal(scope("sec_a"), "erp");
+      await browser.handle("live_view.start", p1, { fps: 1, policy: policy() }, () => true);
+      const firstPid = spawnRecords()[0]?.pid as number;
+      const sessions = Reflect.get(browser, "sessions") as Map<string, { cdp: { closed: boolean } }>;
+      const session = sessions.get(sessionKey(p1));
+      if (session) session.cdp.closed = true;
+
+      let firstAliveWhenSecondLaunched = true;
+      const origLaunch = Reflect.get(browser, "launch") as (...args: unknown[]) => Promise<unknown>;
+      Object.assign(browser, {
+        launch: (...args: unknown[]) => {
+          firstAliveWhenSecondLaunched = pidRunning(firstPid);
+          return origLaunch.apply(browser, args);
+        },
+      });
+
+      const replacement = browser.handle("live_view.start", p1, { fps: 1, policy: policy() }, () => true);
+      await Bun.sleep(60);
+      expect(
+        await codeOf(browser.handle("live_view.start", p2, { fps: 1, policy: policy() }, () => true)),
+      ).toBe("no_slot");
+      expect(await codeOf(replacement)).toBe("ok");
+      expect(firstAliveWhenSecondLaunched).toBe(false);
+      expect(pidRunning(firstPid)).toBe(false);
+    } finally {
+      delete process.env.FAKE_SLOW_SIGTERM_MS;
+      await browser.close();
+    }
+  }, 15_000);
+
+  test("process exit before session registration does not register a dead session or leak a slot", async () => {
+    clearSpawns();
+    const { browser } = makeBrowser({ maxConcurrentBrowsers: 1 });
+    try {
+      const p1 = sectorPrincipal(scope("sec_a"), "crm");
+      const p2 = sectorPrincipal(scope("sec_a"), "erp");
+      const origFirstPage = Reflect.get(browser, "firstPage") as (s: {
+        proc: { kill: (sig: string) => void; once: (ev: string, cb: () => void) => void };
+      }) => Promise<void>;
+      let killedOnce = false;
+      Object.assign(browser, {
+        firstPage: async (s: {
+          proc: { kill: (sig: string) => void; once: (ev: string, cb: () => void) => void };
+        }) => {
+          await origFirstPage.call(browser, s);
+          if (!killedOnce) {
+            killedOnce = true;
+            await new Promise<void>((done) => {
+              s.proc.once("exit", done);
+              s.proc.kill("SIGKILL");
+            });
+          }
+        },
+      });
+
+      expect(
+        await codeOf(browser.handle("live_view.start", p1, { fps: 1, policy: policy() }, () => true)),
+      ).toBe("browser_not_running");
+      expect((Reflect.get(browser, "sessions") as Map<string, unknown>).size).toBe(0);
+      expect(
+        await codeOf(browser.handle("live_view.start", p2, { fps: 1, policy: policy() }, () => true)),
+      ).toBe("ok");
     } finally {
       await browser.close();
     }

@@ -209,7 +209,8 @@ export function browserProfileDir(home: string, agent: Principal, profileId?: st
   const candidate = join(browserRoot, rel);
   const realRoot = real(browserRoot);
   const realCandidate = real(candidate);
-  if (!inside(realCandidate, realRoot) || realCandidate === realRoot) {
+  const expected = join(realRoot, rel);
+  if (!inside(realCandidate, realRoot) || realCandidate === realRoot || realCandidate !== expected) {
     throw new RunnerError("outside_work_dir", "Browser profile folder leaves the browser root");
   }
   return realCandidate;
@@ -221,7 +222,12 @@ export function ensureProfileDir(home: string, agent: Principal, profileId?: str
   ensureDir(target);
   const resolvedRoot = realExisting(browserRoot);
   const resolvedTarget = realExisting(target);
-  if (!inside(resolvedTarget, resolvedRoot) || resolvedTarget === resolvedRoot) {
+  const expected = target.replace(real(browserRoot), resolvedRoot);
+  if (
+    !inside(resolvedTarget, resolvedRoot) ||
+    resolvedTarget === resolvedRoot ||
+    resolvedTarget !== expected
+  ) {
     throw new RunnerError("outside_work_dir", "Browser profile folder leaves the browser root");
   }
   return resolvedTarget;
@@ -333,11 +339,68 @@ export async function spawnChrome(
   }
 }
 
-export function terminateChrome(proc: ChildProcess): void {
-  const killer = setTimeout(() => proc.kill("SIGKILL"), 2000);
-  killer.unref?.();
-  proc.once("exit", () => clearTimeout(killer));
-  proc.kill("SIGTERM");
+export function terminateChrome(proc: ChildProcess, force = false): Promise<void> {
+  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+  if (typeof proc.pid !== "number") {
+    const killer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    }, 2000);
+    killer.unref?.();
+    proc.once("exit", () => clearTimeout(killer));
+    try {
+      proc.kill(force ? "SIGKILL" : "SIGTERM");
+    } catch {}
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolveExit) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(killer);
+      clearTimeout(hardStop);
+      proc.off?.("exit", finish);
+      proc.off?.("close", finish);
+      resolveExit();
+    };
+    const killer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    }, 2000);
+    const hardStop = setTimeout(finish, 4000);
+    killer.unref?.();
+    hardStop.unref?.();
+    proc.once("exit", finish);
+    proc.once?.("close", finish);
+    try {
+      proc.kill(force ? "SIGKILL" : "SIGTERM");
+    } catch {
+      finish();
+    }
+  });
+}
+
+export async function teardownChrome(
+  cdp: {
+    send: (
+      method: string,
+      params?: Record<string, unknown>,
+      sid?: string,
+      timeoutMs?: number,
+    ) => Promise<unknown>;
+    close: () => void;
+  },
+  guard: { close: () => void },
+  proc: ChildProcess,
+  stopWaitMs: number,
+): Promise<void> {
+  await cdp.send("Browser.close", {}, undefined, stopWaitMs).catch(() => {});
+  cdp.close();
+  guard.close();
+  await terminateChrome(proc);
 }
 
 export class BrowserPool {
@@ -346,6 +409,7 @@ export class BrowserPool {
   readonly defaultHeaded: boolean;
   private readonly slots = new Set<string>();
   private readonly leases = new Map<string, ProfileLease>();
+  private readonly closing = new Map<string, Promise<void>>();
   private readonly humanTimers = new Map<string, { token: object; timer: ReturnType<typeof setTimeout> }>();
 
   constructor(opts?: BrowserPoolConfig) {
@@ -357,6 +421,7 @@ export class BrowserPool {
 
   activeCount(sessions?: ReadonlyMap<string, unknown>, starting?: ReadonlyMap<string, unknown>): number {
     const keys = new Set<string>(this.slots);
+    for (const k of this.closing.keys()) keys.add(k);
     if (sessions) for (const k of sessions.keys()) keys.add(k);
     if (starting) for (const k of starting.keys()) keys.add(k);
     return keys.size;
@@ -452,6 +517,26 @@ export class BrowserPool {
       ...(agent.profileId !== undefined ? { profileId: agent.profileId } : {}),
       timeoutMs: this.humanWaitTimeoutMs,
     };
+  }
+
+  async waitClosing(key: string): Promise<void> {
+    while (this.closing.has(key)) {
+      await this.closing.get(key);
+    }
+  }
+
+  closingKeys(): string[] {
+    return [...this.closing.keys()];
+  }
+
+  runTeardown(key: string, work: () => Promise<void>): Promise<void> {
+    this.clearHumanTimer(key);
+    const done = work().finally(() => {
+      this.release(key);
+      if (this.closing.get(key) === done) this.closing.delete(key);
+    });
+    this.closing.set(key, done);
+    return done;
   }
 
   release(key: string): void {
