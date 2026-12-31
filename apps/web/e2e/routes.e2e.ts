@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import type { APIRequestContext, BrowserContext, Page } from "@playwright/test";
+import type { APIRequestContext, BrowserContext, Page, Request } from "@playwright/test";
 import { fillPath, REDIRECTS, ROUTES, type RouteId, SETTINGS_SECTIONS } from "../src/routes.ts";
 import { expect, type Text, test } from "./fixtures.ts";
 import { principalAgent } from "./helpers.ts";
@@ -44,6 +44,88 @@ function signedWebhook(hookInput: string, id: string, phone: string, text: strin
   };
 }
 
+function createRequestTracker(page: Page) {
+  const inFlight = new Set<Request>();
+  const waiters = new Set<{ onActivity: () => void; cancel: () => void }>();
+  let awaitingInitialNav = true;
+  const isTracked = (request: Request) => {
+    const type = request.resourceType();
+    return type !== "websocket" && type !== "eventsource" && /^https?:/.test(request.url());
+  };
+  const notify = () => {
+    for (const waiter of waiters) waiter.onActivity();
+  };
+  const onRequest = (request: Request) => {
+    if (awaitingInitialNav && request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      awaitingInitialNav = false;
+      inFlight.clear();
+    }
+    if (isTracked(request)) {
+      inFlight.add(request);
+      notify();
+    }
+  };
+  const onDone = (request: Request) => {
+    if (inFlight.delete(request)) notify();
+  };
+  page.on("request", onRequest);
+  page.on("requestfinished", onDone);
+  page.on("requestfailed", onDone);
+  const waitForQuiet = (quietMs: number, deadline: number) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let quietTimer: ReturnType<typeof setTimeout> | undefined;
+      const clearQuiet = () => {
+        if (quietTimer !== undefined) {
+          clearTimeout(quietTimer);
+          quietTimer = undefined;
+        }
+      };
+      const finish = (settled: boolean) => {
+        clearQuiet();
+        clearTimeout(maxTimer);
+        waiters.delete(waiter);
+        resolve(settled);
+      };
+      const arm = () => {
+        clearQuiet();
+        if (inFlight.size === 0) {
+          quietTimer = setTimeout(() => finish(true), quietMs);
+        }
+      };
+      const waiter = { onActivity: arm, cancel: () => finish(false) };
+      const maxTimer = setTimeout(() => finish(false), remaining);
+      waiters.add(waiter);
+      arm();
+    });
+  };
+  return {
+    async waitForSettled(timeoutMs = 5_000, quietMs = 200) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const quiet = await waitForQuiet(quietMs, deadline);
+        if (!quiet) return false;
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+            ),
+        );
+        if (inFlight.size === 0) return true;
+      }
+      return false;
+    },
+    dispose() {
+      page.off("request", onRequest);
+      page.off("requestfinished", onDone);
+      page.off("requestfailed", onDone);
+      inFlight.clear();
+      for (const waiter of [...waiters]) waiter.cancel();
+    },
+  };
+}
+
 async function checkRoute(
   page: Page,
   t: Text,
@@ -54,6 +136,7 @@ async function checkRoute(
   const consoleErrors: string[] = [];
   const httpErrors: string[] = [];
   const requestFailures: string[] = [];
+  const tracker = createRequestTracker(page);
   const onPageError = (error: Error) => pageErrors.push(error.message);
   const onConsole = (message: { type(): string; text(): string }) => {
     if (message.type() !== "error") return;
@@ -91,16 +174,16 @@ async function checkRoute(
     await expect
       .poll(() => page.evaluate(() => document.body.innerText.trim().length), {
         message: `non-blank body for ${path}`,
+        intervals: [25, 50, 50, 100],
       })
       .toBeGreaterThan(0);
-    await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => {});
+    const settled = await tracker.waitForSettled(5_000, 200);
+    if (!settled) {
+      test.info().annotations.push({ type: "settle-timeout", description: path });
+    }
     await expect(page.locator('[aria-busy="true"]'), `post-idle loading settled on ${path}`).toHaveCount(0, {
       timeout: 15_000,
     });
-    await page.evaluate(
-      () =>
-        new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
-    );
     await expect(page.getByText(t("common", "screen.reserved")), `reserved screen on ${path}`).toHaveCount(0);
     await expect(page.getByText(t("common", "screen.broken")), `error boundary on ${path}`).toHaveCount(0);
     await expect(page.getByText(t("common", "screen.failed")), `screen error on ${path}`).toHaveCount(0);
@@ -109,6 +192,7 @@ async function checkRoute(
     expect(pageErrors, `page errors on ${path}`).toEqual([]);
     expect(consoleErrors, `console errors on ${path}`).toEqual([]);
   } finally {
+    tracker.dispose();
     page.off("pageerror", onPageError);
     page.off("console", onConsole);
     page.off("response", onResponse);
@@ -116,7 +200,49 @@ async function checkRoute(
   }
 }
 
-test("every declared route, settings section, and redirect opens cleanly", async ({
+const GUEST_ROUTE_IDS = [
+  "root",
+  "login",
+  "signup",
+  "forgotPassword",
+  "resetPassword",
+  "verifyEmail",
+  "invitation",
+] as const;
+
+async function setupPrincipal(
+  api: APIRequestContext,
+  owner: { readonly workspace: { readonly id: string } },
+) {
+  const workspaceId = owner.workspace.id;
+  const base = `/api/v1/workspaces/${workspaceId}`;
+  const { channels } = await json<{ channels: { id: string; isGeneral: boolean }[] }>(
+    await api.get(`${base}/channels`),
+    "channels",
+  );
+  const general = channels.find((channel) => channel.isGeneral)?.id;
+  if (general === undefined) throw new Error("no #general");
+  const agent = await principalAgent(api, owner, { name: "Compass", channelIds: [general] });
+  const principalDm = await json<{ channelId: string }>(
+    await api.post(`${base}/dms`, { data: { agentId: agent.id } }),
+    "principal dm",
+  );
+  const principalMsg = await json<{ id: string }>(
+    await api.post(`${base}/channels/${principalDm.channelId}/messages`, {
+      data: { body: "Principal thread root", clientId: `routes-principal-${Date.now()}` },
+    }),
+    "principal message",
+  );
+  const principalThread = await json<{ id: string }>(
+    await api.post(`${base}/threads`, {
+      data: { channelId: principalDm.channelId, messageId: principalMsg.id },
+    }),
+    "principal thread",
+  );
+  return { workspaceId, base, general, agent, principalThread };
+}
+
+test("guest, onboarding, and redirects open cleanly", async ({
   browser,
   server,
   locale,
@@ -129,19 +255,73 @@ test("every declared route, settings section, and redirect opens cleanly", async
 }) => {
   test.setTimeout(120_000);
   const owner = await seedUser({ workspace: "All Routes Journey" });
-  const colleague = await seedUser({ joins: { by: owner } });
   const newcomer = await seedUser();
   const api = await apiAs(owner);
-  const workspaceId = owner.workspace.id;
-  const base = `/api/v1/workspaces/${workspaceId}`;
+  const { workspaceId, agent, principalThread } = await setupPrincipal(api, owner);
+  const invitation = await invite(owner, { email: `visitor-${Date.now()}@people.example`, role: "member" });
 
-  const { channels } = await json<{ channels: { id: string; isGeneral: boolean }[] }>(
-    await api.get(`${base}/channels`),
-    "channels",
+  const guestContext: BrowserContext = await browser.newContext({
+    baseURL: server.url,
+    ...(locale !== undefined && { locale }),
+  });
+  try {
+    const guestPage = await guestContext.newPage();
+    for (const id of GUEST_ROUTE_IDS) {
+      const path = fillPath(ROUTES[id].path, id === "invitation" ? { token: invitation.token } : {});
+      await checkRoute(guestPage, t, path, {
+        allowGuest401: true,
+        ...(id === "root" && { expectedUrl: /\/login$/ }),
+      });
+    }
+  } finally {
+    await guestContext.close();
+  }
+
+  const newcomerContext = await browser.newContext({
+    baseURL: server.url,
+    storageState: await (await apiAs(newcomer)).storageState(),
+    ...(locale !== undefined && { locale }),
+  });
+  try {
+    await checkRoute(await newcomerContext.newPage(), t, ROUTES.onboarding.path);
+  } finally {
+    await newcomerContext.close();
+  }
+
+  await signIn(owner);
+  for (const redirect of REDIRECTS) {
+    const from = fillPath(redirect.from, { workspaceId, agentId: agent.id });
+    const to = fillPath(redirect.to, { workspaceId });
+    const escaped = to.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    await checkRoute(page, t, from, { expectedUrl: new RegExp(`${escaped}$`) });
+  }
+
+  const threadedFrom = fillPath(
+    `/workspace/$workspaceId/dm/agent/$agentId`,
+    { workspaceId, agentId: agent.id },
+    { thread: principalThread.id },
   );
-  const general = channels.find((channel) => channel.isGeneral)?.id;
-  if (general === undefined) throw new Error("no #general");
-  const agent = await principalAgent(api, owner, { name: "Compass", channelIds: [general] });
+  const threadedTo = fillPath(ROUTES.principalThread.path, { workspaceId, threadId: principalThread.id });
+  await checkRoute(page, t, threadedFrom, {
+    expectedUrl: new RegExp(`${threadedTo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+  });
+});
+
+test("every declared workspace route and settings section opens cleanly", async ({
+  server,
+  t,
+  seedUser,
+  signIn,
+  apiAs,
+  invite,
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const owner = await seedUser({ workspace: "All Routes Journey" });
+  const colleague = await seedUser({ joins: { by: owner } });
+  const api = await apiAs(owner);
+  const { workspaceId, base, general, agent, principalThread } = await setupPrincipal(api, owner);
+
   const { members } = await json<{ members: { email: string; userId: string }[] }>(
     await api.get(`${base}/members`),
     "members",
@@ -158,22 +338,6 @@ test("every declared route, settings section, and redirect opens cleanly", async
   const channelThread = await json<{ id: string }>(
     await api.post(`${base}/threads`, { data: { channelId: general, messageId: rootMsg.id } }),
     "channel thread",
-  );
-  const principalDm = await json<{ channelId: string }>(
-    await api.post(`${base}/dms`, { data: { agentId: agent.id } }),
-    "principal dm",
-  );
-  const principalMsg = await json<{ id: string }>(
-    await api.post(`${base}/channels/${principalDm.channelId}/messages`, {
-      data: { body: "Principal thread root", clientId: `routes-principal-${Date.now()}` },
-    }),
-    "principal message",
-  );
-  const principalThread = await json<{ id: string }>(
-    await api.post(`${base}/threads`, {
-      data: { channelId: principalDm.channelId, messageId: principalMsg.id },
-    }),
-    "principal thread",
   );
   const wikiPage = await json<{ slug: string }>(
     await api.post(`${base}/wiki/pages`, { data: { title: "Route Guide", body: "Every path works." } }),
@@ -325,59 +489,10 @@ test("every declared route, settings section, and redirect opens cleanly", async
     await api.post(`${base}/plugins`, { data: { catalogSlug: "workspace-pulse" } }),
     "plugin",
   );
-
-  const invitation = await invite(owner, { email: `visitor-${Date.now()}@people.example`, role: "member" });
-
-  // Guest and public routes run without a session.
-  const guestContext: BrowserContext = await browser.newContext({
-    baseURL: server.url,
-    ...(locale !== undefined && { locale }),
-  });
-  try {
-    const guestPage = await guestContext.newPage();
-    for (const id of [
-      "root",
-      "login",
-      "signup",
-      "forgotPassword",
-      "resetPassword",
-      "verifyEmail",
-      "invitation",
-    ] as const) {
-      const path = fillPath(ROUTES[id].path, id === "invitation" ? { token: invitation.token } : {});
-      await checkRoute(guestPage, t, path, {
-        allowGuest401: true,
-        ...(id === "root" && { expectedUrl: /\/login$/ }),
-      });
-    }
-  } finally {
-    await guestContext.close();
-  }
-
-  // Onboarding runs as a signed-in person without a workspace yet.
-  const newcomerContext = await browser.newContext({
-    baseURL: server.url,
-    storageState: await (await apiAs(newcomer)).storageState(),
-    ...(locale !== undefined && { locale }),
-  });
-  try {
-    await checkRoute(await newcomerContext.newPage(), t, ROUTES.onboarding.path);
-  } finally {
-    await newcomerContext.close();
-  }
+  await invite(owner, { email: `visitor-${Date.now()}@people.example`, role: "member" });
 
   const paramsByRoute: Record<
-    Exclude<
-      RouteId,
-      | "root"
-      | "login"
-      | "signup"
-      | "forgotPassword"
-      | "resetPassword"
-      | "verifyEmail"
-      | "invitation"
-      | "onboarding"
-    >,
+    Exclude<RouteId, (typeof GUEST_ROUTE_IDS)[number] | "onboarding" | "settings">,
     Record<string, string>
   > = {
     runnerPairing: {},
@@ -385,7 +500,6 @@ test("every declared route, settings section, and redirect opens cleanly", async
     notifications: { workspaceId },
     notificationSettings: { workspaceId },
     search: { workspaceId },
-    settings: { workspaceId, section: "general" },
     channel: { workspaceId, channelId: general },
     dmPerson: { workspaceId, userId: colleagueId },
     threads: { workspaceId },
@@ -427,12 +541,6 @@ test("every declared route, settings section, and redirect opens cleanly", async
   };
 
   for (const [id, params] of Object.entries(paramsByRoute)) {
-    if (id === "settings") {
-      for (const section of Object.keys(SETTINGS_SECTIONS)) {
-        await checkRoute(page, t, fillPath(ROUTES.settings.path, { workspaceId, section }));
-      }
-      continue;
-    }
     await checkRoute(page, t, fillPath(ROUTES[id as RouteId].path, params));
     if (id === "pluginView") {
       const frame = page.frameLocator('iframe[title="Workspace Pulse"]');
@@ -443,20 +551,7 @@ test("every declared route, settings section, and redirect opens cleanly", async
     }
   }
 
-  for (const redirect of REDIRECTS) {
-    const from = fillPath(redirect.from, { workspaceId, agentId: agent.id });
-    const to = fillPath(redirect.to, { workspaceId });
-    const escaped = to.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    await checkRoute(page, t, from, { expectedUrl: new RegExp(`${escaped}$`) });
+  for (const section of Object.keys(SETTINGS_SECTIONS)) {
+    await checkRoute(page, t, fillPath(ROUTES.settings.path, { workspaceId, section }));
   }
-
-  const threadedFrom = fillPath(
-    `/workspace/$workspaceId/dm/agent/$agentId`,
-    { workspaceId, agentId: agent.id },
-    { thread: principalThread.id },
-  );
-  const threadedTo = fillPath(ROUTES.principalThread.path, { workspaceId, threadId: principalThread.id });
-  await checkRoute(page, t, threadedFrom, {
-    expectedUrl: new RegExp(`${threadedTo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
-  });
 });
