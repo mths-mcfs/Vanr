@@ -12,7 +12,8 @@ import type { AppDeps, AppEnv, WorkspaceMember } from "../context";
 import { DESK_PROCESS_CUSTOMER_RETURN_EVENT } from "../desk/customer-return";
 import { executeDeskProcessCustomerReturn } from "../desk/effects";
 import { createDeskIntentInTx, handleDeskProcessRunTerminal } from "../desk/intents";
-import type { BusEvent } from "../events/bus";
+import { type BusEvent, takes } from "../events/bus";
+import { browserSignals } from "../events/subscribers";
 import { errorBody, HttpError } from "../http";
 import { bindDeskRuntime, resetDeskRuntimeForTest } from "../integrations/desk-compiler";
 import { createWorkspace, joinWorkspace } from "../members";
@@ -26,9 +27,11 @@ import {
   summarizeDeliverables,
 } from "./artifacts";
 import { writeSuccess } from "./motor-effects";
+import { processEventWaits } from "./motor-events";
 import { stepExecute } from "./motor-exec";
 import { stepNext } from "./motor-next";
 import type { EffectPolicyPort, MotorConfig, ProcessExecutors } from "./motor-ports";
+import { finishRun } from "./motor-read";
 import { settleWait } from "./motor-waits";
 import type { RunnerPort, StagingPin } from "./runner-port";
 import { processAccess, publishProcess } from "./service";
@@ -1528,6 +1531,256 @@ describe("R1 review regressions", () => {
       const extras = runCompletedEventExtras({ artifacts: many });
       expect((extras.artifacts as ProcessArtifactRef[]).length).toBe(50);
       expect(extras.artifactsCount).toBe(55);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "retains untrusted completion provenance after non-plugin K0 grant removal and when extra.untrusted is false",
+    async () => {
+      const db = server.deps.db;
+      const env = await seedActors();
+      const spec: ProcessSpec = {
+        version: 2,
+        name: "Non-plugin K0 Read",
+        triggers: [{ kind: "manual" }],
+        entry: "read_ext",
+        steps: [
+          {
+            id: "read_ext",
+            title: "Read external",
+            kind: "connector_action",
+            config: { service: "crm", action: "lookup", effect: "K0", input: {} },
+          },
+        ],
+        edges: [],
+        customerReturn: { kind: "reply", text: { fromStep: "read_ext", path: "body" } },
+      };
+      const procId = await createAndPublish(db, env.me, env.sectorId, spec);
+      const runId = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: procId,
+        trigger: "manual",
+        input: {},
+        startedBy: { type: "person", id: env.owner.id },
+      });
+      const cfg = makeCfg({
+        connector: {
+          async execute() {
+            return { output: { body: "External payload without explicit risk" } };
+          },
+        },
+      });
+      const a1 = await stepNext(server.deps, cfg, runId);
+      expect(a1.type).toBe("exec");
+      if (a1.type !== "exec") throw new Error("expected exec");
+      expect(await stepExecute(server.deps, cfg, runId, a1.stepId, a1.attempt)).toBe("done");
+
+      const cfgWithoutClassify: MotorConfig = { ...cfg, effects: undefined };
+      const a2 = await stepNext(server.deps, cfgWithoutClassify, runId);
+      expect(a2).toEqual({ type: "end", status: "succeeded" });
+      const evt = await latestRunEvent(env.ws, runId, "process.run_completed");
+      expect(evt?.untrusted).toBe(true);
+      expect(evt?.payload.customerReturn).toEqual({
+        kind: "reply",
+        text: "External payload without explicit risk",
+      });
+
+      const directSpec: ProcessSpec = {
+        version: 2,
+        name: "Direct Finish",
+        triggers: [{ kind: "manual" }],
+        entry: "calc",
+        steps: [{ id: "calc", title: "Calc", kind: "deterministic_code", config: { source: '{"ok":true}' } }],
+        edges: [],
+      };
+      const directProc = await createAndPublish(db, env.me, env.sectorId, directSpec);
+      const directRunId = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: directProc,
+        trigger: "manual",
+        input: {},
+        startedBy: { type: "person", id: env.owner.id },
+      });
+      const [directRun] = await db.select().from(processRuns).where(eq(processRuns.id, directRunId));
+      if (!directRun) throw new Error("missing direct run");
+      await recordStepArtifacts(db, {
+        run: directRun,
+        step: { id: "s1", kind: "mutate_workspace", config: { target: "wiki_page", operation: "create" } },
+        output: { pageId: "pg_untrusted" },
+        untrusted: true,
+        at: clock,
+      });
+      await finishRun(server.deps, directRun, "succeeded", {
+        output: { steps: { calc: { ok: true } } },
+        spec: directSpec,
+        untrusted: false,
+      });
+      const directEvt = await latestRunEvent(env.ws, directRunId, "process.run_completed");
+      expect(directEvt?.untrusted).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test("summarizeDeliverables allocates fallback artifacts using destination-aware bipartite matching", () => {
+    const mk = (id: string, stepId: string): ProcessArtifactRef => ({
+      id,
+      artifactId: `row_${id}`,
+      artifactKind: "base_row",
+      createdAt: clock.toISOString(),
+      processRunId: "prun_1",
+      sectorId: "sec_1",
+      stepId,
+      untrusted: false,
+    });
+    const details = new Map([
+      ["s_base1", { output: { id: "row_a1", baseId: "base_1" } }],
+      ["s_base2", { output: { id: "row_a2", baseId: "base_2" } }],
+    ]);
+    const bothRequired = summarizeDeliverables(
+      {
+        deliverables: [
+          { key: "any_row", kind: "base_row", title: "Any Row", required: true },
+          {
+            key: "target_row",
+            kind: "base_row",
+            title: "Base 1 Row",
+            destinationId: "base_1",
+            required: true,
+          },
+        ],
+      },
+      [mk("a1", "s_base1"), mk("a2", "s_base2")],
+      details,
+    );
+    expect(bothRequired).toMatchObject({
+      complete: true,
+      producedCount: 2,
+      requiredCount: 2,
+      missingRequired: [],
+    });
+    expect(bothRequired?.items.find((i) => i.key === "target_row")?.artifacts.map((a) => a.id)).toEqual([
+      "a1",
+    ]);
+    expect(bothRequired?.items.find((i) => i.key === "any_row")?.artifacts.map((a) => a.id)).toEqual(["a2"]);
+
+    const requiredOverOptional = summarizeDeliverables(
+      {
+        deliverables: [
+          { key: "opt_any", kind: "base_row", title: "Optional Any", required: false },
+          {
+            key: "req_base1",
+            kind: "base_row",
+            title: "Required Base 1",
+            destinationId: "base_1",
+            required: true,
+          },
+        ],
+      },
+      [mk("a1", "s_base1")],
+      details,
+    );
+    expect(requiredOverOptional).toMatchObject({
+      complete: true,
+      producedCount: 1,
+      requiredCount: 1,
+      missingRequired: [],
+    });
+    expect(
+      requiredOverOptional?.items.find((i) => i.key === "req_base1")?.artifacts.map((a) => a.id),
+    ).toEqual(["a1"]);
+  });
+
+  test(
+    "browserSignals delivers metadata-only process.run_updated for untrusted completions while dropping untrusted premise events and routine triggers",
+    async () => {
+      const db = server.deps.db;
+      const env = await seedActors();
+      const spec: ProcessSpec = {
+        version: 2,
+        name: "Desk Realtime",
+        triggers: [{ kind: "desk" }],
+        entry: "calc",
+        steps: [
+          { id: "calc", title: "Calc", kind: "deterministic_code", config: { source: '{"msg":"secret"}' } },
+        ],
+        edges: [],
+        customerReturn: { kind: "reply", text: { fromStep: "calc", path: "msg" } },
+      };
+      const procId = await createAndPublish(db, env.me, env.sectorId, spec);
+      const runId = await insertRun(db, {
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        processId: procId,
+        trigger: "desk",
+        input: {},
+        startedBy: null,
+      });
+      expect(await drive(makeCfg(), runId)).toBe("succeeded");
+      const evt = await latestRunEvent(env.ws, runId, "process.run_completed");
+      expect(evt?.untrusted).toBe(true);
+      const busEvent: BusEvent = {
+        id: evt?.id ?? "",
+        workspaceId: env.ws,
+        sectorId: env.sectorId,
+        type: "process.run_completed",
+        subjectKind: "process_run",
+        subjectId: runId,
+        actor: null,
+        untrusted: true,
+        source: null,
+        payload: {
+          ...(evt?.payload ?? {}),
+          processId: "spoofed_proc",
+          status: "spoofed_status",
+        },
+        occurredAt: clock.toISOString(),
+        attempt: 1,
+        dedupeKey: evt?.dedupeKey ?? null,
+      };
+      const delivered: unknown[] = [];
+      const signalDeps = {
+        ...server.deps,
+        hub: {
+          toUser(_wsId: string, _userId: string, frame: unknown) {
+            delivered.push(frame);
+          },
+          toWorkspace(_wsId: string, frame: unknown) {
+            delivered.push(frame);
+          },
+        },
+      } as unknown as AppDeps;
+      const sub = browserSignals(signalDeps);
+      expect(takes(sub, busEvent)).toBe(true);
+      expect(
+        takes(
+          processEventWaits(null as never, () => db),
+          busEvent,
+        ),
+      ).toBe(false);
+      await sub.handle(busEvent);
+      expect(delivered.length).toBeGreaterThan(0);
+      for (const frame of delivered) {
+        expect(frame).toEqual({
+          type: "process.run_updated",
+          processId: procId,
+          runId,
+          sectorId: env.sectorId,
+          status: "succeeded",
+        });
+      }
+
+      const beforePremise = delivered.length;
+      await sub.handle({
+        ...busEvent,
+        type: "knowledge.premise_challenged",
+        subjectKind: "knowledge_watcher",
+        subjectId: "w_untrusted",
+        payload: { watcherId: "w_untrusted", pageId: "pg_1" },
+      });
+      expect(delivered.length).toBe(beforePremise);
     },
     SERVER_TEST_MS,
   );

@@ -268,24 +268,68 @@ export function summarizeDeliverables(
       for (const a of exact) claimedIds.add(a.id);
     }
   }
-  const remainingByKind = new Map<ProcessArtifactKind, number>();
-  for (const decl of spec.deliverables) {
-    if (matched.has(decl.key)) continue;
-    remainingByKind.set(decl.kind, (remainingByKind.get(decl.kind) ?? 0) + 1);
+  const unmatchedDecls = spec.deliverables.filter((decl) => !matched.has(decl.key));
+  const orderedFallback = [
+    ...unmatchedDecls.filter((decl) => decl.required === true),
+    ...unmatchedDecls.filter((decl) => decl.required !== true),
+  ];
+  const unclaimed = artifacts.filter((a) => !claimedIds.has(a.id));
+  const adj = orderedFallback.map((decl) =>
+    unclaimed
+      .map((a, idx) =>
+        a.artifactKind === decl.kind && matchesDeliverableDestination(decl, a, stepDetails?.get(a.stepId))
+          ? idx
+          : -1,
+      )
+      .filter((idx) => idx >= 0),
+  );
+  const assignedToDecl = new Array<number>(unclaimed.length).fill(-1);
+  const augment = (declIdx: number, visited: Uint8Array): boolean => {
+    for (const artIdx of adj[declIdx] ?? []) {
+      if (visited[artIdx]) continue;
+      visited[artIdx] = 1;
+      const owner = assignedToDecl[artIdx] ?? -1;
+      if (owner === -1 || augment(owner, visited)) {
+        assignedToDecl[artIdx] = declIdx;
+        return true;
+      }
+    }
+    return false;
+  };
+  for (let i = 0; i < orderedFallback.length; i++) {
+    augment(i, new Uint8Array(unclaimed.length));
   }
-  for (const decl of spec.deliverables) {
-    if (matched.has(decl.key)) continue;
-    const pool = artifacts.filter(
-      (a) =>
-        !claimedIds.has(a.id) &&
-        a.artifactKind === decl.kind &&
-        matchesDeliverableDestination(decl, a, stepDetails?.get(a.stepId)),
-    );
-    const remaining = remainingByKind.get(decl.kind) ?? 1;
-    const taken = remaining <= 1 ? pool : pool.slice(0, 1);
-    matched.set(decl.key, taken);
-    for (const a of taken) claimedIds.add(a.id);
-    remainingByKind.set(decl.kind, Math.max(0, remaining - 1));
+  const fallbackLists = orderedFallback.map((): ProcessArtifactRef[] => []);
+  for (let artIdx = 0; artIdx < unclaimed.length; artIdx++) {
+    const owner = assignedToDecl[artIdx] ?? -1;
+    const artifact = unclaimed[artIdx];
+    if (owner >= 0 && artifact) {
+      fallbackLists[owner]?.push(artifact);
+      claimedIds.add(artifact.id);
+    }
+  }
+  for (let artIdx = 0; artIdx < unclaimed.length; artIdx++) {
+    const artifact = unclaimed[artIdx];
+    if (!artifact || claimedIds.has(artifact.id)) continue;
+    for (let declIdx = 0; declIdx < orderedFallback.length; declIdx++) {
+      const decl = orderedFallback[declIdx];
+      const list = fallbackLists[declIdx];
+      if (
+        decl &&
+        list &&
+        list.length > 0 &&
+        artifact.artifactKind === decl.kind &&
+        matchesDeliverableDestination(decl, artifact, stepDetails?.get(artifact.stepId))
+      ) {
+        list.push(artifact);
+        claimedIds.add(artifact.id);
+        break;
+      }
+    }
+  }
+  for (let i = 0; i < orderedFallback.length; i++) {
+    const decl = orderedFallback[i];
+    if (decl) matched.set(decl.key, fallbackLists[i] ?? []);
   }
   const items: ProcessDeliverableSummaryItem[] = spec.deliverables.map((decl) => {
     const itemArtifacts = matched.get(decl.key) ?? [];

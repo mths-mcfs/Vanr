@@ -288,6 +288,12 @@ async function succeedWaitIn(
   untrusted: boolean,
 ) {
   const at = deps.now();
+  const [cur] = await tx
+    .select({ status: processRunSteps.status })
+    .from(processRunSteps)
+    .where(eq(processRunSteps.id, row.id))
+    .for("update");
+  if (cur?.status !== "waiting") return;
   const [liveRun] = await tx
     .select({ status: processRuns.status })
     .from(processRuns)
@@ -359,11 +365,6 @@ async function failStepIn(
   const retryable = err instanceof StepError ? err.retryable : true;
   const reportedCost =
     err instanceof StepError && Number.isFinite(err.costUsd) ? Math.max(0, err.costUsd) : 0;
-  await tx
-    .select({ id: processRuns.id })
-    .from(processRuns)
-    .where(eq(processRuns.id, run.id))
-    .for("no key update");
   const [cur] = await tx
     .select({ costUsd: processRunSteps.costUsd })
     .from(processRunSteps)

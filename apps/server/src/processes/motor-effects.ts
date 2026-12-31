@@ -277,19 +277,20 @@ export async function writeSuccess(
   result: StepResult & { agentRunId?: string | null },
   extra?: { effectKey?: string },
 ): Promise<boolean> {
+  const cost = Number.isFinite(result.costUsd) ? Math.max(0, result.costUsd ?? 0) : 0;
+  const [cur] = await tx
+    .select({ costUsd: processRunSteps.costUsd, status: processRunSteps.status })
+    .from(processRunSteps)
+    .where(eq(processRunSteps.id, row.id))
+    .for("update");
+  if (!cur || (cur.status !== "pending" && cur.status !== "running")) return false;
   const [liveRun] = await tx
     .select({ status: processRuns.status })
     .from(processRuns)
     .where(eq(processRuns.id, run.id))
     .for("no key update");
   if (!liveRun || isTerminal(liveRun.status)) return false;
-  const cost = Number.isFinite(result.costUsd) ? Math.max(0, result.costUsd ?? 0) : 0;
-  const [cur] = await tx
-    .select({ costUsd: processRunSteps.costUsd })
-    .from(processRunSteps)
-    .where(eq(processRunSteps.id, row.id))
-    .for("update");
-  const prevCost = cur?.costUsd ?? 0;
+  const prevCost = cur.costUsd;
   const nextCost = Math.max(prevCost, cost);
   const delta = Math.max(0, nextCost - prevCost);
   const [done] = await tx

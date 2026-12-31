@@ -67,11 +67,16 @@ export async function connectorEffect(
       !isApprovedPluginStep(step, row),
     );
   const readSources = (call.raises ?? []).filter((r) => r.flag === "A").map((r) => r.source);
-  const pluginExternal = step.config.service.startsWith("plugin:") && readSources.length > 0;
   const isReadConnector =
     ec.pluginAccess === "read" ||
     ec.serverEffect === "K0" ||
     (ec.serverEffect == null && (call.effect === "K0" || step.config.effect === "K0"));
+  const externalReadSources =
+    readSources.length > 0
+      ? readSources
+      : isReadConnector
+        ? [`${step.config.service}.${step.config.action}`]
+        : [];
   const artifactEffect = isReadConnector ? "K0" : call.effect;
   const claimed = await db.transaction(async (tx) => {
     const [mine] = await tx
@@ -88,16 +93,16 @@ export async function connectorEffect(
       const output = fromKey(prior.output);
       const cachedRisk = readStepRisk(output);
       const replayRisk =
-        cachedRisk || pluginExternal
+        cachedRisk || externalReadSources.length > 0
           ? {
               ...cachedRisk,
-              ...(cachedRisk?.readExternal || pluginExternal ? { readExternal: true } : {}),
-              sources: [...(cachedRisk?.sources ?? []), ...(pluginExternal ? readSources : [])],
+              ...(cachedRisk?.readExternal || externalReadSources.length > 0 ? { readExternal: true } : {}),
+              sources: [...(cachedRisk?.sources ?? []), ...externalReadSources],
             }
           : undefined;
       const finalOutput = withServerRisk(output, replayRisk);
       const stepUntrusted =
-        ctx.untrusted || readSources.length > 0 || readStepRisk(finalOutput)?.readExternal === true;
+        ctx.untrusted || externalReadSources.length > 0 || readStepRisk(finalOutput)?.readExternal === true;
       tooLarge(finalOutput);
       await db.transaction(async (tx) => {
         const wrote = await writeSuccess(tx, deps, run, row, { output: finalOutput });
@@ -145,18 +150,18 @@ export async function connectorEffect(
     );
   }
   const effectiveRisk =
-    result.risk || pluginExternal
+    result.risk || externalReadSources.length > 0
       ? {
           ...result.risk,
-          ...(result.risk?.readExternal || pluginExternal ? { readExternal: true } : {}),
-          sources: [...(result.risk?.sources ?? []), ...(pluginExternal ? readSources : [])],
+          ...(result.risk?.readExternal || externalReadSources.length > 0 ? { readExternal: true } : {}),
+          sources: [...(result.risk?.sources ?? []), ...externalReadSources],
         }
       : undefined;
   const persistedOutput = withServerRisk(result.output, effectiveRisk);
   const persistedResult: StepResult = { ...result, output: persistedOutput };
   const stepUntrusted =
     ctx.untrusted ||
-    readSources.length > 0 ||
+    externalReadSources.length > 0 ||
     effectiveRisk?.readExternal === true ||
     readStepRisk(persistedOutput)?.readExternal === true;
   const big = outputTooLarge(persistedOutput);

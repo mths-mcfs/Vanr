@@ -194,12 +194,12 @@ export async function finishRun(
         if (resolved.value) baseOutput.customerReturn = resolved.value;
         finalOutput = baseOutput;
         eventUntrusted =
-          extra.untrusted ??
-          ((await provenanceOf(tx, current)).untrusted ||
-            artifacts.some((a) => a.untrusted) ||
-            [...latest.values()].some(
-              (r) => r.status === "succeeded" && readStepRisk(r.output)?.readExternal === true,
-            ));
+          Boolean(extra.untrusted) ||
+          (await provenanceOf(tx, current)).untrusted ||
+          artifacts.some((a) => a.untrusted) ||
+          [...latest.values()].some(
+            (r) => r.status === "succeeded" && readStepRisk(r.output)?.readExternal === true,
+          );
         eventPayloadExtra = runCompletedEventExtras({
           artifacts,
           deliverables,
