@@ -7,12 +7,22 @@ import type { DecisionInput } from "../decisions/projectors";
 import { enqueueDecision } from "../decisions/service";
 import { sectorStopped } from "../sectors";
 import {
+  type DeliverableStepMeta,
+  listRunArtifacts,
+  resolveTerminalCustomerReturn,
+  runCompletedEventExtras,
+  summarizeDeliverables,
+} from "./artifacts";
+import { provenanceOf } from "./motor-policies";
+import {
   estimateUsd,
   isTerminal,
   type MotorAction,
   type MotorConfig,
+  outputsOf,
   PAUSED_RECHECK_MS,
   type RunRow,
+  readStepRisk,
   type StepContext,
   StepError,
   type StepRow,
@@ -80,7 +90,15 @@ export const RUN_EVENT = {
   canceled: "process.run_canceled",
 } as const;
 
-export function runEvent(run: RunRow, type: string): DomainEventInput {
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+export function runEvent(
+  run: RunRow,
+  type: string,
+  extraPayload?: Record<string, unknown>,
+  untrusted?: boolean,
+): DomainEventInput {
   return {
     workspaceId: run.workspaceId,
     sectorId: run.sectorId,
@@ -88,7 +106,9 @@ export function runEvent(run: RunRow, type: string): DomainEventInput {
     subjectKind: "process_run",
     subjectId: run.id,
     actor: run.startedBy ?? null,
+    ...(untrusted ? { untrusted: true } : {}),
     payload: {
+      ...(extraPayload ?? {}),
       processRunId: run.id,
       processId: run.processId,
       version: run.version,
@@ -112,21 +132,92 @@ export async function finishRun(
     error?: string | null;
     errorCode?: string | null;
     wouldDo?: RunRow["wouldDo"];
+    spec?: ProcessSpec;
+    untrusted?: boolean;
   } = {},
 ): Promise<boolean> {
   const at = deps.now();
   return deps.db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(processRuns)
+      .where(eq(processRuns.id, run.id))
+      .for("no key update");
+    if (!current || isTerminal(current.status)) return false;
+    let finalStatus: "canceled" | "failed" | "succeeded" = status;
+    let finalOutput = extra.output ?? null;
+    let finalError = extra.error ?? null;
+    let finalErrorCode = extra.errorCode ?? null;
+    let eventPayloadExtra: Record<string, unknown> | undefined;
+    let eventUntrusted = false;
+    if (status === "succeeded" && current.mode === "live") {
+      const latest = await latestSteps(tx, current);
+      const artifacts = await listRunArtifacts(tx, current.workspaceId, current.id);
+      const stepDetails = new Map<string, DeliverableStepMeta>();
+      const specSteps = new Map((extra.spec?.steps ?? []).map((s) => [s.id, s]));
+      for (const [stepId, stepRow] of latest) {
+        if (stepRow.status !== "succeeded") continue;
+        const specStep = specSteps.get(stepId);
+        const resolvedInput = isPlainRecord(stepRow.input?.resolvedInput)
+          ? stepRow.input.resolvedInput
+          : specStep?.kind === "mutate_workspace" || specStep?.kind === "connector_action"
+            ? (specStep.config.input ?? null)
+            : null;
+        stepDetails.set(stepId, {
+          output: stepRow.output,
+          resolvedInput,
+          service: specStep?.kind === "connector_action" ? specStep.config.service : null,
+        });
+      }
+      const deliverables = extra.spec ? summarizeDeliverables(extra.spec, artifacts, stepDetails) : undefined;
+      const fallbackSteps =
+        finalOutput &&
+        typeof finalOutput.steps === "object" &&
+        finalOutput.steps !== null &&
+        !Array.isArray(finalOutput.steps)
+          ? (finalOutput.steps as Record<string, Record<string, unknown>>)
+          : {};
+      const stepOutputs = latest.size > 0 ? Object.fromEntries(outputsOf(latest)) : fallbackSteps;
+      const resolved = extra.spec
+        ? resolveTerminalCustomerReturn(extra.spec, current, stepOutputs)
+        : ({ ok: true, value: undefined } as const);
+      const baseOutput: Record<string, unknown> = finalOutput ? { ...finalOutput } : { steps: stepOutputs };
+      if (latest.size > 0) baseOutput.steps = stepOutputs;
+      if (artifacts.length > 0) baseOutput.artifacts = artifacts;
+      if (deliverables) baseOutput.deliverables = deliverables;
+      if (!resolved.ok) {
+        finalStatus = "failed";
+        finalErrorCode = resolved.errorCode;
+        finalError = resolved.error;
+        finalOutput = baseOutput;
+      } else {
+        if (resolved.value) baseOutput.customerReturn = resolved.value;
+        finalOutput = baseOutput;
+        eventUntrusted =
+          Boolean(extra.untrusted) ||
+          (await provenanceOf(tx, current)).untrusted ||
+          artifacts.some((a) => a.untrusted) ||
+          [...latest.values()].some(
+            (r) => r.status === "succeeded" && readStepRisk(r.output)?.readExternal === true,
+          );
+        eventPayloadExtra = runCompletedEventExtras({
+          artifacts,
+          deliverables,
+          customerReturn: resolved.value,
+        });
+      }
+    }
     const [row] = await tx
       .update(processRuns)
       .set({
-        status,
+        status: finalStatus,
         finishedAt: at,
         updatedAt: at,
         wait: null,
         waitUntil: null,
-        output: extra.output ?? null,
-        error: extra.error ?? null,
-        errorCode: extra.errorCode ?? null,
+        output: finalOutput,
+        error: finalError,
+        errorCode: finalErrorCode,
         ...(extra.wouldDo !== undefined ? { wouldDo: extra.wouldDo } : {}),
       })
       .where(and(eq(processRuns.id, run.id), notInArray(processRuns.status, [...TERMINAL])))
@@ -142,7 +233,9 @@ export async function finishRun(
           eq(decisionItems.status, "pending"),
         ),
       );
-    if (row.mode !== "dry_run") await insertDomainEvent(tx, runEvent(row, RUN_EVENT[status]));
+    if (row.mode !== "dry_run") {
+      await insertDomainEvent(tx, runEvent(row, RUN_EVENT[finalStatus], eventPayloadExtra, eventUntrusted));
+    }
     return true;
   });
 }
@@ -227,7 +320,14 @@ export async function suspendStep(
 ): Promise<"waiting"> {
   if (ctx.signal.aborted) throw new StepError("process.step_timeout", "The step ran past its limit", true);
   await deps.db.transaction(async (tx) => {
+    const [cur] = await tx
+      .select({ status: processRunSteps.status })
+      .from(processRunSteps)
+      .where(eq(processRunSteps.id, row.id))
+      .for("update");
     if (!(await lockLiveRun(tx, run.id))) throw new StepError("process.run_ended", "The run ended");
+    if (cur?.status !== "running")
+      throw new StepError("process.step_timeout", "The step ran past its limit", true);
     const [mine] = await tx
       .update(processRunSteps)
       .set({ status: "waiting", ...(output ? { output } : {}) })

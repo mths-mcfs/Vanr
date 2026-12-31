@@ -516,7 +516,15 @@ describe("data_source:<id>: tables, hidden columns, switches and a paused sector
       ]);
     const listed = await tables({});
     expect(listed.run?.status).toBe("succeeded");
-    expect(listed.steps[0]?.output).toEqual({ source: "Stock", tables: [expect.stringContaining("items")] });
+    expect(listed.steps[0]?.output).toMatchObject({
+      source: "Stock",
+      tables: [expect.stringContaining("items")],
+    });
+    const listedStepId = listed.steps[0]?.stepId ?? "";
+    expect((listed.run?.output?.steps as Record<string, unknown> | undefined)?.[listedStepId]).toEqual({
+      source: "Stock",
+      tables: [expect.stringContaining("items")],
+    });
     const extra = await tables({ schema: "public" });
     expect(extra.run?.status).toBe("failed");
     expect(extra.steps[0]?.error).toContain("schema");

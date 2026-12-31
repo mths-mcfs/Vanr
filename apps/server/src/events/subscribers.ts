@@ -18,7 +18,7 @@ import { handleDomainEventForRoutines } from "../routines";
 import { checkWatchersForDatabase, watcherQuery } from "../wiki/watchers";
 import { decisionWakeRelay, type Subscriber } from "./bus";
 
-const { dbDatabases, dbTables, decisionItems, knowledgePages, knowledgeWatchers } = schema;
+const { dbDatabases, dbTables, decisionItems, knowledgePages, knowledgeWatchers, processRuns } = schema;
 
 export const BASE_ROW_EVENTS = [
   "base.row_created",
@@ -264,9 +264,11 @@ export function browserSignals(deps: AppDeps): Subscriber {
   return {
     name: "realtime.signals",
     types: [...PROCESS_RUN_EVENTS, "knowledge.premise_challenged"],
+    untrusted: true,
     async handle(event) {
       const p = event.payload;
       if (event.type === "knowledge.premise_challenged") {
+        if (event.untrusted) return;
         const watcherId = str(p.watcherId);
         if (watcherId)
           await premiseChallenged(deps, event.workspaceId, {
@@ -274,6 +276,28 @@ export function browserSignals(deps: AppDeps): Subscriber {
             pageId: str(p.pageId),
             sectorId: event.sectorId,
           });
+        return;
+      }
+      if (event.untrusted) {
+        if (event.type !== "process.run_completed" || event.subjectKind !== "process_run") return;
+        const runId = event.subjectId;
+        if (!runId) return;
+        const [run] = await deps.db
+          .select({
+            processId: processRuns.processId,
+            sectorId: processRuns.sectorId,
+            status: processRuns.status,
+          })
+          .from(processRuns)
+          .where(and(eq(processRuns.workspaceId, event.workspaceId), eq(processRuns.id, runId)))
+          .limit(1);
+        if (!run) return;
+        await processRunChanged(deps, event.workspaceId, {
+          processId: run.processId,
+          runId,
+          sectorId: run.sectorId,
+          status: run.status,
+        });
         return;
       }
       const runId = str(p.processRunId);

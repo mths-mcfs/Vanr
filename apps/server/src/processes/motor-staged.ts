@@ -4,6 +4,7 @@ import { schema } from "@vanr/engine/db";
 import { and, eq, ne, sql } from "drizzle-orm";
 import type { AppDeps } from "../context";
 import { log } from "../logger";
+import { recordStepArtifacts } from "./artifacts";
 import {
   effectKeyOf,
   effectUnknown,
@@ -131,11 +132,27 @@ export async function stagedEffect(
   const key = effectKeyOf(run, step);
   const claimedBefore = async (): Promise<KindResult> => {
     const [prior] = await db.select().from(effectKeys).where(eq(effectKeys.key, key));
-    if (prior?.status === "done") return { output: fromKey(prior.output) };
+    if (prior?.status === "done") {
+      const output = fromKey(prior.output);
+      await db.transaction(async (tx) => {
+        const wrote = await writeSuccess(tx, deps, run, row, { output });
+        if (wrote) {
+          await recordStepArtifacts(tx, {
+            run,
+            step,
+            output,
+            untrusted: ctx.untrusted,
+            effect: "K2",
+            at: deps.now(),
+          });
+        }
+      });
+      return "recorded";
+    }
     const pin = prior?.status === "pending" ? pinOf(fromKey(prior.output)) : null;
     if (!pin) throw effectUnknown();
     effect.claimed = true;
-    return promoteStaged(deps, cfg, port, run, row, ctx, pin, key, true);
+    return promoteStaged(deps, cfg, port, run, step, row, ctx, pin, key, true);
   };
   const [prior] = await db.select({ key: effectKeys.key }).from(effectKeys).where(eq(effectKeys.key, key));
   if (prior) return claimedBefore();
@@ -174,7 +191,7 @@ export async function stagedEffect(
   });
   if (!claimed) return claimedBefore();
   effect.claimed = true;
-  return promoteStaged(deps, cfg, port, run, row, ctx, pin, key, false);
+  return promoteStaged(deps, cfg, port, run, step, row, ctx, pin, key, false);
 }
 
 async function promoteStaged(
@@ -182,6 +199,7 @@ async function promoteStaged(
   cfg: MotorConfig,
   port: RunnerPort,
   run: RunRow,
+  step: Extract<ProcessStep, { kind: "connector_action" }>,
   row: StepRow,
   ctx: StepContext,
   pin: StagingPin,
@@ -242,7 +260,17 @@ async function promoteStaged(
       .update(effectKeys)
       .set({ status: "done", output: keyOutput(output) })
       .where(eq(effectKeys.key, key));
-    await writeSuccess(tx, deps, run, row, { output });
+    const wrote = await writeSuccess(tx, deps, run, row, { output });
+    if (wrote) {
+      await recordStepArtifacts(tx, {
+        run,
+        step,
+        output,
+        untrusted: ctx.untrusted,
+        effect: "K2",
+        at: deps.now(),
+      });
+    }
   });
   await discardStaging(deps, cfg, run, null, pin);
   return "recorded";
