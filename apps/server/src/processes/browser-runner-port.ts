@@ -235,9 +235,6 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
           agent: null,
           sector: scope,
           signal: task.input.ctx.signal,
-          ...(op === "browser.act" && task.input.idempotencyKey
-            ? { idempotencyKey: task.input.idempotencyKey }
-            : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         },
       );
@@ -344,7 +341,10 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
         stepId: input.ctx.stepId,
         profileId: profile.id,
         tool: `browser.${input.action}`,
-        action: actionDetails(input, task.url),
+        action: {
+          ...actionDetails(input, task.url),
+          ...(task.wasActDispatched?.() ? { dispatched: true } : {}),
+        },
         url: step.url,
         outcome: step.outcome,
         message: step.message,
@@ -383,6 +383,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
       kind: "intervention_required",
       payload: opened.payload,
       effectClass: pauseInput.effectClass,
+      ...(task.wasActDispatched?.() ? { dispatched: true } : {}),
     };
   }
 

@@ -72,6 +72,7 @@ export type BrowserTaskOutcome =
       kind: "intervention_required";
       payload: BrowserInterventionDecisionPayload;
       effectClass: EffectClass;
+      dispatched?: boolean;
     }
   | {
       kind: "refused";

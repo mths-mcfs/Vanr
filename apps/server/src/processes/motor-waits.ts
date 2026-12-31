@@ -119,7 +119,7 @@ export async function settleWait(
   }
 
   if (step.kind === "browser_task") {
-    return settleBrowserWait(deps, run, step, row, until, now, waitFor, { succeedWait, failStep });
+    return settleBrowserWait(deps, run, spec, step, row, until, now, waitFor, { succeedWait, failStep });
   }
 
   if (step.kind === "connector_action" || step.kind === "mutate_workspace") {

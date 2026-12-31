@@ -44,7 +44,8 @@ export {
   settleBrowserWait,
 } from "./motor-browser-resume";
 
-const { browserInterventions, decisionItems, effectKeys, processRuns, processRunSteps } = schema;
+const { browserInterventions, browserLogEntries, decisionItems, effectKeys, processRuns, processRunSteps } =
+  schema;
 
 const PRE_DISPATCH_RETRYABLE_REFUSALS: ReadonlySet<BrowserTaskRefusalCode> = new Set([
   "runner_offline",
@@ -244,6 +245,7 @@ async function suspendBrowserIntervention(
 async function recoverExistingIntervention(
   deps: AppDeps,
   run: RunRow,
+  step: Extract<ProcessStep, { kind: "browser_task" }>,
   row: StepRow,
   ctx: StepContext,
 ): Promise<"waiting" | null> {
@@ -277,6 +279,28 @@ async function recoverExistingIntervention(
     .orderBy(desc(decisionItems.createdAt), desc(decisionItems.id))
     .limit(1);
   if (!dec || typeof dec.payload.generation !== "number") return null;
+  const logs = await deps.db
+    .select({ outcome: browserLogEntries.outcome, action: browserLogEntries.action })
+    .from(browserLogEntries)
+    .where(
+      and(
+        eq(browserLogEntries.workspaceId, run.workspaceId),
+        eq(browserLogEntries.processRunId, run.id),
+        eq(browserLogEntries.stepId, row.stepId),
+      ),
+    );
+  const key = effectKeyOf(run, step);
+  if (logs.some((entry) => entry.outcome === "ok" || entry.action?.dispatched === true)) {
+    const message =
+      "Browser action already ran before encountering a sensitive page; manual verification required";
+    await deps.db
+      .update(effectKeys)
+      .set({ status: "failed", output: { content: message, isError: true } })
+      .where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
+    await releaseBrowserInterventionById(deps, run.workspaceId, run.sectorId, existingBi.id);
+    throw new StepError("process.browser_post_action_sensitive", message, false);
+  }
+  await deps.db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
   return suspendBrowserIntervention(deps, run, row, ctx, {
     kind: "intervention_required",
     effectClass: dec.effect ?? "K3",
@@ -312,7 +336,7 @@ export async function browserTaskStep(
   if (!port) throw missing("browser runner");
   const resolved = await resolveAndPersistBrowserTask(deps, spec, step, row, ctx);
 
-  const recovered = await recoverExistingIntervention(deps, run, row, ctx);
+  const recovered = await recoverExistingIntervention(deps, run, step, row, ctx);
   if (recovered) return recovered;
 
   const normalizedUrl = parseHttpUrl(resolved.url).toString();
@@ -393,6 +417,26 @@ export async function browserTaskStep(
   }
 
   if (outcome.kind === "intervention_required") {
+    if (outcome.dispatched) {
+      await releaseBrowserInterventionById(
+        deps,
+        run.workspaceId,
+        run.sectorId,
+        outcome.payload.interventionId,
+      );
+      await db
+        .update(effectKeys)
+        .set({
+          status: "failed",
+          output: { content: "Browser action dispatched before sensitive page load", isError: true },
+        })
+        .where(eq(effectKeys.key, key));
+      throw new StepError(
+        "process.browser_post_action_sensitive",
+        "Browser action already dispatched before landing on a sensitive page; refusing to re-run",
+        false,
+      );
+    }
     await db.delete(effectKeys).where(and(eq(effectKeys.key, key), eq(effectKeys.status, "pending")));
     return suspendBrowserIntervention(deps, run, row, ctx, outcome);
   }

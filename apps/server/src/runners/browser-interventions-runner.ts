@@ -431,7 +431,7 @@ export async function inspectLiveInterventionPage(
       p.pageFingerprint === null &&
       p.url !== null &&
       err instanceof RunnerCallError &&
-      err.code === "browser_not_running"
+      (err.code === "not_found" || err.code === "browser_not_running")
     ) {
       return { currentUrl: p.url, currentPageFingerprint: null };
     }

@@ -149,6 +149,10 @@ export class ProcessMotor implements ProcessLaunchPort {
     return this.durable ? "dbos" : "local";
   }
 
+  motorConfig(): MotorConfig {
+    return this.cfg;
+  }
+
   register(): void {
     if (bound?.motor === this) return;
     if (bound?.motor.live) throw new Error("another process motor is running in this process");
