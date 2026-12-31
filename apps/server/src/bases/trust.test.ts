@@ -9,7 +9,9 @@ import { basesApi } from "../../test/bases-api";
 import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { memberOf, seedWorkspace } from "../../test/seed";
 import { seedAgent, toolRun } from "../../test/tool-run";
+import { openDm } from "../channels";
 import { liveBaseFacts } from "../ci/evaluator";
+import { spawnSubagents } from "../runtime/coordinator/subagents";
 import { define } from "../runtime/tools";
 import type { RunningServer } from "../server";
 import * as basesRealtime from "./realtime";
@@ -794,6 +796,192 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
       );
       expect(cappedOut.isError).toBe(false);
       expect(cappedOut.content).not.toContain("HoursSum");
+
+      const conflictAfterDelete = await run.call("upsert_base_rows", {
+        base: hostBase.id,
+        rows: [{ id: hostRow.id, parentVersion: hostRow.version, values: { Name: "StaleAfterDelete" } }],
+      });
+      expect(conflictAfterDelete.isError).toBe(true);
+      expect(conflictAfterDelete.content).not.toContain("HoursSum");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "edited-then-promoted linked target never exposes stale cached rollup while db_calc_dirty is pending",
+    async () => {
+      const f = await setupWorkspace();
+      const actor = { type: "agent" as const, id: f.agent.id };
+
+      const targetBase = await f.api.create(f.workspaceId, { title: `PromoTarget-${++n}` });
+      const [rawTarget] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.databaseId, targetBase.id));
+      if (!rawTarget) throw new Error("missing target table");
+      await f.api.saveSchema(f.workspaceId, targetBase.id, rawTarget.id, {
+        defs: [...rawTarget.defs, { id: "p_hrs", name: "Hours", type: "number" }],
+        parentVersion: rawTarget.schemaVersion,
+      });
+      const [targetTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, rawTarget.id));
+      if (!targetTable) throw new Error("missing fresh target table");
+      const targetRow = await createRow(server.deps, targetTable, {
+        props: { [targetTable.titlePropId]: "ExtTask", p_hrs: 7 },
+        actor,
+        untrusted: true,
+      });
+
+      const hostBase = await f.api.create(f.workspaceId, { title: `PromoHost-${++n}` });
+      const [rawHost] = await server.deps.db
+        .select()
+        .from(dbTables)
+        .where(eq(dbTables.databaseId, hostBase.id));
+      if (!rawHost) throw new Error("missing host table");
+      await f.api.saveSchema(f.workspaceId, hostBase.id, rawHost.id, {
+        defs: [
+          ...rawHost.defs,
+          { id: "p_tasks", name: "Tasks", type: "relation", relation: { tableId: targetTable.id } },
+          {
+            id: "p_sum",
+            name: "HoursSum",
+            type: "rollup",
+            rollup: { relationPropId: "p_tasks", targetPropId: "p_hrs", fn: "sum" },
+          },
+        ],
+        parentVersion: rawHost.schemaVersion,
+      });
+      const [hostTable] = await server.deps.db.select().from(dbTables).where(eq(dbTables.id, rawHost.id));
+      if (!hostTable) throw new Error("missing fresh host table");
+      const hostRow = await createRow(server.deps, hostTable, {
+        props: { [hostTable.titlePropId]: "Parent", p_tasks: [targetRow.id] },
+        actor: { type: "person", id: f.admin.user.id },
+      });
+      await updateRow(server.deps, hostTable, hostRow.id, {
+        props: { [hostTable.titlePropId]: "ParentV2" },
+        actor: { type: "person", id: f.admin.user.id },
+      });
+
+      await server.deps.db
+        .update(dbRows)
+        .set({ props: { [targetTable.titlePropId]: "ExtTask", p_hrs: 42 } })
+        .where(eq(dbRows.id, targetRow.id));
+      await server.deps.db.insert(dbCalcDirty).values({
+        id: newId("dcd"),
+        workspaceId: f.workspaceId,
+        tableId: targetTable.id,
+        rowIds: [targetRow.id],
+      });
+
+      const promo = await f.admin.browser.json(
+        `${W(f.workspaceId)}/bases/${targetBase.id}/rows/${targetRow.id}/promote-trust`,
+        "POST",
+        { parentVersion: targetRow.version },
+      );
+      expect(promo.status).toBe(200);
+
+      const run = await toolRun(server, {
+        workspaceId: f.workspaceId,
+        agent: f.agent,
+        channelId: f.general,
+        asker: f.admin,
+        tools: [spawnSubagents()],
+      });
+
+      const normalRisk = new RiskTracker();
+      const normalOut = await run.call("query_base", { base: hostBase.id }, { risk: normalRisk });
+      expect(normalOut.isError).toBe(false);
+      expect(normalRisk.flags.has("A")).toBe(false);
+      expect(normalOut.content).toContain('"HoursSum":"42"');
+      expect(normalOut.content).not.toContain('"HoursSum":"7"');
+
+      const cappedRisk = new RiskTracker();
+      const cappedOut = await run.call(
+        "query_base",
+        { base: hostBase.id },
+        { risk: cappedRisk, pureRead: true, pureReadRecomputeMaxRows: 0 },
+      );
+      expect(cappedOut.isError).toBe(false);
+      expect(cappedRisk.flags.has("A")).toBe(false);
+      expect(cappedOut.content).not.toContain("HoursSum");
+
+      const conflictRisk = new RiskTracker();
+      const conflictOut = await run.call(
+        "upsert_base_rows",
+        {
+          base: hostBase.id,
+          rows: [{ id: hostRow.id, parentVersion: hostRow.version, values: { Name: "StaleEdit" } }],
+        },
+        { risk: conflictRisk },
+      );
+      expect(conflictOut.isError).toBe(true);
+      expect(conflictRisk.flags.has("A")).toBe(false);
+      expect(conflictOut.content).toContain('"HoursSum":"42"');
+      expect(conflictOut.content).not.toContain('"HoursSum":"7"');
+
+      let step = 0;
+      const seenResults: string[] = [];
+      const spy = spyOn(server.deps.runtime, "modelTurn").mockImplementation(async (req) => {
+        for (const m of req.messages) {
+          for (const c of m.content) {
+            if (c.type === "tool_result") seenResults.push(c.content);
+          }
+        }
+        step++;
+        if (step === 1) {
+          return {
+            ok: true,
+            runId: newId("run"),
+            content: [{ type: "tool_use", id: "tu_q", name: "query_base", input: { base: hostBase.id } }],
+            raw: undefined,
+            text: "",
+            toolUses: [{ type: "tool_use", id: "tu_q", name: "query_base", input: { base: hostBase.id } }],
+            stop: "tool_use",
+            usage: { inputTokens: 10, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 10 },
+            costUsd: 0,
+          };
+        }
+        return {
+          ok: true,
+          runId: newId("run"),
+          content: [{ type: "text", text: "ok" }],
+          raw: undefined,
+          text: "ok",
+          toolUses: [],
+          stop: "end_turn",
+          usage: { inputTokens: 10, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 10 },
+          costUsd: 0,
+        };
+      });
+      try {
+        const dmId = await openDm(server.deps.db, {
+          workspaceId: f.workspaceId,
+          userId: f.admin.user.id,
+          other: { type: "agent", id: f.agent.id },
+        });
+        const subRun = await toolRun(server, {
+          workspaceId: f.workspaceId,
+          agent: f.agent,
+          channelId: dmId,
+          asker: f.admin,
+          tools: [spawnSubagents()],
+        });
+        const subRisk = new RiskTracker();
+        const subOut = await subRun.call(
+          "spawn_subagents",
+          {
+            tasks: [{ id: "t1", title: "Read", instructions: "Query host base" }],
+            tools: ["query_base"],
+            maxTurns: 3,
+          },
+          { risk: subRisk },
+        );
+        expect(subOut.isError).toBe(false);
+        expect(subRisk.flags.has("A")).toBe(false);
+        expect(seenResults.join("\n")).toContain('"HoursSum":"42"');
+        expect(seenResults.join("\n")).not.toContain('"HoursSum":"7"');
+      } finally {
+        spy.mockRestore();
+      }
     },
     SERVER_TEST_MS,
   );

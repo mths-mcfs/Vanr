@@ -482,6 +482,8 @@ const updateWikiInput = z
 
 async function wikiUpdate(ctx: ToolContext, input: z.infer<typeof updateWikiInput>) {
   const row = await domain(pageBySlug(ctx.deps.db, wikiViewer(ctx), input.slug));
+  const reads = wikiUntrustedReadReasons(row);
+  for (const r of reads) ctx.risk.raise(r);
   if (row.agentEdits === "propose")
     throw new ToolInputError(
       `"${row.title}" takes changes only as proposals: call propose_wiki_edit with the same edits (old_str/new_str).`,
@@ -521,7 +523,7 @@ async function wikiUpdate(ctx: ToolContext, input: z.infer<typeof updateWikiInpu
       );
   }
   if (body.length > MAX_BODY) throw new ToolInputError(`The page would pass ${MAX_BODY} characters`);
-  return { row, body, added, warnings };
+  return { row, body, added, warnings, reads };
 }
 
 const updateWikiPage = defineStored({
@@ -534,9 +536,10 @@ const updateWikiPage = defineStored({
   effect: "K1",
   input: updateWikiInput,
   async plan(ctx, input) {
-    const { row, body, added } = await wikiUpdate(ctx, input);
+    const { row, body, added, reads } = await wikiUpdate(ctx, input);
     return {
       payload: { pageId: row.id, version: row.version, body },
+      ...(reads.length ? { reads } : {}),
       preview: {
         title: `Update wiki "${row.title}"`,
         body,
@@ -548,9 +551,7 @@ const updateWikiPage = defineStored({
     };
   },
   async run(ctx, input) {
-    const { row, body, added, warnings } = await wikiUpdate(ctx, input);
-    const reads = wikiUntrustedReadReasons(row);
-    for (const r of reads) ctx.risk.raise(r);
+    const { row, body, added, warnings, reads } = await wikiUpdate(ctx, input);
     for (const t of await missingTargets(ctx.deps.db, ctx.workspaceId, added, wikiViewer(ctx)))
       warnings.push(`[[${t}]] does not match any page (it will show as a link to a new page).`);
     const saved = await domain(

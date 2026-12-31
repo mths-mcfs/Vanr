@@ -62,7 +62,7 @@ import {
   promotePage,
   requireGovernorOf,
 } from "../wiki/official";
-import { promoteTrustInputSchema, promoteWikiPageTrust } from "../wiki/trust";
+import { promoteTrustInputSchema, promoteWikiPageTrust, restoreWikiPageVersion } from "../wiki/trust";
 import { attachmentsOf, exportVault, importVault, unzipVault } from "../wiki/vault";
 import {
   checkWatcher,
@@ -942,18 +942,14 @@ export function registerWiki(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/wiki/pages/:pageId/versions/:versionId/restore`, async (c) => {
     const me = requireMember(c);
     const deps = c.get("deps");
-    const row = await page(c, me);
-    const v = await versionRow(deps.db, row, Number(param(c, "versionId")));
     const { parentVersion } = await readWikiJson(c, z.object({ parentVersion: version }).strict());
-    const saved = await savePage(deps, {
-      row,
-      author: me$(me),
-      canBypassLock: isAdmin(me),
+    const saved = await restoreWikiPageVersion(
+      deps,
+      me,
+      param(c, "pageId"),
+      Number(param(c, "versionId")),
       parentVersion,
-      body: v.body,
-      props: v.props ?? undefined,
-      note: `restore:v${v.version}`,
-    });
+    );
     return c.json(await pageView(c, me, saved.slug));
   });
 

@@ -20,7 +20,7 @@ import {
 import { canonicalJson, type RunRisk } from "@vanr/core/effects";
 import type { PropDef } from "@vanr/core/props";
 import { type Db, schema } from "@vanr/engine/db";
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, or } from "drizzle-orm";
 import { canReadBaseForSectors } from "../bases/access";
 import { tableIn } from "../bases/core";
 import { aggregateRows } from "../bases/query";
@@ -497,7 +497,7 @@ export function officialPolicies(db: Db): BusinessCIPorts["policies"] {
           eq(knowledgePages.workspaceId, workspaceId),
           hasActiveOfficialSql(),
           officialDocKindIs("policy"),
-          eq(knowledgePages.untrusted, false),
+          or(ne(knowledgePages.docStatus, "official"), eq(knowledgePages.untrusted, false)),
           isNull(knowledgePages.deletedAt),
           scope,
         ),

@@ -13,6 +13,7 @@ import { officialPolicies } from "../ci/evaluator";
 import { CONTENT_UNDOERS } from "../content-undo";
 import type { RunningServer } from "../server";
 import { promotePage, wikiTxWriter } from "./official";
+import { promoteTrustInputSchema } from "./trust";
 import { applyTemplate, createPage, createPageFromRoute, savePage } from "./wiki";
 
 const { dbDatabases, domainEvents, knowledgePages, pageRevisions, searchChunks, sectors } = schema;
@@ -625,6 +626,199 @@ describe("wiki untrusted provenance, Flag A reads, and human promotion", () => {
         .from(searchChunks)
         .where(and(eq(searchChunks.sourceKind, "wiki"), eq(searchChunks.sourceId, sharedPage.id)));
       expect(chunk?.untrusted).toBe(`wiki:${sharedPage.slug}`);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "officialPolicies keeps pinned official revision when diverged draft tip turns untrusted",
+    async () => {
+      const f = await setupWorkspace();
+      const draft = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `DivergedPolicy ${++n}`,
+        body: "Pinned official max discount 10%.",
+        author: { type: "person", id: f.admin.user.id },
+        doc: { docKind: "policy", policySpec: { version: 1, rules: [] } },
+      });
+      const promoted = await promotePage(server.deps, {
+        row: draft,
+        me: {
+          workspaceId: f.workspaceId,
+          userId: f.admin.user.id,
+          role: "owner",
+          handle: "ana",
+        },
+        parentVersion: draft.version,
+      });
+      expect(promoted.outcome).toBe("promoted");
+      if (promoted.outcome !== "promoted") throw new Error("expected promoted");
+
+      const diverged = await savePage(server.deps, {
+        row: promoted.page,
+        author: { type: "person", id: f.admin.user.id },
+        canBypassLock: true,
+        body: "Untrusted draft edit max discount 90%.",
+        untrusted: true,
+        untrustedReason: "email:spoof",
+      });
+      expect(diverged.docStatus).toBe("draft");
+      expect(diverged.officialVersion).toBe(promoted.page.version);
+      expect(diverged.untrusted).toBe(true);
+
+      const loadPolicies = officialPolicies(server.deps.db);
+      const active = await loadPolicies({
+        workspaceId: f.workspaceId,
+        sectorIds: [],
+        actor: { type: "agent", id: f.agent.id },
+      });
+      const found = active.find((p) => p.id === draft.id);
+      expect(found?.body).toBe("Pinned official max discount 10%.");
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "update_wiki_page raises Flag A even when failing on propose-only or stale untrusted pages",
+    async () => {
+      const f = await setupWorkspace();
+      const proposePage = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `ProposeUntrusted ${++n}`,
+        body: "Original untrusted body",
+        author: { type: "agent", id: f.agent.id },
+        untrusted: true,
+        untrustedReason: "desk:conv_propose",
+      });
+      await server.deps.db
+        .update(knowledgePages)
+        .set({ agentEdits: "propose" })
+        .where(eq(knowledgePages.id, proposePage.id));
+
+      const stalePage = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `StaleUntrusted ${++n}`,
+        body: "Version one body",
+        author: { type: "agent", id: f.agent.id },
+        untrusted: true,
+        untrustedReason: "desk:conv_stale",
+      });
+      await savePage(server.deps, {
+        row: stalePage,
+        author: { type: "person", id: f.admin.user.id },
+        canBypassLock: true,
+        body: "Version two body",
+      });
+
+      const run = await toolRun(server, {
+        workspaceId: f.workspaceId,
+        agent: f.agent,
+        channelId: f.general,
+        asker: f.admin,
+      });
+
+      const proposeRisk = new RiskTracker();
+      const proposeOut = await run.call(
+        "update_wiki_page",
+        { slug: proposePage.slug, parent_version: proposePage.version, mode: "append", text: "X" },
+        { risk: proposeRisk },
+      );
+      expect(proposeOut.isError).toBe(true);
+      expect(proposeRisk.flags.has("A")).toBe(true);
+      expect(proposeRisk.reasons.some((r) => r.source === `wiki:${proposePage.slug}`)).toBe(true);
+
+      const staleRisk = new RiskTracker();
+      const staleOut = await run.call(
+        "update_wiki_page",
+        { slug: stalePage.slug, parent_version: stalePage.version, mode: "replace", text: "Overwrite" },
+        { risk: staleRisk },
+      );
+      expect(staleOut.isError).toBe(true);
+      expect(staleRisk.flags.has("A")).toBe(true);
+      expect(staleRisk.reasons.some((r) => r.source === `wiki:${stalePage.slug}`)).toBe(true);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "restoreWikiPageVersion preserves untrusted provenance, keeps trusted revisions trusted, and fails closed without events",
+    async () => {
+      const f = await setupWorkspace();
+      const untrustedV1 = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `RestoreUntrusted ${++n}`,
+        body: "v1 untrusted text",
+        author: { type: "agent", id: f.agent.id },
+        untrusted: true,
+        untrustedReason: "email:restore-src",
+      });
+      const promoRes = await f.admin.browser.json(
+        `${W(f.workspaceId)}/wiki/pages/${encodeURIComponent(untrustedV1.slug)}/promote-trust`,
+        "POST",
+        { parentVersion: untrustedV1.version },
+      );
+      expect(promoRes.status).toBe(200);
+      const promoted = (await promoRes.json()) as { version: number; untrusted?: boolean };
+      expect(promoted.untrusted).toBe(false);
+
+      const restoredUntrusted = await f.wiki.restoreWikiPageVersion(
+        f.workspaceId,
+        untrustedV1.slug,
+        1,
+        promoted.version,
+      );
+      expect(restoredUntrusted.untrusted).toBe(true);
+      expect(restoredUntrusted.untrustedReason).toBe("email:restore-src");
+
+      const trustedV1 = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `RestoreTrusted ${++n}`,
+        body: "v1 trusted text",
+        author: { type: "person", id: f.admin.user.id },
+      });
+      const trustedV2 = await f.wiki.replaceWikiPage(f.workspaceId, trustedV1.slug, {
+        body: "v2 trusted text",
+        parentVersion: trustedV1.version,
+      });
+      const restoredTrusted = await f.wiki.restoreWikiPageVersion(
+        f.workspaceId,
+        trustedV1.slug,
+        1,
+        trustedV2.version,
+      );
+      expect(restoredTrusted.untrusted).toBe(false);
+
+      const orphanV1 = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `RestoreOrphan ${++n}`,
+        body: "v1 orphan text",
+        author: { type: "person", id: f.admin.user.id },
+      });
+      const orphanV2 = await f.wiki.replaceWikiPage(f.workspaceId, orphanV1.slug, {
+        body: "v2 orphan text",
+        parentVersion: orphanV1.version,
+      });
+      await server.deps.db
+        .delete(domainEvents)
+        .where(
+          and(
+            eq(domainEvents.workspaceId, f.workspaceId),
+            eq(domainEvents.subjectId, orphanV1.id),
+            eq(domainEvents.dedupeKey, `wiki.page_updated:${orphanV1.id}:v1`),
+          ),
+        );
+      const restoredOrphan = await f.wiki.restoreWikiPageVersion(
+        f.workspaceId,
+        orphanV1.slug,
+        1,
+        orphanV2.version,
+      );
+      expect(restoredOrphan.untrusted).toBe(true);
+      expect(restoredOrphan.untrustedReason).toBe(`wiki:${orphanV1.slug}`);
+
+      expect(promoteTrustInputSchema.safeParse({ parentVersion: 1, note: "bad\uD800note" }).success).toBe(
+        false,
+      );
     },
     SERVER_TEST_MS,
   );

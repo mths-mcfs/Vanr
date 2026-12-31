@@ -1,16 +1,25 @@
-import type { ActorRef, RiskReason, TrustPromotion, WikiCover, WikiDocStatus } from "@vanr/contract";
+import {
+  type ActorRef,
+  can,
+  type RiskReason,
+  type TrustPromotion,
+  type WikiCover,
+  type WikiDocStatus,
+} from "@vanr/contract";
 import type { RunRisk } from "@vanr/core/effects";
 import { untrustedSources } from "@vanr/core/memory";
+import { isStorable } from "@vanr/core/props";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type BaseViewer, readableDatabasesSql } from "../bases/access";
 import type { AppDeps, WorkspaceMember } from "../context";
-import { forbidden, HttpError, notFound } from "../http";
+import { badRequest, forbidden, HttpError, notFound } from "../http";
 import { readablePagesSql, type WikiViewer } from "./access";
 import {
   afterWrite,
   bypassesLock,
+  checkVersion,
   isGovernedStatus,
   livePage,
   pageBySlug,
@@ -20,20 +29,22 @@ import {
   requireWriter,
   viewerOf,
   writeTx,
+  writeVersion,
 } from "./wiki";
 
-const { dbDatabases, knowledgePages, pageRevisions } = schema;
+const { dbDatabases, domainEvents, knowledgePages, pageRevisions } = schema;
 
 type WikiRow = typeof schema.knowledgePages.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 export const MAX_UNTRUSTED_REASON = 500;
+const INT32_MAX = 2_147_483_647;
 const UNTRUSTED_REF_RE = /\b(wiki|base):([A-Za-z0-9_-]+)/g;
 
 export const promoteTrustInputSchema = z
   .object({
-    parentVersion: z.number().int().min(1).max(2_147_483_647),
-    note: z.string().trim().max(1000).optional(),
+    parentVersion: z.number().int().min(1).max(INT32_MAX),
+    note: z.string().trim().max(1000).refine(isStorable, "Text with a NUL or a broken character").optional(),
   })
   .strict();
 
@@ -294,4 +305,79 @@ export async function promoteWikiPageTrust(
   });
   if (changed) await afterWrite(deps, row, "api");
   return row;
+}
+
+async function resolveRestoreTrust(
+  tx: Tx,
+  page: Pick<WikiRow, "id" | "workspaceId" | "slug">,
+  targetVersion: number,
+): Promise<{ untrusted: true; untrustedReason: string } | { untrusted: false }> {
+  const [evt] = await tx
+    .select({ untrusted: domainEvents.untrusted, source: domainEvents.source })
+    .from(domainEvents)
+    .where(
+      and(
+        eq(domainEvents.workspaceId, page.workspaceId),
+        eq(domainEvents.subjectId, page.id),
+        eq(domainEvents.type, "wiki.page_updated"),
+        eq(domainEvents.dedupeKey, `wiki.page_updated:${page.id}:v${targetVersion}`),
+      ),
+    )
+    .limit(1);
+  if (evt) {
+    return evt.untrusted
+      ? { untrusted: true, untrustedReason: evt.source ?? `wiki:${page.slug}` }
+      : { untrusted: false };
+  }
+  const [promo] = await tx
+    .select({ id: domainEvents.id })
+    .from(domainEvents)
+    .where(
+      and(
+        eq(domainEvents.workspaceId, page.workspaceId),
+        eq(domainEvents.subjectId, page.id),
+        eq(domainEvents.type, "wiki.trust_promoted"),
+        eq(domainEvents.untrusted, false),
+        sql`jsonb_typeof(${domainEvents.payload} -> 'version') = 'number' and (${domainEvents.payload} ->> 'version') = ${String(targetVersion)}`,
+      ),
+    )
+    .limit(1);
+  if (promo) return { untrusted: false };
+  return { untrusted: true, untrustedReason: `wiki:${page.slug}` };
+}
+
+export async function restoreWikiPageVersion(
+  deps: AppDeps,
+  me: WorkspaceMember,
+  slug: string,
+  targetVersion: number,
+  parentVersion: number,
+): Promise<WikiRow> {
+  const who: ActorRef = { type: "person", id: me.userId };
+  const initial = await pageBySlug(deps.db, viewerOf(me), slug);
+  if (!Number.isInteger(targetVersion) || targetVersion < 1) throw notFound("Version not found");
+  if (targetVersion > INT32_MAX) throw badRequest("Invalid version");
+  const at = deps.now();
+  const result = await writeTx(deps.db, async (tx) => {
+    const page = await livePage(tx, initial.id);
+    await requireReader(tx, page, who);
+    const [v] = await tx
+      .select()
+      .from(pageRevisions)
+      .where(and(eq(pageRevisions.pageId, page.id), eq(pageRevisions.version, targetVersion)));
+    if (!v) throw notFound("Version not found");
+    const trust = await resolveRestoreTrust(tx, page, targetVersion);
+    const input = {
+      author: who,
+      canBypassLock: can(me.role, "configure"),
+      body: v.body,
+      props: v.props ?? undefined,
+      note: `restore:v${v.version}`,
+      ...trust,
+    };
+    checkVersion(input, page);
+    return writeVersion(tx, page.id, parentVersion, input, at);
+  });
+  if (result.saved) await afterWrite(deps, result.row, "api");
+  return result.row;
 }
