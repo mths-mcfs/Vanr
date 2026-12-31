@@ -67,7 +67,7 @@ import {
 import { mutationPort } from "./mutations";
 import { runnerPort } from "./runner-port";
 import { factsOf, inputSummary, policyVerdict, stricter } from "./simulate";
-import { baseRowUntrustedSources } from "./untrusted-trust";
+import { baseRowUntrustedSources, untrustedStepRisk } from "./untrusted-trust";
 import { runSectorAgentTaskWorker, runSectorFanOut, type SectorConnectorReader } from "./worker-loop";
 
 const { connections, credentials, dbTables, dbViews, pluginInstallations, sectorGrants } = schema;
@@ -726,15 +726,17 @@ function agentTaskPort(getDeps: () => AppDeps, connectorRead: SectorConnectorRea
       const deps = getDeps();
       const sector = await liveSector(deps, ctx.workspaceId, ctx.sectorId);
       if (!sector) throw new StepError("process.agent_paused", "The sector is paused or archived");
+      const inputRisk = await untrustedStepRisk(deps.db, ctx);
+      const effectiveCtx = inputRisk ? { ...ctx, untrusted: true } : ctx;
       const useWorkerLoop =
         Boolean(ctx.tools && ctx.tools.length > 0) ||
         Boolean(ctx.skills && ctx.skills.length > 0) ||
         (ctx.maxTurns !== undefined && ctx.maxTurns > 1);
       if (useWorkerLoop) {
         return runSectorAgentTaskWorker(deps, {
-          stepCtx: ctx,
+          stepCtx: effectiveCtx,
           instructions: ctx.instructions,
-          userPrompt: taskPrompt(ctx),
+          userPrompt: taskPrompt(effectiveCtx),
           tools: ctx.tools,
           skills: ctx.skills,
           maxTurns: ctx.maxTurns,
@@ -745,10 +747,10 @@ function agentTaskPort(getDeps: () => AppDeps, connectorRead: SectorConnectorRea
         });
       }
       const { model, providerKind } = await sectorModel(deps, sector, ctx.model?.model, DEFAULT_MODEL);
-      const res = await askSector(deps, ctx, {
+      const res = await askSector(deps, effectiveCtx, {
         system:
           "You do one step of a process for a sector of the workspace. Answer with the step's result only.",
-        prompt: taskPrompt(ctx),
+        prompt: taskPrompt(effectiveCtx),
         what: `Process step ${ctx.stepId}`,
         source: "other",
         model: providerKind ? model : (ctx.model?.model ?? sector.executionProfile.model ?? null),
@@ -769,6 +771,7 @@ function agentTaskPort(getDeps: () => AppDeps, connectorRead: SectorConnectorRea
         output,
         agentRunId: res.runId,
         ...(res.costUsd !== undefined ? { costUsd: res.costUsd } : {}),
+        ...(inputRisk ? { risk: inputRisk } : {}),
       };
     },
   };

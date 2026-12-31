@@ -13,7 +13,7 @@ import { riskBefore } from "./motor-policies";
 import { type StepContext, type StepRow, withServerRisk } from "./motor-ports";
 import { processAccess, publishProcess } from "./service";
 import { detectUntrustedStepInputs, untrustedArtifactIds } from "./untrusted-trust";
-import { runSectorWorker, type SectorWorkerOutcome } from "./worker-loop";
+import { runSectorFanOut, runSectorWorker, type SectorWorkerOutcome } from "./worker-loop";
 
 const ana = { id: "u_ana", name: "Ana" };
 const actor = { type: "person" as const, id: ana.id };
@@ -377,5 +377,102 @@ describe("a workspace with no API credential", () => {
     await profile("gpt-6.2-sol");
     expect(await ask()).toEqual(["gpt-6.2-sol", "gpt-6.2-sol"]);
     await profile();
+  });
+
+  test("single-turn agent_task and fan_out planner propagate Flag A from untrusted draft inputs", async () => {
+    const { executors } = processExecutors(() => deps, budget);
+    completions = [];
+    const ctx = await context({ input: { draft: { untrusted: true } } });
+    const single = await executors.agentTask?.run({
+      ...ctx,
+      instructions: "Summarize",
+      agentId: null,
+      idempotencyKey: "k_single",
+      checkpoint: null,
+    });
+    expect(single?.risk).toEqual({
+      readExternal: true,
+      readPrivate: true,
+      sources: ["untrusted_input:input.draft"],
+    });
+    expect(completions[0]?.prompt).toContain("came partly from outside the workspace");
+    const [runRow] = await opened.db
+      .select()
+      .from(schema.processRuns)
+      .where(eq(schema.processRuns.id, ctx.runId));
+    if (!runRow || !single) throw new Error("missing run or result");
+    const step = {
+      stepId: "read",
+      kind: "agent_task",
+      status: "succeeded",
+      output: withServerRisk(single.output, single.risk),
+    } as unknown as StepRow;
+    const nextRisk = await riskBefore(
+      deps,
+      { budget, stepsPerSector: 1, executors: {} },
+      runRow,
+      spec,
+      new Map([["read", step]]),
+    );
+    expect(gate(nextRisk, externalK2)).toMatchObject({ kind: "deny", reason: "untrusted_to_external" });
+
+    turnInputs = [];
+    script = [];
+    const fanCtx = await context({ input: { draft: { untrusted: true } } });
+    const stepRowId = newId("pstep");
+    await opened.db.insert(schema.processRunSteps).values({
+      id: stepRowId,
+      workspaceId: ws,
+      runId: fanCtx.runId,
+      stepId: "plan",
+      attempt: 1,
+      kind: "fan_out",
+      status: "running",
+      input: { input: fanCtx.input, steps: {} },
+    });
+    const fanRes = await runSectorFanOut(
+      {
+        ...deps,
+        runtime: {
+          ...deps.runtime,
+          async modelTurn(input: ModelTurnInput) {
+            turnInputs.push(input);
+            const text =
+              turnInputs.length === 1
+                ? JSON.stringify([{ id: "i1", role: "analyst", instructions: "Do it" }])
+                : "item done";
+            return {
+              ok: true,
+              stop: "end",
+              toolUses: [],
+              content: [{ type: "text", text }],
+              text,
+              costUsd: 0,
+              runId: "run_fan",
+            };
+          },
+        },
+      } as unknown as AppDeps,
+      {
+        stepCtx: fanCtx,
+        mode: "orchestrate",
+        instructions: "Plan items",
+        maxItems: 5,
+        onItemError: "fail_fast",
+        sectorCap: 2,
+        admitWorker: async (_s, _c, fn) => fn(),
+        stepRowId,
+        checkpoint: null,
+      },
+    );
+    expect(turnInputs[0]?.messages[0]?.content[0]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining("came from outside the workspace"),
+    });
+    expect(fanRes.risk).toMatchObject({
+      readExternal: true,
+      readPrivate: true,
+      sources: ["untrusted_input:input.draft"],
+    });
   });
 });

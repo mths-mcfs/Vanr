@@ -13,7 +13,7 @@ import { runWithLogContext } from "../log-context";
 import { log } from "../logger";
 import { type MessageRow, postMessage, toMessage } from "../messages";
 import { canUsePlan, isPrivateOwnerDm } from "../runners/plans";
-import { sectorIn } from "../sectors";
+import { sectorIn, sectorUses } from "../sectors";
 import { budgetNotices } from "./budget";
 import { compactMessages } from "./compaction";
 import { enqueueUnresolvedFinish, finishRun } from "./finish";
@@ -348,6 +348,20 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
 
     let archived = false;
     let inferenceSession: RunInferenceSession | null = null;
+    const closeInference = async (status: "completed" | "failed" | "canceled", err?: unknown) => {
+      if (!inferenceSession) return;
+      const f = status === "failed" ? classifyInferenceError(err) : null;
+      const code = status === "canceled" ? "canceled" : (f?.errorCode ?? null);
+      const msg = status === "canceled" ? "Canceled" : (f?.errorMessage ?? null);
+      await inferenceSession.closeIfOpen(status, f?.failureClass ?? null, code, msg).catch(() => {});
+    };
+    const closeStored = (o: StoredTerminalOutcome) => {
+      const s = o.status === "done" ? "completed" : o.status;
+      const fc = o.status === "failed" ? "unknown" : null;
+      const code = o.status === "done" ? null : (o.errorCode ?? o.status);
+      const msg = o.status === "done" ? null : (o.error ?? o.status);
+      return inferenceSession?.closeIfOpen(s, fc, code, msg).catch(() => {}) ?? Promise.resolve();
+    };
     try {
       if (!(await host.agentActive(live.agent.id))) {
         archived = true;
@@ -367,9 +381,18 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
       const sectorProfile = sectorRow?.executionProfile ?? null;
       const modelProvider = async (lane?: AiLane): Promise<ModelProvider> => {
         const effort = lane?.effort ?? sectorProfile?.effort ?? undefined;
+        const credentialId = lane?.credentialId ?? live.agent.credentialId;
+        if (
+          sectorRow &&
+          !lane?.accountId &&
+          credentialId !== null &&
+          credentialId === sectorProfile?.credentialId &&
+          !(await sectorUses(db, sectorRow, "credential", credentialId))
+        )
+          throw new ModelError("auth", `${sectorRow.name} is not granted its profile credential`);
         const p = await host.opts.providerFor({
           workspaceId: live.workspaceId,
-          credentialId: lane?.credentialId ?? live.agent.credentialId,
+          credentialId,
           model: lane?.model ?? live.agent.model,
           ...(effort ? { effort } : {}),
         });
@@ -391,7 +414,6 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         isPrivateDm,
         agent: live.agent,
         sectorProfile,
-        allowPaidFallback: live.agent.harnessKind !== "model" ? live.agent.harnessFallback : false,
       });
       const loopMode = route.lanes[0]?.kind === "harness" ? "harness_managed_loop" : "server_managed_loop";
       inferenceSession = await inference.openRunSession({
@@ -405,22 +427,22 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         signal: live.controller.signal,
       });
       const remote = inferenceSession.current.remote;
-      const provider: ModelProvider | null = remote
-        ? null
-        : await modelProvider(inferenceSession.current.lane);
+      const activeModel = remote
+        ? (remote.model ?? live.agent.model)
+        : (inferenceSession.current.lane.model ?? live.agent.model);
+      const provider = remote ? null : await modelProvider(inferenceSession.current.lane);
       testModel = provider?.kind === "fake";
       if (remote) {
         if (live.agent.isPrimary) live.runner = null;
         const plan = remote.isSharedAccount ? null : remote.runner;
         live.plan = plan;
         if (plan) {
-          const others = live.inbox.filter(
-            (m) =>
-              !canUsePlan(personOf(m), plan, {
-                isPrimary: live.agent.isPrimary,
-                isPrivateDm: isPrivateOwnerDm(live.channel, live.agent.id, personOf(m)),
-              }),
-          );
+          const isPlanOk = (m: MessageRow) =>
+            canUsePlan(personOf(m), plan, {
+              isPrimary: live.agent.isPrimary,
+              isPrivateDm: isPrivateOwnerDm(live.channel, live.agent.id, personOf(m)),
+            });
+          const others = live.inbox.filter((m) => !isPlanOk(m));
           if (others.length) {
             const ids = new Set(others.map((m) => m.id));
             live.inbox = live.inbox.filter((m) => !ids.has(m.id));
@@ -430,8 +452,9 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
           }
         }
         usageModel = remote.model ? `${remote.executor}:${remote.model}` : remote.executor;
+      } else usageModel = activeModel;
+      if (usageModel !== live.agent.model)
         await db.update(runs).set({ model: usageModel }).where(eq(runs.id, live.runId));
-      }
       const system = await buildSystemPrompt(host, live);
       const offered = await toolsFor(host.deps, live.agent, {
         channel: live.channel,
@@ -458,6 +481,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         baseSpecs,
         pinned,
         provider,
+        activeModel,
       );
       const persistCompactionArchive = createCompactionArchiver(host, live);
       let historyEntries = await loadHistory(host, live);
@@ -513,11 +537,10 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
           lastReplyMessageId = messageId;
         },
       });
-      finalText = turnResult.finalText;
-      await inferenceSession.closeCompleted();
-      const deferred = deferUnheard(live);
-      await releaseSessions(host.deps, live.runId, deferred);
-      if (!turnResult.finished && live.limits) throw new StepLimit(maxTurns);
+      const { finished, finalText: nextFinal } = turnResult;
+      finalText = nextFinal;
+      await releaseSessions(host.deps, live.runId, deferUnheard(live));
+      if (!finished && live.limits) throw new StepLimit(maxTurns);
 
       clearInterval(beat);
       if (deadline) clearTimeout(deadline);
@@ -536,6 +559,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
           wouldDo: simulateCallback ? simulatedWouldDo : undefined,
           committed: true,
         });
+        await closeStored(storedOutcome);
         return;
       }
       const committedMsgId = storedOutcome !== null ? storedOutcome.finalMessageId : null;
@@ -551,6 +575,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         wouldDo: simulateCallback ? simulatedWouldDo : undefined,
         committed: storedOutcome !== null,
       });
+      await closeInference("completed");
       if (live.finishCompleted && !progressOf(live).budgetNoticed) {
         progressOf(live).budgetNoticed = true;
         await budgetNotices(host, live.agent, live.channel.id, personOf(live.trigger));
@@ -592,7 +617,9 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
             );
           }
         };
+        const closeOutcome = () => closeStored(outcome);
         if (finishAttempted) {
+          await closeOutcome();
           log.error("runtime.post_commit_cleanup_failed", { runId: live.runId, err: caught });
           deferIfUnfinished();
           return true;
@@ -600,11 +627,13 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         finishAttempted = true;
         try {
           await finishRun(host, live, finishEnd);
+          await closeOutcome();
           if (outcome.status === "done" && live.finishCompleted && !progressOf(live).budgetNoticed) {
             progressOf(live).budgetNoticed = true;
             await budgetNotices(host, live.agent, live.channel.id, personOf(live.trigger));
           }
         } catch (cleanupErr) {
+          await closeOutcome();
           log.error("runtime.post_commit_cleanup_failed", { runId: live.runId, err: cleanupErr });
           deferIfUnfinished();
         }
@@ -633,17 +662,7 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
       const err = reason instanceof TimeLimit ? reason : caught;
       const canceled =
         !(err instanceof TimeLimit) && (err instanceof RunCanceled || live.controller.signal.aborted);
-      if (inferenceSession) {
-        const classified = classifyInferenceError(err);
-        await inferenceSession
-          .closeIfOpen(
-            canceled || archived ? "canceled" : "failed",
-            canceled || archived ? null : classified.failureClass,
-            canceled || archived ? "canceled" : classified.errorCode,
-            canceled || archived ? "Canceled" : classified.errorMessage,
-          )
-          .catch(() => {});
-      }
+      await closeInference(canceled || archived ? "canceled" : "failed", err);
       clearInterval(beat);
       if (deadline) clearTimeout(deadline);
       if ((canceled || err instanceof TimeLimit) && !archived)
@@ -762,6 +781,8 @@ export async function executeRun(host: RuntimeHost, live: Live): Promise<void> {
         errorCode: code,
         wouldDo: simulateCallback ? simulatedWouldDo : undefined,
       });
+    } finally {
+      await closeInference("failed", new Error("Run exited without closing inference session"));
     }
   });
 }

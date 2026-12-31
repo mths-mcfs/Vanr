@@ -1,4 +1,4 @@
-import type { ExecutionPurpose } from "@vanr/contract";
+import type { ExecutionMode, ExecutionPurpose } from "@vanr/contract";
 import { type BudgetScope, type UsageSource, utf8Bytes } from "@vanr/core/usage";
 import { schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
@@ -18,7 +18,9 @@ import type {
 import { runWithLogContext } from "../log-context";
 import { metrics } from "../metrics";
 import { utilityPayer } from "../models";
+import { RunnerCallError } from "../runners/hub";
 import { isPrivateOwnerDm, PERSONAL_PLAN_TEXT, withPlanOwner } from "../runners/plans";
+import { authorizeSectorInferenceScope } from "../runners/sector-scope";
 import { sectorIn, sectorStopped, sectorUses } from "../sectors";
 import {
   budgetNotices,
@@ -31,9 +33,12 @@ import {
 import {
   createInferenceService,
   type InferenceExecutionResult,
+  RefusedBeforeDispatchError,
   type RemoteRunHarness,
+  type ResolvedLane,
+  type RunInferenceSession,
 } from "./inference-service";
-import { remoteProvider } from "./remote-harness";
+import { HarnessError, remoteProvider } from "./remote-harness";
 import {
   ask,
   BudgetExhausted,
@@ -96,9 +101,11 @@ function toCompleteResult(res: ModelTurnResult): CompleteResult {
   };
 }
 
-function promptBytesOf(system: string, prompt: string, images?: readonly unknown[]): number {
-  return utf8Bytes(system) + utf8Bytes(prompt) + (images?.length ?? 0) * IMAGE_PROMPT_TOKENS;
-}
+const toErrResult = (code: "budget" | "routine_budget", scope: BudgetScope["kind"], error: string) =>
+  ({ ok: false, code, scope, error, costUsd: 0 }) as const;
+
+const promptBytesOf = (system: string, prompt: string, images?: readonly unknown[]) =>
+  utf8Bytes(system) + utf8Bytes(prompt) + (images?.length ?? 0) * IMAGE_PROMPT_TOKENS;
 
 const userMessages = (prompt: string, images?: CompleteInput["images"]): ModelMessage[] => [
   {
@@ -143,14 +150,6 @@ async function runAgentTurn(
         .where(eq(agents.id, agent.id));
       if (!current || current.archivedAt)
         return { ok: false, code: "failed", error: `${agent.name} was archived`, costUsd: 0 };
-      const planOwner = (await withPlanOwner(db, agent)).planOwnerUserId;
-      if (planOwner !== null && planOwner !== input.initiatedBy)
-        return {
-          ok: false,
-          code: "personal_plan",
-          error: `${agent.name} ${PERSONAL_PLAN_TEXT}`,
-          costUsd: 0,
-        };
       const maxTokens = input.maxTokens ?? 4000;
       const channelId = input.channelId ?? null;
       const sectorChannel = channelId ?? input.sourceChannelId ?? null;
@@ -167,13 +166,20 @@ async function runAgentTurn(
               .where(eq(channels.id, sectorChannel))
           )[0]
         : undefined;
-      const sectorId =
-        input.sectorId ??
-        (!input.scopes?.some((s) => s.kind === "sector") ? (sectorRow?.sectorId ?? null) : null);
+      const hasSecScope = Boolean(input.scopes?.some((s) => s.kind === "sector"));
+      const sectorId = input.sectorId ?? (hasSecScope ? null : (sectorRow?.sectorId ?? null));
+      const planOwner = (await withPlanOwner(db, agent, { sectorId })).planOwnerUserId;
+      if (planOwner !== null && planOwner !== input.initiatedBy)
+        return {
+          ok: false,
+          code: "personal_plan",
+          error: `${agent.name} ${PERSONAL_PLAN_TEXT}`,
+          costUsd: 0,
+        };
       const isPrivateDm =
-        channelId !== null && sectorRow !== undefined
-          ? isPrivateOwnerDm(sectorRow, agent.id, input.initiatedBy)
-          : false;
+        channelId !== null &&
+        sectorRow !== undefined &&
+        isPrivateOwnerDm(sectorRow, agent.id, input.initiatedBy);
       const purpose: ExecutionPurpose = agent.isPrimary
         ? "principal"
         : input.debateId
@@ -181,17 +187,18 @@ async function runAgentTurn(
           : input.processRunId
             ? "process"
             : "utility";
+      const tools = input.tools ?? [];
+      const mode: ExecutionMode = tools.length > 0 ? "server_managed_loop" : "completion";
       const inference = createInferenceService(host);
       const route = await inference.resolveRoute({
         workspaceId: agent.workspaceId,
         purpose,
         sectorId,
         actorUserId: input.initiatedBy,
-        mode: "completion",
+        mode,
         isPrivateDm,
         agent,
         preferredModel: input.model ?? null,
-        allowPaidFallback: agent.harnessKind !== "model" ? agent.harnessFallback : false,
       });
       const common = {
         system: input.system,
@@ -209,8 +216,9 @@ async function runAgentTurn(
         what: input.what,
         timeoutMs: input.timeoutMs,
         signal: input.signal,
+        purpose,
       };
-      const res = await inference.complete<ModelTurnResult>({
+      const res = await dispatchInference(inference, mode, {
         workspaceId: agent.workspaceId,
         route,
         actorUserId: input.initiatedBy,
@@ -218,7 +226,8 @@ async function runAgentTurn(
         processRunId: input.processRunId ?? null,
         isPrivateDm,
         signal: input.signal,
-        runLane: async (resolved) => {
+        runLane: async (resolved: ResolvedLane, session: RunInferenceSession) => {
+          const revalidate = () => session.revalidateCurrent();
           if (resolved.remote) {
             return executeHarnessCompletion(host, {
               ...common,
@@ -226,32 +235,34 @@ async function runAgentTurn(
               remote: resolved.remote,
               handle: agent.handle,
               inferenceOnly: agent.isPrimary,
+              tools,
+              revalidate,
             });
           }
           const effort = resolved.lane.effort ?? undefined;
-          const provider = resolved.credentialId
-            ? await host.opts.providerFor({
-                workspaceId: agent.workspaceId,
-                credentialId: resolved.credentialId,
-                model: input.model ?? agent.model,
-                ...(effort ? { effort } : {}),
-              })
-            : await host.opts.providerFor({
-                ...(input.model ? await utilityPayer(db, agent) : agent),
-                ...(effort ? { effort } : {}),
-              });
-          if ("error" in provider) {
+          const effectiveModel = input.model ?? resolved.lane.model ?? agent.model;
+          const target = resolved.credentialId
+            ? { workspaceId: agent.workspaceId, credentialId: resolved.credentialId }
+            : input.model
+              ? await utilityPayer(db, agent)
+              : agent;
+          const provider = await host.opts.providerFor({
+            ...target,
+            model: effectiveModel,
+            ...(effort ? { effort } : {}),
+          });
+          if ("error" in provider)
             throw new BoundedResultError({ ok: false, code: "failed", error: provider.error, costUsd: 0 });
-          }
-          const model = input.model ? utilityModelFor(provider, input.model) : agent.model;
+          const model = input.model ? utilityModelFor(provider, input.model) : effectiveModel;
           const out = await executeBoundedTurn(host, {
             ...common,
             payer: { agent },
             label: agent.name,
             provider,
             model,
-            tools: input.tools ?? [],
+            tools,
             promptBytes: promptBytesOverride,
+            revalidate,
           });
           if (!out.ok) throw new BoundedResultError(out);
           return out;
@@ -262,6 +273,15 @@ async function runAgentTurn(
   );
 }
 
+const dispatchInference = (
+  inference: ReturnType<typeof createInferenceService>,
+  mode: ExecutionMode,
+  input: Omit<Parameters<typeof inference.complete<ModelTurnResult>>[0], "mode">,
+) =>
+  mode === "server_managed_loop"
+    ? inference.runServerManagedLoop<ModelTurnResult>(input)
+    : inference.complete<ModelTurnResult>(input);
+
 export async function completeForSector(
   host: RuntimeHost,
   input: SectorCompleteInput,
@@ -269,25 +289,7 @@ export async function completeForSector(
   const promptBytes = promptBytesOf(input.system, input.prompt, input.images);
   const res = await runSectorTurn(
     host,
-    {
-      agent: null,
-      workspaceId: input.workspaceId,
-      sectorId: input.sectorId,
-      initiatedBy: input.initiatedBy,
-      system: input.system,
-      messages: userMessages(input.prompt, input.images),
-      tools: [],
-      what: input.what,
-      model: input.model,
-      maxTokens: input.maxTokens,
-      source: input.source,
-      scopes: input.scopes,
-      sourceChannelId: input.sourceChannelId,
-      debateId: input.debateId,
-      processRunId: input.processRunId,
-      timeoutMs: input.timeoutMs,
-      signal: input.signal,
-    },
+    { ...input, agent: null, messages: userMessages(input.prompt, input.images), tools: [] },
     promptBytes,
   );
   return toCompleteResult(res);
@@ -319,20 +321,22 @@ async function runSectorTurn(
     const scopes = [await workspaceBudgetScope(db, sector.workspaceId), ...(input.scopes ?? [])];
     const purpose: ExecutionPurpose =
       input.source === "debate" || input.debateId ? "debate" : input.processRunId ? "process" : "sector";
+    const tools = input.tools ?? [];
+    const mode: ExecutionMode = tools.length > 0 ? "server_managed_loop" : "completion";
     const inference = createInferenceService(host);
     const route = await inference.resolveRoute({
       workspaceId: sector.workspaceId,
       purpose,
       sectorId: sector.id,
       actorUserId: input.initiatedBy,
-      mode: "completion",
+      mode,
       sectorProfile: profile,
       preferredModel: input.model ?? null,
     });
     const common = {
       system: input.system,
       messages: input.messages,
-      tools: input.tools ?? [],
+      tools,
       maxTokens,
       scopes,
       channelId: null,
@@ -346,24 +350,28 @@ async function runSectorTurn(
       what: input.what,
       timeoutMs: input.timeoutMs,
       signal: input.signal,
+      purpose,
     };
-    const res = await inference.complete<ModelTurnResult>({
+    const res = await dispatchInference(inference, mode, {
       workspaceId: sector.workspaceId,
       route,
       actorUserId: input.initiatedBy,
       processRunId: input.processRunId ?? null,
       signal: input.signal,
-      runLane: async (resolved) => {
+      runLane: async (resolved: ResolvedLane, session: RunInferenceSession) => {
+        const revalidate = () => session.revalidateCurrent();
         if (resolved.remote) {
+          const payer = {
+            agent: null,
+            workspaceId: sector.workspaceId,
+            model: resolved.remote.model ?? DEFAULT_MODEL,
+          };
           return executeHarnessCompletion(host, {
             ...common,
-            payer: {
-              agent: null,
-              workspaceId: sector.workspaceId,
-              model: resolved.remote.model ?? DEFAULT_MODEL,
-            },
+            payer,
             remote: resolved.remote,
             handle: sector.slug,
+            revalidate,
           });
         }
         const requested = input.model ?? resolved.lane.model ?? profile.model ?? null;
@@ -376,17 +384,18 @@ async function runSectorTurn(
           resolved.lane.effort ?? profile.effort ?? undefined,
           resolved.accountId !== null,
         );
-        if ("error" in provider) {
+        if ("error" in provider)
           throw new BoundedResultError({ ok: false, code: "failed", error: provider.error, costUsd: 0 });
-        }
         const model = requested ?? utilityModelFor(provider, DEFAULT_MODEL);
+        const payer = { agent: null, workspaceId: sector.workspaceId, model };
         const out = await executeBoundedTurn(host, {
           ...common,
-          payer: { agent: null, workspaceId: sector.workspaceId, model },
+          payer,
           label: sector.name,
           provider,
           model,
           promptBytes: promptBytesOverride,
+          revalidate,
         });
         if (!out.ok) throw new BoundedResultError(out);
         return out;
@@ -439,8 +448,21 @@ const insertRunningRun = (
 
 async function executeHarnessCompletion(
   host: RuntimeHost,
-  req: BaseTurnReq & { remote: RemoteRunHarness; handle: string; inferenceOnly?: boolean },
+  req: BaseTurnReq & {
+    remote: RemoteRunHarness;
+    handle: string;
+    inferenceOnly?: boolean;
+    tools?: ToolSpec[];
+    purpose?: ExecutionPurpose;
+    revalidate?: () => Promise<void>;
+  },
 ): Promise<ModelTurnResult> {
+  if ((req.tools?.length ?? 0) > 0) {
+    throw new RefusedBeforeDispatchError(
+      "mode_unsupported",
+      "Harness lanes do not support server_managed_loop tool turns",
+    );
+  }
   if (req.signal?.aborted) throw new RunCanceled();
   const budget = await checkSectorPlanBudget(host, {
     workspaceId: workspaceOf(req.payer),
@@ -452,10 +474,32 @@ async function executeHarnessCompletion(
     metrics.recordAiCall({ outcome: "budget" });
     throw new BudgetExhausted("sector");
   }
+  const { db } = host.deps;
+  const sectorAuth =
+    req.payer.agent === null
+      ? req.sectorId
+        ? await authorizeSectorInferenceScope(db, {
+            workspaceId: workspaceOf(req.payer),
+            sectorId: req.sectorId,
+            runnerId: req.remote.runner.id,
+            accountId: req.remote.accountId,
+            purpose: req.purpose,
+            actorUserId: req.initiatedBy,
+          })
+        : { ok: false as const, reason: "not_found" as const }
+      : null;
+  if (sectorAuth && !sectorAuth.ok) {
+    throw new HarnessError(
+      "tool_off",
+      `Sector harness scope refused: ${sectorAuth.reason}`,
+      req.remote.executor,
+      req.remote.runner.id,
+      { reached: false, failureClass: "refused" },
+    );
+  }
   const usageModel = req.remote.model ? `${req.remote.executor}:${req.remote.model}` : req.remote.executor;
   const runId = newId("run");
   const at = host.deps.now();
-  const { db } = host.deps;
   return runWithLogContext({ runId }, async () => {
     await insertRunningRun(db, runId, req, usageModel, at);
     try {
@@ -463,12 +507,14 @@ async function executeHarnessCompletion(
       const signal = req.signal ? AbortSignal.any([req.signal, timeout]) : timeout;
       const provider = remoteProvider(host.deps, {
         runId,
-        agent: { id: req.payer.agent?.id ?? req.sectorId ?? workspaceOf(req.payer), handle: req.handle },
+        agent: req.payer.agent ? { id: req.payer.agent.id, handle: req.handle } : null,
         sectorId: req.sectorId,
+        ...(sectorAuth?.ok ? { sector: sectorAuth.scope } : {}),
         harness: req.remote,
-        inferenceOnly: req.inferenceOnly,
+        inferenceOnly: req.payer.agent === null ? true : req.inferenceOnly,
         invoke: async () => ({ content: "Tools are disabled in completion mode", isError: true }),
       });
+      await req.revalidate?.();
       const turn = await ask(provider, {
         model: req.remote.model ?? DEFAULT_MODEL,
         system: req.system,
@@ -518,7 +564,10 @@ async function executeHarnessCompletion(
         costUsd,
       };
     } catch (err) {
-      const canceled = Boolean(req.signal?.aborted) || err instanceof RunCanceled;
+      const canceled =
+        Boolean(req.signal?.aborted) ||
+        err instanceof RunCanceled ||
+        (err instanceof RunnerCallError && err.code === "canceled");
       const code = canceled ? "canceled" : "failed";
       await db
         .update(runs)
@@ -543,6 +592,7 @@ async function executeBoundedTurn(
     model: string;
     tools: ToolSpec[];
     promptBytes?: number;
+    revalidate?: () => Promise<void>;
   },
 ): Promise<ModelTurnResult> {
   if (req.signal?.aborted) {
@@ -567,47 +617,17 @@ async function executeBoundedTurn(
     const scope = held.scope.kind;
     if (scope === "channel" && req.channelId) {
       await channelBudgetCheck(host, req.channelId, req.initiatedBy, true);
-      return {
-        ok: false,
-        code: "budget",
-        scope,
-        error: "This channel is out of budget this month",
-        costUsd: 0,
-      };
+      return toErrResult("budget", scope, "This channel is out of budget this month");
     }
     if (scope === "sector")
-      return {
-        ok: false,
-        code: "budget",
-        scope,
-        error: "This sector is paused or out of budget this month",
-        costUsd: 0,
-      };
+      return toErrResult("budget", scope, "This sector is paused or out of budget this month");
     if (scope === "routine_run")
-      return {
-        ok: false,
-        code: "routine_budget",
-        scope,
-        error: "The routine run spending cap does not fit this call",
-        costUsd: 0,
-      };
+      return toErrResult("routine_budget", scope, "The routine run spending cap does not fit this call");
     if (scope === "agent" && req.payer.agent) {
       await host.budgetCheck(req.payer.agent, true, req.provider.priceBook);
-      return {
-        ok: false,
-        code: "budget",
-        scope,
-        error: `${req.payer.agent.name} is out of budget this month`,
-        costUsd: 0,
-      };
+      return toErrResult("budget", scope, `${req.payer.agent.name} is out of budget this month`);
     }
-    return {
-      ok: false,
-      code: "budget",
-      scope,
-      error: `${req.label} hit the ${scope} budget cap`,
-      costUsd: 0,
-    };
+    return toErrResult("budget", scope, `${req.label} hit the ${scope} budget cap`);
   }
   const reservation = held.reservation;
   const at = host.deps.now();
@@ -630,6 +650,7 @@ async function executeBoundedTurn(
       }
       const timeout = AbortSignal.timeout(req.timeoutMs ?? CONSULT_TIMEOUT_MS);
       const signal = req.signal ? AbortSignal.any([req.signal, timeout]) : timeout;
+      await req.revalidate?.();
       const turn = await ask(req.provider, {
         model: req.model,
         system: req.system,
@@ -738,6 +759,11 @@ async function sectorProvider(
     !(await sectorUses(host.deps.db, sector, "credential", credentialId))
   )
     return { error: `${sector.name} is not granted the credential its execution profile names` };
+  const base = {
+    workspaceId: sector.workspaceId,
+    ...(model === null ? {} : { model }),
+    ...(effort ? { effort } : {}),
+  };
   if (credentialId === null && expectedWorkspacePrimaryId !== undefined) {
     const [ws] = await host.deps.db
       .select({ primaryCredentialId: workspaces.primaryCredentialId })
@@ -745,26 +771,11 @@ async function sectorProvider(
       .where(eq(workspaces.id, sector.workspaceId));
     const livePrimary = ws?.primaryCredentialId ?? null;
     if (livePrimary !== expectedWorkspacePrimaryId) return { error: "credential_changed" };
-    if (livePrimary !== null) {
-      return host.opts.providerFor({
-        workspaceId: sector.workspaceId,
-        credentialId: livePrimary,
-        ...(model === null ? {} : { model }),
-        ...(effort ? { effort } : {}),
-      });
-    }
     return host.opts.providerFor({
-      workspaceId: sector.workspaceId,
-      credentialId: null,
-      expectNoWorkspacePrimary: true,
-      ...(model === null ? {} : { model }),
-      ...(effort ? { effort } : {}),
+      ...base,
+      credentialId: livePrimary,
+      ...(livePrimary === null ? { expectNoWorkspacePrimary: true } : {}),
     });
   }
-  return host.opts.providerFor({
-    workspaceId: sector.workspaceId,
-    credentialId,
-    ...(model === null ? {} : { model }),
-    ...(effort ? { effort } : {}),
-  });
+  return host.opts.providerFor({ ...base, credentialId });
 }

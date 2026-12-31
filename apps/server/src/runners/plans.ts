@@ -12,7 +12,7 @@ import {
 import { ACP_HARNESS_FEATURE, HARNESS_MODEL_ID_RE } from "@vanr/core/runner-protocol";
 import { type Db, schema } from "@vanr/engine/db";
 import { DEFAULT_MODEL, findModel, MODELS, utilityModel } from "@vanr/engine/models/catalog";
-import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import type { AgentRow } from "../agents";
 import type { ChannelRow } from "../channels";
 import type { AppDeps } from "../context";
@@ -169,7 +169,11 @@ export const canUsePlan = (
 
 export type Talker = AgentRow & { planOwnerUserId: string | null };
 
-export async function withPlanOwners(db: Db, rows: AgentRow[]): Promise<Talker[]> {
+export async function withPlanOwners(
+  db: Db,
+  rows: AgentRow[],
+  opts?: { sectorId?: string | null },
+): Promise<Talker[]> {
   const ids = [
     ...new Set(rows.flatMap((r) => (r.harnessKind !== "model" && r.environmentId ? [r.environmentId] : []))),
   ];
@@ -198,7 +202,9 @@ export async function withPlanOwners(db: Db, rows: AgentRow[]): Promise<Talker[]
             eq(aiExecutionGrants.workspaceId, aiExecutionAccounts.workspaceId),
             eq(aiExecutionGrants.accountId, aiExecutionAccounts.id),
             isNull(aiExecutionGrants.revokedAt),
-            isNull(aiExecutionGrants.sectorId),
+            opts?.sectorId
+              ? or(isNull(aiExecutionGrants.sectorId), eq(aiExecutionGrants.sectorId, opts.sectorId))
+              : isNull(aiExecutionGrants.sectorId),
           ),
         )
         .where(
@@ -229,8 +235,12 @@ export async function withPlanOwners(db: Db, rows: AgentRow[]): Promise<Talker[]
   }));
 }
 
-export async function withPlanOwner(db: Db, row: AgentRow): Promise<Talker> {
-  const [talker] = await withPlanOwners(db, [row]);
+export async function withPlanOwner(
+  db: Db,
+  row: AgentRow,
+  opts?: { sectorId?: string | null },
+): Promise<Talker> {
+  const [talker] = await withPlanOwners(db, [row], opts);
   return talker ?? { ...row, planOwnerUserId: null };
 }
 
@@ -400,15 +410,38 @@ export type RunHarness =
     }
   | { kind: "unavailable"; executor: Executor; code: UnavailableCode; runner: RunnerRow | null };
 
-async function findAuthorizedWorkspaceAccount(
+export async function hasManagedAccountBinding(
+  db: Db,
+  workspaceId: string,
+  runnerId: string | null | undefined,
+  executor: Executor,
+): Promise<boolean> {
+  if (!runnerId) return false;
+  const [row] = await db
+    .select({ id: aiExecutionAccounts.id })
+    .from(aiExecutionAccounts)
+    .where(
+      and(
+        eq(aiExecutionAccounts.workspaceId, workspaceId),
+        eq(aiExecutionAccounts.kind, "runner_harness"),
+        eq(aiExecutionAccounts.runnerId, runnerId),
+        eq(aiExecutionAccounts.executor, executor),
+      ),
+    )
+    .limit(1);
+  return row !== undefined;
+}
+
+async function findAuthorizedManagedAccount(
   db: Db,
   workspaceId: string,
   runnerId: string,
   executor: Executor,
   userId: string | null,
+  opts: { purpose: "principal" | "utility"; sectorId: string | null; isPrivateDm: boolean },
 ): Promise<string | null> {
   const candidates = await db
-    .select({ id: aiExecutionAccounts.id })
+    .select({ id: aiExecutionAccounts.id, sharing: aiExecutionAccounts.sharing })
     .from(aiExecutionAccounts)
     .where(
       and(
@@ -416,16 +449,19 @@ async function findAuthorizedWorkspaceAccount(
         eq(aiExecutionAccounts.runnerId, runnerId),
         eq(aiExecutionAccounts.executor, executor),
         eq(aiExecutionAccounts.kind, "runner_harness"),
-        eq(aiExecutionAccounts.sharing, "workspace"),
         eq(aiExecutionAccounts.status, "active"),
       ),
     );
-  for (const candidate of candidates) {
+  const ordered = [...candidates].sort((a, b) =>
+    a.sharing === b.sharing ? 0 : a.sharing === "workspace" ? -1 : 1,
+  );
+  for (const candidate of ordered) {
+    if (candidate.sharing === "personal" && (opts.purpose !== "principal" || !opts.isPrivateDm)) continue;
     const access = await canUseAiExecutionAccount(db, {
       workspaceId,
       accountId: candidate.id,
-      purpose: "principal",
-      sectorId: null,
+      purpose: opts.purpose,
+      sectorId: opts.sectorId,
       actorUserId: userId,
     });
     if (access.ok) return access.account.id;
@@ -437,17 +473,24 @@ export async function runHarnessFor(
   deps: AppDeps,
   agent: AgentRow,
   userId: string | null,
-  opts?: { isPrivateDm?: boolean },
+  opts?: { isPrivateDm?: boolean; sectorId?: string | null },
 ): Promise<RunHarness> {
   if (agent.harnessKind === "model") return { kind: "model" };
   const executor = agent.harnessKind;
   const runner = await liveRunner(deps.db, agent.environmentId);
   const out = (code: UnavailableCode): RunHarness => ({ kind: "unavailable", executor, code, runner });
   if (!runner) return out("no_environment");
+  const managed = await hasManagedAccountBinding(deps.db, agent.workspaceId, runner.id, executor);
   let accountId: string | null = null;
-  if (agent.isPrimary) {
-    accountId = await findAuthorizedWorkspaceAccount(deps.db, agent.workspaceId, runner.id, executor, userId);
-    if (!accountId && !canUsePlan(userId, runner, { isPrimary: true, isPrivateDm: opts?.isPrivateDm })) {
+  if (managed) {
+    accountId = await findAuthorizedManagedAccount(deps.db, agent.workspaceId, runner.id, executor, userId, {
+      purpose: agent.isPrimary ? "principal" : "utility",
+      sectorId: opts?.sectorId ?? null,
+      isPrivateDm: opts?.isPrivateDm === true,
+    });
+    if (!accountId) return out("personal_plan");
+  } else if (agent.isPrimary) {
+    if (!canUsePlan(userId, runner, { isPrimary: true, isPrivateDm: opts?.isPrivateDm })) {
       return out("personal_plan");
     }
   } else if (!canUsePlan(userId, runner)) {

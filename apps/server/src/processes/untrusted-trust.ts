@@ -1,6 +1,6 @@
 import { type Db, schema } from "@vanr/engine/db";
 import { and, eq, inArray } from "drizzle-orm";
-import type { StepContext } from "./motor";
+import type { StepContext, StepRiskProvenance } from "./motor";
 
 const { knowledgePages, processArtifacts } = schema;
 
@@ -162,4 +162,12 @@ export async function flagUntrustedStepInputs(
   markExternal: (source: string) => void,
 ): Promise<boolean> {
   return raiseUntrustedSources(await detectUntrustedStepInputs(db, stepCtx), markExternal);
+}
+
+export async function untrustedStepRisk(
+  db: Db,
+  stepCtx: Pick<StepContext, "workspaceId" | "runId" | "input" | "steps">,
+): Promise<StepRiskProvenance | undefined> {
+  const sources = await detectUntrustedStepInputs(db, stepCtx);
+  return sources.length > 0 ? { readExternal: true, readPrivate: true, sources } : undefined;
 }

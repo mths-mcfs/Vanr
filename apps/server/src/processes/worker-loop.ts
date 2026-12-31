@@ -32,6 +32,7 @@ import {
   flagUntrustedBase,
   flagUntrustedStepInputs,
   flagUntrustedWiki,
+  untrustedStepRisk,
   wikiTrustColumns,
 } from "./untrusted-trust";
 
@@ -1253,11 +1254,10 @@ export async function runSectorFanOut(deps: AppDeps, opts: FanOutExecutionInput)
   };
 
   let totalCostUsd = progress.recordedCostUsd;
-  let accumulatedRisk: StepRiskProvenance = mergeRisk({ readPrivate: true }, progress.risk);
-  const initialUntrusted = stepCtx.untrusted || stepCtx.risk.flags.includes("A");
-  if (initialUntrusted) {
-    accumulatedRisk = mergeRisk(accumulatedRisk, { readExternal: true });
-  }
+  const inputRisk = await untrustedStepRisk(deps.db, stepCtx);
+  let accumulatedRisk = mergeRisk(mergeRisk({ readPrivate: true }, progress.risk), inputRisk);
+  const initialUntrusted = stepCtx.untrusted || stepCtx.risk.flags.includes("A") || Boolean(inputRisk);
+  if (initialUntrusted) accumulatedRisk = mergeRisk(accumulatedRisk, { readExternal: true });
 
   let persistedInFlight = false;
   let saveChain = Promise.resolve();

@@ -1,11 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { AiRoute } from "@vanr/contract";
-import { ACP_HARNESS_FEATURE } from "@vanr/core/runner-protocol";
+import {
+  ACP_HARNESS_FEATURE,
+  SECTOR_HARNESS_FEATURE,
+  SECTOR_PRINCIPAL_FEATURE,
+  SECTOR_SCOPE_FEATURE,
+} from "@vanr/core/runner-protocol";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { newId } from "@vanr/engine/ids";
 import { PRICES } from "@vanr/engine/models/prices";
-import type { ModelProvider } from "@vanr/engine/models/types";
-import { asc, eq } from "drizzle-orm";
+import { emptyUsage, ModelError, type ModelProvider } from "@vanr/engine/models/types";
+import { and, eq } from "drizzle-orm";
 import type { AgentRow } from "../agents";
 import { openDm } from "../channels";
 import type { AppDeps } from "../context";
@@ -18,18 +23,21 @@ import {
   setOwnerWorkspaceConsent,
 } from "../runners/ai-accounts";
 import { RunnerHub, type RunnerSocket, type RunnerSocketData } from "../runners/hub";
-import { isPrivateOwnerDm, runHarnessFor } from "../runners/plans";
+import { isPrivateOwnerDm, runHarnessFor, withPlanOwner } from "../runners/plans";
 import { postgresLedger } from "../usage-ledger";
 import { checkSectorPlanBudget, recordPlanCall, reserveCall } from "./budget";
-import { complete, completeForSector } from "./complete";
+import { complete, completeForSector, modelTurn } from "./complete";
 import { createInferenceService } from "./inference-service";
 import { HarnessError, remoteProvider } from "./remote-harness";
-import type { RuntimeHost } from "./state";
+import { type Live, RunCanceled, type RuntimeHost } from "./state";
+import { runTurns } from "./turn";
 
 interface SentRequest {
   type: string;
   id: string;
   op: string;
+  agent?: { id: string; handle: string } | null;
+  scope?: { workspaceId: string; sectorId: string; secretAllowlist: string[]; folders: string[] };
   args: Record<string, unknown>;
 }
 
@@ -124,7 +132,16 @@ async function seedRunner(
   });
   const sock = makeSocket(id, handler);
   if (opts.online !== false) {
-    hub.register(id, sock.socket, opts.features ?? [ACP_HARNESS_FEATURE]);
+    hub.register(
+      id,
+      sock.socket,
+      opts.features ?? [
+        ACP_HARNESS_FEATURE,
+        SECTOR_SCOPE_FEATURE,
+        SECTOR_PRINCIPAL_FEATURE,
+        SECTOR_HARNESS_FEATURE,
+      ],
+    );
   }
   return { id, ...sock };
 }
@@ -359,6 +376,13 @@ describe("zero API key end-to-end via authorized harness accounts", () => {
     if (processRes.ok) expect(processRes.text).toBe("from-preferred");
     const procFrame = runnerPreferred.sent.find((f) => f.op === "harness.turn");
     expect(procFrame?.args.model).toBe("gpt-5.3-codex");
+    expect(procFrame?.agent).toBeNull();
+    expect(procFrame?.scope).toEqual({
+      workspaceId: wsId,
+      sectorId,
+      secretAllowlist: [],
+      folders: [],
+    });
 
     const debateRes = await completeForSector(host, {
       workspaceId: wsId,
@@ -471,7 +495,7 @@ describe("3-state failover, 3 execution modes, and paid fallback gating", () => 
         .select()
         .from(schema.inferenceAttempts)
         .where(eq(schema.inferenceAttempts.requestId, res.requestId))
-        .orderBy(asc(schema.inferenceAttempts.attemptNumber));
+        .orderBy(schema.inferenceAttempts.attemptNumber);
       expect(attempts).toHaveLength(2);
       expect(attempts[0]).toMatchObject({ attemptNumber: 1, status: "failed", failureClass: expectedClass });
       expect(attempts[1]).toMatchObject({ attemptNumber: 2, status: "completed", accountId: a2.account.id });
@@ -729,11 +753,31 @@ describe("3-state failover, 3 execution modes, and paid fallback gating", () => 
       actorUserId: ana.id,
       runLane: async () => "s",
     });
+    const rHarness = await seedRunner(ana.id, okTurnHandler("h-mode"));
+    const aHarness = await seedWorkspaceHarnessAccount({ runnerId: rHarness.id, purposes: ["utility"] });
     const r3 = await svc.runHarnessManagedLoop({
       workspaceId: wsId,
-      route,
+      route: {
+        allowPaidFallback: false,
+        purpose: "utility",
+        sectorId: null,
+        lanes: [
+          {
+            kind: "harness",
+            accountId: aHarness.account.id,
+            runnerId: rHarness.id,
+            executor: "claude_code",
+            priority: 1,
+          },
+        ],
+      },
       actorUserId: ana.id,
       runLane: async () => "h",
+    });
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: aHarness.grant.id,
     });
     expect([r1.ok, r2.ok, r3.ok]).toEqual([true, true, true]);
     if (r1.ok && r2.ok && r3.ok) {
@@ -1149,4 +1193,531 @@ describe("sector budget enforcement in budget.ts", () => {
       grantId: gActive.grant.id,
     });
   });
+});
+
+describe("R1 blocker regressions", () => {
+  test("harnessFallback true still blocks paid fallback when workspace account exists", async () => {
+    const r = await seedRunner(ana.id, errorTurnHandler("plan_limit", "quota"));
+    const acct = await seedWorkspaceHarnessAccount({ runnerId: r.id, purposes: ["principal"] });
+    const harnessAgent: AgentRow = {
+      ...principal,
+      harnessKind: "claude_code",
+      environmentId: r.id,
+      harnessFallback: true,
+    };
+    let apiCalls = 0;
+    const host = makeHost(async () => {
+      apiCalls++;
+      return {
+        kind: "anthropic",
+        keySource: "workspace",
+        async *stream() {
+          yield {
+            type: "turn",
+            stop: "end_turn",
+            raw: null,
+            content: [{ type: "text", text: "paid" }],
+            usage: { inputTokens: 1, outputTokens: 1, cachedTokens: 0, cacheWriteTokens: 0 },
+          };
+        },
+      };
+    });
+    const svc = createInferenceService(host);
+    const route = await svc.resolveRoute({
+      workspaceId: wsId,
+      purpose: "principal",
+      sectorId: null,
+      actorUserId: bob.id,
+      agent: harnessAgent,
+    });
+    expect(route.allowPaidFallback).toBe(false);
+    expect(route.lanes.every((l) => l.kind === "harness")).toBe(true);
+    const res = await complete(host, {
+      agent: harnessAgent,
+      initiatedBy: bob.id,
+      channelId: groupChannelId,
+      system: "s",
+      prompt: "hi",
+      what: "no paid fallback",
+      source: "chat",
+    });
+    expect(res.ok).toBe(false);
+    expect(apiCalls).toBe(0);
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: acct.grant.id,
+    });
+  });
+
+  test("revoking grant between turn 0 and turn 1 refuses second dispatch", async () => {
+    const r = await seedRunner(ana.id, okTurnHandler("turn-ok"));
+    const acct = await seedWorkspaceHarnessAccount({ runnerId: r.id, purposes: ["utility"] });
+    const host = makeHost();
+    const svc = createInferenceService(host);
+    const session = await svc.openRunSession({
+      workspaceId: wsId,
+      mode: "harness_managed_loop",
+      actorUserId: ana.id,
+      route: {
+        allowPaidFallback: false,
+        purpose: "utility",
+        sectorId: null,
+        lanes: [
+          {
+            kind: "harness",
+            accountId: acct.account.id,
+            runnerId: r.id,
+            executor: "claude_code",
+            priority: 1,
+          },
+        ],
+      },
+    });
+    await session.revalidateCurrent();
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: acct.grant.id,
+    });
+    await expect(session.revalidateCurrent()).rejects.toThrow(/no_active_grant/);
+    await session.closeFailed("refused", "no_active_grant", "revoked");
+  });
+
+  test("revoked managed account never falls back to legacy canUsePlan or paid API", async () => {
+    const r = await seedRunner(ana.id, okTurnHandler("legacy-bypass"));
+    const acct = await seedWorkspaceHarnessAccount({ runnerId: r.id, purposes: ["principal"] });
+    await opened.db
+      .update(schema.aiExecutionAccounts)
+      .set({ status: "revoked" })
+      .where(eq(schema.aiExecutionAccounts.id, acct.account.id));
+    const host = makeHost();
+    const harnessAgent: AgentRow = {
+      ...principal,
+      harnessKind: "claude_code",
+      environmentId: r.id,
+      harnessFallback: true,
+    };
+    const picked = await runHarnessFor(host.deps, harnessAgent, ana.id, { isPrivateDm: true });
+    expect(picked).toMatchObject({ kind: "unavailable", code: "personal_plan" });
+    const route = await createInferenceService(host).resolveRoute({
+      workspaceId: wsId,
+      purpose: "principal",
+      sectorId: null,
+      actorUserId: ana.id,
+      isPrivateDm: true,
+      agent: harnessAgent,
+    });
+    expect(route.allowPaidFallback).toBe(false);
+    expect(route.lanes).toHaveLength(0);
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: acct.grant.id,
+    });
+  });
+
+  test("sector-scoped Principal grant allows another member via withPlanOwner and complete", async () => {
+    const r = await seedRunner(ana.id, okTurnHandler("sector-principal-ok"));
+    const sectorId = await seedSector();
+    const chId = newId("ch");
+    await opened.db.insert(schema.channels).values({
+      id: chId,
+      workspaceId: wsId,
+      sectorId,
+      name: `sec-${++seq}`,
+      kind: "channel",
+      visibility: "public",
+      createdBy: ana.id,
+    });
+    const acct = await seedWorkspaceHarnessAccount({
+      runnerId: r.id,
+      sectorId,
+      purposes: ["principal"],
+    });
+    const harnessAgent: AgentRow = {
+      ...principal,
+      harnessKind: "claude_code",
+      environmentId: r.id,
+      harnessFallback: false,
+    };
+    expect((await withPlanOwner(opened.db, harnessAgent, { sectorId })).planOwnerUserId).toBeNull();
+    expect((await withPlanOwner(opened.db, harnessAgent)).planOwnerUserId).toBe(ana.id);
+    const res = await complete(makeHost(), {
+      agent: harnessAgent,
+      initiatedBy: bob.id,
+      channelId: chId,
+      system: "s",
+      prompt: "hi",
+      what: "sector principal",
+      source: "chat",
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) expect(res.text).toBe("sector-principal-ok");
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: acct.grant.id,
+    });
+  });
+
+  test("sector harness call enforces sector.harness.1 feature", async () => {
+    const oldRunner = await seedRunner(ana.id, okTurnHandler("should-not-run"), {
+      features: [ACP_HARNESS_FEATURE, SECTOR_SCOPE_FEATURE, SECTOR_PRINCIPAL_FEATURE],
+    });
+    const sectorId = await seedSector();
+    const acct = await seedWorkspaceHarnessAccount({
+      runnerId: oldRunner.id,
+      sectorId,
+      purposes: ["sector"],
+    });
+    const res = await completeForSector(makeHost(), {
+      workspaceId: wsId,
+      sectorId,
+      initiatedBy: ana.id,
+      system: "s",
+      prompt: "hi",
+      what: "missing feature",
+      source: "other",
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toContain(SECTOR_HARNESS_FEATURE);
+    expect(oldRunner.sent).toHaveLength(0);
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: acct.grant.id,
+    });
+  });
+
+  test("tool-enabled modelTurn refuses harness lane with mode_unsupported instead of stripping tools", async () => {
+    const r = await seedRunner(ana.id, okTurnHandler("must-not-run"));
+    const acct = await seedWorkspaceHarnessAccount({ runnerId: r.id, purposes: ["principal"] });
+    const harnessAgent: AgentRow = {
+      ...principal,
+      harnessKind: "claude_code",
+      environmentId: r.id,
+      harnessFallback: false,
+    };
+    const res = await modelTurn(makeHost(), {
+      agent: harnessAgent,
+      initiatedBy: bob.id,
+      channelId: groupChannelId,
+      system: "s",
+      messages: [{ role: "user", content: [{ type: "text", text: "query" }] }],
+      tools: [{ name: "query_base", description: "q", inputSchema: {} }],
+      what: "tool turn",
+      source: "chat",
+    });
+    expect(res.ok).toBe(false);
+    expect(r.sent).toHaveLength(0);
+    const [reqRow] = await opened.db
+      .select()
+      .from(schema.inferenceRequests)
+      .where(
+        and(
+          eq(schema.inferenceRequests.agentId, harnessAgent.id),
+          eq(schema.inferenceRequests.mode, "server_managed_loop"),
+        ),
+      );
+    expect(reqRow?.status).toBe("failed");
+    expect(reqRow?.errorCode).toBe("mode_unsupported");
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: acct.grant.id,
+    });
+  });
+
+  test("aborted signal after runLane resolves marks request and attempt canceled", async () => {
+    const controller = new AbortController();
+    const res = await createInferenceService(makeHost()).complete({
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      signal: controller.signal,
+      route: {
+        allowPaidFallback: true,
+        purpose: "utility",
+        sectorId: null,
+        lanes: [{ kind: "api", priority: 1 }],
+      },
+      runLane: async () => {
+        controller.abort();
+        return "late";
+      },
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.canceled).toBe(true);
+    const [reqRow] = await opened.db
+      .select()
+      .from(schema.inferenceRequests)
+      .where(eq(schema.inferenceRequests.id, res.requestId));
+    const [attRow] = await opened.db
+      .select()
+      .from(schema.inferenceAttempts)
+      .where(eq(schema.inferenceAttempts.requestId, res.requestId));
+    expect(reqRow?.status).toBe("canceled");
+    expect(attRow?.status).toBe("canceled");
+  });
+
+  test("canceled turn with billedUsage settles reservation before propagating cancel", async () => {
+    let settled = 0;
+    let released = 0;
+    let canceledSession = 0;
+    const controller = new AbortController();
+    const live = {
+      runId: newId("run"),
+      workspaceId: wsId,
+      threadId: null,
+      agent: { ...principal, model: "claude-sonnet-4-5" },
+      channel: { id: groupChannelId, sectorId: null },
+      trigger: { id: "msg_b8", authorKind: "person", authorId: ana.id, body: "hi", meta: {} },
+      controller,
+      inbox: [],
+      handles: [],
+      plan: null,
+      assignment: null,
+      replyMeta: null,
+    } as unknown as Live;
+    const host = makeHost();
+    host.reserveCall = async () => ({
+      ok: true,
+      reservation: { id: "res_b8", workspaceId: wsId, amountUsd: 1, scopes: [] } as never,
+    });
+    host.deps.ledger = {
+      ...host.deps.ledger,
+      settle: async () => {
+        settled++;
+        return { costUsd: 0.01 };
+      },
+      release: async () => {
+        released++;
+      },
+    } as never;
+    const provider: ModelProvider = {
+      kind: "fake",
+      stream: () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () => {
+            controller.abort(new RunCanceled());
+            const err = new ModelError("network", "aborted mid-stream");
+            (err as unknown as { usage: unknown }).usage = {
+              inputTokens: 10,
+              outputTokens: 4,
+              cachedTokens: 0,
+              cacheWriteTokens: 0,
+            };
+            return Promise.reject(err);
+          },
+        }),
+      }),
+    };
+    const session = {
+      requestId: "ir_b8",
+      route: { allowPaidFallback: false, purpose: "utility" as const, sectorId: null, lanes: [] },
+      current: {
+        lane: { kind: "api" as const, priority: 1, model: "claude-sonnet-4-5" },
+        laneIndex: 0,
+        accountId: null,
+        isSharedAccount: false,
+        runner: null,
+        executor: null,
+        credentialId: null,
+        remote: null,
+      },
+      attemptNumber: 1,
+      paidFallbackBlocked: false,
+      beginNextAttempt: async () => {},
+      revalidateCurrent: async () => {},
+      completeCurrent: async () => {},
+      cancelCurrent: async () => {
+        canceledSession++;
+      },
+      failover: async () => null,
+      closeCompleted: async () => {},
+      closeFailed: async () => {},
+      closeIfOpen: async () => {},
+      lastFailure: () => null,
+    };
+    await expect(
+      runTurns({
+        host,
+        live,
+        system: "s",
+        systemTokens: 1,
+        tools: [],
+        baseSpecs: [],
+        pinned: [],
+        remote: null,
+        provider,
+        modelProvider: async () => provider,
+        inferenceSession: session,
+        initialBudget: { effectiveWindow: 100_000, turnMaxTokens: 1000, specs: [], historyBudget: 50_000 },
+        historyEntries: [],
+        persistCompactionArchive: async () => {},
+        displayTimeoutMs: 10_000,
+        maxTurns: 1,
+        usageModel: "claude-sonnet-4-5",
+        usage: emptyUsage(),
+        cost: 0,
+        partial: "",
+        step: async () => {},
+        persistUsage: async () => {},
+        post: async () => null,
+        postCard: async () => ({}) as never,
+        onUsageUpdate() {},
+        onPartialUpdate() {},
+        onMetaUpdate() {},
+        onLastReply() {},
+      }),
+    ).rejects.toThrow("aborted mid-stream");
+    expect(settled).toBe(1);
+    expect(released).toBe(0);
+    expect(canceledSession).toBe(1);
+  });
+
+  test("invalid_input account ID refuses cleanly without FK violation and closes request", async () => {
+    const res = await createInferenceService(makeHost()).complete({
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      route: {
+        allowPaidFallback: false,
+        purpose: "utility",
+        sectorId: null,
+        lanes: [{ kind: "api", accountId: "   ", priority: 1 }],
+      },
+      runLane: async () => "never",
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.errorCode).toBe("invalid_input");
+    const [reqRow] = await opened.db
+      .select()
+      .from(schema.inferenceRequests)
+      .where(eq(schema.inferenceRequests.id, res.requestId));
+    expect(reqRow?.status).toBe("failed");
+    const [attRow] = await opened.db
+      .select()
+      .from(schema.inferenceAttempts)
+      .where(eq(schema.inferenceAttempts.requestId, res.requestId));
+    expect(attRow?.accountId).toBeNull();
+  });
+
+  test("custom account model is dispatched and harness->api preflight failover updates request mode", async () => {
+    const seenModels: (string | undefined)[] = [];
+    const credId = newId("crd");
+    await opened.db.insert(schema.credentials).values({
+      id: credId,
+      workspaceId: wsId,
+      provider: "openai",
+      label: "oai-custom",
+      secret: "sk-test",
+      keyPreview: "sk-t...test",
+      createdBy: ana.id,
+    });
+    const apiAcct = await createAiExecutionAccount(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      label: "gpt-6-luna-acct",
+      kind: "api_credential",
+      sharing: "workspace",
+      credentialId: credId,
+      model: "gpt-6-luna",
+    });
+    await setOwnerWorkspaceConsent(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      accountId: apiAcct.id,
+    });
+    const apiGrant = await grantAiExecutionAccount(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      accountId: apiAcct.id,
+      purposes: ["utility"],
+    });
+    const host = makeHost(async (q) => {
+      seenModels.push(q.model);
+      return {
+        kind: "openai",
+        keySource: "workspace",
+        async *stream(req) {
+          seenModels.push(req.model);
+          yield {
+            type: "turn",
+            stop: "end_turn",
+            raw: null,
+            content: [{ type: "text", text: "luna-ok" }],
+            usage: { inputTokens: 5, outputTokens: 2, cachedTokens: 0, cacheWriteTokens: 0 },
+          };
+        },
+      };
+    });
+    const customAgent: AgentRow = {
+      ...principal,
+      isPrimary: false,
+      harnessKind: "model",
+      model: "claude-haiku-5-5",
+    };
+    const res = await complete(host, {
+      agent: customAgent,
+      initiatedBy: ana.id,
+      channelId: groupChannelId,
+      system: "s",
+      prompt: "hi",
+      what: "custom model",
+      source: "chat",
+    });
+    expect(res.ok).toBe(true);
+    expect(seenModels).toEqual(["gpt-6-luna", "gpt-6-luna"]);
+
+    const svc = createInferenceService(host);
+    const offlineRunner = await seedRunner(ana.id, okTurnHandler("offline"), { online: false });
+    const offlineAcct = await seedWorkspaceHarnessAccount({
+      runnerId: offlineRunner.id,
+      purposes: ["utility"],
+    });
+    const resolvedRoute = await svc.resolveRoute({
+      workspaceId: wsId,
+      purpose: "utility",
+      sectorId: null,
+      actorUserId: ana.id,
+    });
+    expect(resolvedRoute.lanes.find((l) => l.kind === "harness")?.effort).toBeNull();
+    const session = await svc.openRunSession({
+      workspaceId: wsId,
+      mode: "harness_managed_loop",
+      actorUserId: ana.id,
+      route: {
+        allowPaidFallback: true,
+        purpose: "utility",
+        sectorId: null,
+        lanes: [
+          {
+            kind: "harness",
+            accountId: offlineAcct.account.id,
+            runnerId: offlineRunner.id,
+            executor: "claude_code",
+            priority: 1,
+          },
+          { kind: "api", accountId: apiAcct.id, credentialId: credId, model: "gpt-6-luna", priority: 2 },
+        ],
+      },
+    });
+    const [reqRow] = await opened.db
+      .select()
+      .from(schema.inferenceRequests)
+      .where(eq(schema.inferenceRequests.id, session.requestId));
+    expect(reqRow?.mode).toBe("server_managed_loop");
+    await session.closeCompleted();
+
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: apiGrant.id,
+    });
+    await revokeAiExecutionGrant(opened.db, {
+      workspaceId: wsId,
+      actorUserId: ana.id,
+      grantId: offlineAcct.grant.id,
+    });
+  }, 15_000);
 });

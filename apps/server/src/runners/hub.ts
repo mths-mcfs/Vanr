@@ -192,7 +192,7 @@ function missingFeature(
   opts: CallOptions,
 ): string | null {
   const needed = [
-    featureFor(op),
+    featureFor(op, { sector: Boolean(opts.sector) }),
     (op === "browser.inspect" && args.action === "fill") ||
     (op === "browser.act" && args.action === "fill" && args.expect !== undefined)
       ? BROWSER_FILL_EXPECT_FEATURE

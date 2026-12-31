@@ -791,6 +791,37 @@ describe("readiness race, cluster safety, and AI metrics completeness", () => {
             model: "sonnet",
           } as unknown as Parameters<typeof runTurns>[0]["remote"])
         : null;
+      const fakeSession = opts.remote
+        ? ({
+            requestId: "ir_1",
+            route: { allowPaidFallback: true, purpose: "utility", sectorId: null, lanes: [] },
+            current: {
+              lane: { kind: "harness", priority: 0, model: "sonnet" },
+              laneIndex: 0,
+              accountId: null,
+              isSharedAccount: false,
+              runner: null,
+              executor: "antigravity",
+              credentialId: null,
+              remote: fakeRemote,
+            },
+            attemptNumber: 1,
+            paidFallbackBlocked: false,
+            beginNextAttempt: async () => {},
+            revalidateCurrent: async () => {},
+            completeCurrent: async () => {},
+            cancelCurrent: async () => {},
+            failover: async () => ({
+              remote: null,
+              isSharedAccount: false,
+              lane: { kind: "api", priority: 1, model: "claude-sonnet-4-5" },
+            }),
+            closeCompleted: async () => {},
+            closeFailed: async () => {},
+            closeIfOpen: async () => {},
+            lastFailure: () => null,
+          } as unknown as Parameters<typeof runTurns>[0]["inferenceSession"])
+        : null;
       return {
         result: runTurns({
           host,
@@ -803,6 +834,7 @@ describe("readiness race, cluster safety, and AI metrics completeness", () => {
           remote: fakeRemote,
           provider: opts.provider,
           modelProvider: async () => okProvider(),
+          inferenceSession: fakeSession,
           initialBudget: { effectiveWindow: 100_000, turnMaxTokens: 1000, specs: [], historyBudget: 50_000 },
           historyEntries: [],
           persistCompactionArchive: async () => {},

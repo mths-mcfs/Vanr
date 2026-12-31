@@ -19,6 +19,7 @@ import {
   type RunHarness,
   type UnavailableCode,
 } from "../runners/plans";
+import type { AuthorizedSectorScope } from "../runners/sector-scope";
 
 const HARNESS_TURN_SECONDS = 6 * 3600;
 
@@ -162,15 +163,16 @@ export function remoteProvider(
   deps: AppDeps,
   input: {
     runId: string;
-    agent: { id: string; handle: string };
+    agent: { id: string; handle: string } | null;
     sectorId: string | null;
+    sector?: AuthorizedSectorScope;
     harness: Extract<RunHarness, { kind: "remote" }>;
     invoke: ToolInvoker;
     inferenceOnly?: boolean;
   },
 ): ModelProvider {
   const { harness } = input;
-  const inferenceOnly = input.inferenceOnly === true;
+  const inferenceOnly = input.inferenceOnly === true || input.agent === null;
   return {
     kind: "anthropic",
     async *stream(req: ModelRequest): AsyncIterable<ModelEvent> {
@@ -202,14 +204,26 @@ export function remoteProvider(
           { reached: false, failureClass: "not_started" },
         );
       }
-      const authorized = deps.runners.authorization(harness.runner.id, input.agent.id);
-      const network = inferenceOnly
-        ? { mode: "off" as const, domains: [] }
-        : await networkPolicyFor(deps, {
-            workspaceId: harness.runner.workspaceId,
-            agentId: input.agent.id,
-            sectorId: input.sectorId,
-          });
+      if (!input.agent && !input.sector) {
+        throw new HarnessError(
+          "tool_off",
+          "Sector harness calls require an authorized sector scope",
+          harness.executor,
+          harness.runner.id,
+          { reached: false, failureClass: "refused" },
+        );
+      }
+      const authorized = input.agent
+        ? deps.runners.authorization(harness.runner.id, input.agent.id)
+        : deps.runners.authorization(harness.runner.id);
+      const network =
+        inferenceOnly || !input.agent
+          ? { mode: "off" as const, domains: [] }
+          : await networkPolicyFor(deps, {
+              workspaceId: harness.runner.workspaceId,
+              agentId: input.agent.id,
+              sectorId: input.sectorId,
+            });
       const tools = inferenceOnly ? stripRunnerToolsForPrincipal(req.tools) : req.tools;
       void deps.runners
         .call<"harness.turn", unknown>(
@@ -227,6 +241,7 @@ export function remoteProvider(
           },
           {
             agent: input.agent,
+            ...(input.sector ? { sector: input.sector } : {}),
             timeoutMs: HARNESS_TURN_SECONDS * 1000 + 60_000,
             signal: req.signal,
             authorized,
