@@ -52,9 +52,12 @@ export interface DeskQueuePage {
   nextCursor: string | null;
 }
 
-export function toDeskConversation(row: ConvRow): T.DeskConversation {
+export function toDeskConversation(
+  row: Omit<ConvRow, "contactId"> & { contactId?: string | null },
+): T.DeskConversation {
   const {
     workspaceId: _w,
+    contactId: _cid,
     inboundSeq: _is,
     bindingRevision: _br,
     automationGeneration: _ag,

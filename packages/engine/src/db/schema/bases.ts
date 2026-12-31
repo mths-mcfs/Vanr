@@ -102,6 +102,7 @@ export const dbRows = pgTable(
     editedAt: ts("edited_at").notNull().defaultNow(),
   },
   (t) => [
+    unique("db_rows_workspace_id_id_uq").on(t.workspaceId, t.id),
     index("db_rows_table_pos_idx").on(t.tableId, sql`${t.position} collate "C"`, t.id),
     index("db_rows_props_gin").using("gin", t.props.op("jsonb_path_ops")),
     index("db_rows_calc_idx").on(t.tableId, t.calcVersion),

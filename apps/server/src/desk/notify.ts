@@ -8,6 +8,7 @@ import { canAccessDeskConversation } from "./access";
 
 const {
   deskCredentialHealth,
+  domainEvents,
   externalBridges: bridges,
   externalConversations: convs,
   members,
@@ -182,6 +183,7 @@ async function emitDeskNotification(
     slaMs: number;
     sectorId?: string | null;
     decisionId?: string | null;
+    eventId?: string | null;
     contactLabel?: string | null;
     title?: string;
     text: string;
@@ -201,10 +203,12 @@ async function emitDeskNotification(
       ? await decisionVisibleRecipients(deps.db, input.workspaceId, sectorId, target.userIds)
       : null;
   const remindAt = new Date(deps.now().getTime() + input.slaMs);
+  const notified: string[] = [];
   for (const userId of target.userIds) {
     const content = input.contentFor?.(userId) ?? { title: input.title, text: input.text };
     const includeDecisionId =
       Boolean(input.decisionId) && (!decisionVisibility || decisionVisibility.has(userId));
+    let guardPassed = true;
     await notify(deps, {
       workspaceId: input.workspaceId,
       userId,
@@ -224,9 +228,42 @@ async function emitDeskNotification(
         label,
       },
       latest: { ...(content.title ? { title: content.title } : {}), text: excerpt(content.text) },
+      guardInTx: async (tx) => {
+        const [liveConv] = await tx
+          .select({ id: convs.id })
+          .from(convs)
+          .where(
+            and(
+              eq(convs.workspaceId, input.workspaceId),
+              eq(convs.id, input.conversationId),
+              eq(convs.bridgeId, target.bridgeId),
+            ),
+          )
+          .for("share");
+        if (!liveConv) {
+          guardPassed = false;
+          return false;
+        }
+        if (input.eventId) {
+          const [ev] = await tx
+            .select({
+              redacted: sql<boolean>`coalesce((${domainEvents.payload}->>'redacted')::boolean, false)`,
+            })
+            .from(domainEvents)
+            .where(and(eq(domainEvents.workspaceId, input.workspaceId), eq(domainEvents.id, input.eventId)))
+            .limit(1);
+          if (ev?.redacted) {
+            guardPassed = false;
+            return false;
+          }
+        }
+        return true;
+      },
     });
+    if (!guardPassed) break;
+    notified.push(userId);
   }
-  return target.userIds;
+  return notified;
 }
 
 export function notifyDeskHandoff(
@@ -254,6 +291,7 @@ export function notifyDeskHandoff(
     slaMs: DESK_HANDOFF_SLA_MS,
     sectorId: input.sectorId,
     decisionId: input.decisionId,
+    eventId: input.eventId,
     contactLabel: input.contactLabel,
     text: input.summary?.trim() || input.reason,
   });
@@ -284,6 +322,7 @@ export function notifyDeskProcessHandoff(
     slaMs: DESK_HANDOFF_SLA_MS,
     sectorId: input.sectorId,
     decisionId: input.decisionId,
+    eventId: input.eventId,
     contactLabel: input.contactLabel,
     text: "A linked workflow requested human handoff for this conversation. Review the conversation to follow up.",
   });
@@ -312,6 +351,7 @@ export function notifyDeskGap(
     slaMs: DESK_GAP_SLA_MS,
     sectorId: input.sectorId,
     decisionId: input.decisionId,
+    eventId: input.eventId,
     contactLabel: input.contactLabel,
     title: excerpt(input.question),
     text: input.summary?.trim() || input.question,

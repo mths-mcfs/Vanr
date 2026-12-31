@@ -179,29 +179,57 @@ async function queueOnce(
 ): Promise<{ decisionId: string; shouldNotify: boolean }> {
   const { db } = deps;
   const sectorId = event.sectorId as string;
-  const [seen] = await db
-    .select({ id: decisionItems.id, status: decisionItems.status })
-    .from(decisionItems)
-    .where(
-      and(
-        eq(decisionItems.workspaceId, event.workspaceId),
-        eq(decisionItems.kind, item.kind),
-        eq(decisionItems.subjectId, conv.id),
-        sql`${decisionItems.payload}->>'eventId' = ${event.id}`,
-      ),
-    )
-    .limit(1);
-  if (seen) return { decisionId: seen.id, shouldNotify: seen.status === "pending" };
-  const { row, queued } = await enqueueDecision(db, {
-    ...item,
-    payload: { ...item.payload, conversationId: conv.id, sectorId, eventId: event.id },
+  const out = await db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const [liveConv] = await tx
+      .select({ id: convs.id })
+      .from(convs)
+      .where(
+        and(
+          eq(convs.workspaceId, event.workspaceId),
+          eq(convs.id, conv.id),
+          eq(convs.bridgeId, conv.bridgeId),
+        ),
+      )
+      .for("share");
+    if (!liveConv) return { decisionId: "", queued: false, shouldNotify: false };
+    const [redactedEvent] = await tx
+      .select({ id: domainEvents.id })
+      .from(domainEvents)
+      .where(
+        and(
+          eq(domainEvents.workspaceId, event.workspaceId),
+          eq(domainEvents.id, event.id),
+          sql`${domainEvents.payload}->>'redacted' = 'true'`,
+        ),
+      )
+      .limit(1);
+    if (redactedEvent) return { decisionId: "", queued: false, shouldNotify: false };
+    const [seen] = await tx
+      .select({ id: decisionItems.id, status: decisionItems.status })
+      .from(decisionItems)
+      .where(
+        and(
+          eq(decisionItems.workspaceId, event.workspaceId),
+          eq(decisionItems.kind, item.kind),
+          eq(decisionItems.subjectId, conv.id),
+          sql`${decisionItems.payload}->>'eventId' = ${event.id}`,
+        ),
+      )
+      .limit(1);
+    if (seen) return { decisionId: seen.id, queued: false, shouldNotify: seen.status === "pending" };
+    const { row, queued } = await enqueueDecision(tx, {
+      ...item,
+      payload: { ...item.payload, conversationId: conv.id, sectorId, eventId: event.id },
+    });
+    return { decisionId: row.id, queued, shouldNotify: queued || row.status === "pending" };
   });
-  if (queued) {
-    await decisionChanged(deps, event.workspaceId, { decisionId: row.id, sectorId }).catch((err) =>
-      log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: row.id, err }),
+  if (out.queued) {
+    await decisionChanged(deps, event.workspaceId, { decisionId: out.decisionId, sectorId }).catch((err) =>
+      log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: out.decisionId, err }),
     );
   }
-  return { decisionId: row.id, shouldNotify: queued || row.status === "pending" };
+  return { decisionId: out.decisionId, shouldNotify: out.shouldNotify };
 }
 
 async function queueHandoff(deps: AppDeps, event: BusEvent, conv: Conv) {

@@ -34,6 +34,19 @@ const VALID_SKIP_REASONS: ReadonlySet<string> = new Set<DeskDecisionRelaySkipRea
   "access_denied",
 ]);
 
+const VALID_DELIVERY_STATUSES: ReadonlySet<string> = new Set<DeskDeliveryStatus>([
+  "received",
+  "pending",
+  "sending",
+  "sent",
+  "delivered",
+  "read",
+  "failed",
+  "ambiguous",
+  "revoked",
+  "internal",
+]);
+
 const SECTOR_VALIDATED_SKIP_REASONS: ReadonlySet<DeskDecisionRelaySkipReason> =
   new Set<DeskDecisionRelaySkipReason>(["destination_epoch_mismatch", "access_denied"]);
 
@@ -104,6 +117,9 @@ const readResumeStatus = (value: unknown): DeskDecisionRelayResumeStatus =>
 
 const readSkipReason = (value: unknown): DeskDecisionRelaySkipReason | null =>
   typeof value === "string" && VALID_SKIP_REASONS.has(value) ? (value as DeskDecisionRelaySkipReason) : null;
+
+const readErasedDeliveryStatus = (value: unknown): DeskDeliveryStatus | null =>
+  typeof value === "string" && VALID_DELIVERY_STATUSES.has(value) ? (value as DeskDeliveryStatus) : null;
 
 export async function skipDeskDecisionRelayInTx(
   tx: Db,
@@ -221,8 +237,19 @@ function projectOutcome(event: RelayEventRow, liveMsg: LiveMessageRow | undefine
   const resumeStatus = readResumeStatus(payload.resumeStatus);
   const resumeBlockReason = readNullableString(payload.resumeBlockReason);
   const skipReason = readSkipReason(payload.skipReason);
-  const deliveryStatus = messageId ? (liveMsg?.deliveryStatus ?? null) : null;
-  const deliveryError = messageId ? (liveMsg?.deliveryError ?? null) : null;
+  const erasedDeliveryStatus =
+    messageId && !liveMsg && payload.redacted === true
+      ? readErasedDeliveryStatus(payload.erasedDeliveryStatus)
+      : null;
+  const deliveryStatus = messageId ? (liveMsg?.deliveryStatus ?? erasedDeliveryStatus) : null;
+  const deliveryError = messageId
+    ? (liveMsg?.deliveryError ??
+      (erasedDeliveryStatus === "failed" ||
+      erasedDeliveryStatus === "ambiguous" ||
+      erasedDeliveryStatus === "revoked"
+        ? "erased_lgpd"
+        : null))
+    : null;
   const occurredAt = event.occurredAt.toISOString();
   const recordedAt = (liveMsg?.updatedAt ?? event.deliveredAt ?? event.occurredAt).toISOString();
   const { status, detail } = resolveStatusAndDetail({

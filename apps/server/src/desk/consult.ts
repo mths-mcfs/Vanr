@@ -12,7 +12,7 @@ import { notify } from "../notify/notifications";
 import { decisionChanged } from "../realtime/signals";
 import { DESK_HANDOFF_SLA_MS, notifyDeskGap, resolveDeskProviderAlertTargets } from "./notify";
 
-const { decisionItems, externalConversations: convs, notifications } = schema;
+const { decisionItems, domainEvents, externalConversations: convs, notifications } = schema;
 
 export const DESK_TEAM_CONSULT_REQUESTED = "desk.team_consult_requested";
 export const DESK_NO_REPLY = "desk.no_reply";
@@ -129,6 +129,30 @@ export async function handleDeskTeamConsultRequested(deps: AppDeps, event: BusEv
     await tx.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${`desk-consult:${event.workspaceId}:${conv.id}`}, 0))`,
     );
+    const [liveConv] = await tx
+      .select({ id: convs.id })
+      .from(convs)
+      .where(
+        and(
+          eq(convs.workspaceId, event.workspaceId),
+          eq(convs.id, conv.id),
+          eq(convs.bridgeId, conv.bridgeId),
+        ),
+      )
+      .for("share");
+    if (!liveConv) return null;
+    const [redactedEvent] = await tx
+      .select({ id: domainEvents.id })
+      .from(domainEvents)
+      .where(
+        and(
+          eq(domainEvents.workspaceId, event.workspaceId),
+          eq(domainEvents.id, event.id),
+          sql`${domainEvents.payload}->>'redacted' = 'true'`,
+        ),
+      )
+      .limit(1);
+    if (redactedEvent) return null;
     const [byEvent] = await tx
       .select({ id: decisionItems.id, status: decisionItems.status })
       .from(decisionItems)
@@ -195,6 +219,7 @@ export async function handleDeskTeamConsultRequested(deps: AppDeps, event: BusEv
     return { decisionId: row.id, queued, shouldNotify: queued || sameEvent };
   });
 
+  if (!result) return;
   if (result.queued) {
     await decisionChanged(deps, event.workspaceId, { decisionId: result.decisionId, sectorId }).catch((err) =>
       log.warn("realtime.signal_failed", { type: "decision.updated", decisionId: result.decisionId, err }),
