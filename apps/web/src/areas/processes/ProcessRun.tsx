@@ -17,8 +17,6 @@ import {
   MenuTrigger,
   Row,
   Screen,
-  SECTOR_TONES,
-  type SectorTone,
   Ticker,
   Tile,
 } from "@vanr/ui";
@@ -30,7 +28,8 @@ import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useClock } from "../../platform/clock.tsx";
 import { PluginCardView } from "../chat/ToolCards.tsx";
 import { parsePluginEnvelope, parsePluginServiceRef, toPluginCardData } from "../chat/tool-cards.ts";
-import { JsonView, runOpen, useDuration, useManagedSectors, useOutcome } from "./shared.tsx";
+import { RunProduction } from "./RunProduction.tsx";
+import { JsonView, runOpen, sectorTone, useDuration, useManagedSectors, useOutcome } from "./shared.tsx";
 import { type ProcessStep, readSpec, STEP_KINDS } from "./spec.ts";
 
 export function ProcessRunScreen() {
@@ -192,6 +191,8 @@ function RunView({ workspaceId, processId, runId }: Ids) {
 
       <FanOutBreakdowns steps={list} stepOf={stepOf} />
 
+      <RunProduction output={run.output} stepOf={stepOf} />
+
       {run.wouldDo !== null ? (
         <WouldWrite writes={run.wouldDo} />
       ) : (
@@ -272,12 +273,6 @@ function RunView({ workspaceId, processId, runId }: Ids) {
       />
     </Screen>
   );
-}
-
-function sectorTone(sectorId: string): SectorTone {
-  let hash = 0;
-  for (const char of sectorId) hash = (hash * 31 + (char.codePointAt(0) ?? 0)) >>> 0;
-  return SECTOR_TONES[hash % SECTOR_TONES.length] ?? "ink";
 }
 
 const waitsForPerson = (run: ProcessRun) => run.status === "waiting" && run.wait?.kind === "decision";
