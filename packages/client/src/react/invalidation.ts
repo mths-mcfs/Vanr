@@ -458,6 +458,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       const k = ws(ctx);
       const { processId, runId } = p;
       return [
+        k("listProcesses"),
         k("listProcessRuns", { processId }),
         k("getProcessRun", { processId, runId }),
         k("listProcessRunSteps", { processId, runId }),

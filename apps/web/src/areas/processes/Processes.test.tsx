@@ -101,7 +101,18 @@ describe("the processes", () => {
           pausedReason: "The bank changed its portal",
         }),
         process("prc_hand", "Held by hand", { status: "paused", pausedReason: null }),
+        process("prc_held_decision", "Held waiting decision", {
+          status: "paused",
+          pausedReason: "Maintenance",
+        }),
       );
+      fake.runs = [
+        run("run_held_wait", {
+          processId: "prc_held_decision",
+          status: "waiting",
+          wait: { kind: "decision", decisionItemId: "dec_2", stepId: "approve", until: null },
+        }),
+      ];
     });
     const finance = within(screen.getByRole("list", { name: "Finance" }));
     const held = finance.getByRole("link", { name: "Held with a reason" });
@@ -111,6 +122,9 @@ describe("the processes", () => {
     const hand = finance.getByRole("link", { name: "Held by hand" });
     expect(within(hand).getByText("paused")).toBeDefined();
     expect(within(hand).queryByText(/Paused/) === null).toBe(true);
+    const heldDecision = finance.getByRole("link", { name: "Held waiting decision" });
+    expect(within(heldDecision).getByText("Maintenance")).toBeDefined();
+    expect(within(heldDecision).getByText("waits for you")).toBeDefined();
   });
 
   test("the last live run says how it went; a dry run says nothing about the process", async () => {

@@ -2463,4 +2463,25 @@ describe("incremental message cache patching", () => {
       qc.clear();
     }
   });
+
+  test("process.run_updated invalidates listProcesses inside the event's workspace", async () => {
+    const qc = new QueryClient();
+    const client = createClient();
+    const ownList = queryKey(client, "listProcesses", { workspaceId: "w" });
+    const ownArchived = queryKey(client, "listProcesses", { workspaceId: "w", query: { archived: "1" } });
+    const otherWsList = queryKey(client, "listProcesses", { workspaceId: "w2" });
+    for (const key of [ownList, ownArchived, otherWsList]) qc.setQueryData(key, []);
+
+    const event = {
+      type: "process.run_updated" as const,
+      payload: { processId: "prc_1", runId: "run_1", sectorId: "sec_1", status: "waiting" as const },
+      scope: { kind: "workspace" as const },
+    };
+    expect(keysForEvent(event, "w")).toContainEqual({ method: "listProcesses", args: { workspaceId: "w" } });
+    await invalidateForEvent(qc, event, "w", client);
+    expect(qc.getQueryState(ownList)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(ownArchived)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(otherWsList)?.isInvalidated).toBe(false);
+    qc.clear();
+  });
 });
