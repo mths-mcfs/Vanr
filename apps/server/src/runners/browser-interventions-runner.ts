@@ -27,25 +27,61 @@ type PendingClose = {
   leaseId: string;
 };
 
-const pendingClosesByDb = new WeakMap<object, Map<string, PendingClose>>();
+const MAX_PENDING_PROFILES = 500;
+const MAX_PENDING_PER_PROFILE = 16;
+const DB_RECOVERY_BATCH = 50;
+const DB_RECOVERY_MAX = 1000;
 
-function pendingCloseMap(db: Db): Map<string, PendingClose> {
+type PendingProfileKey = Omit<PendingClose, "leaseId">;
+
+const pendingClosesByDb = new WeakMap<object, Map<string, Map<string, PendingClose>>>();
+
+const profileSlotKey = (target: PendingProfileKey): string =>
+  `${target.workspaceId}\0${target.sectorId}\0${target.runnerId}\0${target.profileKey}`;
+
+function pendingProfileMap(db: Db): Map<string, Map<string, PendingClose>> {
   const key = db as unknown as object;
   let map = pendingClosesByDb.get(key);
   if (!map) {
-    map = new Map<string, PendingClose>();
+    map = new Map<string, Map<string, PendingClose>>();
     pendingClosesByDb.set(key, map);
   }
   return map;
 }
 
 function queuePendingClose(db: Db, target: PendingClose): void {
-  const map = pendingCloseMap(db);
-  map.set(target.leaseId, target);
-  if (map.size > 500) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
+  const profiles = pendingProfileMap(db);
+  const slotKey = profileSlotKey(target);
+  let bucket = profiles.get(slotKey);
+  if (!bucket) {
+    if (profiles.size >= MAX_PENDING_PROFILES) {
+      const oldestProfile = profiles.keys().next().value;
+      if (oldestProfile !== undefined) profiles.delete(oldestProfile);
+    }
+    bucket = new Map<string, PendingClose>();
+    profiles.set(slotKey, bucket);
   }
+  if (bucket.has(target.leaseId)) return;
+  if (bucket.size >= MAX_PENDING_PER_PROFILE) {
+    const iter = bucket.keys();
+    iter.next();
+    const second = iter.next().value;
+    if (second !== undefined) bucket.delete(second);
+  }
+  bucket.set(target.leaseId, target);
+}
+
+function deletePendingClose(db: Db, target: PendingClose): void {
+  const profiles = pendingProfileMap(db);
+  const slotKey = profileSlotKey(target);
+  const bucket = profiles.get(slotKey);
+  if (!bucket) return;
+  bucket.delete(target.leaseId);
+  if (bucket.size === 0) profiles.delete(slotKey);
+}
+
+export function clearProfilePendingCloses(db: Db, target: PendingProfileKey): void {
+  pendingProfileMap(db).delete(profileSlotKey(target));
 }
 
 export interface BrowserRunnerCallOptions {
@@ -132,11 +168,11 @@ export async function closeRunnerLeaseSession(
       { profileId: target.profileKey, leaseOwner: target.leaseId },
       { agent: null, sector: scope, timeoutMs },
     );
-    pendingCloseMap(deps.db).delete(target.leaseId);
+    deletePendingClose(deps.db, target);
     return "closed";
   } catch (err) {
     if (isLeaseOwnerSuperseded(err)) {
-      pendingCloseMap(deps.db).delete(target.leaseId);
+      deletePendingClose(deps.db, target);
       return "superseded";
     }
     log.warn("process_browser.close_session_failed", {
@@ -192,45 +228,50 @@ export async function recoverStrandedRunnerLeases(
     currentGeneration: number;
   },
 ): Promise<boolean> {
-  const prior = await deps.db
-    .select({ id: bs.id })
-    .from(bs)
-    .where(
-      and(
-        eq(bs.workspaceId, input.workspaceId),
-        eq(bs.profileId, input.profileId),
-        inArray(bs.state, ["released", "expired"]),
-        ne(bs.id, input.currentLeaseId),
-        lt(bs.generation, input.currentGeneration),
-      ),
-    )
-    .orderBy(desc(bs.generation), desc(bs.acquiredAt))
-    .limit(10);
-  const candidateIds = new Set<string>();
-  for (const entry of pendingCloseMap(deps.db).values()) {
-    if (
-      entry.workspaceId === input.workspaceId &&
-      entry.sectorId === input.sectorId &&
-      entry.runnerId === input.runnerId &&
-      entry.profileKey === input.profileKey &&
-      entry.leaseId !== input.currentLeaseId
-    ) {
-      candidateIds.add(entry.leaseId);
+  const tried = new Set<string>();
+  const bucket = pendingProfileMap(deps.db).get(profileSlotKey(input));
+  if (bucket) {
+    for (const entry of [...bucket.values()]) {
+      if (entry.leaseId === input.currentLeaseId) continue;
+      tried.add(entry.leaseId);
+      const outcome = await closeRunnerLeaseSession(deps, entry);
+      if (outcome === "closed") return true;
+      if (outcome === "failed") return false;
     }
   }
-  for (const row of prior) candidateIds.add(row.id);
-  let recovered = false;
-  for (const leaseId of candidateIds) {
-    const outcome = await closeRunnerLeaseSession(deps, {
-      workspaceId: input.workspaceId,
-      sectorId: input.sectorId,
-      runnerId: input.runnerId,
-      profileKey: input.profileKey,
-      leaseId,
-    });
-    if (outcome === "closed") recovered = true;
+  for (let offset = 0; offset < DB_RECOVERY_MAX; offset += DB_RECOVERY_BATCH) {
+    const prior = await deps.db
+      .select({ id: bs.id })
+      .from(bs)
+      .where(
+        and(
+          eq(bs.workspaceId, input.workspaceId),
+          eq(bs.profileId, input.profileId),
+          inArray(bs.state, ["released", "expired"]),
+          ne(bs.id, input.currentLeaseId),
+          lt(bs.generation, input.currentGeneration),
+        ),
+      )
+      .orderBy(desc(bs.generation), desc(bs.acquiredAt))
+      .limit(DB_RECOVERY_BATCH)
+      .offset(offset);
+    if (prior.length === 0) break;
+    for (const row of prior) {
+      if (tried.has(row.id)) continue;
+      tried.add(row.id);
+      const outcome = await closeRunnerLeaseSession(deps, {
+        workspaceId: input.workspaceId,
+        sectorId: input.sectorId,
+        runnerId: input.runnerId,
+        profileKey: input.profileKey,
+        leaseId: row.id,
+      });
+      if (outcome === "closed") return true;
+      if (outcome === "failed") return false;
+    }
+    if (prior.length < DB_RECOVERY_BATCH) break;
   }
-  return recovered;
+  return false;
 }
 
 export async function reconcileStrandedRunnerLeases(
@@ -266,14 +307,18 @@ export async function reconcileStrandedRunnerLeases(
       if (outcome === "failed") queuePendingClose(deps.db, target);
     }
   }
-  const pending = [...pendingCloseMap(deps.db).values()].filter(
-    (entry) =>
-      (!input.workspaceId || entry.workspaceId === input.workspaceId) &&
-      (!input.sectorId || entry.sectorId === input.sectorId) &&
-      (!input.runnerId || entry.runnerId === input.runnerId),
-  );
-  for (const target of pending) {
-    await closeRunnerLeaseSession(deps, target, input.closeTimeoutMs);
+  for (const bucket of [...pendingProfileMap(deps.db).values()]) {
+    for (const target of [...bucket.values()]) {
+      if (
+        (input.workspaceId && target.workspaceId !== input.workspaceId) ||
+        (input.sectorId && target.sectorId !== input.sectorId) ||
+        (input.runnerId && target.runnerId !== input.runnerId)
+      ) {
+        continue;
+      }
+      const outcome = await closeRunnerLeaseSession(deps, target, input.closeTimeoutMs);
+      if (outcome === "failed") break;
+    }
   }
 }
 
@@ -301,6 +346,13 @@ export async function closeRunnerProfileIfIdle(
     );
     const [openLease] = await deps.db.select({ id: bs.id }).from(bs).where(openW).limit(1);
     if (!scope || openLease) return { attempted: false, closed: false };
+    const pendingTarget: PendingClose = {
+      workspaceId: w,
+      sectorId: s,
+      runnerId: r,
+      profileKey: pk,
+      leaseId: lId,
+    };
     attempted = true;
     await hub.call(
       r,
@@ -308,20 +360,21 @@ export async function closeRunnerProfileIfIdle(
       { profileId: pk, leaseOwner: lId },
       { agent: null, sector: scope, timeoutMs },
     );
-    pendingCloseMap(deps.db).delete(lId);
+    deletePendingClose(deps.db, pendingTarget);
     return { attempted: true, closed: true };
   } catch (err) {
-    if (isLeaseOwnerSuperseded(err)) {
-      pendingCloseMap(deps.db).delete(lId);
-      return { attempted, closed: false };
-    }
-    queuePendingClose(deps.db, {
+    const pendingTarget: PendingClose = {
       workspaceId: w,
       sectorId: s,
       runnerId: r,
       profileKey: pk,
       leaseId: lId,
-    });
+    };
+    if (isLeaseOwnerSuperseded(err)) {
+      deletePendingClose(deps.db, pendingTarget);
+      return { attempted, closed: false };
+    }
+    queuePendingClose(deps.db, pendingTarget);
     log.warn("browser_intervention.expire_close_failed", {
       interventionId: target.interventionId,
       runnerId: r,

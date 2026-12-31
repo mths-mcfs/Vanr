@@ -40,6 +40,7 @@ import {
   resumeProcessBrowserIntervention,
 } from "../runners/browser-interventions";
 import {
+  clearProfilePendingCloses,
   finalizeTaskBrowserLease,
   reconcileStrandedRunnerLeases,
   recoverStrandedRunnerLeases,
@@ -54,10 +55,13 @@ import {
 import {
   AUTH_MESSAGES,
   acquireRefusal,
+  httpUrl,
   mapRunnerError,
   type Refused,
+  readableUrl,
   refused,
   SITE_REFUSALS,
+  validFingerprint,
 } from "./browser-runner-helpers";
 import {
   type BrowserTaskAction,
@@ -157,24 +161,6 @@ function consequenceDetailOf(input: BrowserTaskInput): string | undefined {
   return input.action === "select" ? input.text : undefined;
 }
 
-function httpUrl(raw: unknown): URL | null {
-  if (typeof raw !== "string") return null;
-  try {
-    const url = new URL(raw);
-    return url.protocol === "http:" || url.protocol === "https:" ? url : null;
-  } catch {
-    return null;
-  }
-}
-
-function readableUrl(url: string): string {
-  try {
-    return decodeURIComponent(url);
-  } catch {
-    return url;
-  }
-}
-
 function sensitiveHit(res: PageResult): string | null {
   const landed = httpUrl(res.url);
   const category = landed ? sensitiveCategory(landed.hostname) : null;
@@ -182,9 +168,6 @@ function sensitiveHit(res: PageResult): string | null {
   const hit = res.blocked?.find((load) => load.reason === "sensitive" && !load.before);
   return hit ? (hit.detail ?? "sensitive") : null;
 }
-
-const validFingerprint = (value: unknown): string | null =>
-  typeof value === "string" && value.trim().length > 0 ? value : null;
 
 const fingerprintOf = (res: PageResult): string | null =>
   validFingerprint(res.fingerprint) ?? validFingerprint(res.pageFingerprint);
@@ -314,42 +297,54 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
     timeoutMs = task.input.timeoutMs,
   ): Promise<T> {
     const { scope, policy } = await prepareDispatch(task, targetUrl, task.input.action);
-    task.markRunnerUsed?.();
-    return hub.call<T>(
-      task.profile.runnerId,
-      op,
-      {
-        ...args,
-        policy,
-        profileId: task.profile.profileKey,
-        ...(task.headed ? { headed: true } : {}),
-        leaseOwner: task.lease.id,
-      },
-      {
-        agent: null,
-        sector: scope,
-        signal: task.input.ctx.signal,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      },
-    );
+    try {
+      const res = await hub.call<T>(
+        task.profile.runnerId,
+        op,
+        {
+          ...args,
+          policy,
+          profileId: task.profile.profileKey,
+          ...(task.headed ? { headed: true } : {}),
+          leaseOwner: task.lease.id,
+        },
+        {
+          agent: null,
+          sector: scope,
+          signal: task.input.ctx.signal,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        },
+      );
+      task.markRunnerUsed?.();
+      return res;
+    } catch (err) {
+      if (!(err instanceof RunnerCallError && !err.reached)) task.markRunnerUsed?.();
+      throw err;
+    }
   }
 
   async function openPage(task: RunnableTask): Promise<PageResult> {
+    const { workspaceId, sectorId } = task.input.ctx;
+    const { runnerId, profileKey } = task.profile;
     try {
-      return await callRunner<PageResult>(task, "browser.open", task.url, { url: task.url });
+      const res = await callRunner<PageResult>(task, "browser.open", task.url, { url: task.url });
+      clearProfilePendingCloses(deps.db, { workspaceId, sectorId, runnerId, profileKey });
+      return res;
     } catch (err) {
       if (!(err instanceof RunnerCallError) || err.code !== "no_slot" || !(await holdsLease(task))) throw err;
       const recovered = await recoverStrandedRunnerLeases(interventionDeps, {
-        workspaceId: task.input.ctx.workspaceId,
-        sectorId: task.input.ctx.sectorId,
-        runnerId: task.profile.runnerId,
+        workspaceId,
+        sectorId,
+        runnerId,
         profileId: task.profile.id,
-        profileKey: task.profile.profileKey,
+        profileKey,
         currentLeaseId: task.lease.id,
         currentGeneration: task.lease.generation,
       });
       if (!recovered) throw err;
-      return callRunner<PageResult>(task, "browser.open", task.url, { url: task.url });
+      const res = await callRunner<PageResult>(task, "browser.open", task.url, { url: task.url });
+      clearProfilePendingCloses(deps.db, { workspaceId, sectorId, runnerId, profileKey });
+      return res;
     }
   }
 
@@ -678,7 +673,7 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
       handoffToHuman = outcome.kind === "intervention_required";
       return outcome;
     } finally {
-      if (!handoffToHuman) {
+      if (!handoffToHuman)
         await finalizeTaskBrowserLease(interventionDeps, {
           workspaceId,
           sectorId,
@@ -687,7 +682,6 @@ export function createSectorBrowserPort(deps: SectorBrowserPortDeps): SectorBrow
           runnerUsed,
           now: getNow(),
         });
-      }
     }
   }
 

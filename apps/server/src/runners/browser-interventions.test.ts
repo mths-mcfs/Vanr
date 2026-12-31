@@ -16,8 +16,14 @@ import {
   openProcessBrowserIntervention,
   resumeProcessBrowserIntervention,
 } from "./browser-interventions";
+import {
+  clearProfilePendingCloses,
+  finalizeTaskBrowserLease,
+  reconcileStrandedRunnerLeases,
+  recoverStrandedRunnerLeases,
+} from "./browser-interventions-runner";
 import { acquireBrowserSessionLease, createBrowserProfile, updateBrowserProfile } from "./browser-profiles";
-import type { RunnerHub } from "./hub";
+import { RunnerCallError, type RunnerHub } from "./hub";
 import { cancelRunnerRequests, expireRunnerRequests } from "./requests";
 
 let opened: OpenDb;
@@ -2078,5 +2084,173 @@ describe("expireProcessBrowserInterventions", () => {
       .where(eq(schema.decisionItems.id, decId));
     expect(decAfter?.status).toBe("expired");
     expect(decAfter?.updatedAt.toISOString()).toBe(at(3_000).toISOString());
+  });
+});
+
+describe("stranded runner lease recovery under prolonged saturation", () => {
+  test("preserves stranded owner past 550 busy follow-up closes and recovers across DB pagination after restart", async () => {
+    const fix = await seedFixture(wsA);
+    const acq1 = await acquireBrowserSessionLease(opened.db, {
+      workspaceId: fix.workspaceId,
+      sectorId: fix.sectorId,
+      profileId: fix.profile.id,
+      holderRunId: "run_sat_1",
+      now: at(50),
+    });
+    expect(acq1.ok).toBe(true);
+    if (!acq1.ok) return;
+    let currentOwner: string | null = acq1.lease.id;
+    let mode: "timeout" | "busy" | "healthy" = "timeout";
+    const closedOwners: string[] = [];
+
+    const runners: BrowserRunnerHub = {
+      isOnline: (id) => id === fix.runnerId,
+      has: () => true,
+      call: async (_runnerId, op, args) => {
+        if (op !== "browser.close") return {} as never;
+        if (mode === "timeout") throw new Error("transient close timeout");
+        if (mode === "busy") throw new RunnerCallError("no_slot", "busy");
+        const leaseOwner = typeof args.leaseOwner === "string" ? args.leaseOwner : null;
+        if (currentOwner && leaseOwner !== currentOwner) {
+          throw new RunnerCallError(
+            "no_slot",
+            `Browser profile "${fix.profile.profileKey}" is exclusively locked by another owner`,
+          );
+        }
+        if (currentOwner && leaseOwner === currentOwner) {
+          closedOwners.push(currentOwner);
+          currentOwner = null;
+          return { closed: true } as never;
+        }
+        return { closed: false } as never;
+      },
+    };
+    const deps = { db: opened.db, runners };
+
+    await finalizeTaskBrowserLease(deps, {
+      workspaceId: fix.workspaceId,
+      sectorId: fix.sectorId,
+      profile: fix.profile,
+      lease: acq1.lease,
+      runnerUsed: true,
+      now: at(100),
+    });
+    expect(currentOwner).toBe(acq1.lease.id);
+
+    mode = "busy";
+    for (let i = 0; i < 550; i++) {
+      await finalizeTaskBrowserLease(deps, {
+        workspaceId: fix.workspaceId,
+        sectorId: fix.sectorId,
+        profile: fix.profile,
+        lease: { id: `bsl_busy_${i}`, generation: i + 2 },
+        runnerUsed: true,
+        now: at(200 + i),
+      });
+    }
+    await reconcileStrandedRunnerLeases(deps, {
+      workspaceId: fix.workspaceId,
+      sectorId: fix.sectorId,
+      runnerId: fix.runnerId,
+      now: at(1_000),
+    });
+    expect(currentOwner).toBe(acq1.lease.id);
+
+    mode = "healthy";
+    const recoveredFromMemory = await recoverStrandedRunnerLeases(deps, {
+      workspaceId: fix.workspaceId,
+      sectorId: fix.sectorId,
+      runnerId: fix.runnerId,
+      profileId: fix.profile.id,
+      profileKey: fix.profile.profileKey,
+      currentLeaseId: "bsl_after_sat",
+      currentGeneration: 600,
+    });
+    expect(recoveredFromMemory).toBe(true);
+    expect(currentOwner).toBeNull();
+    expect(closedOwners).toEqual([acq1.lease.id]);
+
+    const fix2 = await seedFixture(wsA);
+    const acq2 = await acquireBrowserSessionLease(opened.db, {
+      workspaceId: fix2.workspaceId,
+      sectorId: fix2.sectorId,
+      profileId: fix2.profile.id,
+      holderRunId: "run_sat_2",
+      now: at(1_900),
+    });
+    expect(acq2.ok).toBe(true);
+    if (!acq2.ok) return;
+    currentOwner = acq2.lease.id;
+    mode = "timeout";
+    const runners2: BrowserRunnerHub = {
+      isOnline: (id) => id === fix2.runnerId,
+      has: () => true,
+      call: async (_runnerId, op, args) => {
+        if (op !== "browser.close") return {} as never;
+        if (mode === "timeout") throw new Error("transient close timeout");
+        const leaseOwner = typeof args.leaseOwner === "string" ? args.leaseOwner : null;
+        if (currentOwner && leaseOwner !== currentOwner) {
+          throw new RunnerCallError(
+            "no_slot",
+            `Browser profile "${fix2.profile.profileKey}" is exclusively locked by another owner`,
+          );
+        }
+        if (currentOwner && leaseOwner === currentOwner) {
+          closedOwners.push(currentOwner);
+          currentOwner = null;
+          return { closed: true } as never;
+        }
+        return { closed: false } as never;
+      },
+    };
+    const deps2 = { db: opened.db, runners: runners2 };
+    await finalizeTaskBrowserLease(deps2, {
+      workspaceId: fix2.workspaceId,
+      sectorId: fix2.sectorId,
+      profile: fix2.profile,
+      lease: acq2.lease,
+      runnerUsed: true,
+      now: at(2_000),
+    });
+
+    for (let i = 0; i < 65; i++) {
+      const nextAcq = await acquireBrowserSessionLease(opened.db, {
+        workspaceId: fix2.workspaceId,
+        sectorId: fix2.sectorId,
+        profileId: fix2.profile.id,
+        holderRunId: `run_after_${i}`,
+        now: at(2_100 + i),
+      });
+      expect(nextAcq.ok).toBe(true);
+      if (!nextAcq.ok) return;
+      await finalizeTaskBrowserLease(deps2, {
+        workspaceId: fix2.workspaceId,
+        sectorId: fix2.sectorId,
+        profile: fix2.profile,
+        lease: nextAcq.lease,
+        runnerUsed: false,
+        now: at(2_101 + i),
+      });
+    }
+
+    clearProfilePendingCloses(opened.db, {
+      workspaceId: fix2.workspaceId,
+      sectorId: fix2.sectorId,
+      runnerId: fix2.runnerId,
+      profileKey: fix2.profile.profileKey,
+    });
+    mode = "healthy";
+    const recoveredFromDb = await recoverStrandedRunnerLeases(deps2, {
+      workspaceId: fix2.workspaceId,
+      sectorId: fix2.sectorId,
+      runnerId: fix2.runnerId,
+      profileId: fix2.profile.id,
+      profileKey: fix2.profile.profileKey,
+      currentLeaseId: "bsl_after_restart",
+      currentGeneration: 500,
+    });
+    expect(recoveredFromDb).toBe(true);
+    expect(currentOwner).toBeNull();
+    expect(closedOwners).toEqual([acq1.lease.id, acq2.lease.id]);
   });
 });

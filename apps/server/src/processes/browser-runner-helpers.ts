@@ -65,3 +65,24 @@ export function mapRunnerError(err: unknown): BrowserTaskRefusalCode {
       return "runner_error";
   }
 }
+
+export function httpUrl(raw: unknown): URL | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:" ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readableUrl(url: string): string {
+  try {
+    return decodeURIComponent(url);
+  } catch {
+    return url;
+  }
+}
+
+export const validFingerprint = (value: unknown): string | null =>
+  typeof value === "string" && value.trim().length > 0 ? value : null;
