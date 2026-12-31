@@ -1149,6 +1149,116 @@ describe("a sector's execution policy", () => {
     });
   }
 
+  test("reconciles a newer external policy when a failed save drains the queue after an earlier refetch failure", async () => {
+    const { server, sectors } = setup();
+    const print = seedPrintPolicy(sectors, {
+      requireSandbox: true,
+      secretAllowlist: ["GH_TOKEN"],
+    });
+    const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const executionForm = within(await screen.findByRole("form", { name: "Execution policy" }));
+    const browserForm = within(await screen.findByRole("form", { name: "Browser policy" }));
+    const getCalls = () => server.calls.filter((call) => call.method === "getSector");
+    const updateCalls = () => server.calls.filter((call) => call.method === "updateSector");
+
+    await app.user.click(browserForm.getByRole("radio", { name: /Balanced/ }));
+    await app.user.type(browserForm.getByRole("textbox", { name: "Site" }), "docs.example.com");
+    await app.user.click(browserForm.getByRole("button", { name: "Add site" }));
+
+    const getsBeforeFirst = getCalls().length;
+    server.force("getSector", { kind: "error", status: 500, code: "internal" }, 1);
+    await app.user.click(browserForm.getByRole("button", { name: "Save browser policy" }));
+    await waitFor(() =>
+      expect(print.policy.browser).toEqual({
+        level: "balanced",
+        sites: [{ pattern: "docs.example.com", access: "read" }],
+      }),
+    );
+    await waitFor(() => expect(getCalls().length).toBeGreaterThan(getsBeforeFirst));
+    await waitFor(() =>
+      expect(browserForm.getByRole("button", { name: "Save browser policy" }).hasAttribute("disabled")).toBe(
+        true,
+      ),
+    );
+
+    await app.user.type(executionForm.getByRole("textbox", { name: /^Allowed secrets/ }), "\nSTRIPE_API_KEY");
+    const held = server.hold("updateSector");
+    server.force("updateSector", { kind: "error", status: 500, code: "internal" }, 1);
+    await app.user.click(executionForm.getByRole("button", { name: "Save policy" }));
+    await waitFor(() => expect(updateCalls()).toHaveLength(2));
+
+    const externalBrowser = {
+      level: "free" as const,
+      sites: [{ pattern: "admin.example.com", access: "write" as const }],
+    };
+    const getsBeforeExternal = getCalls().length;
+    print.policy = { ...print.policy, browser: externalBrowser };
+    await act(async () => {
+      server.emit(WORKSPACE, { type: "sector.updated", sectorId: "sec_print" });
+    });
+    await waitFor(() => expect(getCalls().length).toBeGreaterThan(getsBeforeExternal));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    held.release();
+
+    expect(await executionForm.findByText("The server ran into a problem. Try again.")).toBeDefined();
+    await waitFor(() =>
+      expect(browserForm.getByRole("radio", { name: /Free/ }).getAttribute("aria-checked")).toBe("true"),
+    );
+
+    await app.user.click(executionForm.getByRole("button", { name: "Save policy" }));
+    await waitFor(() => expect(updateCalls()).toHaveLength(3));
+    const expected = {
+      requireSandbox: true,
+      secretAllowlist: ["GH_TOKEN", "STRIPE_API_KEY"],
+      browser: externalBrowser,
+    };
+    await waitFor(() => expect(print.policy).toEqual(expected));
+    expect(updateCalls().at(-1)?.params.policy).toEqual(expected);
+  });
+
+  test("continues running a queued policy save after the first mutation fails", async () => {
+    const { server, sectors } = setup();
+    const print = seedPrintPolicy(sectors, {
+      requireSandbox: true,
+      secretAllowlist: ["GH_TOKEN"],
+    });
+    const app = await renderApp({ path: SETTINGS, signedInAs: "usr_ana", server });
+    const executionForm = within(await screen.findByRole("form", { name: "Execution policy" }));
+    const browserForm = within(await screen.findByRole("form", { name: "Browser policy" }));
+    const updateCalls = () => server.calls.filter((call) => call.method === "updateSector");
+
+    await app.user.click(browserForm.getByRole("radio", { name: /Balanced/ }));
+    await app.user.type(browserForm.getByRole("textbox", { name: "Site" }), "docs.example.com");
+    await app.user.click(browserForm.getByRole("button", { name: "Add site" }));
+    await app.user.type(executionForm.getByRole("textbox", { name: /^Allowed secrets/ }), "\nSTRIPE_API_KEY");
+
+    const held = server.hold("updateSector");
+    server.force("updateSector", { kind: "error", status: 500, code: "internal" }, 1);
+    await app.user.click(browserForm.getByRole("button", { name: "Save browser policy" }));
+    await waitFor(() => expect(updateCalls()).toHaveLength(1));
+
+    await app.user.click(executionForm.getByRole("button", { name: "Save policy" }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(updateCalls()).toHaveLength(1);
+
+    held.release();
+
+    await waitFor(() => expect(updateCalls()).toHaveLength(2));
+    const expected = {
+      requireSandbox: true,
+      secretAllowlist: ["GH_TOKEN", "STRIPE_API_KEY"],
+    };
+    await waitFor(() => expect(print.policy).toEqual(expected));
+    expect(updateCalls().at(-1)?.params.policy).toEqual(expected);
+    expect(browserForm.getByRole("radio", { name: /Balanced/ }).getAttribute("aria-checked")).toBe("true");
+    expect(browserForm.getByRole("button", { name: "Save browser policy" }).hasAttribute("disabled")).toBe(
+      false,
+    );
+  });
+
   test("hides policy controls and browser slot from leads while keeping settings functional", async () => {
     const { server, sectors } = setup();
     const print = seedPrintPolicy(sectors, { browser: initialBrowser, requireSandbox: true });

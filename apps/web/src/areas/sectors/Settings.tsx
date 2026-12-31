@@ -73,7 +73,7 @@ export function SettingsView({ browserPolicy, ...props }: SectorTabProps & { bro
 
 function AdminPolicyForms({ browserPolicy, ...props }: SectorTabProps & { browserPolicy?: ReactNode }) {
   const [latestPolicy, setLatestPolicy] = useState<SectorPolicy | null>(null);
-  const latestPolicyRef = useRef<SectorPolicy | null>(null);
+  const latestRef = useRef<{ policy: SectorPolicy; propPolicy: SectorPolicy } | null>(null);
   const propPolicyRef = useRef(props.sector.policy);
   propPolicyRef.current = props.sector.policy;
   const queueRef = useRef<Promise<void>>(Promise.resolve());
@@ -82,27 +82,45 @@ function AdminPolicyForms({ browserPolicy, ...props }: SectorTabProps & { browse
     invalidates: () => sectorChanged(props.workspaceId, props.sector.id),
   });
 
-  useEffect(() => {
-    if (props.sector.policy !== propPolicyRef.current || inFlightRef.current > 0) return;
-    latestPolicyRef.current = null;
+  const clearStaleLatest = () => {
+    const latest = latestRef.current;
+    if (inFlightRef.current > 0 || latest === null || propPolicyRef.current === latest.propPolicy) return;
+    latestRef.current = null;
     setLatestPolicy(null);
+  };
+
+  useEffect(() => {
+    if (inFlightRef.current > 0) return;
+    const latest = latestRef.current;
+    if (latest !== null && props.sector.policy !== latest.propPolicy) {
+      latestRef.current = null;
+      setLatestPolicy(null);
+    }
   }, [props.sector.policy]);
 
   const savePolicy = (merge: (current: SectorPolicy) => SectorPolicy): Promise<void> => {
     inFlightRef.current += 1;
     const run = queueRef.current.then(async () => {
-      const base = latestPolicyRef.current ?? propPolicyRef.current;
+      const propBefore = propPolicyRef.current;
+      const latest = latestRef.current;
+      const base = latest !== null && propBefore === latest.propPolicy ? latest.policy : propBefore;
       const saved = await update.mutateAsync({
         workspaceId: props.workspaceId,
         sectorId: props.sector.id,
         body: { policy: merge(base) },
       });
-      latestPolicyRef.current = saved.policy;
-      setLatestPolicy(saved.policy);
+      if (propPolicyRef.current === propBefore) {
+        latestRef.current = { policy: saved.policy, propPolicy: propBefore };
+        setLatestPolicy(saved.policy);
+      } else {
+        latestRef.current = null;
+        setLatestPolicy(null);
+      }
     });
     queueRef.current = run.catch(() => {});
     return run.finally(() => {
       inFlightRef.current -= 1;
+      clearStaleLatest();
     });
   };
 
