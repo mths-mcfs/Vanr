@@ -145,18 +145,6 @@ export type {
   BaseViewType,
 } from "./bases.ts";
 export type {
-  AgentBrowserSettings,
-  BrowserIntervention,
-  BrowserLevel,
-  BrowserLogEntry,
-  InjectionKind,
-  InjectionSignal,
-  InterventionFailReason,
-  InterventionStatus,
-  SiteAccess,
-  SiteRule,
-} from "./browser.ts";
-export type {
   BusinessCiFinding,
   BusinessCiOutcome,
   BusinessCiStage,
@@ -209,7 +197,7 @@ export type {
   ThreadState,
   WorkingRun,
 } from "./chat.ts";
-export type { ActorRef, ActorType } from "./common.ts";
+export type { ActorRef, ActorType, ProcessActorRef, ProcessActorType, SectorServiceActor } from "./common.ts";
 export type {
   AcceptedDebateSuggestion,
   CreateDebateBody,
@@ -254,18 +242,6 @@ export type {
   DebateVetoBody,
   DebateVoteBody,
 } from "./debates.ts";
-export type {
-  CoverageWindow,
-  DecisionItem,
-  DecisionKind,
-  DecisionResolution,
-  DecisionStatus,
-  DeskBaseRecordRef,
-  DeskDecisionActions,
-  DeskKnowledgeAction,
-  KnowledgeCoverage,
-  WikiPromotionOutcome,
-} from "./decisions.ts";
 export type {
   CreateDeskBridgeInput,
   CreateDeskDraftInput,
@@ -347,6 +323,7 @@ export type {
   ProjectEventPayload,
   ProjectEventType,
 } from "./events.ts";
+export * from "./execution-exports.ts";
 export type {
   ExtractStatus,
   File,
@@ -546,19 +523,6 @@ export type {
   WikiTxWriterPort,
 } from "./ports.ts";
 export type {
-  Process,
-  ProcessRun,
-  ProcessRunMode,
-  ProcessRunStatus,
-  ProcessRunStep,
-  ProcessRunStepStatus,
-  ProcessRunTrigger,
-  ProcessSpecDocument,
-  ProcessStatus,
-  ProcessVersion,
-  ProcessWait,
-} from "./processes.ts";
-export type {
   BulkUpdateIssuesInput,
   BulkUpdateIssuesResult,
   IssueChecklist,
@@ -632,37 +596,6 @@ export type {
   ScheduleParse,
   Weekday,
 } from "./routines.ts";
-export type {
-  AgentCommandPolicy,
-  AgentEnvironment,
-  CloudEnvironmentUsage,
-  CommandApprovalMode,
-  CommandRule,
-  CommandRuleAction,
-  CommandRuleKind,
-  EnvironmentTarget,
-  Job,
-  JobOutput,
-  JobStatus,
-  MoveAgentsResult,
-  NetworkRequest,
-  Runner,
-  RunnerAccess,
-  RunnerCli,
-  RunnerPairing,
-  RunnerSandbox,
-  RunTerminalInputResult,
-  RunTerminalReason,
-  RunTerminalResizeResult,
-  RunTerminalStatus,
-  SandboxSettings,
-} from "./runners.ts";
-export {
-  COMMAND_APPROVAL_MODES,
-  COMMAND_RULE_ACTIONS,
-  COMMAND_RULE_KINDS,
-  COMMAND_RULES_MAX,
-} from "./runners.ts";
 export type { ActiveRun, Run, RunActivity, RunPlanStep, RunStatus, RunStep, RunStepKind } from "./runs.ts";
 export type { AskAnswer, AskSource, PaletteResult, SearchHit, SearchKind } from "./search.ts";
 export type { SealedBox, SecretBinding } from "./secret-box.ts";
@@ -677,21 +610,6 @@ export {
   sealSecret,
 } from "./secret-box.ts";
 export type { AgentSecret, SecretBox, SecretBrowserBinding, SecretRequest, SecretTarget } from "./secrets.ts";
-export type {
-  Sector,
-  SectorBrowserPolicy,
-  SectorCommandPolicy,
-  SectorExecutionProfile,
-  SectorGrant,
-  SectorGrantKind,
-  SectorGrantMode,
-  SectorInput,
-  SectorMember,
-  SectorMemberRole,
-  SectorPatch,
-  SectorPolicy,
-  SectorStatus,
-} from "./sectors.ts";
 export type {
   Skill,
   SkillDetail,

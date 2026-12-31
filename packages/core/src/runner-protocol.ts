@@ -5,54 +5,37 @@ import {
   COMMAND_RULE_KINDS,
   COMMAND_RULES_MAX,
   HARNESS_EXECUTORS,
-  type JobStatus,
   type RunnerAccess,
   type RunnerCli,
   type RunnerSandbox,
 } from "@vanr/contract";
 import { z } from "zod";
 import { browserPolicy, type ElementFacts, secretBrowserBinding } from "./browser-policy";
+import {
+  DOMAIN_RE,
+  HARNESS_MODEL_ID_RE,
+  HARNESS_PROMPT_MAX,
+  HARNESS_SYSTEM_MAX,
+  IDEMPOTENCY_KEY_RE,
+  JOB_STATUSES,
+  MAX_CODE_MODE_LOGS,
+  MAX_SECTOR_FOLDERS,
+  MAX_SECTOR_SECRETS,
+  REJECT_REASONS,
+  RUNNER_ERROR_CODES,
+  RUNNER_TOOLS,
+  STAGING_ID_RE,
+  STAGING_OVERLAY_FEATURE,
+  TERMINAL_COLS_MAX,
+  TERMINAL_COLS_MIN,
+  TERMINAL_INPUT_MAX_BYTES,
+  TERMINAL_ROWS_MAX,
+  TERMINAL_ROWS_MIN,
+  VALIDATE_RUN_FEATURE,
+  VALIDATE_RUN_MAX_SECONDS,
+} from "./runner-protocol-constants";
 
-/** Protocol 2 requires single-use `session` and sandbox status; proto 1 is rejected (`outdated`). */
-export const RUNNER_PROTOCOL = 2;
-/** Required for any `browser.*` dispatch. */
-export const BROWSER_GUARD_FEATURE = "browser.guard.1";
-export const BROWSER_FILL_EXPECT_FEATURE = "browser.fill_expect.1";
-/** Runner that turns a job's `deny` into Claude Code's disallowed tools. One without it gets no job with `deny`. */
-export const JOB_DENY_FEATURE = "job.deny.1";
-/** Runner with the isolated JavaScript evaluator (`code.eval`). One without it gets no `code.eval`. */
-export const CODE_EVAL_FEATURE = "code.eval.1";
-export const CODE_MODE_FEATURE = "code.mode.1";
-/** Required for sector-scoped requests (older runners drop `scope`). */
-export const SECTOR_SCOPE_FEATURE = "sector.scope.1";
-/** Required for `agent: null` sector principal requests. */
-export const SECTOR_PRINCIPAL_FEATURE = "sector.principal.1";
-export const VALIDATE_RUN_FEATURE = "validate.run.1";
-export const STAGING_OVERLAY_FEATURE = "staging.overlay.1";
-export const INTERACTIVE_TERMINAL_FEATURE = "terminal.interactive.1";
-export const ACP_HARNESS_FEATURE = "harness.acp.1";
-export const TERMINAL_INPUT_MAX_BYTES = 4096;
-export const TERMINAL_COLS_MIN = 20;
-export const TERMINAL_COLS_MAX = 300;
-export const TERMINAL_ROWS_MIN = 5;
-export const TERMINAL_ROWS_MAX = 120;
-export const HEARTBEAT_MS = 25_000;
-export const MAX_INFLIGHT = 8;
-
-export const RUNNER_TOOLS = [
-  "claude",
-  "codex",
-  "commands",
-  "browser",
-  "antigravity",
-  "acp",
-  "opencode",
-  "cursor",
-  "cline",
-  "copilot",
-  "hermes",
-] as const;
-export type RunnerTool = (typeof RUNNER_TOOLS)[number];
+export * from "./runner-protocol-constants";
 
 const runnerAccess = z.object({
   /** Granted folders; empty `agents` grants access to every agent on the runner. */
@@ -75,8 +58,6 @@ const runnerAccess = z.object({
     hermes: z.boolean().optional(),
   }),
 }) satisfies z.ZodType<RunnerAccess>;
-
-export const DOMAIN_RE = /^(\*\.)?([a-z0-9-]+\.)+[a-z]{2,}$/;
 
 /** `off`: none; `allowlist`: listed domains only; `open`: all except denied addresses. */
 const networkPolicy = z.object({
@@ -104,15 +85,6 @@ const sandboxStatus = z.object({
 }) satisfies z.ZodType<RunnerSandbox>;
 
 const EXECUTORS = HARNESS_EXECUTORS;
-
-export const JOB_STATUSES = [
-  "queued",
-  "running",
-  "done",
-  "failed",
-  "interrupted",
-  "canceled",
-] as const satisfies readonly JobStatus[];
 
 const jobUsage = z.object({
   model: z.string().max(200).nullable(),
@@ -142,36 +114,6 @@ const jobSnapshot = z.object({
 });
 export type JobSnapshot = z.infer<typeof jobSnapshot>;
 
-const REJECT_REASONS = ["invalid_token", "revoked", "outdated", "replaced"] as const;
-export type RejectReason = (typeof REJECT_REASONS)[number];
-
-const ERROR_CODES = [
-  "bad_request",
-  "not_found",
-  "internal",
-  "paused",
-  "not_allowed",
-  "exec_disabled",
-  "outside_work_dir",
-  "no_slot",
-  "browser_not_running",
-  "too_large",
-  "timeout",
-  "offline",
-  "canceled",
-  "not_logged_in",
-  "plan_limit",
-  "harness_failed",
-  /** No sandbox on this environment (bubblewrap or socat missing, or the system has none): nothing runs. */
-  "sandbox_not_ready",
-  /** A person took over the browser: the agent's action does not happen until they hand it back. */
-  "person_driving",
-  /** The element or page changed since the server checked the action: nothing was done. */
-  "page_changed",
-  "unsupported",
-] as const;
-export type RunnerErrorCode = (typeof ERROR_CODES)[number];
-
 /** Only subscription logins are used; `api_key` is refused. */
 const cliState = z.object({
   version: z.string().max(80),
@@ -190,49 +132,6 @@ const cliStates = z.object({
   hermes: cliState.optional(),
 });
 export type CliStates = z.infer<typeof cliStates>;
-
-/** Stripped from child env so CLIs cannot silently bill an API key instead of the plan. */
-const BLOCKED_ENV_EXACT = [
-  "AWS_BEARER_TOKEN_BEDROCK",
-  "CODEX_API_KEY",
-  "AZURE_OPENAI_API_KEY",
-  "AZURE_OPENAI_ENDPOINT",
-  "CURSOR_API_KEY",
-  "CURSOR_API_KEY_FILE",
-  "CURSOR_API_ENDPOINT",
-  "GROK_BUILD_API_KEY",
-  "OPENCODE_API_KEY",
-  "OPENROUTER_API_KEY",
-  "CLINE_API_KEY",
-  "CLINE_API_KEY_FILE",
-  "COPILOT_GITHUB_TOKEN",
-  "GITHUB_COPILOT_TOKEN",
-];
-const BLOCKED_ENV_PREFIX = ["ANTHROPIC_", "CLAUDE_CODE_USE_", "OPENAI_", "COPILOT_PROVIDER_"];
-/** Names a variable secret may not have: the ones above and those that hijack the process. */
-const RESERVED_EXACT = [
-  ...BLOCKED_ENV_EXACT,
-  "CLAUDE_CODE_OAUTH_TOKEN",
-  "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-  "CLAUDE_CONFIG_DIR",
-  "CODEX_HOME",
-  "PATH",
-  "HOME",
-  "NODE_OPTIONS",
-  "LD_PRELOAD",
-  "LD_LIBRARY_PATH",
-  "MCP_TOOL_TIMEOUT",
-];
-const RESERVED_PREFIX = [...BLOCKED_ENV_PREFIX, "DYLD_"];
-
-export const blockedEnv = (name: string) =>
-  BLOCKED_ENV_EXACT.includes(name) || BLOCKED_ENV_PREFIX.some((p) => name.startsWith(p));
-
-export const reservedSecretName = (name: string) =>
-  RESERVED_EXACT.includes(name) || RESERVED_PREFIX.some((p) => name.startsWith(p));
-
-export const HARNESS_SYSTEM_MAX = 200_000;
-export const HARNESS_PROMPT_MAX = 400_000;
 
 const harnessEvent = z.object({ kind: z.literal("text"), text: z.string().max(100_000) });
 export type HarnessEvent = z.infer<typeof harnessEvent>;
@@ -262,7 +161,7 @@ const helloFrame = z.object({
 });
 export type HelloFrame = z.infer<typeof helloFrame>;
 
-const errorBody = z.object({ code: z.enum(ERROR_CODES), message: z.string().max(2000) });
+const errorBody = z.object({ code: z.enum(RUNNER_ERROR_CODES), message: z.string().max(2000) });
 export type RunnerError = z.infer<typeof errorBody>;
 
 export const terminalState = z.object({
@@ -341,8 +240,6 @@ const agentRef = z.object({ id: z.string().max(64), handle: z.string().max(64) }
 export type AgentRef = z.infer<typeof agentRef>;
 
 const SCOPE_ID = /^[A-Za-z0-9_-]{1,64}$/;
-export const MAX_SECTOR_SECRETS = 200;
-export const MAX_SECTOR_FOLDERS = 200;
 
 /**
  * Server-authorized sector scope (never taken from op args). Every secret outside `secretAllowlist`
@@ -355,25 +252,6 @@ export const sectorScope = z.object({
   folders: z.array(z.string().min(1).max(1024)).max(MAX_SECTOR_FOLDERS).default([]),
 });
 export type SectorScope = z.infer<typeof sectorScope>;
-
-export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_:.-]{8,128}$/;
-export const IDEMPOTENT_OPS = [
-  "validate.run",
-  "staging.create",
-  "staging.write",
-  "staging.promote",
-  "staging.discard",
-] as const;
-
-/** Ops allowed for `agent: null` sector principals. */
-export const SECTOR_PRINCIPAL_OPS = [
-  "validate.run",
-  "staging.create",
-  "staging.write",
-  "staging.diff",
-  "staging.promote",
-  "staging.discard",
-] as const;
 
 export const serverFrame = z.discriminatedUnion("type", [
   z.object({
@@ -431,11 +309,6 @@ export const serverFrame = z.discriminatedUnion("type", [
 ]);
 export type ServerFrame = z.infer<typeof serverFrame>;
 
-export const VALIDATE_RUN_DEFAULT_SECONDS = 120;
-export const VALIDATE_RUN_MAX_SECONDS = 600;
-
-export const STAGING_ID_RE = /^staging-[A-Za-z0-9]{6}$/;
-
 const watch = z.number().int().optional();
 
 export const opArgs = {
@@ -490,10 +363,7 @@ export const opArgs = {
   "harness.turn": z.object({
     runId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
     executor: z.enum(EXECUTORS),
-    model: z
-      .string()
-      .regex(/^[A-Za-z0-9._:-]{1,100}$/)
-      .optional(),
+    model: z.string().regex(HARNESS_MODEL_ID_RE).optional(),
     system: z.string().max(HARNESS_SYSTEM_MAX),
     prompt: z.string().min(1).max(HARNESS_PROMPT_MAX),
     /** Tools executed on the server with the same permissions and approvals as API tools. */
@@ -676,8 +546,6 @@ export interface CodeModeResult {
   timedOut: boolean;
   durationMs: number;
 }
-
-export const MAX_CODE_MODE_LOGS = 2_000;
 
 export const codeModeResult = z.object({
   kind: z.enum(["ok", "error", "timeout", "oom", "killed"]),

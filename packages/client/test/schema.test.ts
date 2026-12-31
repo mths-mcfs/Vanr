@@ -235,6 +235,103 @@ describe("contract schemas", () => {
     };
     expect(s.parse(C.IssueActivity, comment)).toEqual(comment);
   });
+
+  test("Wave 0 shared contracts validate trust, inference, browser profiles, processes and decisions", () => {
+    const provenance = {
+      trust: "untrusted" as const,
+      originKind: "desk" as const,
+      originRef: "conv_1",
+      reason: "customer_input",
+      markedAt: "2026-12-30T10:00:00.000Z",
+      promotion: null,
+    };
+    expect(s.parse(C.TrustProvenance, provenance)).toEqual(provenance);
+    expect(C.TrustProvenance.check({ trust: "invalid" }, "$").ok).toBe(false);
+
+    const sectorActor = {
+      sectorId: "sec_1",
+      publishedByUserId: "u_1",
+      processId: "proc_1",
+      version: 2,
+    };
+    expect(s.parse(C.SectorServiceActor, sectorActor)).toEqual(sectorActor);
+    expect(s.parse(C.ProcessActorRef, { id: "sec_1", type: "sector" })).toEqual({
+      id: "sec_1",
+      type: "sector",
+    });
+
+    const route = {
+      purpose: "process" as const,
+      sectorId: "sec_1",
+      allowPaidFallback: false,
+      lanes: [
+        {
+          kind: "harness" as const,
+          priority: 1,
+          accountId: "acc_1",
+          executor: "codex" as const,
+          mode: "harness_managed_loop" as const,
+          model: "openai/gpt-5.4",
+          effort: "high" as const,
+        },
+      ],
+    };
+    expect(s.parse(C.AiRoute, route)).toEqual(route);
+    expect(C.InferenceFailureClass.check("refused", "$").ok).toBe(true);
+    expect(C.InferenceFailureClass.check("transient", "$").ok).toBe(false);
+
+    const interventionPayload = {
+      interventionId: "int_1",
+      profileId: "prof_1",
+      leaseId: "lease_1",
+      generation: 3,
+      runnerId: "run_1",
+      kind: "login" as const,
+      instructions: "Sign in to portal",
+      url: "https://portal.internal.test",
+      pageFingerprint: "sha256:abc",
+      processRunId: "pr_1",
+      stepId: "step_browser",
+      effectClass: "K3" as const,
+      actionLabel: "Submit invoice",
+    };
+    expect(s.parse(C.BrowserInterventionDecisionPayload, interventionPayload)).toEqual(interventionPayload);
+
+    const customerReturn = {
+      kind: "reply" as const,
+      text: { fromStep: "draft_reply", path: "body", default: "Received" },
+    };
+    expect(s.parse(C.ProcessCustomerReturn, customerReturn)).toEqual(customerReturn);
+
+    const deliverable = {
+      key: "summary_doc",
+      title: "Customer Summary",
+      kind: "wiki_page" as const,
+      destinationId: "folder_sales",
+      required: true,
+    };
+    expect(s.parse(C.ProcessDeliverableDecl, deliverable)).toEqual(deliverable);
+
+    const brief = {
+      question: "Approve invoice payment?",
+      whyNow: "Due in 2 hours",
+      recommendation: "Approve after confirming PO match",
+      options: [{ choice: "approve", label: "Approve", consequence: "Releases funds", recommended: true }],
+      evidence: [{ kind: "base_row", label: "PO #42", refId: "row_42" }],
+      ifIgnored: "Vendor shipment pauses automatically",
+    };
+    expect(s.parse(C.DecisionBrief, brief)).toEqual(brief);
+
+    const summary = {
+      total: 4,
+      overdue: 1,
+      groupCount: 2,
+      byKind: { action_approval: 3, desk_handoff: 1 },
+      bySector: [{ sectorId: "sec_1", count: 4 }],
+      updatedAt: "2026-12-30T10:00:00.000Z",
+    };
+    expect(s.parse(C.ActionableDecisionsSummary, summary)).toEqual(summary);
+  });
 });
 
 describe("keys from outside", () => {

@@ -9,7 +9,7 @@ import {
   type RunnerAccess,
   type RunnerCli,
 } from "@vanr/contract";
-import { ACP_HARNESS_FEATURE } from "@vanr/core/runner-protocol";
+import { ACP_HARNESS_FEATURE, HARNESS_MODEL_ID_RE } from "@vanr/core/runner-protocol";
 import { type Db, schema } from "@vanr/engine/db";
 import { DEFAULT_MODEL, findModel, MODELS, utilityModel } from "@vanr/engine/models/catalog";
 import { and, eq, inArray, isNull } from "drizzle-orm";
@@ -43,11 +43,7 @@ const modelsFromProviders = (
 
 const ACP_MODELS = modelsFromProviders("anthropic", "openai", "google");
 
-/**
- * Safe CLI/ACP model identifier: non-empty IDs must start with an alphanumeric character (blocking flag
- * injection such as `-m` or `--evil`) and contain no whitespace, control characters, or shell metacharacters.
- */
-export const HARNESS_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,119}$/;
+export { HARNESS_MODEL_ID_RE };
 
 export const EXECUTOR_SPECS: Record<Executor, ExecutorSpec> = {
   claude_code: {

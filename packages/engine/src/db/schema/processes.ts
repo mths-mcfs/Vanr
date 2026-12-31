@@ -1,6 +1,7 @@
 // Immutable published versions; runs pin the version they started with.
 import type {
   ActorRef,
+  ProcessArtifactKind,
   ProcessRunMode,
   ProcessRunStatus,
   ProcessRunStepStatus,
@@ -11,6 +12,7 @@ import type {
 } from "@vanr/contract";
 import { sql } from "drizzle-orm";
 import {
+  boolean,
   check,
   doublePrecision,
   foreignKey,
@@ -211,6 +213,44 @@ export const processRunSteps = pgTable(
     check(
       "process_run_steps_status_chk",
       sql`${t.status} in ('pending', 'running', 'waiting', 'succeeded', 'failed', 'skipped', 'canceled')`,
+    ),
+  ],
+);
+
+export const processArtifacts = pgTable(
+  "process_artifacts",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: workspace(),
+    processRunId: text("process_run_id").notNull(),
+    stepId: text("step_id").notNull(),
+    sectorId: text("sector_id").notNull(),
+    artifactKind: text("artifact_kind", {
+      enum: ["wiki_page", "base_row", "file", "issue", "decision", "external"],
+    })
+      .$type<ProcessArtifactKind>()
+      .notNull(),
+    artifactId: text("artifact_id").notNull(),
+    untrusted: boolean("untrusted").notNull().default(false),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    foreignKey({
+      name: "process_artifacts_run_sector_fk",
+      columns: [t.workspaceId, t.sectorId, t.processRunId],
+      foreignColumns: [processRuns.workspaceId, processRuns.sectorId, processRuns.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "process_artifacts_sector_tenant_fk",
+      columns: [t.workspaceId, t.sectorId],
+      foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("restrict"),
+    index("process_artifacts_run_idx").on(t.workspaceId, t.processRunId, t.createdAt),
+    index("process_artifacts_sector_idx").on(t.workspaceId, t.sectorId, t.createdAt),
+    index("process_artifacts_target_idx").on(t.workspaceId, t.artifactKind, t.artifactId),
+    check(
+      "process_artifacts_kind_chk",
+      sql`${t.artifactKind} in ('wiki_page', 'base_row', 'file', 'issue', 'decision', 'external')`,
     ),
   ],
 );

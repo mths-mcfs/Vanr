@@ -25,7 +25,7 @@ interface Decl {
 }
 
 // `ports.ts` holds in-process service interfaces (methods), never a wire type.
-const SKIP = new Set(["index.ts", "permissions.ts", "ports.ts"]);
+const SKIP = new Set(["execution-exports.ts", "index.ts", "permissions.ts", "ports.ts"]);
 /** Unknown values read as absent (`s.lenient`) so newer server agent styles don't break lists. */
 const LENIENT = new Set(["AgentBody", "AgentExtra", "AgentInk", "AgentMouth"]);
 
@@ -340,11 +340,20 @@ class Emitter {
 }
 
 export function exportedTypes(dir: string): Set<string> {
-  const index = stripComments(readFileSync(join(dir, "index.ts"), "utf8"));
   const names = new Set<string>();
-  for (const block of index.matchAll(/export type \{([^}]*)\}/g)) {
-    for (const name of (block[1] ?? "").split(",")) if (name.trim()) names.add(name.trim());
-  }
+  const visited = new Set<string>();
+  const visit = (file: string) => {
+    if (visited.has(file)) return;
+    visited.add(file);
+    const src = stripComments(readFileSync(join(dir, file), "utf8"));
+    for (const block of src.matchAll(/export type \{([^}]*)\}/g)) {
+      for (const name of (block[1] ?? "").split(",")) if (name.trim()) names.add(name.trim());
+    }
+    for (const match of src.matchAll(/export (?:type )?\* from ["']\.\/([^"']+)["']/g)) {
+      if (match[1]) visit(match[1]);
+    }
+  };
+  visit("index.ts");
   return names;
 }
 
