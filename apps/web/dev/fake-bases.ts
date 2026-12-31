@@ -103,7 +103,13 @@ export class FakeBases {
     return `${prefix}_${this.counter.toString(36).padStart(4, "0")}`;
   }
 
-  make(workspaceId: string, title: string, createdBy: T.ActorRef, extra: T.BasePropDef[] = []): FakeBase {
+  make(
+    workspaceId: string,
+    title: string,
+    createdBy: T.ActorRef,
+    extra: T.BasePropDef[] = [],
+    titleName?: string,
+  ): FakeBase {
     const id = this.nextId("db");
     const tableId = `${id}_t`;
     const titlePropId = `${id}_title`;
@@ -119,7 +125,7 @@ export class FakeBases {
         name: title,
         titlePropId,
         schemaVersion: 1,
-        defs: [{ id: titlePropId, name: "Name", type: "text" }, ...extra],
+        defs: [{ id: titlePropId, name: titleName?.trim() || "Name", type: "text" }, ...extra],
         formulaErrors: {},
         recalc: { done: 0, pending: false, version: 0 },
       },
@@ -516,7 +522,14 @@ export class FakeBases {
           this.host.emit(scope.workspaceId, { type: "base.created", baseId: linkedBase.id });
           return reply(201, this.detail(linkedBase, scope));
         }
-        const base = this.make(scope.workspaceId, title, { type: "person", id: scope.user.id });
+        const titleName = text(params.titleName)?.trim() || undefined;
+        const base = this.make(
+          scope.workspaceId,
+          title,
+          { type: "person", id: scope.user.id },
+          [],
+          titleName,
+        );
         if (pageId) base.pageId = pageId;
         this.host.emit(scope.workspaceId, { type: "base.created", baseId: base.id });
         return reply(201, this.detail(base, scope));

@@ -151,6 +151,7 @@ export default {
   "bases.new": "Nova base",
   "bases.create": "Criar base",
   "bases.name": "Nome",
+  "bases.defaultTitle": "Nome",
   "bases.importCsv": "Importar CSV",
   "bases.importXlsx": "Importar XLSX",
   "bases.importFailed": "Não foi possível importar o arquivo",

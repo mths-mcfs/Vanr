@@ -66,7 +66,9 @@ test("bases: a relation links projects to tasks and a rollup adds up their hours
     ["Dry", "3,5"],
   ] as const) {
     await page.getByRole("button", { name: t("files", "row.new") }).click();
-    const title = grid.getByRole("textbox", { name: cell(t, "Name", t("files", "row.untitled")) });
+    const title = grid.getByRole("textbox", {
+      name: cell(t, t("files", "bases.defaultTitle"), t("files", "row.untitled")),
+    });
     await title.fill(name);
     await title.press("Enter");
     const time = grid.getByRole("textbox", { name: cell(t, "Hours", name) });
@@ -95,7 +97,9 @@ test("bases: a relation links projects to tasks and a rollup adds up their hours
   });
 
   await page.getByRole("button", { name: t("files", "row.new") }).click();
-  const title = grid.getByRole("textbox", { name: cell(t, "Name", t("files", "row.untitled")) });
+  const title = grid.getByRole("textbox", {
+    name: cell(t, t("files", "bases.defaultTitle"), t("files", "row.untitled")),
+  });
   await title.fill("Home");
   await title.press("Enter");
   await grid.getByRole("button", { name: cell(t, "Tasks", "Home") }).click();

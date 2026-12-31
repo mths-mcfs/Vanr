@@ -215,7 +215,11 @@ function NewBase({ workspaceId, onClose, onDone }: Making2) {
           className="files__stack"
           onSubmit={(event) => {
             event.preventDefault();
-            if (title.trim() !== "") create.mutate({ workspaceId, body: { title: title.trim() } });
+            if (title.trim() !== "")
+              create.mutate({
+                workspaceId,
+                body: { title: title.trim(), titleName: t("bases.defaultTitle") },
+              });
           }}
         >
           <Field label={t("bases.name")} required>
