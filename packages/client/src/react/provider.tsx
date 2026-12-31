@@ -41,8 +41,8 @@ function RealtimeBridge({ realtime }: { realtime: RealtimeClient | null }) {
     const offResync = realtime.onChannelResync((channelId) => {
       void invalidateForChannelResync(qc, realtime.workspaceId, channelId, client);
     });
-    const offReady = realtime.onStatus((status) => {
-      if (status === "open") void qc.invalidateQueries({ queryKey: clientKey(client) });
+    const offReconnect = realtime.onReconnect(() => {
+      void qc.invalidateQueries({ queryKey: clientKey(client) });
     });
     // Deferred one microtask so StrictMode's remount does not open and immediately close a socket.
     let live = true;
@@ -53,7 +53,7 @@ function RealtimeBridge({ realtime }: { realtime: RealtimeClient | null }) {
       live = false;
       offEvent();
       offResync();
-      offReady();
+      offReconnect();
       realtime.stop();
     };
   }, [qc, realtime, client]);

@@ -15,15 +15,17 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
   const { GlobalRegistrator } = await import("@happy-dom/global-registrator");
   GlobalRegistrator.register({ url: "http://localhost" });
   Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
+  const { spyOn } = await import("bun:test");
   const { act, StrictMode } = await import("react");
   const { createRoot } = await import("react-dom/client");
   const { QueryClient } = await import("@tanstack/react-query");
   const { createClient } = await import("../src/client.ts");
-  const { RealtimeClient } = await import("../src/realtime/socket.ts");
+  const { RealtimeClient, STABLE_AFTER_MS } = await import("../src/realtime/socket.ts");
   const { createFakeServer, fakeSockets, ManualClock } = await import("../src/testing/index.ts");
   const { VanrProvider, useApiMutation, useApiQuery, useRealtimeEvent } = await import(
     "../src/react/index.ts"
   );
+  const { clientKey } = await import("../src/react/keys.ts");
 
   function setup() {
     const server = createFakeServer({ now: () => new Date("2026-11-03T10:00:00.000Z") });
@@ -226,7 +228,7 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
     await t.client.api.createChannel({ workspaceId, body: { name: "handshake", visibility: "public" } });
     await act(() => t.sockets.last.open());
     await settle();
-    expect(t.host.textContent).toBe("general,firmware,field-tests,handshake");
+    expect(t.host.textContent).toBe("general,firmware,field-tests");
 
     await act(() => create?.("tides"));
     await settle();
@@ -247,8 +249,111 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
     await act(() => t.root.unmount());
   });
 
-  test("under StrictMode the provider opens one socket", async () => {
+  test("invalidates clientKey on every reconnect and resync, never on initial connect", async () => {
     const t = setup();
+    const invalidate = spyOn(t.queryClient, "invalidateQueries");
+    const workspaceId = t.server.sample.workspaceId;
+    const expectedKey = clientKey(t.client);
+    function Channels() {
+      const list = useApiQuery("listChannels", { workspaceId });
+      return <p>{list.data?.length ?? 0}</p>;
+    }
+    await act(() =>
+      t.root.render(
+        <VanrProvider client={t.client} realtime={t.realtime} queryClient={t.queryClient}>
+          <Channels />
+        </VanrProvider>,
+      ),
+    );
+    await settle();
+    expect(t.realtime.status).toBe("connecting");
+    await act(() => t.sockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(0);
+
+    t.sockets.last.drop();
+    t.clock.advance(500);
+    await act(() => t.sockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenNthCalledWith(1, { queryKey: expectedKey });
+
+    t.clock.advance(STABLE_AFTER_MS);
+    t.sockets.last.drop();
+    t.clock.advance(500);
+    await act(() => t.sockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(invalidate).toHaveBeenNthCalledWith(2, { queryKey: expectedKey });
+
+    await act(() => t.sockets.last.push({ type: "resync", scope: "workspace" }));
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(3);
+    expect(invalidate).toHaveBeenNthCalledWith(3, { queryKey: expectedKey });
+
+    invalidate.mockRestore();
+    await act(() => t.root.unmount());
+    t.queryClient.clear();
+  });
+
+  test("invalidates once when initial connect fails before opening and retries", async () => {
+    const t = setup();
+    const invalidate = spyOn(t.queryClient, "invalidateQueries");
+    const expectedKey = clientKey(t.client);
+    await act(() =>
+      t.root.render(
+        <VanrProvider client={t.client} realtime={t.realtime} queryClient={t.queryClient}>
+          <p>ok</p>
+        </VanrProvider>,
+      ),
+    );
+    await settle();
+    expect(t.realtime.status).toBe("connecting");
+    t.sockets.last.drop();
+    expect(t.realtime.status).toBe("reconnecting");
+    t.clock.advance(500);
+    await act(() => t.sockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenNthCalledWith(1, { queryKey: expectedKey });
+
+    invalidate.mockRestore();
+    await act(() => t.root.unmount());
+    t.queryClient.clear();
+  });
+
+  test("pre-opened socket skips mount invalidation and invalidates on subsequent reconnect", async () => {
+    const t = setup();
+    const invalidate = spyOn(t.queryClient, "invalidateQueries");
+    t.realtime.start();
+    t.sockets.last.open();
+    expect(t.realtime.status).toBe("open");
+
+    await act(() =>
+      t.root.render(
+        <VanrProvider client={t.client} realtime={t.realtime} queryClient={t.queryClient}>
+          <p>ok</p>
+        </VanrProvider>,
+      ),
+    );
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(0);
+
+    t.sockets.last.drop();
+    t.clock.advance(500);
+    await act(() => t.sockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenNthCalledWith(1, { queryKey: clientKey(t.client) });
+
+    invalidate.mockRestore();
+    await act(() => t.root.unmount());
+    t.queryClient.clear();
+  });
+
+  test("under StrictMode the provider opens one socket, skips initial invalidation, and invalidates on reconnect", async () => {
+    const t = setup();
+    const invalidate = spyOn(t.queryClient, "invalidateQueries");
     await act(() =>
       t.root.render(
         <StrictMode>
@@ -261,7 +366,72 @@ if (process.env.VANR_CLIENT_DOM_TEST !== "1") {
     await settle();
     expect(t.sockets.sockets).toHaveLength(1);
     expect(t.realtime.status).toBe("connecting");
+    await act(() => t.sockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(0);
+
+    t.sockets.last.drop();
+    t.clock.advance(500);
+    await act(() => t.sockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenNthCalledWith(1, { queryKey: clientKey(t.client) });
+
+    invalidate.mockRestore();
     await act(() => t.root.unmount());
     expect(t.realtime.status).toBe("stopped");
+    t.queryClient.clear();
+  });
+
+  test("switching client and realtime skips initial invalidation and invalidates only the new client key on reconnect", async () => {
+    const t = setup();
+    const invalidate = spyOn(t.queryClient, "invalidateQueries");
+    await act(() =>
+      t.root.render(
+        <VanrProvider client={t.client} realtime={t.realtime} queryClient={t.queryClient}>
+          <p>ok</p>
+        </VanrProvider>,
+      ),
+    );
+    await settle();
+    await act(() => t.sockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(0);
+
+    const oldSocket = t.sockets.last;
+    const nextClient = createClient({ fetch: t.server.fetch });
+    const nextSockets = fakeSockets();
+    const nextRealtime = new RealtimeClient({
+      workspaceId: "ws_2",
+      baseUrl: "http://localhost",
+      createSocket: nextSockets.create,
+      clock: t.clock,
+      random: () => 1,
+    });
+
+    await act(() =>
+      t.root.render(
+        <VanrProvider client={nextClient} realtime={nextRealtime} queryClient={t.queryClient}>
+          <p>ok</p>
+        </VanrProvider>,
+      ),
+    );
+    await settle();
+    expect(t.realtime.status).toBe("stopped");
+    expect(oldSocket.closedWith?.code).toBe(1000);
+    await act(() => nextSockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(0);
+
+    nextSockets.last.drop();
+    t.clock.advance(500);
+    await act(() => nextSockets.last.open());
+    await settle();
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenNthCalledWith(1, { queryKey: clientKey(nextClient) });
+
+    invalidate.mockRestore();
+    await act(() => t.root.unmount());
+    t.queryClient.clear();
   });
 }
