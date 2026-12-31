@@ -50,6 +50,8 @@ const deskConv = (p: { conversationId: string }, ctx: InvalidationContext) => [
   ws(ctx)("listDeskMessages", { conversationId: p.conversationId }),
 ];
 
+const decKeys = (c: InvalidationContext) => [ws(c)("listDecisions"), ws(c)("getActionableDecisionSummary")];
+const sectorDecKeys = (c: InvalidationContext) => [...decKeys(c), ws(c)("listSectorSummaries")];
 const STREAMED = "streamed run output: rendered as it arrives; nothing cached changes until the run ends";
 const PRESENCE = "presence: shown live and gone after ttlMs";
 const LIVE_VIEW = "live view: frames and status are drawn as they arrive and never cached";
@@ -144,8 +146,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
     keys: (p, ctx) => [
       ws(ctx)("listApprovals"),
       ws(ctx)("getAgentInbox", { agentId: p.agentId }),
-      ws(ctx)("listDecisions"),
-      ws(ctx)("listSectorSummaries"),
+      ...sectorDecKeys(ctx),
     ],
   },
   "approval.resolved": {
@@ -154,8 +155,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
       ws(ctx)("getApproval", { approvalId: p.approvalId }),
       ws(ctx)("getAgentInbox", { agentId: p.agentId }),
       ws(ctx)("listApprovalStats"),
-      ws(ctx)("listDecisions"),
-      ws(ctx)("listSectorSummaries"),
+      ...sectorDecKeys(ctx),
       ws(ctx)("getDecisionCoverage"),
     ],
   },
@@ -434,6 +434,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
         ...deskLists(ctx),
         k("getDeskConversation"),
         k("getDeskSectorResources", { sectorId }),
+        k("getActionableDecisionSummary"),
       ];
     },
   },
@@ -457,16 +458,14 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
         k("listProcessRuns", { processId: p.processId }),
         k("getProcessRun", { processId: p.processId, runId: p.runId }),
         k("listProcessRunSteps", { processId: p.processId, runId: p.runId }),
-        k("listDecisions"),
-        k("listSectorSummaries"),
+        ...sectorDecKeys(ctx),
         k("getSectorBudget", { sectorId: p.sectorId }),
       ];
     },
   },
   "decision.updated": {
     keys: (p, ctx) => [
-      ws(ctx)("listDecisions"),
-      ws(ctx)("listSectorSummaries"),
+      ...sectorDecKeys(ctx),
       ws(ctx)("getDecision", { decisionId: p.decisionId }),
       ws(ctx)("getDecisionCoverage"),
     ],
@@ -474,7 +473,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "knowledge.premise_challenged": {
     keys: (p, ctx) => [
       ws(ctx)("listWikiWatchers"),
-      ws(ctx)("listDecisions"),
+      ...decKeys(ctx),
       ws(ctx)("getWikiPage", { pageId: p.pageId }),
     ],
   },

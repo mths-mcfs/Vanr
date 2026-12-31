@@ -40,6 +40,7 @@ const SPEECH: Readonly<Record<string, readonly [doing: string, done: string, det
   update_routine: ["update the routine", "Updated the routine"],
   open_debate: ["open the debate", "Opened the debate", "title"],
   read_debate: ["read the debate", "Read the debate"],
+  list_debates: ["look at the debates", "Looked at the debates"],
   post_in_debate: ["write in the debate", "Wrote in the debate", "body"],
   execute_code: ["run the command", "Ran the command", "="],
   code_eval: ["evaluate the code", "Evaluated the code", "="],

@@ -142,7 +142,7 @@ function stallOf(row: DebateRow): Debate["stallInfo"] {
   const stall = row.stallInfo;
   if (!stall) return null;
   const { round, reason } = stall;
-  const agentId = row.sectorIds.includes(stall.agentId) ? null : stall.agentId;
+  const agentId = !stall.agentId || row.sectorIds.includes(stall.agentId) ? null : stall.agentId;
   if (!isAnonymous(row)) return { agentId, pseudonym: row.pseudonyms[stall.agentId] ?? null, round, reason };
   if (stall.synthesis) return { agentId, pseudonym: null, round, reason };
   return { agentId: null, pseudonym: null, round, reason };

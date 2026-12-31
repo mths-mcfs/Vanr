@@ -51,6 +51,8 @@ function buildSynthesis(
   };
 }
 
+const NO_LEAD = "No active lead agent to write the synthesis";
+
 class NotSigner extends Error {}
 
 export async function synthesize(
@@ -63,9 +65,23 @@ export async function synthesize(
   const [lead] = leadId ? await liveAgents(db, [leadId]) : [];
   await publishRevealed(deps, row, await revealHidden(db, deps, row.id));
   const posts = await postsOf(db, row.id);
-  const onVotes = (on: DebateRow): DivergenceSynthesis => {
+  const voted = (on: DebateRow): DivergenceSynthesis | null => {
     const final = buildSynthesis(on, posts, { summary: "" }, null).final;
-    return final ? voteSynthesis(final) : { summary: "" };
+    return final ? voteSynthesis(final) : null;
+  };
+  const onVotes = (on: DebateRow): DivergenceSynthesis => voted(on) ?? { summary: "" };
+  const peopleOnly = row.agentIds.length === 0 && row.sectorIds.length === 0;
+  const stall = async (reason: string): Promise<string[]> => {
+    await changeDebate(deps, row.id, (fresh) =>
+      fresh.status === "open" && fresh.phase === "concluding" && fresh.round === row.round
+        ? {
+            status: "stalled",
+            phase: null,
+            stallInfo: { agentId: leadId ?? "", round: row.round, reason, synthesis: true },
+          }
+        : null,
+    );
+    return [];
   };
   let structured: DivergenceSynthesis;
   let fallback: "budget" | null = null;
@@ -114,23 +130,15 @@ export async function synthesize(
       structured = onVotes(row);
       fallback = "budget";
     } else if (!(await liveAgents(db, [lead.id])).length) {
+      if (!voted(row) && !peopleOnly) return stall(NO_LEAD);
       structured = onVotes(row);
     } else {
-      const reason = result.error.slice(0, 300);
-      const agentId = lead.id;
-      await changeDebate(deps, row.id, (fresh) =>
-        fresh.status === "open" && fresh.phase === "concluding" && fresh.round === row.round
-          ? {
-              status: "stalled",
-              phase: null,
-              stallInfo: { agentId, round: row.round, reason, synthesis: true },
-            }
-          : null,
-      );
-      return [];
+      return stall(result.error.slice(0, 300));
     }
   } else {
-    structured = leadId ? onVotes(row) : { summary: "" };
+    const fromVotes = leadId ? voted(row) : null;
+    if (!fromVotes && !peopleOnly) return stall(NO_LEAD);
+    structured = fromVotes ?? { summary: "" };
   }
   let signer: string | null = null;
   let post: DebatePostRow | null = null;

@@ -258,7 +258,6 @@ export class ToolInputError extends Error {
 export const DRAFT_REFUSAL =
   "This reply is a private draft: only reading, and what reaches no one but the person who asked, runs now. Anything others could see (a post, a card, a file, an issue, a page, a memory, a reaction, a reminder, a message out, the browser) needs a request outside draft mode.";
 
-/** Draft-run allowlist (K0 reads + own plan); unlisted tools fail closed. */
 export const DRAFT_ALLOWED: ReadonlySet<string> = new Set([
   "search",
   "code_run",
@@ -274,6 +273,7 @@ export const DRAFT_ALLOWED: ReadonlySet<string> = new Set([
   "find_available_time",
   "list_routines",
   "read_debate",
+  "list_debates",
   "list_bases",
   "read_base_schema",
   "query_base",

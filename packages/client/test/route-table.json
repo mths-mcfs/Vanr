@@ -798,6 +798,11 @@
       "verb": "PUT",
       "path": "/api/v1/workspaces/:workspaceId/threads/:threadId/follow"
     },
+    {
+      "name": "getActionableDecisionSummary",
+      "verb": "GET",
+      "path": "/api/v1/workspaces/:workspaceId/decisions/actionable-summary"
+    },
     { "name": "getAgent", "verb": "GET", "path": "/api/v1/workspaces/:workspaceId/agents/:agentId" },
     {
       "name": "getAgentAccess",

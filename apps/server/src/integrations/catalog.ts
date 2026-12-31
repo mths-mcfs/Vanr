@@ -84,7 +84,7 @@ export const BUILTIN_AREAS = {
     read: ["list_reminders", "list_routines"],
     write: ["schedule_reminder", "delete_reminder", "schedule_routine", "update_routine"],
   },
-  debate: { read: ["read_debate"], write: ["open_debate", "post_in_debate"] },
+  debate: { read: ["read_debate", "list_debates"], write: ["open_debate", "post_in_debate"] },
   bases: { read: ["list_bases", "read_base_schema", "query_base"], write: ["upsert_base_rows"] },
 } as const satisfies Record<string, { read: readonly string[]; write: readonly string[] }>;
 

@@ -362,6 +362,7 @@ describe("runner tools in a private draft", () => {
         find_available_time: { handles: [t.lia.handle], durationMinutes: 30, days: 1 },
         list_routines: {},
         read_debate: { debateId: "deb_none" },
+        list_debates: {},
         list_bases: {},
         read_base_schema: { base: "Staff" },
         query_base: { base: "Staff", limit: 5 },
