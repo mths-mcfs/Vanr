@@ -392,4 +392,140 @@ describe("AI execution accounts UI", () => {
     ).toContain("Escopo pessoal");
     expect(within(section).getByRole("button", { name: "Oferecer ao espaço" })).toBeDefined();
   });
+
+  test("filters unbindable and executorless runners in registration and lets members bind their own runner", async () => {
+    const server = newServer();
+    const store = seedStore();
+    store.runners.push({
+      id: "rnr_no_exec",
+      name: "Iris No Harness",
+      scope: "personal",
+      maxConcurrentHarnesses: 1,
+      pairedByUserId: "usr_iris",
+      online: true,
+      paused: false,
+      revokedAt: null,
+      executors: [],
+    });
+    attachAiAccountsApi(server, store);
+
+    const memberApp = await renderApp({ path: RUNNERS_PATH, signedInAs: "usr_iris", server });
+    const memberSection = await screen.findByRole("region", { name: "AI execution accounts" });
+    await memberApp.user.click(within(memberSection).getByRole("button", { name: "Register account" }));
+    const memberDialog = await screen.findByRole("dialog", { name: "Register AI execution account" });
+    const memberRunnerSelect = within(memberDialog).getByRole("combobox", { name: /Paired runner/ });
+    expect(memberRunnerSelect.textContent).toBe("Iris Laptop");
+    memberRunnerSelect.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    expect(await screen.findByRole("option", { name: "Iris Laptop" })).toBeDefined();
+    expect(screen.queryByRole("option", { name: "Studio Fleet" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Iris No Harness" })).toBeNull();
+    await memberApp.user.click(screen.getByRole("option", { name: "Iris Laptop" }));
+    await memberApp.user.type(within(memberDialog).getByLabelText(/Account label/), "Iris Second Account");
+    await memberApp.user.click(within(memberDialog).getByRole("button", { name: "Register account" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(await screen.findByText("Iris Second Account registered")).toBeDefined();
+    memberApp.unmount();
+
+    const irisShared = store.accounts.find((item) => item.id === "aia_iris_personal");
+    if (irisShared) {
+      irisShared.sharing = "workspace";
+      irisShared.ownerConsentAt = "2026-11-12T10:00:00.000Z";
+    }
+    const adminApp = await renderApp({ path: RUNNERS_PATH, signedInAs: "usr_jonas", server });
+    const adminSection = await screen.findByRole("region", { name: "AI execution accounts" });
+    await adminApp.user.click(within(adminSection).getByRole("button", { name: "Register account" }));
+    const adminDialog = await screen.findByRole("dialog", { name: "Register AI execution account" });
+    const adminRunnerSelect = within(adminDialog).getByRole("combobox", { name: /Paired runner/ });
+    expect(adminRunnerSelect.textContent).toBe("Studio Fleet");
+    adminRunnerSelect.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    expect(await screen.findByRole("option", { name: "Studio Fleet" })).toBeDefined();
+    expect(screen.queryByRole("option", { name: "Iris Laptop" })).toBeNull();
+  });
+
+  test("allows owners to revoke consent while paused and warns about immediate grant reactivation on re-offer", async () => {
+    const server = newServer();
+    const store = seedStore();
+    store.accounts.push(
+      {
+        id: "aia_paused_consented",
+        label: "Iris Paused Shared",
+        kind: "runner_harness",
+        sharing: "workspace",
+        status: "paused",
+        ownerUserId: "usr_iris",
+        runnerId: "rnr_iris",
+        credentialId: null,
+        executor: "claude_code",
+        model: null,
+        maxConcurrency: 1,
+        ownerConsentAt: "2026-11-10T10:00:00.000Z",
+        ownerRevokedAt: null,
+        createdAt: "2026-11-10T10:00:00.000Z",
+        updatedAt: "2026-11-10T10:00:00.000Z",
+      },
+      {
+        id: "aia_revoked_with_grant",
+        label: "Iris Reoffer Account",
+        kind: "runner_harness",
+        sharing: "workspace",
+        status: "active",
+        ownerUserId: "usr_iris",
+        runnerId: "rnr_iris",
+        credentialId: null,
+        executor: "claude_code",
+        model: null,
+        maxConcurrency: 2,
+        ownerConsentAt: "2026-11-10T10:00:00.000Z",
+        ownerRevokedAt: "2026-11-11T10:00:00.000Z",
+        createdAt: "2026-11-10T10:00:00.000Z",
+        updatedAt: "2026-11-11T10:00:00.000Z",
+      },
+    );
+    store.grants.push({
+      id: "aig_existing_1",
+      accountId: "aia_revoked_with_grant",
+      sectorId: null,
+      purposes: ["sector", "process"],
+      maxConcurrency: 2,
+      maxDailyRuns: null,
+      maxMonthlyUsd: null,
+      grantedByUserId: "usr_jonas",
+      revokedAt: null,
+      revokedByUserId: null,
+      createdAt: "2026-11-10T11:00:00.000Z",
+      updatedAt: "2026-11-10T11:00:00.000Z",
+    });
+    attachAiAccountsApi(server, store);
+
+    const app = await renderApp({ path: RUNNERS_PATH, signedInAs: "usr_iris", server });
+    const section = await screen.findByRole("region", { name: "AI execution accounts" });
+    const workspaceList = within(section).getByRole("list", { name: "Workspace accounts" });
+
+    const pausedRow = within(workspaceList)
+      .getAllByRole("listitem")
+      .find((item) => item.textContent?.includes("Iris Paused Shared"));
+    expect(pausedRow).toBeDefined();
+    await app.user.click(within(pausedRow as HTMLElement).getByRole("button", { name: "Revoke consent" }));
+    const revokePausedDialog = await screen.findByRole("alertdialog", {
+      name: "Revoke workspace consent for Iris Paused Shared?",
+    });
+    await app.user.click(within(revokePausedDialog).getByRole("button", { name: "Revoke consent" }));
+    expect(await screen.findByText("Workspace consent revoked for Iris Paused Shared")).toBeDefined();
+
+    const reofferRow = within(workspaceList)
+      .getAllByRole("listitem")
+      .find((item) => item.textContent?.includes("Iris Reoffer Account"));
+    expect(reofferRow).toBeDefined();
+    await app.user.click(
+      within(reofferRow as HTMLElement).getByRole("button", { name: "Offer to workspace" }),
+    );
+    const reofferDialog = await screen.findByRole("alertdialog", {
+      name: "Re-offer Iris Reoffer Account to this workspace?",
+    });
+    expect(reofferDialog.textContent).toContain(
+      "immediately reactivates 1 existing workspace grant (Sector, Process (All sectors))",
+    );
+    await app.user.click(within(reofferDialog).getByRole("button", { name: "Offer to workspace" }));
+    expect(await screen.findByText("Iris Reoffer Account offered to workspace")).toBeDefined();
+  });
 });

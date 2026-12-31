@@ -207,6 +207,12 @@ export default {
   "aiAccounts.offerBody":
     "Ao oferecer esta conta, admins podem concedê-la para tarefas compartilhadas do espaço. Prompts e contextos enviados por ela seguem os termos do provedor e as regras de privacidade do espaço. Você pode revogar o consentimento a qualquer momento.",
   "aiAccounts.offerConfirm": "Oferecer ao espaço",
+  "aiAccounts.reofferTitle": "Oferecer {label} novamente a este espaço?",
+  "aiAccounts.reofferBody": {
+    one: "Oferecer esta conta novamente reativa imediatamente {count} concessão existente do espaço ({scopes}). Prompts e contextos enviados por ela seguem os termos do provedor e as regras de privacidade do espaço. Você pode revogar o consentimento a qualquer momento.",
+    other:
+      "Oferecer esta conta novamente reativa imediatamente {count} concessões existentes do espaço ({scopes}). Prompts e contextos enviados por ela seguem os termos do provedor e as regras de privacidade do espaço. Você pode revogar o consentimento a qualquer momento.",
+  },
   "aiAccounts.offeredDone": "{label} ofertada ao espaço",
   "aiAccounts.revokeConsentAction": "Revogar consentimento",
   "aiAccounts.revokeConsentTitle": "Revogar consentimento de {label} no espaço?",
@@ -247,7 +253,8 @@ export default {
   "aiAccounts.field.noCredentials": "Nenhuma credencial ativa disponível no espaço.",
   "aiAccounts.field.runner": "Runner conectado",
   "aiAccounts.field.runnerPlaceholder": "Escolha um runner ativo",
-  "aiAccounts.field.noRunners": "Nenhum runner ativo disponível para vincular.",
+  "aiAccounts.field.noRunners":
+    "Nenhum runner elegível com executor de harness habilitado está disponível para vincular.",
   "aiAccounts.field.executor": "Executor do harness",
   "aiAccounts.field.model": "Modelo específico (opcional)",
   "aiAccounts.field.maxConcurrency": "Máximo de execuções simultâneas (opcional)",

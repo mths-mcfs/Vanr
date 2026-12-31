@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { schema } from "@vanr/engine/db";
+import { eq } from "drizzle-orm";
 import { Browser, body, SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { createWorkspace, joinWorkspace } from "../members";
 import type { AiAccountAccessRefusal } from "../runners/ai-accounts";
@@ -87,6 +88,7 @@ beforeAll(async () => {
       pairedByUserId: memberId,
       scope: "personal",
       maxConcurrentHarnesses: 2,
+      executors: ["claude_code", "codex"],
       access: {
         folders: [],
         tools: { browser: false, claude: true, codex: true, commands: true },
@@ -101,9 +103,10 @@ beforeAll(async () => {
       pairedByUserId: adminId,
       scope: "workspace",
       maxConcurrentHarnesses: 6,
+      executors: ["claude_code"],
       access: {
         folders: [],
-        tools: { browser: false, claude: true, codex: false, commands: true },
+        tools: { browser: false, claude: true, codex: true, commands: true },
       },
     },
   ]);
@@ -169,6 +172,71 @@ describe("AI execution accounts HTTP routes", () => {
       credentialId: "crd_missing",
     });
     expect(missingCred.status).toBe(404);
+
+    const adminDelegatedPersonalImplicit = await adminBrowser.json(base(), "POST", {
+      label: "Delegated implicit personal",
+      kind: "api_credential",
+      ownerUserId: memberId,
+      credentialId: credId,
+    });
+    expect(adminDelegatedPersonalImplicit.status).toBe(403);
+
+    const adminDelegatedPersonalExplicit = await adminBrowser.json(base(), "POST", {
+      label: "Delegated explicit personal",
+      kind: "api_credential",
+      sharing: "personal",
+      ownerUserId: memberId,
+      credentialId: credId,
+    });
+    expect(adminDelegatedPersonalExplicit.status).toBe(403);
+
+    const adminDelegatedWorkspace = await adminBrowser.json(base(), "POST", {
+      label: "Delegated workspace API",
+      kind: "api_credential",
+      sharing: "workspace",
+      ownerUserId: memberId,
+      credentialId: credId,
+    });
+    expect(adminDelegatedWorkspace.status).toBe(201);
+    const delegated = (await body(adminDelegatedWorkspace)).account;
+    expect(delegated.ownerUserId).toBe(memberId);
+    expect(delegated.sharing).toBe("workspace");
+    expect(delegated.ownerConsentAt).toBeNull();
+  });
+
+  test("drops personal runner visibility from admin fleet when a workspace runner becomes personal", async () => {
+    const scopeFlipRunnerId = "rnr_scope_flip";
+    await server.deps.db.insert(schema.runners).values({
+      id: scopeFlipRunnerId,
+      workspaceId: wsId,
+      name: "Flip Runner",
+      tokenHash: "tok_scope_flip",
+      storeKey: "key_scope_flip",
+      pairedByUserId: memberId,
+      scope: "workspace",
+      maxConcurrentHarnesses: 3,
+      executors: ["claude_code"],
+      access: {
+        folders: [],
+        tools: { browser: false, claude: true, codex: false, commands: true },
+      },
+    });
+    const adminPersonalOnFlip = await adminBrowser.json(base(), "POST", {
+      label: "Admin Personal On Flip",
+      kind: "runner_harness",
+      sharing: "personal",
+      runnerId: scopeFlipRunnerId,
+      executor: "claude_code",
+    });
+    expect(adminPersonalOnFlip.status).toBe(201);
+
+    await server.deps.db
+      .update(schema.runners)
+      .set({ scope: "personal" })
+      .where(eq(schema.runners.id, scopeFlipRunnerId));
+
+    const adminAfterFlip = await body(await adminBrowser.fetch(base()));
+    expect(adminAfterFlip.runners.map((r: { id: string }) => r.id)).not.toContain(scopeFlipRunnerId);
   });
 
   test("full two-key lifecycle, strict personal isolation, fleet summary, and independent revocation", async () => {
@@ -231,7 +299,9 @@ describe("AI execution accounts HTTP routes", () => {
     const memberVisibleIds = memberList.accounts.map(
       (entry: { account: { id: string } }) => entry.account.id,
     );
-    expect(memberVisibleIds).toEqual([memberAccount.id]);
+    expect(memberVisibleIds).toContain(memberAccount.id);
+    expect(memberVisibleIds).not.toContain(adminAccount.id);
+    expect(memberVisibleIds).not.toContain(ownerPersonalAccount.id);
     expect(memberList.runners.find((r: { id: string }) => r.id === memberPersonalRunnerId)).toMatchObject({
       scope: "personal",
       maxConcurrentHarnesses: 2,

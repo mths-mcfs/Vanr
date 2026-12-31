@@ -6,11 +6,11 @@ import { Plus } from "lucide-react";
 import { useState } from "react";
 import { useRouteParams } from "../../app/navigation.tsx";
 import { useMessages } from "../../i18n/react.tsx";
-import { GrantAiAccountDialog, RegisterAiAccountDialog } from "./AiAccountsDialogs.tsx";
+import { GrantAiAccountDialog, isRunnerBindable, RegisterAiAccountDialog } from "./AiAccountsDialogs.tsx";
 import { PartError, PartLoading, useAgentRights, useOutcome } from "./shared.tsx";
 
 type ConfirmAction =
-  | { kind: "offer"; account: AiExecutionAccount }
+  | { kind: "offer"; account: AiExecutionAccount; outstandingGrants: AiExecutionGrant[] }
   | { kind: "revokeConsent"; account: AiExecutionAccount }
   | { kind: "revokeGrant"; account: AiExecutionAccount; grant: AiExecutionGrant };
 
@@ -83,7 +83,8 @@ export function AiAccountsSection() {
   const sectorNames = new Map((sectorsQuery.data ?? []).map((sector) => [sector.id, sector.name]));
   const personalAccounts = accounts.filter((entry) => entry.account.sharing === "personal");
   const workspaceAccounts = accounts.filter((entry) => entry.account.sharing === "workspace");
-  const canRegister = canManageCredentials || runners.some((runner) => runner.revokedAt === null);
+  const canRegister =
+    canManageCredentials || runners.some((runner) => isRunnerBindable(runner, currentUserId, rights.manage));
 
   const registerButton = canRegister ? (
     <Button variant="primary" icon={<Plus size={16} />} onClick={() => setRegistering(true)}>
@@ -91,15 +92,33 @@ export function AiAccountsSection() {
     </Button>
   ) : undefined;
 
+  const formatGrantScope = (grant: AiExecutionGrant) => {
+    const purposes = grant.purposes.map((purpose) => t(`aiAccounts.purpose.${purpose}`)).join(", ");
+    const sector =
+      grant.sectorId === null
+        ? t("aiAccounts.grantAllSectors")
+        : t("aiAccounts.grantSector", { name: sectorNames.get(grant.sectorId) ?? grant.sectorId });
+    return `${purposes} (${sector})`;
+  };
+
   const confirmText =
     confirming === null
       ? { title: "", description: "", label: "" }
       : confirming.kind === "offer"
-        ? {
-            title: t("aiAccounts.offerTitle", { label: confirming.account.label }),
-            description: t("aiAccounts.offerBody"),
-            label: t("aiAccounts.offerConfirm"),
-          }
+        ? confirming.outstandingGrants.length > 0
+          ? {
+              title: t("aiAccounts.reofferTitle", { label: confirming.account.label }),
+              description: t("aiAccounts.reofferBody", {
+                count: confirming.outstandingGrants.length,
+                scopes: confirming.outstandingGrants.map(formatGrantScope).join("; "),
+              }),
+              label: t("aiAccounts.offerConfirm"),
+            }
+          : {
+              title: t("aiAccounts.offerTitle", { label: confirming.account.label }),
+              description: t("aiAccounts.offerBody"),
+              label: t("aiAccounts.offerConfirm"),
+            }
         : confirming.kind === "revokeConsent"
           ? {
               title: t("aiAccounts.revokeConsentTitle", { label: confirming.account.label }),
@@ -108,7 +127,9 @@ export function AiAccountsSection() {
             }
           : {
               title: t("aiAccounts.revokeGrantTitle"),
-              description: t("aiAccounts.revokeGrantBody", { label: confirming.account.label }),
+              description: t("aiAccounts.revokeGrantBody", {
+                label: `${confirming.account.label} (${formatGrantScope(confirming.grant)})`,
+              }),
               label: t("aiAccounts.revokeGrantConfirm"),
             };
 
@@ -116,7 +137,8 @@ export function AiAccountsSection() {
     currentUserId,
     canManageCredentials,
     sectorNames,
-    onOffer: (account: AiExecutionAccount) => setConfirming({ kind: "offer", account }),
+    onOffer: (account: AiExecutionAccount, outstandingGrants: AiExecutionGrant[]) =>
+      setConfirming({ kind: "offer", account, outstandingGrants }),
     onRevokeConsent: (account: AiExecutionAccount) => setConfirming({ kind: "revokeConsent", account }),
     onGrant: setGrantingAccount,
     onRevokeGrant: (account: AiExecutionAccount, grant: AiExecutionGrant) =>
@@ -180,6 +202,8 @@ export function AiAccountsSection() {
         <RegisterAiAccountDialog
           workspaceId={workspaceId}
           canManageCredentials={canManageCredentials}
+          canManageAgents={rights.manage}
+          currentUserId={currentUserId}
           runners={runners}
           onClose={() => setRegistering(false)}
         />
@@ -227,7 +251,7 @@ interface AccountRowSharedProps {
   currentUserId: string | undefined;
   canManageCredentials: boolean;
   sectorNames: ReadonlyMap<string, string>;
-  onOffer: (account: AiExecutionAccount) => void;
+  onOffer: (account: AiExecutionAccount, outstandingGrants: AiExecutionGrant[]) => void;
   onRevokeConsent: (account: AiExecutionAccount) => void;
   onGrant: (account: AiExecutionAccount) => void;
   onRevokeGrant: (account: AiExecutionAccount, grant: AiExecutionGrant) => void;
@@ -324,22 +348,23 @@ function AccountRow({
         >
           <span className="ai-accounts__key-label">{t("aiAccounts.key1Label")}</span>
           <span className="ai-accounts__key-state">{key1State}</span>
-          {isOwner && account.status === "active" && (
+          {isOwner && isConsented && (
             <div className="ai-accounts__key-action">
-              {isConsented ? (
-                <Button
-                  size="sm"
-                  variant="quiet"
-                  className="provider-item__danger"
-                  onClick={() => onRevokeConsent(account)}
-                >
-                  {t("aiAccounts.revokeConsentAction")}
-                </Button>
-              ) : (
-                <Button size="sm" variant="quiet" onClick={() => onOffer(account)}>
-                  {t("aiAccounts.offerAction")}
-                </Button>
-              )}
+              <Button
+                size="sm"
+                variant="quiet"
+                className="provider-item__danger"
+                onClick={() => onRevokeConsent(account)}
+              >
+                {t("aiAccounts.revokeConsentAction")}
+              </Button>
+            </div>
+          )}
+          {isOwner && !isConsented && account.status === "active" && (
+            <div className="ai-accounts__key-action">
+              <Button size="sm" variant="quiet" onClick={() => onOffer(account, activeGrants)}>
+                {t("aiAccounts.offerAction")}
+              </Button>
             </div>
           )}
         </div>

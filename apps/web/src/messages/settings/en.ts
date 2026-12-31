@@ -204,6 +204,12 @@ export default {
   "aiAccounts.offerBody":
     "Offering this account allows workspace admins to grant it for shared workloads. Prompts and context sent through this account follow your provider terms and workspace privacy rules. You can revoke consent at any time.",
   "aiAccounts.offerConfirm": "Offer to workspace",
+  "aiAccounts.reofferTitle": "Re-offer {label} to this workspace?",
+  "aiAccounts.reofferBody": {
+    one: "Re-offering this account immediately reactivates {count} existing workspace grant ({scopes}). Prompts and context sent through this account follow your provider terms and workspace privacy rules. You can revoke consent at any time.",
+    other:
+      "Re-offering this account immediately reactivates {count} existing workspace grants ({scopes}). Prompts and context sent through this account follow your provider terms and workspace privacy rules. You can revoke consent at any time.",
+  },
   "aiAccounts.offeredDone": "{label} offered to workspace",
   "aiAccounts.revokeConsentAction": "Revoke consent",
   "aiAccounts.revokeConsentTitle": "Revoke workspace consent for {label}?",
@@ -244,7 +250,7 @@ export default {
   "aiAccounts.field.noCredentials": "No active workspace credentials are available.",
   "aiAccounts.field.runner": "Paired runner",
   "aiAccounts.field.runnerPlaceholder": "Select an active runner",
-  "aiAccounts.field.noRunners": "No active runners are available to bind.",
+  "aiAccounts.field.noRunners": "No eligible runners with an enabled harness executor are available to bind.",
   "aiAccounts.field.executor": "Harness executor",
   "aiAccounts.field.model": "Model override (optional)",
   "aiAccounts.field.maxConcurrency": "Max concurrent runs (optional)",

@@ -6,7 +6,6 @@ import {
   type AiExecutionAccount,
   EXECUTION_PURPOSES,
   type ExecutionPurpose,
-  HARNESS_EXECUTORS,
   type HarnessExecutor,
 } from "@vanr/contract";
 import { Button, Callout, Checkbox, Dialog, DialogContent, Field, Input, Select, SelectItem } from "@vanr/ui";
@@ -26,14 +25,28 @@ function parseOptionalNumber(raw: string, integerOnly: boolean): number | null |
   return integerOnly ? (Number.isSafeInteger(parsed) ? parsed : undefined) : parsed;
 }
 
+export function isRunnerBindable(
+  runner: AiAccountRunnerSummary,
+  currentUserId: string | undefined,
+  canManageAgents: boolean,
+): boolean {
+  if (runner.revokedAt !== null || runner.executors.length === 0 || currentUserId === undefined) return false;
+  if (runner.scope === "personal") return runner.pairedByUserId === currentUserId;
+  return runner.pairedByUserId === currentUserId || canManageAgents;
+}
+
 export function RegisterAiAccountDialog({
   workspaceId,
   canManageCredentials,
+  canManageAgents,
+  currentUserId,
   runners,
   onClose,
 }: {
   workspaceId: string;
   canManageCredentials: boolean;
+  canManageAgents: boolean;
+  currentUserId: string | undefined;
   runners: readonly AiAccountRunnerSummary[];
   onClose: () => void;
 }) {
@@ -44,24 +57,26 @@ export function RegisterAiAccountDialog({
 
   const credentials = useApiQuery("listCredentials", { workspaceId }, { enabled: canManageCredentials });
   const activeCredentials = (credentials.data ?? []).filter((cred) => cred.revokedAt === null);
-  const activeRunners = runners.filter((runner) => runner.revokedAt === null);
+  const bindableRunners = runners.filter((runner) =>
+    isRunnerBindable(runner, currentUserId, canManageAgents),
+  );
 
   const [kind, setKind] = useState<AiAccountKind>(
-    canManageCredentials && activeRunners.length === 0 ? "api_credential" : "runner_harness",
+    canManageCredentials && bindableRunners.length === 0 ? "api_credential" : "runner_harness",
   );
   const [label, setLabel] = useState("");
   const [sharing, setSharing] = useState<AiAccountSharing>("personal");
   const [credentialId, setCredentialId] = useState("");
   const [runnerId, setRunnerId] = useState("");
   const resolvedCredentialId = credentialId || (activeCredentials[0]?.id ?? "");
-  const resolvedRunnerId = runnerId || (activeRunners[0]?.id ?? "");
-  const selectedRunner = activeRunners.find((runner) => runner.id === resolvedRunnerId);
-  const availableExecutors: readonly HarnessExecutor[] =
-    selectedRunner && selectedRunner.executors.length > 0 ? selectedRunner.executors : HARNESS_EXECUTORS;
-  const [executor, setExecutor] = useState<HarnessExecutor>(availableExecutors[0] ?? "claude_code");
-  const resolvedExecutor = availableExecutors.includes(executor)
-    ? executor
-    : (availableExecutors[0] ?? "claude_code");
+  const resolvedRunnerId = bindableRunners.some((runner) => runner.id === runnerId)
+    ? runnerId
+    : (bindableRunners[0]?.id ?? "");
+  const selectedRunner = bindableRunners.find((runner) => runner.id === resolvedRunnerId);
+  const availableExecutors: readonly HarnessExecutor[] = selectedRunner?.executors ?? [];
+  const [executor, setExecutor] = useState<HarnessExecutor | "">(availableExecutors[0] ?? "");
+  const resolvedExecutor =
+    executor !== "" && availableExecutors.includes(executor) ? executor : (availableExecutors[0] ?? "");
   const [model, setModel] = useState("");
   const [maxConcurrency, setMaxConcurrency] = useState("");
 
@@ -74,7 +89,10 @@ export function RegisterAiAccountDialog({
     },
   });
 
-  const bindingReady = kind === "api_credential" ? resolvedCredentialId !== "" : resolvedRunnerId !== "";
+  const bindingReady =
+    kind === "api_credential"
+      ? resolvedCredentialId !== ""
+      : resolvedRunnerId !== "" && resolvedExecutor !== "";
   const ready = !create.isPending && label.trim() !== "" && bindingReady && parsedConcurrency !== undefined;
 
   const submit = (event: FormEvent) => {
@@ -88,7 +106,7 @@ export function RegisterAiAccountDialog({
         sharing,
         ...(kind === "api_credential"
           ? { credentialId: resolvedCredentialId }
-          : { runnerId: resolvedRunnerId, executor: resolvedExecutor }),
+          : { runnerId: resolvedRunnerId, executor: resolvedExecutor as HarnessExecutor }),
         ...(model.trim() !== "" && { model: model.trim() }),
         ...(parsedConcurrency !== null &&
           parsedConcurrency !== undefined && {
@@ -181,7 +199,7 @@ export function RegisterAiAccountDialog({
           ) : (
             <>
               <Field label={t("aiAccounts.field.runner")} required>
-                {activeRunners.length === 0 ? (
+                {bindableRunners.length === 0 ? (
                   <p className="agent-section__help">{t("aiAccounts.field.noRunners")}</p>
                 ) : (
                   <Select
@@ -190,7 +208,7 @@ export function RegisterAiAccountDialog({
                     disabled={create.isPending}
                     onValueChange={setRunnerId}
                   >
-                    {activeRunners.map((runner) => (
+                    {bindableRunners.map((runner) => (
                       <SelectItem key={runner.id} value={runner.id}>
                         {runner.name}
                       </SelectItem>
@@ -198,22 +216,24 @@ export function RegisterAiAccountDialog({
                   </Select>
                 )}
               </Field>
-              <Field label={t("aiAccounts.field.executor")} required>
-                <Select
-                  value={resolvedExecutor}
-                  disabled={create.isPending}
-                  onValueChange={(next) => {
-                    const matched = HARNESS_EXECUTORS.find((item) => item === next);
-                    if (matched) setExecutor(matched);
-                  }}
-                >
-                  {availableExecutors.map((item) => (
-                    <SelectItem key={item} value={item}>
-                      {item}
-                    </SelectItem>
-                  ))}
-                </Select>
-              </Field>
+              {availableExecutors.length > 0 && (
+                <Field label={t("aiAccounts.field.executor")} required>
+                  <Select
+                    value={resolvedExecutor}
+                    disabled={create.isPending}
+                    onValueChange={(next) => {
+                      const matched = availableExecutors.find((item) => item === next);
+                      if (matched) setExecutor(matched);
+                    }}
+                  >
+                    {availableExecutors.map((item) => (
+                      <SelectItem key={item} value={item}>
+                        {item}
+                      </SelectItem>
+                    ))}
+                  </Select>
+                </Field>
+              )}
             </>
           )}
 

@@ -33,22 +33,12 @@ import {
   revokeOwnerConsent,
   setOwnerWorkspaceConsent,
 } from "../runners/ai-accounts";
+import { EXECUTOR_SPECS } from "../runners/plans";
 import { requireMember, requirePermission, WORKSPACE } from "../workspace-scope";
 
 const { aiExecutionAccounts: accounts, aiExecutionGrants: grants, runners } = schema;
 const ACCOUNT_KINDS = ["api_credential", "runner_harness"] as const satisfies readonly AiAccountKind[];
 const PG_INT_MAX = 2_147_483_647;
-const RUNNER_TOOL_EXECUTORS = [
-  ["claude", "claude_code"],
-  ["codex", "codex"],
-  ["antigravity", "antigravity"],
-  ["acp", "acp"],
-  ["opencode", "opencode"],
-  ["cursor", "cursor"],
-  ["cline", "cline"],
-  ["copilot", "copilot"],
-  ["hermes", "hermes"],
-] as const;
 
 const id = z.string().trim().min(1).max(64);
 const optionalId = id.nullable().optional();
@@ -154,8 +144,11 @@ function toGrantDto(row: typeof grants.$inferSelect): AiExecutionGrant {
   };
 }
 
-function executorsOfRunner(tools: (typeof runners.$inferSelect)["access"]["tools"]): HarnessExecutor[] {
-  return RUNNER_TOOL_EXECUTORS.filter(([tool]) => Boolean(tools[tool])).map(([, executor]) => executor);
+function executorsOfRunner(row: typeof runners.$inferSelect): HarnessExecutor[] {
+  return row.executors.filter((executor) => {
+    const spec = EXECUTOR_SPECS[executor];
+    return spec ? Boolean(row.access.tools[spec.tool]) : false;
+  });
 }
 
 export function registerAiAccounts(app: Hono<AppEnv>) {
@@ -192,8 +185,10 @@ export function registerAiAccounts(app: Hono<AppEnv>) {
           list.push(toGrantDto(row));
           grantsByAccount.set(row.accountId, list);
         }
-        const linkedRunnerIds = new Set(
-          accountRows.map((row) => row.runnerId).filter((value): value is string => value !== null),
+        const linkedWorkspaceRunnerIds = new Set(
+          accountRows
+            .filter((row) => row.sharing === "workspace" && row.runnerId !== null)
+            .map((row) => row.runnerId as string),
         );
         return {
           accounts: accountRows.map((row) => ({
@@ -203,7 +198,9 @@ export function registerAiAccounts(app: Hono<AppEnv>) {
           runners: runnerRows
             .filter(
               (row) =>
-                row.scope === "workspace" || row.pairedByUserId === me.userId || linkedRunnerIds.has(row.id),
+                row.scope === "workspace" ||
+                row.pairedByUserId === me.userId ||
+                linkedWorkspaceRunnerIds.has(row.id),
             )
             .map((row) => ({
               id: row.id,
@@ -214,7 +211,7 @@ export function registerAiAccounts(app: Hono<AppEnv>) {
               online: deps.runners.isOnline(row.id),
               paused: row.paused,
               revokedAt: row.revokedAt?.toISOString() ?? null,
-              executors: executorsOfRunner(row.access.tools),
+              executors: executorsOfRunner(row),
             })),
           policy: { allowPaidFallbackByDefault: false as const },
         } satisfies ListAiAccountsResponse;
@@ -239,6 +236,11 @@ export function registerAiAccounts(app: Hono<AppEnv>) {
   app.post(`${WORKSPACE}/ai-accounts`, async (c) => {
     const me = requireMember(c);
     const body = await readJson(c, createAccountBody);
+    const targetOwner = body.ownerUserId ?? me.userId;
+    const sharing = body.sharing ?? "personal";
+    if (sharing === "personal" && targetOwner !== me.userId) {
+      throw forbidden("Personal accounts can only be created by their owner");
+    }
     const account = await createAiExecutionAccount(c.get("deps").db, {
       ...body,
       workspaceId: me.workspaceId,
