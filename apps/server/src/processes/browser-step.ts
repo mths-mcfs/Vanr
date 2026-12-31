@@ -45,7 +45,10 @@ export type BrowserTaskRefusalCode =
   | "scheme_blocked"
   | "private_network_blocked"
   | "site_not_allowed"
-  | "read_only";
+  | "read_only"
+  | "no_slot"
+  | "profile_busy"
+  | "runner_error";
 
 export interface BrowserTaskInput {
   ctx: StepContext;
@@ -58,6 +61,8 @@ export interface BrowserTaskInput {
   key?: string;
   timeoutMs?: number;
   instructions?: string;
+  submits?: boolean;
+  irreversible?: boolean;
   idempotencyKey: string;
 }
 
@@ -300,20 +305,28 @@ export function verifyBrowserResumeState(
     lease.id !== payload.leaseId ||
     lease.profileId !== payload.profileId ||
     lease.runnerId !== payload.runnerId ||
-    lease.sectorId !== expectedSectorId
+    lease.sectorId !== expectedSectorId ||
+    lease.holderRunId !== payload.processRunId ||
+    lease.pageFingerprint !== payload.pageFingerprint
   ) {
     return failResume("lease_mismatch", "Browser session lease does not match the intervention payload");
   }
   if (!Number.isInteger(lease.generation) || lease.generation !== payload.generation) {
     return failResume("stale_generation", "Browser session lease generation does not match");
   }
-  if (lease.state !== "active" && lease.state !== "waiting_human") {
+  if ((lease.state !== "active" && lease.state !== "waiting_human") || lease.releasedAt !== null) {
     return failResume("lease_inactive", `Browser session lease is not active (${lease.state})`);
   }
   const expiresAtMs = Date.parse(lease.expiresAt);
   const nowMs = input.now ?? Date.now();
   if (!Number.isFinite(expiresAtMs) || !Number.isFinite(nowMs) || nowMs >= expiresAtMs) {
     return failResume("lease_expired", "Browser session lease has expired");
+  }
+  if (lease.state === "waiting_human") {
+    const humanWaitMs = lease.humanWaitUntil === null ? Number.NaN : Date.parse(lease.humanWaitUntil);
+    if (!Number.isFinite(humanWaitMs) || nowMs >= humanWaitMs) {
+      return failResume("lease_expired", "Browser session human wait deadline has expired");
+    }
   }
   if (payload.pageFingerprint !== null) {
     if (

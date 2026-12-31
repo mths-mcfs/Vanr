@@ -448,6 +448,13 @@ describe("verifyBrowserResumeState", () => {
       currentUrl: null,
       currentPageFingerprint: null,
     },
+    {
+      label: "waiting_human lease when payload processRunId is null",
+      lease: makeLease({ state: "waiting_human", holderRunId: null }),
+      payload: makePayload({ processRunId: null }),
+      currentUrl: "https://portal.example.com/step-1",
+      currentPageFingerprint: "fp_abc123",
+    },
   ])("accepts $label", ({ lease, payload, currentUrl, currentPageFingerprint }) => {
     expect(
       verifyBrowserResumeState({
@@ -499,6 +506,34 @@ describe("verifyBrowserResumeState", () => {
       reason: "lease_mismatch",
     },
     {
+      label: "mismatched holderRunId when payload has processRunId",
+      lease: makeLease({ holderRunId: "proc_run_other" }),
+      reason: "lease_mismatch",
+    },
+    {
+      label: "null holderRunId when payload has processRunId",
+      lease: makeLease({ holderRunId: null }),
+      reason: "lease_mismatch",
+    },
+    {
+      label: "non-null holderRunId when payload processRunId is null",
+      lease: makeLease({ holderRunId: "proc_run_1" }),
+      payload: makePayload({ processRunId: null }),
+      reason: "lease_mismatch",
+    },
+    {
+      label: "mismatched lease pageFingerprint when payload has null",
+      lease: makeLease({ pageFingerprint: "fp_abc123" }),
+      payload: makePayload({ pageFingerprint: null }),
+      reason: "lease_mismatch",
+    },
+    {
+      label: "mismatched lease pageFingerprint when payload differs",
+      lease: makeLease({ pageFingerprint: "fp_abc123" }),
+      payload: makePayload({ pageFingerprint: "fp_other" }),
+      reason: "lease_mismatch",
+    },
+    {
       label: "stale generation",
       lease: makeLease({ generation: 4 }),
       payload: makePayload({ generation: 3 }),
@@ -526,8 +561,39 @@ describe("verifyBrowserResumeState", () => {
       reason: "lease_inactive",
     },
     {
+      label: "waiting_human lease with non-null releasedAt",
+      lease: makeLease({ state: "waiting_human", releasedAt: PAST_EXPIRY }),
+      reason: "lease_inactive",
+    },
+    {
+      label: "active lease with non-null releasedAt",
+      lease: makeLease({ state: "active", releasedAt: PAST_EXPIRY }),
+      reason: "lease_inactive",
+    },
+    {
       label: "expired timestamp",
       lease: makeLease({ expiresAt: PAST_EXPIRY }),
+      reason: "lease_expired",
+    },
+    {
+      label: "waiting_human with null humanWaitUntil",
+      lease: makeLease({ state: "waiting_human", humanWaitUntil: null }),
+      reason: "lease_expired",
+    },
+    {
+      label: "waiting_human with past humanWaitUntil",
+      lease: makeLease({ state: "waiting_human", humanWaitUntil: PAST_EXPIRY }),
+      reason: "lease_expired",
+    },
+    {
+      label: "waiting_human at exact humanWaitUntil boundary",
+      lease: makeLease({ state: "waiting_human", humanWaitUntil: FUTURE_EXPIRY }),
+      now: Date.parse(FUTURE_EXPIRY),
+      reason: "lease_expired",
+    },
+    {
+      label: "waiting_human with invalid humanWaitUntil",
+      lease: makeLease({ state: "waiting_human", humanWaitUntil: "not-a-timestamp" }),
       reason: "lease_expired",
     },
     {

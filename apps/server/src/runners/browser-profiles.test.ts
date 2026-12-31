@@ -777,6 +777,7 @@ describe("browser session lease concurrency and lifecycle", () => {
       workspaceId: wsA,
       sectorId: fix.sectorId,
       profileId: profile.id,
+      holderRunId: "pr_1",
       ttlMs: 10_000,
       now: at(0),
     });
