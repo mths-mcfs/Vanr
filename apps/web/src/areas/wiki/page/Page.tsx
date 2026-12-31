@@ -2,7 +2,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { isApiError } from "@vanr/client";
 import { type KeyPrefix, prefixKey, useApiQuery, useVanrClient } from "@vanr/client/react";
 import { can, type WikiAnchor, type WikiMentionRef, type WikiPropDef } from "@vanr/contract";
-import { PRODUCT } from "@vanr/product";
 import {
   AgentSigil,
   Avatar,
@@ -83,7 +82,7 @@ import {
 } from "./Governance.tsx";
 import { HistoryView } from "./History.tsx";
 import { Links } from "./Links.tsx";
-import { PageBreadcrumbs, PageCover, PageHeader } from "./PageHeader.tsx";
+import { PAGE_WIDTH_KEY, PageBreadcrumbs, PageCover, PageHeader, readWidePreference } from "./PageHeader.tsx";
 import { PageStatusStrip } from "./PageStatusStrip.tsx";
 import {
   extractTocHeadingsFromMarkdown,
@@ -94,6 +93,7 @@ import {
 } from "./PageToc.tsx";
 import { PageVersionChangedError, PromotionView } from "./Promotion.tsx";
 import { type MetaWrite, PropsBar } from "./Props.tsx";
+import { UntrustedPageBanner } from "./UntrustedBanner.tsx";
 import { Watchers } from "./Watchers.tsx";
 
 const IMAGE = /\.(png|jpe?g|gif|webp|svg|avif)$/i;
@@ -112,16 +112,6 @@ export function WikiPageScreen() {
   const { workspaceId, pageId } = useRouteParams("wikiPage");
   // Each address is its own page: its own live document and its own state.
   return <PageView key={`${workspaceId}/${pageId}`} workspaceId={workspaceId} slug={pageId} />;
-}
-
-const PAGE_WIDTH_KEY = `${PRODUCT.storagePrefix}wiki.pageWidth`;
-
-function readWidePreference(): boolean {
-  try {
-    return window.localStorage.getItem(PAGE_WIDTH_KEY) === "wide";
-  } catch {
-    return false;
-  }
 }
 
 const QUEUED: ReadonlySet<string> = new Set(["meta", "move", "rename"]);
@@ -1363,6 +1353,13 @@ function PageView({ workspaceId, slug }: { workspaceId: string; slug: string }) 
                   {t("draft.readOnlyBody")}
                 </p>
               )}
+              <UntrustedPageBanner
+                workspaceId={workspaceId}
+                page={p}
+                canPromote={canWrite && (!pageGoverned || governs)}
+                unpublished={unpublished}
+                onPromoted={refresh}
+              />
               <PageHeader
                 workspaceId={workspaceId}
                 page={p}

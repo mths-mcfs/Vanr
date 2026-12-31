@@ -1,4 +1,5 @@
 import { promotionEn } from "../../areas/wiki/page/promotionMessages.ts";
+import { trustEn } from "../../areas/wiki/page/trustMessages.ts";
 import type { Catalog } from "../../i18n/format.ts";
 
 export default {
@@ -729,6 +730,7 @@ export default {
     "It will belong to {scope}, still archived. Business CI only reads it again if it is restored and made official.",
   "governance.confirm.change": "Change it",
   ...promotionEn,
+  ...trustEn,
   "watchers.title": "Premises watched",
   "watchers.add": "Watch a premise",
   "watchers.failed": "The watched premises could not be loaded",

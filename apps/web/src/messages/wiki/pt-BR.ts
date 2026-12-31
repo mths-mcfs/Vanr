@@ -1,4 +1,5 @@
 import { promotionPt } from "../../areas/wiki/page/promotionMessages.ts";
+import { trustPt } from "../../areas/wiki/page/trustMessages.ts";
 import type { TranslationOf } from "../../i18n/format.ts";
 import type en from "./en.ts";
 
@@ -741,6 +742,7 @@ export default {
     "Ela vai pertencer a {scope}, ainda arquivada. O Business CI só volta a lê-la se ela for desarquivada e promovida a oficial.",
   "governance.confirm.change": "Mudar",
   ...promotionPt,
+  ...trustPt,
   "watchers.title": "Premissas vigiadas",
   "watchers.add": "Vigiar uma premissa",
   "watchers.failed": "Não foi possível carregar as premissas vigiadas",

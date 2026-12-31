@@ -59,6 +59,29 @@
     color: var(--vr-fg-subtle);
   }
 
+  .wiki-index__mark--warning {
+    color: var(--vr-warning-fg);
+  }
+
+  .wiki-untrusted {
+    margin-bottom: var(--vr-space-4);
+  }
+
+  .wiki-untrusted__reason,
+  .wiki-untrusted__note,
+  .wiki-untrusted__error {
+    margin: var(--vr-space-1) 0 0;
+    overflow-wrap: anywhere;
+  }
+
+  .wiki-untrusted__note {
+    color: var(--vr-fg-muted);
+  }
+
+  .wiki-untrusted__error {
+    color: var(--vr-danger-fg);
+  }
+
   .vr-row.wiki-tree--d1 {
     padding-inline-start: 3.125rem;
   }

@@ -1,4 +1,5 @@
 import type { WikiCover, WikiPage, WikiPageSummary } from "@vanr/contract";
+import { PRODUCT } from "@vanr/product";
 import { Button, Icon, Popover, PopoverContent, PopoverTrigger } from "@vanr/ui";
 import { ImagePlus, Maximize2, Minimize2, SmilePlus, Trash2 } from "lucide-react";
 import { Fragment, type ReactNode, useMemo, useState } from "react";
@@ -34,6 +35,16 @@ export const PAGE_ICONS = [
 ] as const;
 
 const MAX_ANCESTOR_DEPTH = 20;
+
+export const PAGE_WIDTH_KEY = `${PRODUCT.storagePrefix}wiki.pageWidth`;
+
+export function readWidePreference(): boolean {
+  try {
+    return window.localStorage.getItem(PAGE_WIDTH_KEY) === "wide";
+  } catch {
+    return false;
+  }
+}
 
 export function PageBreadcrumbs({
   workspaceId,

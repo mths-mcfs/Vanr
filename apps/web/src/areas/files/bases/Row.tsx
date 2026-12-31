@@ -30,6 +30,7 @@ import { MoreMenu, ScreenBar } from "./bar.tsx";
 import { CellEditor, TEXT_MAX } from "./cells.tsx";
 import { type SaveRowResult, useSaveRow } from "./data.ts";
 import type { CellContext } from "./model.ts";
+import { UntrustedRowBanner } from "./UntrustedRow.tsx";
 
 const BODY_MAX = 500_000;
 const isLost = (error: unknown) => isApiError(error) && (error.status === 403 || error.status === 404);
@@ -241,14 +242,17 @@ function RowEditor({
     return () => onGuardChange?.(false);
   }, [blocker.status, openingFullPage, onGuardChange]);
 
+  const clearDraft = () => {
+    titleTyped.current = false;
+    bodyTyped.current = false;
+    draftVersionRef.current = null;
+  };
   const files = useApiQuery("listFiles", { workspaceId });
   const remove = useApiMutation("deleteBaseRow", {
     invalidates: () => [{ method: "createBaseTableQuery", args: { workspaceId, tableId: table.id } }],
     onSuccess: () => {
       bypassNextNavRef.current = true;
-      titleTyped.current = false;
-      bodyTyped.current = false;
-      draftVersionRef.current = null;
+      clearDraft();
       onDeleted();
     },
   });
@@ -419,9 +423,7 @@ function RowEditor({
     flushEpochRef.current += 1;
     openingEpochRef.current = null;
     setOpeningFullPage(false);
-    titleTyped.current = false;
-    bodyTyped.current = false;
-    draftVersionRef.current = null;
+    clearDraft();
     titleRef.current = savedTitleRef.current;
     bodyRef.current = savedBodyRef.current;
     setTitle(savedTitleRef.current);
@@ -570,6 +572,18 @@ function RowEditor({
               />
             ))}
         </Group>
+        <UntrustedRowBanner
+          workspaceId={workspaceId}
+          baseId={base.id}
+          tableId={table.id}
+          row={saved}
+          unsaved={title !== savedTitle || body !== savedBody}
+          onPromoted={(promoted, parentVersion) => {
+            if (savedRef.current !== undefined && savedRef.current.version !== parentVersion) return;
+            if (!hasPendingEdits()) clearDraft();
+            savedRef.current = { ...(savedRef.current ?? saved), ...promoted };
+          }}
+        />
         {visibleError !== null && (
           <Callout tone="danger" role="alert" title={t("base.saveFailed")} className="bases__row-alert">
             {describe(visibleError)}
