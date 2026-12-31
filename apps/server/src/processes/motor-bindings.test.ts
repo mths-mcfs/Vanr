@@ -319,6 +319,68 @@ describe("value bindings in the live motor", () => {
     expect(h.executed).toEqual([]);
   });
 
+  test("business_ci preserves known sibling fields and still blocks when another field is pending", async () => {
+    const policyId = newId("pg");
+    await deps.db.insert(schema.knowledgePages).values({
+      id: policyId,
+      workspaceId: ws,
+      slug: `cap-${policyId}`,
+      title: "Cap policy",
+      docKind: "policy",
+      docStatus: "official",
+      officialVersion: 1,
+      sectorId: sector,
+      updatedBy: { type: "person", id: ana.id } as never,
+      policySpec: {
+        version: 1,
+        rules: [
+          {
+            kind: "compare",
+            id: "cap",
+            left: { fact: "amount" },
+            op: "<=",
+            right: { value: 100 },
+            message: "Up to 100",
+          },
+        ],
+      } as never,
+    });
+
+    const h = harness();
+    const { businessCi: _drop, ...noSemantic } = h.cfg.executors;
+    const cfg: MotorConfig = { ...h.cfg, executors: noSemantic };
+    const ci: ProcessStep = {
+      id: "ci",
+      title: "CI",
+      kind: "business_ci",
+      config: { action: "Pay", policyPageIds: [policyId] },
+    };
+    const late: ProcessStep = {
+      id: "late",
+      title: "Late",
+      kind: "deterministic_code",
+      config: { source: JSON.stringify({ text: "hello" }) },
+    };
+    const pay: ProcessStep = {
+      id: "pay",
+      title: "Pay",
+      kind: "connector_action",
+      context: { steps: ["late"] },
+      config: {
+        service: "slack",
+        action: "post",
+        effect: "K2",
+        input: { amount: 500, body: { fromStep: "late", path: "text" } },
+      },
+    };
+    const runId = await createRun([ci, late, pay], { amount: 10 });
+    expect(await drive(cfg, runId)).toBe("failed");
+    const [ciRow] = await attemptsOf(runId, "ci");
+    expect(ciRow?.status).toBe("failed");
+    expect(ciRow?.error).toContain("blocked");
+    expect(h.executed).toEqual([]);
+  });
+
   test.each(kinds)(
     "version 1 %s executes literal payloads containing fromInput keys unchanged",
     async ({ kind }) => {

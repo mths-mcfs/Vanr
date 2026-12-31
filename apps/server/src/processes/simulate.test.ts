@@ -1179,6 +1179,71 @@ describe("value bindings in a dry run", () => {
     expect(sim.wouldDo).toEqual([]);
   });
 
+  test("business_ci still blocks a known sibling violation when another field is pending", () => {
+    const prep = {
+      id: "prep",
+      title: "Prep",
+      kind: "deterministic_code",
+      config: { source: JSON.stringify({ total: 500 }) },
+    };
+    for (const amountField of [500, { fromStep: "prep", path: "total" }]) {
+      const spec = valid({
+        version: 2,
+        name: "Partial sibling block",
+        triggers: [{ kind: "manual" }],
+        entry: "prep",
+        steps: [
+          prep,
+          {
+            id: "ci",
+            title: "CI",
+            kind: "business_ci",
+            config: { action: "Pay", policyPageIds: ["pg_cap"] },
+          },
+          {
+            id: "late",
+            title: "Late",
+            kind: "deterministic_code",
+            config: { source: JSON.stringify({ text: "hello" }) },
+          },
+          {
+            id: "pay",
+            title: "Pay",
+            kind: "connector_action",
+            config: {
+              service: "slack",
+              action: "post",
+              effect: "K2",
+              input: { amount: amountField, body: { fromStep: "late", path: "text" } },
+            },
+            context: { steps: ["prep", "late"] },
+          },
+          {
+            id: "fallback",
+            title: "Fallback",
+            kind: "mutate_workspace",
+            config: { target: "memory", operation: "create", input: { note: "gap" } },
+          },
+        ],
+        edges: [
+          { from: "prep", to: "ci" },
+          { from: "ci", to: "late" },
+          { from: "late", to: "pay" },
+          { from: "ci", to: "fallback", when: "gap_evidence" },
+        ],
+      });
+      const sim = simulateProcess({
+        spec,
+        input: { amount: 10 },
+        policies: [policy],
+        allowedServices: ["slack"],
+      });
+      expect(sim.status).toBe("failed");
+      expect(sim.steps.find((s) => s.stepId === "ci")?.outcome).toBe("blocked");
+      expect(sim.wouldDo).toEqual([]);
+    }
+  });
+
   test("version 1 specs preserve literal payloads with fromInput keys in simulation", () => {
     const legacyInput = {
       metadata: { fromInput: "region", label: "old" },
