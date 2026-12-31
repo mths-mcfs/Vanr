@@ -119,10 +119,13 @@ ALTER TABLE "inference_attempts" ADD CONSTRAINT "inference_attempts_runner_tenan
 ALTER TABLE "inference_requests" ADD CONSTRAINT "inference_requests_workspace_id_workspaces_id_fk" FOREIGN KEY ("workspace_id") REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "inference_requests" ADD CONSTRAINT "inference_requests_selected_account_tenant_fk" FOREIGN KEY ("workspace_id","selected_account_id") REFERENCES "public"."ai_execution_accounts"("workspace_id","id") ON DELETE set null ("selected_account_id") ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "inference_requests" ADD CONSTRAINT "inference_requests_sector_tenant_fk" FOREIGN KEY ("workspace_id","sector_id") REFERENCES "public"."sectors"("workspace_id","id") ON DELETE set null ("sector_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "inference_requests" ADD CONSTRAINT "inference_requests_agent_tenant_fk" FOREIGN KEY ("workspace_id","agent_id") REFERENCES "public"."agents"("workspace_id","id") ON DELETE set null ("agent_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "inference_requests" ADD CONSTRAINT "inference_requests_run_tenant_fk" FOREIGN KEY ("workspace_id","run_id") REFERENCES "public"."runs"("workspace_id","id") ON DELETE set null ("run_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "inference_requests" ADD CONSTRAINT "inference_requests_process_run_tenant_fk" FOREIGN KEY ("workspace_id","process_run_id") REFERENCES "public"."process_runs"("workspace_id","id") ON DELETE set null ("process_run_id") ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "ai_execution_accounts_workspace_idx" ON "ai_execution_accounts" USING btree ("workspace_id","status","sharing");--> statement-breakpoint
 CREATE INDEX "ai_execution_accounts_owner_idx" ON "ai_execution_accounts" USING btree ("workspace_id","owner_user_id");--> statement-breakpoint
 CREATE INDEX "ai_execution_grants_account_idx" ON "ai_execution_grants" USING btree ("workspace_id","account_id");--> statement-breakpoint
-CREATE INDEX "ai_execution_grants_active_idx" ON "ai_execution_grants" USING btree ("workspace_id","account_id","sector_id") WHERE revoked_at is null;--> statement-breakpoint
+CREATE UNIQUE INDEX "ai_execution_grants_active_scope_uq" ON "ai_execution_grants" USING btree ("workspace_id","account_id",coalesce("sector_id", '')) WHERE revoked_at is null;--> statement-breakpoint
 CREATE INDEX "inference_attempts_workspace_request_idx" ON "inference_attempts" USING btree ("workspace_id","request_id");--> statement-breakpoint
 CREATE INDEX "inference_requests_workspace_status_idx" ON "inference_requests" USING btree ("workspace_id","status","created_at");--> statement-breakpoint
 CREATE INDEX "inference_requests_workspace_run_idx" ON "inference_requests" USING btree ("workspace_id","run_id") WHERE run_id is not null;

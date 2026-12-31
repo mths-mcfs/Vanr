@@ -2,8 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ExecutionPurpose } from "@vanr/contract";
 import { type OpenDb, openDb, schema } from "@vanr/engine/db";
 import { and, eq } from "drizzle-orm";
+import { TEST_POSTGRES_URL, testDatabaseUrl } from "../../test/postgres";
 import { HttpError } from "../http";
-import { createWorkspace, joinWorkspace } from "../members";
+import { changeRole, createWorkspace, joinWorkspace } from "../members";
 import {
   canUseAiExecutionAccount,
   createAiExecutionAccount,
@@ -191,6 +192,15 @@ describe("two-key AI execution account lifecycle", () => {
     expect(consented.ownerConsentAt).toBe(t0.toISOString());
     expect(consented.ownerRevokedAt).toBeNull();
 
+    const consentedAgain = await setOwnerWorkspaceConsent(opened.db, {
+      workspaceId: wsA,
+      accountId: created.id,
+      actorUserId: memberId,
+      now: t1,
+    });
+    expect(consentedAgain.ownerConsentAt).toBe(t0.toISOString());
+    expect(consentedAgain.ownerRevokedAt).toBeNull();
+
     expect(
       await canUseAiExecutionAccount(opened.db, {
         workspaceId: wsA,
@@ -233,6 +243,33 @@ describe("two-key AI execution account lifecycle", () => {
     expect(wideGrant.purposes).toEqual(["sector", "utility"]);
     expect(wideGrant.sectorId).toBeNull();
 
+    const repeatedWideGrant = await grantAiExecutionAccount(opened.db, {
+      workspaceId: wsA,
+      accountId: created.id,
+      actorUserId: ownerId,
+      purposes: ["utility", "sector"],
+      maxConcurrency: 3,
+      maxDailyRuns: 50,
+      maxMonthlyUsd: 25.5,
+      now: t2,
+    });
+    expect(repeatedWideGrant.id).toBe(wideGrant.id);
+
+    await expectHttpError(
+      grantAiExecutionAccount(opened.db, {
+        workspaceId: wsA,
+        accountId: created.id,
+        actorUserId: ownerId,
+        purposes: ["utility"],
+        maxConcurrency: 3,
+        maxDailyRuns: 50,
+        maxMonthlyUsd: 25.5,
+        now: t2,
+      }),
+      409,
+      "ai_account.grant_exists",
+    );
+
     const sectorGrant = await grantAiExecutionAccount(opened.db, {
       workspaceId: wsA,
       accountId: created.id,
@@ -255,12 +292,42 @@ describe("two-key AI execution account lifecycle", () => {
       "forbidden",
     );
 
+    expect(
+      await canUseAiExecutionAccount(opened.db, {
+        workspaceId: wsA,
+        accountId: created.id,
+        purpose: "sector",
+        sectorId,
+        actorUserId: outsiderId,
+      }),
+    ).toEqual({ ok: false, reason: "actor_not_member" });
+    expect(
+      await listEligibleAccountsForPurpose(opened.db, {
+        workspaceId: wsA,
+        purpose: "sector",
+        sectorId,
+        actorUserId: outsiderId,
+      }),
+    ).toEqual([]);
+
+    const backgroundSectorCheck = await canUseAiExecutionAccount(opened.db, {
+      workspaceId: wsA,
+      accountId: created.id,
+      purpose: "sector",
+      sectorId,
+      actorUserId: null,
+    });
+    expect(backgroundSectorCheck.ok).toBe(true);
+    if (backgroundSectorCheck.ok) {
+      expect(backgroundSectorCheck.grant?.id).toBe(sectorGrant.id);
+    }
+
     const sectorCheck = await canUseAiExecutionAccount(opened.db, {
       workspaceId: wsA,
       accountId: created.id,
       purpose: "sector",
       sectorId,
-      actorUserId: outsiderId,
+      actorUserId: adminId,
     });
     expect(sectorCheck.ok).toBe(true);
     if (sectorCheck.ok) {
@@ -992,6 +1059,14 @@ describe("fail-closed input validation", () => {
         credentialId: credId,
         maxConcurrency: 0,
       },
+      {
+        workspaceId: wsA,
+        actorUserId: ownerId,
+        label: "Overflow Concurrency",
+        kind: "api_credential",
+        credentialId: credId,
+        maxConcurrency: 2_147_483_648,
+      },
     ];
     for (const payload of invalidCreates) {
       await expectHttpError(createAiExecutionAccount(opened.db, payload as never), 400, "invalid_request");
@@ -1016,7 +1091,9 @@ describe("fail-closed input validation", () => {
       { purposes: [] },
       { purposes: ["bogus"] },
       { purposes: ["utility"], maxConcurrency: 0 },
+      { purposes: ["utility"], maxConcurrency: 2_147_483_648 },
       { purposes: ["utility"], maxDailyRuns: -1 },
+      { purposes: ["utility"], maxDailyRuns: 2_147_483_648 },
       { purposes: ["utility"], maxMonthlyUsd: 0 },
       { purposes: ["utility"], maxMonthlyUsd: Number.NaN },
     ];
@@ -1054,4 +1131,162 @@ describe("fail-closed input validation", () => {
       }),
     ).toEqual([]);
   });
+});
+
+describe("runner scope drift and postgres concurrency", () => {
+  test("revokes eligibility immediately when a workspace runner transitions to personal owned by another user", async () => {
+    const runnerId = await seedRunner(wsA, memberId, { scope: "workspace" });
+    const sectorId = await seedSector(wsA);
+    const account = await createAiExecutionAccount(opened.db, {
+      workspaceId: wsA,
+      actorUserId: adminId,
+      ownerUserId: adminId,
+      label: "Workspace Runner Bound To Admin",
+      kind: "runner_harness",
+      runnerId,
+      executor: "codex",
+      sharing: "workspace",
+    });
+    await setOwnerWorkspaceConsent(opened.db, {
+      workspaceId: wsA,
+      accountId: account.id,
+      actorUserId: adminId,
+      now: t0,
+    });
+    await grantAiExecutionAccount(opened.db, {
+      workspaceId: wsA,
+      accountId: account.id,
+      actorUserId: ownerId,
+      sectorId,
+      purposes: ["sector"],
+      now: t1,
+    });
+
+    const before = await canUseAiExecutionAccount(opened.db, {
+      workspaceId: wsA,
+      accountId: account.id,
+      purpose: "sector",
+      sectorId,
+      actorUserId: adminId,
+    });
+    expect(before.ok).toBe(true);
+
+    await opened.db
+      .update(schema.runners)
+      .set({ scope: "personal" })
+      .where(and(eq(schema.runners.id, runnerId), eq(schema.runners.workspaceId, wsA)));
+
+    expect(
+      await canUseAiExecutionAccount(opened.db, {
+        workspaceId: wsA,
+        accountId: account.id,
+        purpose: "sector",
+        sectorId,
+        actorUserId: adminId,
+      }),
+    ).toEqual({ ok: false, reason: "backing_resource_unavailable" });
+    const afterList = await listEligibleAccountsForPurpose(opened.db, {
+      workspaceId: wsA,
+      purpose: "sector",
+      sectorId,
+      actorUserId: adminId,
+    });
+    expect(afterList.some((entry) => entry.account.id === account.id)).toBe(false);
+  });
+
+  test.skipIf(!TEST_POSTGRES_URL)(
+    "serializes concurrent grants idempotently and avoids deadlocks against membership mutations on Postgres",
+    async () => {
+      const url = await testDatabaseUrl("ai_accounts");
+      const pgDb = await openDb({ kind: "postgres", url });
+      try {
+        await pgDb.db.insert(schema.users).values([
+          { id: "pg_owner", name: "PG Owner", email: "pg-owner@example.com" },
+          { id: "pg_admin", name: "PG Admin", email: "pg-admin@example.com" },
+          { id: "pg_member", name: "PG Member", email: "pg-member@example.com" },
+        ]);
+        const { workspaceId } = await createWorkspace(pgDb.db, {
+          name: "PG WS",
+          context: "",
+          user: { id: "pg_owner", name: "PG Owner" },
+        });
+        await joinWorkspace(pgDb.db, {
+          workspaceId,
+          userId: "pg_admin",
+          name: "PG Admin",
+          role: "admin",
+        });
+        await joinWorkspace(pgDb.db, {
+          workspaceId,
+          userId: "pg_member",
+          name: "PG Member",
+          role: "member",
+        });
+        await pgDb.db.insert(schema.credentials).values({
+          id: "pg_cred",
+          workspaceId,
+          label: "PG Cred",
+          provider: "openai",
+          secret: "enc",
+          keyPreview: "sk-...pg",
+        });
+        const account = await createAiExecutionAccount(pgDb.db, {
+          workspaceId,
+          actorUserId: "pg_owner",
+          label: "PG Shared",
+          kind: "api_credential",
+          credentialId: "pg_cred",
+          sharing: "workspace",
+        });
+        await setOwnerWorkspaceConsent(pgDb.db, {
+          workspaceId,
+          accountId: account.id,
+          actorUserId: "pg_owner",
+          now: t0,
+        });
+
+        const concurrentGrants = await Promise.all(
+          Array.from({ length: 6 }, () =>
+            grantAiExecutionAccount(pgDb.db, {
+              workspaceId,
+              accountId: account.id,
+              actorUserId: "pg_owner",
+              purposes: ["utility", "sector"],
+              maxConcurrency: 2,
+              now: t1,
+            }),
+          ),
+        );
+        expect(new Set(concurrentGrants.map((g) => g.id)).size).toBe(1);
+        const persistedGrants = await pgDb.db
+          .select({ id: schema.aiExecutionGrants.id })
+          .from(schema.aiExecutionGrants)
+          .where(eq(schema.aiExecutionGrants.accountId, account.id));
+        expect(persistedGrants.length).toBe(1);
+
+        await Promise.all([
+          ...Array.from({ length: 6 }, (_, i) =>
+            changeRole(pgDb.db, {
+              workspaceId,
+              actorId: "pg_owner",
+              target: "pg_member",
+              role: i % 2 === 0 ? "admin" : "member",
+            }),
+          ),
+          ...Array.from({ length: 6 }, (_, i) =>
+            createAiExecutionAccount(pgDb.db, {
+              workspaceId,
+              actorUserId: "pg_owner",
+              label: `Concurrent-${i}`,
+              kind: "api_credential",
+              credentialId: "pg_cred",
+            }),
+          ),
+        ]);
+      } finally {
+        await pgDb.close();
+      }
+    },
+    30_000,
+  );
 });

@@ -24,10 +24,12 @@ import {
   pgTable,
   text,
   unique,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
-import { credentials } from "./agents";
+import { agents, credentials, runs } from "./agents";
 import { users } from "./auth";
 import { createdAt, ts, updatedAt } from "./columns";
+import { processRuns } from "./processes";
 import { runners } from "./runners";
 import { sectors } from "./sectors";
 import { workspaces } from "./workspaces";
@@ -146,8 +148,8 @@ export const aiExecutionGrants = pgTable(
       foreignColumns: [sectors.workspaceId, sectors.id],
     }).onDelete("cascade"),
     index("ai_execution_grants_account_idx").on(t.workspaceId, t.accountId),
-    index("ai_execution_grants_active_idx")
-      .on(t.workspaceId, t.accountId, t.sectorId)
+    uniqueIndex("ai_execution_grants_active_scope_uq")
+      .on(t.workspaceId, t.accountId, sql`coalesce(${t.sectorId}, '')`)
       .where(sql`revoked_at is null`),
     check(
       "ai_execution_grants_purposes_chk",
@@ -205,6 +207,21 @@ export const inferenceRequests = pgTable(
       name: "inference_requests_sector_tenant_fk",
       columns: [t.workspaceId, t.sectorId],
       foreignColumns: [sectors.workspaceId, sectors.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "inference_requests_agent_tenant_fk",
+      columns: [t.workspaceId, t.agentId],
+      foreignColumns: [agents.workspaceId, agents.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "inference_requests_run_tenant_fk",
+      columns: [t.workspaceId, t.runId],
+      foreignColumns: [runs.workspaceId, runs.id],
+    }).onDelete("set null"),
+    foreignKey({
+      name: "inference_requests_process_run_tenant_fk",
+      columns: [t.workspaceId, t.processRunId],
+      foreignColumns: [processRuns.workspaceId, processRuns.id],
     }).onDelete("set null"),
     index("inference_requests_workspace_status_idx").on(t.workspaceId, t.status, t.createdAt),
     index("inference_requests_workspace_run_idx").on(t.workspaceId, t.runId).where(sql`run_id is not null`),

@@ -16,13 +16,14 @@ import { z } from "zod";
 import { badRequest, conflict, forbidden, notFound } from "../http";
 
 const { aiExecutionAccounts: accounts, aiExecutionGrants: grants } = schema;
-const { credentials: creds, members, runners, sectors } = schema;
+const { credentials: creds, members, runners, sectors, workspaces } = schema;
 const ACCOUNT_KINDS = ["api_credential", "runner_harness"] as const satisfies readonly AiAccountKind[];
 const SHARED_PURPOSES = new Set<ExecutionPurpose>(["sector", "process", "desk"]);
+const PG_INT_MAX = 2_147_483_647;
 
 const nonEmptyId = z.string().trim().min(1);
 const optionalId = nonEmptyId.nullable().optional();
-const positiveInt = z.number().int().positive().refine(Number.isSafeInteger);
+const positiveInt = z.number().int().min(1).max(PG_INT_MAX);
 const optionalPositiveInt = positiveInt.nullable().optional();
 const validDate = z.date().refine((value) => Number.isFinite(value.getTime()));
 
@@ -32,7 +33,7 @@ const revokeGrantSchema = actorInput.extend({ grantId: nonEmptyId, now: validDat
 const purposesSchema = z
   .array(z.enum(EXECUTION_PURPOSES))
   .min(1)
-  .transform((items) => [...new Set(items)]);
+  .transform((items) => [...new Set(items)].sort());
 const grantAccountSchema = actorInput.extend({
   accountId: nonEmptyId,
   sectorId: optionalId,
@@ -74,6 +75,11 @@ const accessCheckSchema = listEligibleSchema.extend({ accountId: nonEmptyId });
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type AccountRow = typeof accounts.$inferSelect;
 type GrantRow = typeof grants.$inferSelect;
+interface LiveRunnerInfo {
+  id: string;
+  scope: "personal" | "workspace";
+  pairedByUserId: string;
+}
 
 export type CreateAiExecutionAccountInput = z.input<typeof createAccountSchema>;
 export type OwnerConsentInput = z.input<typeof ownerConsentSchema>;
@@ -86,6 +92,7 @@ export type AiAccountAccessRefusal =
   | "not_found"
   | "account_inactive"
   | "backing_resource_unavailable"
+  | "actor_not_member"
   | "personal_sector_forbidden"
   | "personal_purpose_forbidden"
   | "personal_owner_mismatch"
@@ -135,7 +142,38 @@ function toGrant(row: GrantRow): AiExecutionGrant {
   };
 }
 
+function sameGrantSpec(
+  existing: GrantRow,
+  next: {
+    purposes: readonly ExecutionPurpose[];
+    maxConcurrency?: number | null;
+    maxDailyRuns?: number | null;
+    maxMonthlyUsd?: number | null;
+  },
+): boolean {
+  const existingPurposes = [...new Set(existing.purposes)].sort();
+  if (existingPurposes.length !== next.purposes.length) return false;
+  for (let i = 0; i < existingPurposes.length; i++) {
+    if (existingPurposes[i] !== next.purposes[i]) return false;
+  }
+  return (
+    existing.maxConcurrency === (next.maxConcurrency ?? null) &&
+    existing.maxDailyRuns === (next.maxDailyRuns ?? null) &&
+    existing.maxMonthlyUsd === (next.maxMonthlyUsd ?? null)
+  );
+}
+
+async function lockWorkspace(tx: Tx, workspaceId: string): Promise<boolean> {
+  const [row] = await tx
+    .select({ id: workspaces.id })
+    .from(workspaces)
+    .where(eq(workspaces.id, workspaceId))
+    .for("key share");
+  return !!row;
+}
+
 async function lockMemberRole(tx: Tx, workspaceId: string, userId: string): Promise<Role | null> {
+  if (!(await lockWorkspace(tx, workspaceId))) return null;
   const where = and(eq(members.workspaceId, workspaceId), eq(members.userId, userId));
   const [row] = await tx.select({ role: members.role }).from(members).where(where).for("share");
   return (row?.role as Role | undefined) ?? null;
@@ -166,7 +204,7 @@ async function updateAccount(
 function isBackingResourceLive(
   account: AccountRow,
   liveCredentials: ReadonlySet<string>,
-  liveRunners: ReadonlySet<string>,
+  liveRunners: ReadonlyMap<string, LiveRunnerInfo>,
 ): boolean {
   if (account.kind === "api_credential") {
     return (
@@ -176,9 +214,10 @@ function isBackingResourceLive(
       liveCredentials.has(account.credentialId)
     );
   }
-  return (
-    !!account.runnerId && !!account.executor && !account.credentialId && liveRunners.has(account.runnerId)
-  );
+  if (!account.runnerId || !account.executor || account.credentialId) return false;
+  const runner = liveRunners.get(account.runnerId);
+  if (!runner) return false;
+  return runner.scope !== "personal" || runner.pairedByUserId === account.ownerUserId;
 }
 
 function selectActiveGrant(
@@ -207,6 +246,7 @@ function evaluateAccountEligibility(
   actorUserId: string | null,
   backingLive: boolean,
   ownerIsMember: boolean,
+  actorIsMember: boolean,
   sectorActive: boolean,
 ): AiAccountAccessResult {
   if (account.status !== "active") return { ok: false, reason: "account_inactive" };
@@ -220,6 +260,7 @@ function evaluateAccountEligibility(
     return { ok: true, account: toAccount(account), grant: null };
   }
   if (account.sharing !== "workspace") return { ok: false, reason: "invalid_input" };
+  if (actorUserId !== null && !actorIsMember) return { ok: false, reason: "actor_not_member" };
   if (account.ownerConsentAt === null) return { ok: false, reason: "owner_consent_missing" };
   if (account.ownerRevokedAt !== null) return { ok: false, reason: "owner_consent_revoked" };
   if (sectorId !== null && !sectorActive) return { ok: false, reason: "sector_unavailable" };
@@ -238,6 +279,9 @@ export async function createAiExecutionAccount(
   const isApi = data.kind === "api_credential";
   const now = new Date();
   return db.transaction(async (tx) => {
+    if (!(await lockWorkspace(tx, data.workspaceId))) {
+      throw forbidden("Actor and account owner must be workspace members");
+    }
     const memberIds = uniqueIds([data.actorUserId, ownerUserId]).sort();
     const memberRows = await tx
       .select({ id: members.userId, role: members.role })
@@ -326,6 +370,13 @@ export async function setOwnerWorkspaceConsent(
     if (account.status !== "active") {
       throw conflict("ai_account.inactive", "Only active accounts can be offered to the workspace");
     }
+    if (
+      account.sharing === "workspace" &&
+      account.ownerConsentAt !== null &&
+      account.ownerRevokedAt === null
+    ) {
+      return toAccount(account);
+    }
     return updateAccount(tx, data.workspaceId, account.id, {
       sharing: "workspace",
       ownerConsentAt: now,
@@ -386,6 +437,17 @@ export async function grantAiExecutionAccount(
       );
       const [sector] = await tx.select({ id: sectors.id }).from(sectors).where(sectorWhere).for("share");
       if (!sector) throw notFound("Sector not found");
+    }
+    const existingWhere = and(
+      eq(grants.workspaceId, data.workspaceId),
+      eq(grants.accountId, account.id),
+      sectorId === null ? isNull(grants.sectorId) : eq(grants.sectorId, sectorId),
+      isNull(grants.revokedAt),
+    );
+    const [existing] = await tx.select().from(grants).where(existingWhere);
+    if (existing) {
+      if (sameGrantSpec(existing, data)) return toGrant(existing);
+      throw conflict("ai_account.grant_exists", "An active grant already exists for this account and scope");
     }
     const [created] = await tx
       .insert(grants)
@@ -453,7 +515,7 @@ async function evaluateAccountsBatch(
   const credIds = uniqueIds(accountRows.map((r) => r.credentialId));
   const runnerIds = uniqueIds(accountRows.map((r) => r.runnerId));
   const accountIds = accountRows.map((r) => r.id);
-  const ownerIds = uniqueIds(accountRows.map((r) => r.ownerUserId));
+  const memberIds = uniqueIds([...accountRows.map((r) => r.ownerUserId), actorUserId]);
 
   const [credRows, runnerRows, grantRows, memberRows, sectorRows] = await Promise.all([
     credIds.length
@@ -464,7 +526,7 @@ async function evaluateAccountsBatch(
       : [],
     runnerIds.length
       ? db
-          .select({ id: runners.id })
+          .select({ id: runners.id, scope: runners.scope, pairedByUserId: runners.pairedByUserId })
           .from(runners)
           .where(
             and(
@@ -487,11 +549,11 @@ async function evaluateAccountsBatch(
             ),
           )
       : [],
-    ownerIds.length
+    memberIds.length
       ? db
           .select({ id: members.userId })
           .from(members)
-          .where(and(eq(members.workspaceId, workspaceId), inArray(members.userId, ownerIds)))
+          .where(and(eq(members.workspaceId, workspaceId), inArray(members.userId, memberIds)))
       : [],
     sectorId !== null
       ? db
@@ -509,8 +571,9 @@ async function evaluateAccountsBatch(
   ]);
 
   const liveCredentials = new Set(credRows.map((r) => r.id));
-  const liveRunners = new Set(runnerRows.map((r) => r.id));
+  const liveRunners = new Map<string, LiveRunnerInfo>(runnerRows.map((r) => [r.id, r]));
   const liveMembers = new Set(memberRows.map((r) => r.id));
+  const actorIsMember = actorUserId === null || liveMembers.has(actorUserId);
   const sectorActive = sectorId === null || sectorRows.length > 0;
   const grantsByAccount = new Map<string, GrantRow[]>();
   for (const grant of grantRows) {
@@ -529,6 +592,7 @@ async function evaluateAccountsBatch(
       actorUserId,
       isBackingResourceLive(account, liveCredentials, liveRunners),
       liveMembers.has(account.ownerUserId),
+      actorIsMember,
       sectorActive,
     ),
   }));

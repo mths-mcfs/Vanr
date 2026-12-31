@@ -875,6 +875,12 @@
     },
     {
       "table": "inference_requests",
+      "name": "inference_requests_agent_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, agent_id) REFERENCES agents(workspace_id, id) ON DELETE SET NULL (agent_id)"
+    },
+    {
+      "table": "inference_requests",
       "name": "inference_requests_created_at_not_null",
       "type": "n",
       "definition": "NOT NULL created_at"
@@ -911,6 +917,12 @@
     },
     {
       "table": "inference_requests",
+      "name": "inference_requests_process_run_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, process_run_id) REFERENCES process_runs(workspace_id, id) ON DELETE SET NULL (process_run_id)"
+    },
+    {
+      "table": "inference_requests",
       "name": "inference_requests_purpose_chk",
       "type": "c",
       "definition": "CHECK ((purpose = ANY (ARRAY['principal'::text, 'sector'::text, 'process'::text, 'debate'::text, 'desk'::text, 'utility'::text])))"
@@ -920,6 +932,12 @@
       "name": "inference_requests_purpose_not_null",
       "type": "n",
       "definition": "NOT NULL purpose"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_run_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, run_id) REFERENCES runs(workspace_id, id) ON DELETE SET NULL (run_id)"
     },
     {
       "table": "inference_requests",
@@ -1040,8 +1058,8 @@
     },
     {
       "table": "ai_execution_grants",
-      "name": "ai_execution_grants_active_idx",
-      "definition": "CREATE INDEX ai_execution_grants_active_idx ON public.ai_execution_grants USING btree (workspace_id, account_id, sector_id) WHERE (revoked_at IS NULL)"
+      "name": "ai_execution_grants_active_scope_uq",
+      "definition": "CREATE UNIQUE INDEX ai_execution_grants_active_scope_uq ON public.ai_execution_grants USING btree (workspace_id, account_id, COALESCE(sector_id, ''::text)) WHERE (revoked_at IS NULL)"
     },
     {
       "table": "ai_execution_grants",

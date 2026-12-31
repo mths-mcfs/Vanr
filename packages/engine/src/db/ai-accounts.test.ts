@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { drizzle } from "drizzle-orm/pglite";
@@ -21,13 +23,66 @@ async function bootDb() {
 }
 
 describe("0040 ai execution accounts and inference schema", () => {
-  test("enforces defaults, check constraints, cross-workspace FKs, and column-scoped SET NULL deletes", async () => {
+  test("upgrades pre-0040 runners rows with safe defaults", async () => {
+    const journal = JSON.parse(readFileSync(join(MIGRATIONS_DIR, "meta/_journal.json"), "utf8")) as {
+      entries: { tag: string }[];
+    };
+    const pg = new PGlite({ extensions: { pg_trgm } });
+    const apply = async (tag: string) => {
+      const text = readFileSync(join(MIGRATIONS_DIR, `${tag}.sql`), "utf8");
+      await pg.exec("BEGIN");
+      for (const stmt of text.split("--> statement-breakpoint")) {
+        if (stmt.trim()) await pg.exec(stmt);
+      }
+      await pg.exec("COMMIT");
+    };
+    try {
+      for (const entry of journal.entries.slice(0, -1)) await apply(entry.tag);
+      await pg.exec(`
+        insert into users (id, name, email) values ('u_pre', 'Pre', 'pre@example.com');
+        insert into workspaces (id, name) values ('w_pre', 'Pre WS');
+        insert into runners (id, workspace_id, name, token_hash, store_key, paired_by_user_id)
+          values ('rnr_pre', 'w_pre', 'Existing Runner', 'th_pre', 'sk_pre', 'u_pre');
+      `);
+      const last = journal.entries.at(-1);
+      if (!last) throw new Error("missing latest migration entry");
+      await apply(last.tag);
+      const row = (
+        await pg.query<{ scope: string; roles: string[]; max_concurrent_harnesses: number }>(
+          "select scope, roles, max_concurrent_harnesses from runners where id = 'rnr_pre'",
+        )
+      ).rows[0];
+      expect(row).toEqual({
+        scope: "personal",
+        roles: [],
+        max_concurrent_harnesses: 4,
+      });
+    } finally {
+      await pg.close();
+    }
+  }, 30_000);
+
+  test("enforces defaults, check constraints, active grant uniqueness, cross-workspace FKs, and column-scoped SET NULL deletes", async () => {
     const { pg, refusal } = await bootDb();
     try {
       await pg.exec(`
         insert into users (id, name, email) values ('u1', 'Ana', 'u1@example.com');
         insert into workspaces (id, name) values ('w1', 'W1'), ('w2', 'W2');
         insert into sectors (id, workspace_id, name, slug) values ('sec_1', 'w1', 'Ops', 'ops'), ('sec_2', 'w2', 'Sales', 'sales');
+        insert into agents (id, workspace_id, name, handle, model, owner_user_id, appearance, is_primary)
+          values ('agt_1', 'w1', 'Principal W1', 'p1', 'claude-sonnet', 'u1', '{"adornment":"","color":"#000","eyes":"dot","mouth":"smile"}'::jsonb, true),
+                 ('agt_2', 'w2', 'Principal W2', 'p2', 'claude-sonnet', 'u1', '{"adornment":"","color":"#000","eyes":"dot","mouth":"smile"}'::jsonb, true);
+        insert into processes (id, workspace_id, sector_id, name)
+          values ('prc_1', 'w1', 'sec_1', 'Proc W1'), ('prc_2', 'w2', 'sec_2', 'Proc W2');
+        insert into process_versions (id, workspace_id, process_id, n, spec_json, spec_hash, author)
+          values ('pv_1', 'w1', 'prc_1', 1, '{}'::jsonb, 'h1', '{"type":"person","id":"u1"}'::jsonb),
+                 ('pv_2', 'w2', 'prc_2', 1, '{}'::jsonb, 'h2', '{"type":"person","id":"u1"}'::jsonb);
+        insert into process_runs (id, workspace_id, sector_id, process_id, version, trigger)
+          values ('prun_1', 'w1', 'sec_1', 'prc_1', 1, 'manual'),
+                 ('prun_2', 'w2', 'sec_2', 'prc_2', 1, 'manual');
+        insert into runs (id, workspace_id, agent_id, model)
+          values ('run_1', 'w1', 'agt_1', 'claude-sonnet'),
+                 ('run_2', 'w2', 'agt_2', 'claude-sonnet');
         insert into credentials (id, workspace_id, label, provider, secret, key_preview)
           values ('cred_1', 'w1', 'OpenAI W1', 'openai', 'enc1', 'sk-...1'),
                  ('cred_2', 'w2', 'OpenAI W2', 'openai', 'enc2', 'sk-...2');
@@ -123,9 +178,21 @@ describe("0040 ai execution accounts and inference schema", () => {
       await pg.exec(`
         insert into ai_execution_grants (id, workspace_id, account_id, sector_id, purposes, max_concurrency, max_daily_runs, max_monthly_usd, granted_by_user_id)
           values ('gr_1', 'w1', 'acc_api', 'sec_1', '["sector","process"]'::jsonb, 2, 100, 25.5, 'u1');
+        insert into ai_execution_grants (id, workspace_id, account_id, sector_id, purposes, granted_by_user_id)
+          values ('gr_wide', 'w1', 'acc_api', null, '["utility"]'::jsonb, 'u1');
       `);
 
       for (const [code, constraint, statement] of [
+        [
+          "23505",
+          "ai_execution_grants_active_scope_uq",
+          "insert into ai_execution_grants (id, workspace_id, account_id, sector_id, purposes, granted_by_user_id) values ('gr_dup_sec', 'w1', 'acc_api', 'sec_1', '[\"sector\"]'::jsonb, 'u1')",
+        ],
+        [
+          "23505",
+          "ai_execution_grants_active_scope_uq",
+          "insert into ai_execution_grants (id, workspace_id, account_id, sector_id, purposes, granted_by_user_id) values ('gr_dup_wide', 'w1', 'acc_api', null, '[\"utility\"]'::jsonb, 'u1')",
+        ],
         [
           "23514",
           "ai_execution_grants_purposes_chk",
@@ -166,8 +233,14 @@ describe("0040 ai execution accounts and inference schema", () => {
       }
 
       await pg.exec(`
-        insert into inference_requests (id, workspace_id, purpose, mode, sector_id, selected_account_id, status)
-          values ('req_1', 'w1', 'sector', 'harness_managed_loop', 'sec_1', 'acc_rnr', 'running');
+        update ai_execution_grants set revoked_at = now(), revoked_by_user_id = 'u1' where id = 'gr_wide';
+        insert into ai_execution_grants (id, workspace_id, account_id, sector_id, purposes, granted_by_user_id)
+          values ('gr_wide_2', 'w1', 'acc_api', null, '["utility"]'::jsonb, 'u1');
+      `);
+
+      await pg.exec(`
+        insert into inference_requests (id, workspace_id, purpose, mode, sector_id, agent_id, run_id, process_run_id, selected_account_id, status)
+          values ('req_1', 'w1', 'sector', 'harness_managed_loop', 'sec_1', 'agt_1', 'run_1', 'prun_1', 'acc_rnr', 'running');
         insert into inference_attempts (id, workspace_id, request_id, attempt_number, lane_kind, account_id, runner_id, executor, status)
           values ('att_1', 'w1', 'req_1', 1, 'harness', 'acc_rnr', 'rnr_1', 'claude_code', 'running');
       `);
@@ -190,6 +263,21 @@ describe("0040 ai execution accounts and inference schema", () => {
         ],
         [
           "23503",
+          "inference_requests_agent_tenant_fk",
+          "update inference_requests set agent_id = 'agt_2' where id = 'req_1'",
+        ],
+        [
+          "23503",
+          "inference_requests_run_tenant_fk",
+          "update inference_requests set run_id = 'run_2' where id = 'req_1'",
+        ],
+        [
+          "23503",
+          "inference_requests_process_run_tenant_fk",
+          "update inference_requests set process_run_id = 'prun_2' where id = 'req_1'",
+        ],
+        [
+          "23503",
           "inference_attempts_request_tenant_fk",
           "insert into inference_attempts (id, workspace_id, request_id, attempt_number, lane_kind) values ('att_xws', 'w2', 'req_1', 2, 'api')",
         ],
@@ -201,10 +289,19 @@ describe("0040 ai execution accounts and inference schema", () => {
       expect(
         (
           await pg.query(
-            "select workspace_id, selected_account_id, sector_id from inference_requests where id = 'req_1'",
+            "select workspace_id, selected_account_id, sector_id, agent_id, run_id, process_run_id from inference_requests where id = 'req_1'",
           )
         ).rows,
-      ).toEqual([{ workspace_id: "w1", selected_account_id: null, sector_id: "sec_1" }]);
+      ).toEqual([
+        {
+          workspace_id: "w1",
+          selected_account_id: null,
+          sector_id: "sec_1",
+          agent_id: "agt_1",
+          run_id: "run_1",
+          process_run_id: "prun_1",
+        },
+      ]);
       expect(
         (
           await pg.query(
@@ -213,10 +310,26 @@ describe("0040 ai execution accounts and inference schema", () => {
         ).rows,
       ).toEqual([{ workspace_id: "w1", account_id: null, runner_id: null }]);
 
+      await pg.exec("delete from runs where id = 'run_1'");
+      await pg.exec("delete from agents where id = 'agt_1'");
+      await pg.exec("delete from process_runs where id = 'prun_1'");
+      await pg.exec("delete from processes where id = 'prc_1'");
       await pg.exec("delete from sectors where id = 'sec_1'");
       expect(
-        (await pg.query("select workspace_id, sector_id from inference_requests where id = 'req_1'")).rows,
-      ).toEqual([{ workspace_id: "w1", sector_id: null }]);
+        (
+          await pg.query(
+            "select workspace_id, sector_id, agent_id, run_id, process_run_id from inference_requests where id = 'req_1'",
+          )
+        ).rows,
+      ).toEqual([
+        {
+          workspace_id: "w1",
+          sector_id: null,
+          agent_id: null,
+          run_id: null,
+          process_run_id: null,
+        },
+      ]);
       expect((await pg.query("select id from ai_execution_grants where id = 'gr_1'")).rows).toEqual([]);
     } finally {
       await pg.close();
