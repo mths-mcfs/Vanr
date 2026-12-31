@@ -1194,6 +1194,140 @@ describe("runner scope drift and postgres concurrency", () => {
     expect(afterList.some((entry) => entry.account.id === account.id)).toBe(false);
   });
 
+  test("evaluates both eligibility APIs in one repeatable-read read-only snapshot without torn reads", async () => {
+    for (const mode of ["single", "list"] as const) {
+      const credId = await seedCredential(wsA);
+      const sectorId = await seedSector(wsA, { status: "paused" });
+      const account = await createAiExecutionAccount(opened.db, {
+        workspaceId: wsA,
+        actorUserId: ownerId,
+        label: `Snapshot-${mode}`,
+        kind: "api_credential",
+        credentialId: credId,
+        sharing: "workspace",
+      });
+      await setOwnerWorkspaceConsent(opened.db, {
+        workspaceId: wsA,
+        accountId: account.id,
+        actorUserId: ownerId,
+        now: t0,
+      });
+      await grantAiExecutionAccount(opened.db, {
+        workspaceId: wsA,
+        accountId: account.id,
+        actorUserId: ownerId,
+        sectorId,
+        purposes: ["sector"],
+        now: t1,
+      });
+
+      let txConfig: unknown = null;
+      let rawSelects = 0;
+      let interleaved: Promise<void> | null = null;
+      const runConcurrentMutation = async () => {
+        await revokeOwnerConsent(opened.db, {
+          workspaceId: wsA,
+          accountId: account.id,
+          actorUserId: ownerId,
+          now: t2,
+        });
+        await opened.db
+          .update(schema.sectors)
+          .set({ status: "active" })
+          .where(and(eq(schema.sectors.id, sectorId), eq(schema.sectors.workspaceId, wsA)));
+      };
+
+      const rawDb = opened.db;
+      const dbProxy = new Proxy(rawDb, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return (cb: (tx: unknown) => Promise<unknown>, config?: unknown) => {
+              txConfig = config;
+              return target.transaction(async (tx) => {
+                let txSelects = 0;
+                const txProxy = new Proxy(tx, {
+                  get(txTarget, txProp, txReceiver) {
+                    if (txProp === "select") {
+                      return (...args: unknown[]) => {
+                        txSelects += 1;
+                        const builder = (txTarget.select as (...a: unknown[]) => unknown)(...args);
+                        if (txSelects === 1 && !interleaved) {
+                          interleaved = runConcurrentMutation();
+                        }
+                        return builder;
+                      };
+                    }
+                    const value = Reflect.get(txTarget, txProp, txReceiver);
+                    return typeof value === "function" ? value.bind(txTarget) : value;
+                  },
+                });
+                return cb(txProxy);
+              }, config as never);
+            };
+          }
+          if (prop === "select") {
+            return (...args: unknown[]) => {
+              rawSelects += 1;
+              const builder = (target.select as (...a: unknown[]) => unknown)(...args) as {
+                from: (...a: unknown[]) => { where: (...w: unknown[]) => Promise<unknown> };
+              };
+              if (rawSelects === 1) {
+                return {
+                  from: (...fromArgs: unknown[]) => {
+                    const fromRes = builder.from(...fromArgs);
+                    return {
+                      where: async (...whereArgs: unknown[]) => {
+                        const rows = await fromRes.where(...whereArgs);
+                        await runConcurrentMutation();
+                        return rows;
+                      },
+                    };
+                  },
+                };
+              }
+              return builder;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+
+      if (mode === "single") {
+        const res = await canUseAiExecutionAccount(dbProxy, {
+          workspaceId: wsA,
+          accountId: account.id,
+          purpose: "sector",
+          sectorId,
+          actorUserId: ownerId,
+        });
+        expect(res).toEqual({ ok: false, reason: "sector_unavailable" });
+      } else {
+        const res = await listEligibleAccountsForPurpose(dbProxy, {
+          workspaceId: wsA,
+          purpose: "sector",
+          sectorId,
+          actorUserId: ownerId,
+        });
+        expect(res.some((entry) => entry.account.id === account.id)).toBe(false);
+      }
+
+      if (interleaved) await interleaved;
+      expect(rawSelects).toBe(0);
+      expect(txConfig).toEqual({ isolationLevel: "repeatable read", accessMode: "read only" });
+
+      expect(
+        await canUseAiExecutionAccount(opened.db, {
+          workspaceId: wsA,
+          accountId: account.id,
+          purpose: "sector",
+          sectorId,
+          actorUserId: ownerId,
+        }),
+      ).toEqual({ ok: false, reason: "owner_consent_revoked" });
+    }
+  });
+
   test.skipIf(!TEST_POSTGRES_URL)(
     "serializes concurrent grants idempotently and avoids deadlocks against membership mutations on Postgres",
     async () => {

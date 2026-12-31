@@ -499,8 +499,12 @@ export async function revokeAiExecutionGrant(
   });
 }
 
+function inReadSnapshot<T>(db: Db, fn: (tx: Tx) => Promise<T>): Promise<T> {
+  return db.transaction(fn, { isolationLevel: "repeatable read", accessMode: "read only" });
+}
+
 async function evaluateAccountsBatch(
-  db: Db,
+  tx: Tx,
   accountRows: readonly AccountRow[],
   query: {
     workspaceId: string;
@@ -517,46 +521,46 @@ async function evaluateAccountsBatch(
   const accountIds = accountRows.map((r) => r.id);
   const memberIds = uniqueIds([...accountRows.map((r) => r.ownerUserId), actorUserId]);
 
-  const [credRows, runnerRows, grantRows, memberRows, sectorRows] = await Promise.all([
-    credIds.length
-      ? db
-          .select({ id: creds.id })
-          .from(creds)
-          .where(and(eq(creds.workspaceId, workspaceId), inArray(creds.id, credIds), isNull(creds.revokedAt)))
-      : [],
-    runnerIds.length
-      ? db
-          .select({ id: runners.id, scope: runners.scope, pairedByUserId: runners.pairedByUserId })
-          .from(runners)
-          .where(
-            and(
-              eq(runners.workspaceId, workspaceId),
-              inArray(runners.id, runnerIds),
-              isNull(runners.revokedAt),
-              isNull(runners.removedAt),
-            ),
-          )
-      : [],
-    accountIds.length
-      ? db
-          .select()
-          .from(grants)
-          .where(
-            and(
-              eq(grants.workspaceId, workspaceId),
-              inArray(grants.accountId, accountIds),
-              isNull(grants.revokedAt),
-            ),
-          )
-      : [],
-    memberIds.length
-      ? db
-          .select({ id: members.userId })
-          .from(members)
-          .where(and(eq(members.workspaceId, workspaceId), inArray(members.userId, memberIds)))
-      : [],
+  const credRows = credIds.length
+    ? await tx
+        .select({ id: creds.id })
+        .from(creds)
+        .where(and(eq(creds.workspaceId, workspaceId), inArray(creds.id, credIds), isNull(creds.revokedAt)))
+    : [];
+  const runnerRows = runnerIds.length
+    ? await tx
+        .select({ id: runners.id, scope: runners.scope, pairedByUserId: runners.pairedByUserId })
+        .from(runners)
+        .where(
+          and(
+            eq(runners.workspaceId, workspaceId),
+            inArray(runners.id, runnerIds),
+            isNull(runners.revokedAt),
+            isNull(runners.removedAt),
+          ),
+        )
+    : [];
+  const grantRows = accountIds.length
+    ? await tx
+        .select()
+        .from(grants)
+        .where(
+          and(
+            eq(grants.workspaceId, workspaceId),
+            inArray(grants.accountId, accountIds),
+            isNull(grants.revokedAt),
+          ),
+        )
+    : [];
+  const memberRows = memberIds.length
+    ? await tx
+        .select({ id: members.userId })
+        .from(members)
+        .where(and(eq(members.workspaceId, workspaceId), inArray(members.userId, memberIds)))
+    : [];
+  const sectorRows =
     sectorId !== null
-      ? db
+      ? await tx
           .select({ id: sectors.id })
           .from(sectors)
           .where(
@@ -567,8 +571,7 @@ async function evaluateAccountsBatch(
               eq(sectors.status, "active"),
             ),
           )
-      : [],
-  ]);
+      : [];
 
   const liveCredentials = new Set(credRows.map((r) => r.id));
   const liveRunners = new Map<string, LiveRunnerInfo>(runnerRows.map((r) => [r.id, r]));
@@ -604,13 +607,15 @@ export async function canUseAiExecutionAccount(
 ): Promise<AiAccountAccessResult> {
   const parsed = accessCheckSchema.safeParse(input);
   if (!parsed.success) return { ok: false, reason: "invalid_input" };
-  const [account] = await db
-    .select()
-    .from(accounts)
-    .where(accountWhere(parsed.data.workspaceId, parsed.data.accountId));
-  if (!account) return { ok: false, reason: "not_found" };
-  const [evaluated] = await evaluateAccountsBatch(db, [account], parsed.data);
-  return evaluated?.result ?? { ok: false, reason: "not_found" };
+  return inReadSnapshot(db, async (tx) => {
+    const [account] = await tx
+      .select()
+      .from(accounts)
+      .where(accountWhere(parsed.data.workspaceId, parsed.data.accountId));
+    if (!account) return { ok: false, reason: "not_found" };
+    const [evaluated] = await evaluateAccountsBatch(tx, [account], parsed.data);
+    return evaluated?.result ?? { ok: false, reason: "not_found" };
+  });
 }
 
 export async function listEligibleAccountsForPurpose(
@@ -619,25 +624,27 @@ export async function listEligibleAccountsForPurpose(
 ): Promise<EligibleAiAccount[]> {
   const parsed = listEligibleSchema.safeParse(input);
   if (!parsed.success) return [];
-  const accountRows = await db
-    .select()
-    .from(accounts)
-    .where(and(eq(accounts.workspaceId, parsed.data.workspaceId), eq(accounts.status, "active")));
-  if (accountRows.length === 0) return [];
-  const rank = (item: EligibleAiAccount) => (!item.grant ? 2 : item.grant.sectorId !== null ? 0 : 1);
-  const evaluated = await evaluateAccountsBatch(db, accountRows, parsed.data);
-  return evaluated
-    .flatMap(({ account, result }) =>
-      result.ok
-        ? [
-            {
-              item: { account: result.account, grant: result.grant },
-              createdAt: account.createdAt,
-              id: account.id,
-            },
-          ]
-        : [],
-    )
-    .sort((a, b) => rank(a.item) - rank(b.item) || compareByAge(a, b))
-    .map((entry) => entry.item);
+  return inReadSnapshot(db, async (tx) => {
+    const accountRows = await tx
+      .select()
+      .from(accounts)
+      .where(and(eq(accounts.workspaceId, parsed.data.workspaceId), eq(accounts.status, "active")));
+    if (accountRows.length === 0) return [];
+    const rank = (item: EligibleAiAccount) => (!item.grant ? 2 : item.grant.sectorId !== null ? 0 : 1);
+    const evaluated = await evaluateAccountsBatch(tx, accountRows, parsed.data);
+    return evaluated
+      .flatMap(({ account, result }) =>
+        result.ok
+          ? [
+              {
+                item: { account: result.account, grant: result.grant },
+                createdAt: account.createdAt,
+                id: account.id,
+              },
+            ]
+          : [],
+      )
+      .sort((a, b) => rank(a.item) - rank(b.item) || compareByAge(a, b))
+      .map((entry) => entry.item);
+  });
 }
