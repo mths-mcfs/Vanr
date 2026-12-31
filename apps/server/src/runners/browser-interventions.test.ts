@@ -2157,16 +2157,12 @@ describe("stranded runner lease recovery under prolonged saturation", () => {
     expect(currentOwner).toBe(acq1.lease.id);
 
     mode = "healthy";
-    const recoveredFromMemory = await recoverStrandedRunnerLeases(deps, {
+    await reconcileStrandedRunnerLeases(deps, {
       workspaceId: fix.workspaceId,
       sectorId: fix.sectorId,
       runnerId: fix.runnerId,
-      profileId: fix.profile.id,
-      profileKey: fix.profile.profileKey,
-      currentLeaseId: "bsl_after_sat",
-      currentGeneration: 600,
+      now: at(1_100),
     });
-    expect(recoveredFromMemory).toBe(true);
     expect(currentOwner).toBeNull();
     expect(closedOwners).toEqual([acq1.lease.id]);
 
