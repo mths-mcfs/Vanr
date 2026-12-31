@@ -1,12 +1,15 @@
 import type { ActorRef, BaseLinkedRow, RiskReason, TrustPromotion } from "@vanr/contract";
+import type { Filter, Sort } from "@vanr/core/bases/view";
+import type { PropDef } from "@vanr/core/props";
 import { type Db, insertDomainEvent, schema } from "@vanr/engine/db";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, count, eq, inArray, sql } from "drizzle-orm";
 import type { AppDeps, WorkspaceMember } from "../context";
 import { pgCode } from "../db-errors";
 import { conflict, notFound } from "../http";
 import { reindexRows } from "../search-index";
 import { type BaseViewer, viewerOfMember } from "./access";
 import {
+  linkedTitlesWithTrust,
   namesOf,
   normalizeRowProps,
   type RowRow,
@@ -17,7 +20,8 @@ import {
   toRow,
 } from "./core";
 import { redactRowComputed, relationDerivedPropIds, unreadableDerivedPropIds } from "./derived-access";
-import { type Linked, loadLinked } from "./links";
+import { hasPendingLinkedDirty, type Linked, loadLinked } from "./links";
+import { queryRows } from "./query";
 import { publishRows } from "./realtime";
 
 const { dbDatabases, dbTables, dbRows, domainEvents } = schema;
@@ -119,45 +123,171 @@ export async function loadPendingLinked(
   return loadLinked(tx, table, rows, signal, viewer);
 }
 
-export async function promotedLinkedRowIds(
+export function withRelationDerivedHidden(
+  defs: readonly PropDef[],
+  hiddenProps: ReadonlySet<string>,
+): ReadonlySet<string> {
+  const relDerived = relationDerivedPropIds(defs);
+  if (!relDerived.size) return hiddenProps;
+  const merged = new Set(hiddenProps);
+  for (const id of relDerived) merged.add(id);
+  return merged;
+}
+
+export async function selectAllTableRows(tx: Tx, tableId: string, maxRows: number) {
+  return tx
+    .select({
+      id: dbRows.id,
+      workspaceId: dbRows.workspaceId,
+      tableId: dbRows.tableId,
+      position: dbRows.position,
+      props: dbRows.props,
+      computed: dbRows.computed,
+      version: dbRows.version,
+      calcVersion: dbRows.calcVersion,
+      untrusted: dbRows.untrusted,
+      createdBy: dbRows.createdBy,
+      editedBy: dbRows.editedBy,
+      createdAt: dbRows.createdAt,
+      editedAt: dbRows.editedAt,
+    })
+    .from(dbRows)
+    .where(eq(dbRows.tableId, tableId))
+    .limit(maxRows + 1);
+}
+
+export async function hasStaleLinkedProvenanceRisk(
   tx: Tx,
-  table: Pick<TableRow, "workspaceId" | "defs" | "calcDoneVersion" | "calcVersion">,
-  rows: readonly Pick<RowRow, "props" | "calcVersion">[],
-  linked: Readonly<Record<string, BaseLinkedRow>>,
-  readableTableIds: ReadonlySet<string>,
+  table: Pick<TableRow, "id" | "workspaceId" | "defs" | "calcDoneVersion" | "calcVersion">,
   hasPendingDirty: boolean,
-): Promise<Set<string>> {
-  const out = new Set<string>();
-  if (!rows.length || !needsLinkedRecompute(table, rows, hasPendingDirty)) return out;
-  const ids = new Set<string>();
-  for (const rel of table.defs) {
-    if (rel.type !== "relation" || !rel.relation || !readableTableIds.has(rel.relation.tableId)) continue;
-    for (const row of rows) {
-      const v = row.props[rel.id];
-      if (!Array.isArray(v)) continue;
-      for (const id of v) {
-        if (typeof id !== "string") continue;
-        const entry = linked[id];
-        if (entry && entry.tableId === rel.relation.tableId) ids.add(id);
+): Promise<boolean> {
+  if (!relationDerivedPropIds(table.defs).size) return false;
+  if (!hasPendingDirty && table.calcDoneVersion >= table.calcVersion) return false;
+  const rels: { id: string; tableId: string }[] = [];
+  for (const d of table.defs) {
+    if (d.type === "relation" && d.relation) rels.push({ id: d.id, tableId: d.relation.tableId });
+  }
+  const targetTableIds = [...new Set(rels.map((r) => r.tableId))];
+  if (!targetTableIds.length) return false;
+  const [promoted] = await tx
+    .select({ id: domainEvents.id })
+    .from(domainEvents)
+    .where(
+      and(
+        eq(domainEvents.workspaceId, table.workspaceId),
+        eq(domainEvents.type, "base.row_trust_promoted"),
+        inArray(sql<string>`(${domainEvents.payload} ->> 'tableId')`, targetTableIds),
+      ),
+    )
+    .limit(1);
+  if (promoted) return true;
+  const [untrustedTarget] = await tx
+    .select({ id: dbRows.id })
+    .from(dbRows)
+    .where(
+      and(
+        eq(dbRows.workspaceId, table.workspaceId),
+        inArray(dbRows.tableId, targetTableIds),
+        eq(dbRows.untrusted, true),
+      ),
+    )
+    .limit(1);
+  if (untrustedTarget) return true;
+  for (const rel of rels) {
+    const res = await tx.execute(sql`
+      select 1
+      from ${dbRows} r,
+        jsonb_array_elements_text(
+          case when jsonb_typeof(r.props -> ${rel.id}::text) = 'array' then r.props -> ${rel.id}::text else '[]'::jsonb end
+        ) as ref(id)
+      where r.table_id = ${table.id}
+        and not exists (
+          select 1 from ${dbRows} t
+          where t.id = ref.id and t.table_id = ${rel.tableId}
+        )
+      limit 1
+    `);
+    const rows = Array.isArray(res) ? res : (res as { rows?: unknown[] }).rows;
+    if (rows && rows.length > 0) return true;
+  }
+  return false;
+}
+
+export async function loadBaseDisplaySnapshot(
+  db: Db,
+  tableId: string,
+  baseId: string,
+  viewer: BaseViewer,
+  q: { filter: Filter | null; sorts?: Sort[]; search?: string; limit: number; cursor: string | null },
+  opts: {
+    nowMs: number;
+    me: ActorRef;
+    signal: AbortSignal;
+    maxRecomputeRows: number;
+    filterLinked?: (tx: Tx, linked: Record<string, BaseLinkedRow>) => Promise<Record<string, BaseLinkedRow>>;
+  },
+) {
+  return db.transaction(
+    async (tx) => {
+      const activeTable = await tableIn(tx, viewer, baseId, tableId);
+      const names = await namesOf(tx, viewer.workspaceId);
+      const hiddenProps = await unreadableDerivedPropIds(tx, activeTable, viewer);
+      const hasPendingDirty = await hasPendingLinkedDirty(tx, activeTable, opts.signal);
+      const needsRecompute =
+        relationDerivedPropIds(activeTable.defs).size > 0 &&
+        (hasPendingDirty || activeTable.calcDoneVersion < activeTable.calcVersion);
+
+      if (needsRecompute) {
+        const [counted] = await tx
+          .select({ n: count() })
+          .from(dbRows)
+          .where(eq(dbRows.tableId, activeTable.id));
+        if (Number(counted?.n ?? 0) <= opts.maxRecomputeRows) {
+          const allRows = await selectAllTableRows(tx, activeTable.id, opts.maxRecomputeRows);
+          if (allRows.length <= opts.maxRecomputeRows) {
+            const linkedRows = await loadLinked(tx, activeTable, allRows, opts.signal, viewer);
+            const readableTableIds = new Set(linkedRows.tables.keys());
+            const rawLinked = titlesFromLinked(linkedRows, readableTableIds);
+            const linked = opts.filterLinked ? await opts.filterLinked(tx, rawLinked) : rawLinked;
+            return {
+              mode: "memory" as const,
+              table: activeTable,
+              names,
+              hiddenProps,
+              hasPendingDirty,
+              allRows,
+              linkedRows,
+              readableTableIds,
+              linked,
+            };
+          }
+        }
       }
-    }
-  }
-  if (!ids.size) return out;
-  const allIds = [...ids];
-  for (let i = 0; i < allIds.length; i += 500) {
-    const events = await tx
-      .select({ subjectId: domainEvents.subjectId })
-      .from(domainEvents)
-      .where(
-        and(
-          eq(domainEvents.workspaceId, table.workspaceId),
-          eq(domainEvents.type, "base.row_trust_promoted"),
-          inArray(domainEvents.subjectId, allIds.slice(i, i + 500)),
-        ),
-      );
-    for (const e of events) if (e.subjectId) out.add(e.subjectId);
-  }
-  return out;
+
+      const staleRisk = await hasStaleLinkedProvenanceRisk(tx, activeTable, hasPendingDirty);
+      const queryHiddenProps = staleRisk
+        ? withRelationDerivedHidden(activeTable.defs, hiddenProps)
+        : hiddenProps;
+      const page = await queryRows(tx, activeTable, q, {
+        now: opts.nowMs,
+        me: opts.me,
+        hiddenProps: queryHiddenProps,
+      });
+      const lt = await linkedTitlesWithTrust(tx, activeTable, page.rows, viewer);
+      const linked = opts.filterLinked ? await opts.filterLinked(tx, lt.linked) : lt.linked;
+      return {
+        mode: "sql" as const,
+        table: activeTable,
+        names,
+        hiddenProps: queryHiddenProps,
+        hasPendingDirty,
+        page,
+        lt,
+        linked,
+      };
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
 }
 
 export function hideStaleMissingLinkDerived(
@@ -167,7 +297,6 @@ export function hideStaleMissingLinkDerived(
   linked: Readonly<Record<string, BaseLinkedRow>>,
   readableTableIds: ReadonlySet<string>,
   hasPendingDirty: boolean,
-  suppressedLinkedIds?: ReadonlySet<string>,
 ): ReadonlySet<string> {
   const linkedChangesPending =
     hasPendingDirty || table.calcDoneVersion < table.calcVersion || row.calcVersion < table.calcVersion;
@@ -179,10 +308,8 @@ export function hideStaleMissingLinkDerived(
     for (const id of ids) {
       if (typeof id !== "string") continue;
       const entry = linked[id];
-      if (!entry || entry.tableId !== rel.relation.tableId || suppressedLinkedIds?.has(id)) {
-        const merged = new Set(hiddenProps);
-        for (const propId of relationDerivedPropIds(table.defs)) merged.add(propId);
-        return merged;
+      if (!entry || entry.tableId !== rel.relation.tableId) {
+        return withRelationDerivedHidden(table.defs, hiddenProps);
       }
     }
   }
@@ -197,7 +324,6 @@ export function prepareBaseDisplayRows<T extends Pick<RowRow, "props" | "compute
   readableTableIds: ReadonlySet<string>,
   hasPendingDirty: boolean,
   normalizeStale: boolean,
-  suppressedLinkedIds?: ReadonlySet<string>,
 ): T[] {
   const stale = normalizeStale && table.calcDoneVersion < table.calcVersion;
   return rows.map((row) => {
@@ -212,7 +338,6 @@ export function prepareBaseDisplayRows<T extends Pick<RowRow, "props" | "compute
       linked,
       readableTableIds,
       hasPendingDirty,
-      suppressedLinkedIds,
     );
     return redactRowComputed(normalized, rowHidden, table);
   });

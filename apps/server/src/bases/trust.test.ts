@@ -797,6 +797,21 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
       expect(cappedOut.isError).toBe(false);
       expect(cappedOut.content).not.toContain("HoursSum");
 
+      const filterNormalDel = await run.call("query_base", {
+        base: hostBase.id,
+        filter: { prop: "HoursSum", op: "eq", value: 7 },
+      });
+      expect(filterNormalDel.isError).toBe(false);
+      expect(filterNormalDel.content).toContain("0 rows match");
+
+      const filterCappedDel = await run.call(
+        "query_base",
+        { base: hostBase.id, filter: { prop: "HoursSum", op: "eq", value: 7 } },
+        { pureRead: true, pureReadRecomputeMaxRows: 0 },
+      );
+      expect(filterCappedDel.isError).toBe(false);
+      expect(filterCappedDel.content).toContain("0 rows match");
+
       const conflictAfterDelete = await run.call("upsert_base_rows", {
         base: hostBase.id,
         rows: [{ id: hostRow.id, parentVersion: hostRow.version, values: { Name: "StaleAfterDelete" } }],
@@ -894,6 +909,29 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
       expect(normalOut.content).toContain('"HoursSum":"42"');
       expect(normalOut.content).not.toContain('"HoursSum":"7"');
 
+      const staleFilterNormal = await run.call("query_base", {
+        base: hostBase.id,
+        filter: { prop: "HoursSum", op: "eq", value: 7 },
+      });
+      expect(staleFilterNormal.isError).toBe(false);
+      expect(staleFilterNormal.content).toContain("0 rows match");
+
+      const freshFilterNormal = await run.call("query_base", {
+        base: hostBase.id,
+        filter: { prop: "HoursSum", op: "eq", value: 42 },
+      });
+      expect(freshFilterNormal.isError).toBe(false);
+      expect(freshFilterNormal.content).toContain("1 rows match");
+      expect(freshFilterNormal.content).toContain('"HoursSum":"42"');
+
+      const staleFilterNormalCapped = await run.call(
+        "query_base",
+        { base: hostBase.id, filter: { prop: "HoursSum", op: "eq", value: 7 } },
+        { pureReadRecomputeMaxRows: 0 },
+      );
+      expect(staleFilterNormalCapped.isError).toBe(false);
+      expect(staleFilterNormalCapped.content).toContain("0 rows match");
+
       const cappedRisk = new RiskTracker();
       const cappedOut = await run.call(
         "query_base",
@@ -903,6 +941,14 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
       expect(cappedOut.isError).toBe(false);
       expect(cappedRisk.flags.has("A")).toBe(false);
       expect(cappedOut.content).not.toContain("HoursSum");
+
+      const staleFilterCapped = await run.call(
+        "query_base",
+        { base: hostBase.id, filter: { prop: "HoursSum", op: "eq", value: 7 } },
+        { pureRead: true, pureReadRecomputeMaxRows: 0 },
+      );
+      expect(staleFilterCapped.isError).toBe(false);
+      expect(staleFilterCapped.content).toContain("0 rows match");
 
       const conflictRisk = new RiskTracker();
       const conflictOut = await run.call(
@@ -931,10 +977,26 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
           return {
             ok: true,
             runId: newId("run"),
-            content: [{ type: "tool_use", id: "tu_q", name: "query_base", input: { base: hostBase.id } }],
+            content: [
+              { type: "tool_use", id: "tu_q", name: "query_base", input: { base: hostBase.id } },
+              {
+                type: "tool_use",
+                id: "tu_f",
+                name: "query_base",
+                input: { base: hostBase.id, filter: { prop: "HoursSum", op: "eq", value: 7 } },
+              },
+            ],
             raw: undefined,
             text: "",
-            toolUses: [{ type: "tool_use", id: "tu_q", name: "query_base", input: { base: hostBase.id } }],
+            toolUses: [
+              { type: "tool_use", id: "tu_q", name: "query_base", input: { base: hostBase.id } },
+              {
+                type: "tool_use",
+                id: "tu_f",
+                name: "query_base",
+                input: { base: hostBase.id, filter: { prop: "HoursSum", op: "eq", value: 7 } },
+              },
+            ],
             stop: "tool_use",
             usage: { inputTokens: 10, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 10 },
             costUsd: 0,
@@ -979,6 +1041,7 @@ describe("bases untrusted provenance, Flag A reads, and human promotion", () => 
         expect(subRisk.flags.has("A")).toBe(false);
         expect(seenResults.join("\n")).toContain('"HoursSum":"42"');
         expect(seenResults.join("\n")).not.toContain('"HoursSum":"7"');
+        expect(seenResults.join("\n")).toContain("0 rows match");
       } finally {
         spy.mockRestore();
       }

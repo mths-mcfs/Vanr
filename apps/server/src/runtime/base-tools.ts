@@ -22,12 +22,15 @@ import { redactRowComputed, unreadableDerivedPropIds } from "../bases/derived-ac
 import { hasPendingLinkedDirty, linkedRollupStatus, loadLinked } from "../bases/links";
 import { type InMemoryRow, queryRows, queryRowsInMemory } from "../bases/query";
 import {
+  hasStaleLinkedProvenanceRisk,
   linkedUntrustedFromMemory,
+  loadBaseDisplaySnapshot,
   loadPendingLinked,
   prepareBaseDisplayRows,
-  promotedLinkedRowIds,
+  selectAllTableRows,
   titlesFromLinked,
   untrustedBaseReads,
+  withRelationDerivedHidden,
 } from "../bases/trust";
 import { computeRowsInMemory, refreshVolatile, rewriteRows, touchDatabase } from "../bases/write";
 import { HttpError } from "../http";
@@ -279,54 +282,63 @@ export async function queryBaseDisplayRows(
     me: ActorRef;
     signal: AbortSignal;
     normalizeStale: boolean;
+    maxRecomputeRows?: number;
     filterLinked?: (tx: Tx, linked: Record<string, BaseLinkedRow>) => Promise<Record<string, BaseLinkedRow>>;
   },
 ) {
   const snap = await domain(
-    db.transaction(
-      async (tx) => {
-        const activeTable = await tableIn(tx, viewer, baseId, table.id);
-        const names = await namesOf(tx, viewer.workspaceId);
-        const hiddenProps = await unreadableDerivedPropIds(tx, activeTable, viewer);
-        const hasPendingDirty = await hasPendingLinkedDirty(tx, activeTable, opts.signal);
-        const page = await queryRows(tx, activeTable, q, {
-          now: opts.nowDate.getTime(),
-          me: opts.me,
-          hiddenProps,
-        });
-        const lt = await linkedTitlesWithTrust(tx, activeTable, page.rows, viewer);
-        const linked = opts.filterLinked ? await opts.filterLinked(tx, lt.linked) : lt.linked;
-        const linkedRows = await loadPendingLinked(
-          tx,
-          activeTable,
-          page.rows,
-          hasPendingDirty,
-          opts.signal,
-          viewer,
-        );
-        return { table: activeTable, names, hiddenProps, hasPendingDirty, page, lt, linked, linkedRows };
-      },
-      { isolationLevel: "repeatable read", accessMode: "read only" },
-    ),
+    loadBaseDisplaySnapshot(db, table.id, baseId, viewer, q, {
+      nowMs: opts.nowDate.getTime(),
+      me: opts.me,
+      signal: opts.signal,
+      maxRecomputeRows: opts.maxRecomputeRows ?? PURE_READ_RECOMPUTE_MAX_ROWS,
+      filterLinked: opts.filterLinked,
+    }),
   );
-  const rows = snap.linkedRows
-    ? await computeRowsInMemory(db, snap.table, snap.page.rows, {
+  if (snap.mode === "memory") {
+    const freshRows = await computeRowsInMemory(db, snap.table, snap.allRows, {
+      now: opts.nowDate.getTime(),
+      names: snap.names,
+      signal: opts.signal,
+      linked: snap.linkedRows,
+    });
+    const page = await domain(
+      queryRowsInMemory(snap.table, freshRows, q, {
         now: opts.nowDate.getTime(),
-        names: snap.names,
+        me: opts.me,
         signal: opts.signal,
-        linked: snap.linkedRows,
-      })
-    : snap.page.rows;
+        hiddenProps: snap.hiddenProps,
+      }),
+    );
+    const lt = linkedUntrustedFromMemory(snap.table, page.rows, snap.linkedRows, snap.readableTableIds);
+    const displayRows = prepareBaseDisplayRows(
+      snap.table,
+      page.rows,
+      snap.hiddenProps,
+      snap.linked,
+      snap.readableTableIds,
+      snap.hasPendingDirty,
+      opts.normalizeStale,
+    );
+    return { table: snap.table, names: snap.names, linked: snap.linked, page, lt, displayRows };
+  }
   const displayRows = prepareBaseDisplayRows(
     snap.table,
-    rows,
+    snap.page.rows,
     snap.hiddenProps,
     snap.linked,
     snap.lt.readableTableIds,
     snap.hasPendingDirty,
     opts.normalizeStale,
   );
-  return { ...snap, displayRows };
+  return {
+    table: snap.table,
+    names: snap.names,
+    linked: snap.linked,
+    page: snap.page,
+    lt: snap.lt,
+    displayRows,
+  };
 }
 
 const queryBase = define({
@@ -376,7 +388,13 @@ const queryBase = define({
         found.base.id,
         viewer,
         { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
-        { nowDate, me: self(ctx), signal: ctx.signal, normalizeStale: false },
+        {
+          nowDate,
+          me: self(ctx),
+          signal: ctx.signal,
+          normalizeStale: false,
+          maxRecomputeRows: ctx.pureReadRecomputeMaxRows,
+        },
       );
       const reads = untrustedBaseReads(found.base.id, snap.page.rows, snap.lt.untrustedBaseIds);
       for (const r of reads) ctx.risk.raise(r);
@@ -432,32 +450,27 @@ const queryBase = define({
           throwIfAborted(ctx.signal);
 
           const sqlFallback = async (skippedStaleReason: string | null) => {
+            const staleRisk = await hasStaleLinkedProvenanceRisk(tx, table, hasPendingDirty);
+            const queryHiddenProps = staleRisk
+              ? withRelationDerivedHidden(table.defs, hiddenProps)
+              : hiddenProps;
             const page = await queryRows(
               tx,
               table,
               { filter, sorts, search: input.search, limit: input.limit, cursor: input.cursor ?? null },
-              { now: nowDate.getTime(), me: self(ctx), hiddenProps },
+              { now: nowDate.getTime(), me: self(ctx), hiddenProps: queryHiddenProps },
             );
             const linkedTrust = await linkedTitlesWithTrust(tx, table, page.rows, viewer);
-            const suppressedLinkedIds = await promotedLinkedRowIds(
-              tx,
-              table,
-              page.rows,
-              linkedTrust.linked,
-              linkedTrust.readableTableIds,
-              hasPendingDirty,
-            );
             return {
               mode: "sql" as const,
               baseId: found.base.id,
               table,
               names,
-              hiddenProps,
+              hiddenProps: queryHiddenProps,
               volatileStale,
               linkedStaleReason,
               skippedStaleReason,
               hasPendingDirty,
-              suppressedLinkedIds,
               page,
               ...linkedTrust,
             };
@@ -475,25 +488,7 @@ const queryBase = define({
                 `recomputation skipped (${totalTableRows} rows exceeds pure-read cap of ${maxRecomputeRows})`,
               );
             }
-            const allRows = await tx
-              .select({
-                id: dbRows.id,
-                workspaceId: dbRows.workspaceId,
-                tableId: dbRows.tableId,
-                position: dbRows.position,
-                props: dbRows.props,
-                computed: dbRows.computed,
-                version: dbRows.version,
-                calcVersion: dbRows.calcVersion,
-                untrusted: dbRows.untrusted,
-                createdBy: dbRows.createdBy,
-                editedBy: dbRows.editedBy,
-                createdAt: dbRows.createdAt,
-                editedAt: dbRows.editedAt,
-              })
-              .from(dbRows)
-              .where(eq(dbRows.tableId, table.id))
-              .limit(maxRecomputeRows + 1);
+            const allRows = await selectAllTableRows(tx, table.id, maxRecomputeRows);
             throwIfAborted(ctx.signal);
             if (allRows.length > maxRecomputeRows) {
               return sqlFallback(
@@ -584,7 +579,6 @@ const queryBase = define({
             snap.readableTableIds,
             snap.hasPendingDirty,
             true,
-            snap.suppressedLinkedIds,
           )
         : page.rows.map((r) => redactRowComputed(r, snap.hiddenProps, snap.table));
     const content = [

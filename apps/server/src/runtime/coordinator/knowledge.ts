@@ -1,5 +1,5 @@
 // Requester ACLs, pinned schema version, and commit-time auth checks.
-import { type ActorRef, type BaseViewType, can } from "@vanr/contract";
+import { type ActorRef, type BaseViewType, can, type RiskReason } from "@vanr/contract";
 import { VIEW_TYPES, type ViewConfig } from "@vanr/core/bases/view";
 import { resolveProp } from "@vanr/core/formula/index";
 import { checkDefs, isStorable, type PropDef } from "@vanr/core/props";
@@ -19,6 +19,7 @@ import {
   type PromotionReport,
 } from "../../wiki/checks";
 import { type PromotionOutcome, promotePage, requireGovernorOf } from "../../wiki/official";
+import { wikiUntrustedReadReasons } from "../../wiki/trust";
 import { createWatcher, listWatchers, watcherQuery } from "../../wiki/watchers";
 import { isTipOfficial, viewerOf, type WikiRow } from "../../wiki/wiki";
 import { toFilter } from "../base-tools";
@@ -391,16 +392,26 @@ export function reportLines(report: PromotionReport): string[] {
 async function planPromotion(
   ctx: ToolContext,
   input: PromoteInput,
-): Promise<{ payload: PlannedPromotion; page?: WikiRow; report?: PromotionReport; scope?: string }> {
+): Promise<{
+  payload: PlannedPromotion;
+  page?: WikiRow;
+  report?: PromotionReport;
+  scope?: string;
+  reads: RiskReason[];
+}> {
+  let reads: RiskReason[] = [];
   try {
     const r = await coordinatorRequester(ctx);
     const me = await memberOf(ctx, r);
     const page = await readablePage(ctx, r, input.page);
-    if (isTipOfficial(page)) return { payload: { refused: `"${page.title}" is already official.` } };
+    reads = wikiUntrustedReadReasons(page);
+    for (const reason of reads) ctx.risk.raise(reason);
+    if (isTipOfficial(page)) return { payload: { refused: `"${page.title}" is already official.` }, reads };
     if (input.override && !input.reason)
-      return { payload: { refused: "Say why the page is promoted over its conflicts (reason)." } };
+      return { payload: { refused: "Say why the page is promoted over its conflicts (reason)." }, reads };
     await domain(requireGovernorOf(ctx.deps, page, me));
-    if (page.locked && !can(r.role, "configure")) return { payload: { refused: "This page is locked." } };
+    if (page.locked && !can(r.role, "configure"))
+      return { payload: { refused: "This page is locked." }, reads };
     const report = await checkWikiPromotion(ctx.deps, page, viewerOf(me), {
       model: () => ctx.deps.runtime.providerForWorkspace(ctx.workspaceId),
     });
@@ -414,6 +425,7 @@ async function planPromotion(
             "Not promoted while these conflicts stand (ask again with override and a reason).",
           ].join("\n"),
         },
+        reads,
       };
     const override = blocked && input.override === true;
     const payload = {
@@ -427,9 +439,9 @@ async function planPromotion(
       override,
       reason: override ? (input.reason ?? null) : null,
     };
-    return { payload, page, report, scope: await sectorName(ctx, page.sectorId) };
+    return { payload, page, report, scope: await sectorName(ctx, page.sectorId), reads };
   } catch (err) {
-    if (err instanceof ToolInputError) return { payload: { refused: err.message } };
+    if (err instanceof ToolInputError) return { payload: { refused: err.message }, reads };
     throw err;
   }
 }
@@ -442,9 +454,9 @@ export const promoteWikiPage = () =>
     effect: "K2",
     input: promoteInput,
     async plan(ctx, input) {
-      const { payload, page, report, scope } = await planPromotion(ctx, input);
+      const { payload, page, report, scope, reads } = await planPromotion(ctx, input);
       if ("refused" in payload || !page || !report)
-        return { effect: "K0", destination: { kind: "none" }, payload };
+        return { effect: "K0", destination: { kind: "none" }, payload, ...(reads.length ? { reads } : {}) };
       const findings = reportLines(report);
       const simulated = report.testModel;
       const summaryLines = findings.length
@@ -471,6 +483,7 @@ export const promoteWikiPage = () =>
         // Official policy changes always ask; never remembered.
         policy: "ask",
         payload,
+        ...(reads.length ? { reads } : {}),
         preview: {
           title: `Make "${page.title}" official (v${page.version}) for ${scope}`,
           body: [`Kind: ${page.docKind} · applies to ${scope}`, ...summaryLines, outcome].join("\n"),
@@ -486,6 +499,8 @@ export const promoteWikiPage = () =>
       const r = await coordinatorRequester(ctx);
       const me = await memberOf(ctx, r);
       const page = await readablePage(ctx, r, payload.pageId, true);
+      const reads = wikiUntrustedReadReasons(page);
+      for (const reason of reads) ctx.risk.raise(reason);
       // Recheck official snapshot so approval cannot cover unseen conflicts.
       if ((await officialSnapshot(ctx.deps.db, page, viewerOf(me))) !== payload.officialSnapshot)
         throw new ToolInputError(
@@ -514,8 +529,10 @@ export const promoteWikiPage = () =>
         if (err instanceof HttpError) throw new ToolInputError(err.message);
         throw err;
       }
-      if (out.outcome === "promoted")
-        return `"${page.title}" is official now (v${out.page.version})${out.exception ? ", promoted over its conflicts" : ""}.`;
+      if (out.outcome === "promoted") {
+        const content = `"${page.title}" is official now (v${out.page.version})${out.exception ? ", promoted over its conflicts" : ""}.`;
+        return reads.length ? { content, reads } : content;
+      }
       if (out.outcome === "conflicts")
         return {
           content: [
@@ -523,8 +540,13 @@ export const promoteWikiPage = () =>
             ...reportLines(out.report),
           ].join("\n"),
           isError: true,
+          ...(reads.length ? { reads } : {}),
         };
-      return { content: `"${page.title}" was not promoted.`, isError: true };
+      return {
+        content: `"${page.title}" was not promoted.`,
+        isError: true,
+        ...(reads.length ? { reads } : {}),
+      };
     },
   });
 

@@ -9,8 +9,10 @@ import { SERVER_TEST_MS, signedIn, startTestServer } from "../../test/harness";
 import { memberOf, seedWorkspace } from "../../test/seed";
 import { seedAgent, toolRun } from "../../test/tool-run";
 import { wikiApi } from "../../test/wiki-api";
+import { openDm } from "../channels";
 import { officialPolicies } from "../ci/evaluator";
 import { CONTENT_UNDOERS } from "../content-undo";
+import { promoteWikiPage } from "../runtime/coordinator/knowledge";
 import type { RunningServer } from "../server";
 import { promotePage, wikiTxWriter } from "./official";
 import { promoteTrustInputSchema } from "./trust";
@@ -819,6 +821,75 @@ describe("wiki untrusted provenance, Flag A reads, and human promotion", () => {
       expect(promoteTrustInputSchema.safeParse({ parentVersion: 1, note: "bad\uD800note" }).success).toBe(
         false,
       );
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "coordinator promote_wiki_page raises Flag A on K0 refusal and execution revalidation of untrusted drafts",
+    async () => {
+      const f = await setupWorkspace();
+      const dmId = await openDm(server.deps.db, {
+        workspaceId: f.workspaceId,
+        userId: f.admin.user.id,
+        other: { type: "agent", id: f.agent.id },
+      });
+      const promoTool = promoteWikiPage();
+      const run = await toolRun(server, {
+        workspaceId: f.workspaceId,
+        agent: f.agent,
+        channelId: dmId,
+        asker: f.admin,
+        tools: [promoTool],
+      });
+
+      const brokenDraft = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `UntrustedBroken ${++n}`,
+        body: "See [[missing-untrusted-link]] for details.",
+        author: { type: "agent", id: f.agent.id },
+        untrusted: true,
+        untrustedReason: "email:promo-broken",
+      });
+      const refuseRisk = new RiskTracker();
+      const refused = await run.call("promote_wiki_page", { page: brokenDraft.slug }, { risk: refuseRisk });
+      expect(refused.isError).toBe(true);
+      expect(refused.content).toContain("was not promoted");
+      expect(refused.content).toContain("missing-untrusted-link");
+      expect(refuseRisk.flags.has("A")).toBe(true);
+      expect(refuseRisk.reasons.some((r) => r.source === `wiki:${brokenDraft.slug}`)).toBe(true);
+
+      const cleanDraft = await createPage(server.deps, {
+        workspaceId: f.workspaceId,
+        title: `UntrustedClean ${++n}`,
+        body: "Policy body with no broken links.",
+        author: { type: "agent", id: f.agent.id },
+        untrusted: true,
+        untrustedReason: "email:promo-clean",
+      });
+      const planRisk = new RiskTracker();
+      const planCtx = run.ctx({ risk: planRisk });
+      const planned = await promoTool.plan?.(planCtx, { page: cleanDraft.slug });
+      expect(planRisk.flags.has("A")).toBe(true);
+      expect(planRisk.reasons.some((r) => r.source === `wiki:${cleanDraft.slug}`)).toBe(true);
+      expect(planned?.reads?.some((r) => r.source === `wiki:${cleanDraft.slug}`)).toBe(true);
+
+      const execRisk = new RiskTracker();
+      const execCtx = run.ctx({ risk: execRisk });
+      const execOut = await promoTool.run(
+        execCtx,
+        { page: cleanDraft.slug },
+        { payload: planned?.payload, approved: true },
+      );
+      expect(execRisk.flags.has("A")).toBe(true);
+      expect(execRisk.reasons.some((r) => r.source === `wiki:${cleanDraft.slug}`)).toBe(true);
+      expect(typeof execOut === "string" ? execOut : execOut.content).toContain("is official now");
+
+      const [after] = await server.deps.db
+        .select()
+        .from(knowledgePages)
+        .where(eq(knowledgePages.id, cleanDraft.id));
+      expect(after?.untrusted).toBe(false);
     },
     SERVER_TEST_MS,
   );
