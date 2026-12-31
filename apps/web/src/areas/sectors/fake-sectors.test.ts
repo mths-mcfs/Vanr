@@ -1,5 +1,11 @@
 import type * as T from "@vanr/contract";
-import { can } from "@vanr/contract";
+import {
+  COMMAND_APPROVAL_MODES,
+  COMMAND_RULE_ACTIONS,
+  COMMAND_RULE_KINDS,
+  COMMAND_RULES_MAX,
+  can,
+} from "@vanr/contract";
 import type { FilesReply } from "../../../dev/fake-files.ts";
 import type { FakeServer } from "../../../dev/fake-server.ts";
 
@@ -319,6 +325,72 @@ export class FakeSectors {
     };
   }
 
+  private policy(raw: unknown): T.SectorPolicy | FilesReply {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+      return fail(400, "invalid_request", "policy must be an object");
+    const allowedKeys = new Set(["browser", "commands", "requireSandbox", "secretAllowlist"]);
+    for (const key of Object.keys(raw)) {
+      if (!allowedKeys.has(key)) return fail(400, "invalid_request", `Unknown policy field: ${key}`);
+    }
+    const candidate = raw as Record<string, unknown>;
+    const next: T.SectorPolicy = {};
+    if (candidate.browser !== undefined) {
+      next.browser = candidate.browser as T.SectorBrowserPolicy;
+    }
+    if (candidate.requireSandbox !== undefined) {
+      if (typeof candidate.requireSandbox !== "boolean")
+        return fail(400, "invalid_request", "requireSandbox must be a boolean");
+      next.requireSandbox = candidate.requireSandbox;
+    }
+    if (candidate.commands !== undefined) {
+      if (
+        typeof candidate.commands !== "object" ||
+        candidate.commands === null ||
+        Array.isArray(candidate.commands)
+      )
+        return fail(400, "invalid_request", "commands must be an object");
+      const cmd = candidate.commands as Record<string, unknown>;
+      if (!COMMAND_APPROVAL_MODES.some((each) => each === cmd.mode))
+        return fail(400, "invalid_request", "Invalid command approval mode");
+      if (!Array.isArray(cmd.rules) || cmd.rules.length > COMMAND_RULES_MAX)
+        return fail(400, "invalid_request", `rules must have at most ${COMMAND_RULES_MAX} entries`);
+      const rules: T.CommandRule[] = [];
+      for (const item of cmd.rules) {
+        if (typeof item !== "object" || item === null || Array.isArray(item))
+          return fail(400, "invalid_request", "Invalid command rule");
+        const rule = item as Record<string, unknown>;
+        const prefix = typeof rule.prefix === "string" ? rule.prefix.trim() : "";
+        if (
+          !COMMAND_RULE_KINDS.some((each) => each === rule.kind) ||
+          !COMMAND_RULE_ACTIONS.some((each) => each === rule.action) ||
+          prefix.length === 0 ||
+          prefix.length > 300 ||
+          /[\n\r\0]/.test(prefix)
+        )
+          return fail(400, "invalid_request", "Invalid command rule");
+        rules.push({
+          kind: rule.kind as T.CommandRuleKind,
+          prefix,
+          action: rule.action as T.CommandRuleAction,
+        });
+      }
+      next.commands = { mode: cmd.mode as T.CommandApprovalMode, rules };
+    }
+    if (candidate.secretAllowlist !== undefined) {
+      if (!Array.isArray(candidate.secretAllowlist) || candidate.secretAllowlist.length > 200)
+        return fail(400, "invalid_request", "secretAllowlist must have at most 200 entries");
+      const secretAllowlist: string[] = [];
+      for (const item of candidate.secretAllowlist) {
+        const name = typeof item === "string" ? item.trim() : "";
+        if (name.length === 0 || name.length > 200)
+          return fail(400, "invalid_request", "Invalid secret allowlist entry");
+        secretAllowlist.push(name);
+      }
+      next.secretAllowlist = secretAllowlist;
+    }
+    return next;
+  }
+
   private shown(scope: Scope, row: T.Sector): T.Sector {
     return can(scope.role, "view_usage") ? row : { ...row, budgetPerMonthUsd: null };
   }
@@ -444,7 +516,7 @@ export class FakeSectors {
         "manage",
         (scope, row, params) => {
           const admin = this.access(scope, row.id).admin;
-          if (params.budgetPerMonthUsd !== undefined && !admin)
+          if ((params.budgetPerMonthUsd !== undefined || params.policy !== undefined) && !admin)
             return fail(403, "forbidden", "Only an admin sets a sector's budget and policy");
           let executionProfile: T.SectorExecutionProfile | undefined;
           if (params.executionProfile !== undefined) {
@@ -452,8 +524,15 @@ export class FakeSectors {
             if ("status" in next) return next;
             executionProfile = next;
           }
+          let policy: T.SectorPolicy | undefined;
+          if (params.policy !== undefined) {
+            const next = this.policy(params.policy);
+            if ("status" in next) return next;
+            policy = next;
+          }
           return changed(scope, row, {
             ...(executionProfile !== undefined && { executionProfile }),
+            ...(policy !== undefined && { policy }),
             ...(text(params.name) !== undefined && { name: text(params.name) }),
             ...(text(params.description) !== undefined && { description: text(params.description) }),
             ...(params.budgetPerMonthUsd !== undefined && {
