@@ -118,10 +118,10 @@ describe("the sectors list", () => {
       period: "2026-11",
     });
     sectors.budgets.set("sec_shipping", {
-      limitUsd: null,
-      spentUsd: 0,
+      limitUsd: 200,
+      spentUsd: 0.004,
       reservedUsd: 0,
-      remainingUsd: null,
+      remainingUsd: 199.996,
       paused: false,
       period: "2026-11",
     });

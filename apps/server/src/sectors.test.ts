@@ -8,6 +8,7 @@ import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
 import { wrapQuery } from "../test/lock-double";
 import { swapPrincipal } from "../test/principal";
+import { toSummaries } from "./bases/core";
 import type { AppDeps, AppEnv } from "./context";
 import { errorBody, HttpError } from "./http";
 import { createWorkspace, joinWorkspace } from "./members";
@@ -986,5 +987,22 @@ describe("sectors: summary route", () => {
 
     expect((await call(ana, "GET", `${ws}/sectors/summary?window=90d`)).status).toBe(400);
     expect((await call(caio, "GET", `${ws}/sectors/summary`)).status).toBe(404);
+  });
+
+  test("base summaries expose real sectorId and null when unowned", async () => {
+    const owned = await sector("Base owner");
+    const dbOwnedId = newId("dbs");
+    const dbPlainId = newId("dbs");
+    const actor = { type: "person" as const, id: ana.id };
+    const rows = await opened.db
+      .insert(schema.dbDatabases)
+      .values([
+        { id: dbOwnedId, workspaceId: ws, title: "Owned", sectorId: owned.id, createdBy: actor },
+        { id: dbPlainId, workspaceId: ws, title: "Plain", sectorId: null, createdBy: actor },
+      ])
+      .returning();
+    const summaries = await toSummaries(opened.db, rows, { workspaceId: ws, userId: ana.id });
+    expect(summaries.find((item) => item.id === dbOwnedId)?.sectorId).toBe(owned.id);
+    expect(summaries.find((item) => item.id === dbPlainId)?.sectorId).toBeNull();
   });
 });

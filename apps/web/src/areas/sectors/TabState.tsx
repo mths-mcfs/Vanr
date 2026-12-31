@@ -43,21 +43,6 @@ export function SheetNote({ label, children }: { label?: ReactNode; children: Re
   );
 }
 
-export function TabLoading({ label }: { label: ReactNode }) {
-  const common = useMessages("common");
-  return (
-    <Group label={label} list={false} aria-busy="true">
-      <div className="sector-loading">
-        <span className="vr-visually-hidden" role="status">
-          {common("state.loading")}
-        </span>
-        <Skeleton />
-        <Skeleton />
-      </div>
-    </Group>
-  );
-}
-
 export function TabState<T>({
   query,
   label,
@@ -78,7 +63,19 @@ export function TabState<T>({
     return <SheetNote label={label}>{forbidden}</SheetNote>;
   }
   if (query.data !== undefined) return children(query.data);
-  if (!query.isError) return <TabLoading label={label} />;
+  if (!query.isError) {
+    return (
+      <Group label={label} list={false} aria-busy="true">
+        <div className="sector-loading">
+          <span className="vr-visually-hidden" role="status">
+            {common("state.loading")}
+          </span>
+          <Skeleton />
+          <Skeleton />
+        </div>
+      </Group>
+    );
+  }
   return (
     <>
       <GroupLabel>{label}</GroupLabel>

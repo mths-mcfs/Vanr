@@ -5,7 +5,7 @@ import { useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
 import type { SectorTabProps } from "./access.ts";
 import { sectorPages } from "./shared.ts";
-import { SheetNote, TabLoading, TabState } from "./TabState.tsx";
+import { SheetNote, TabState } from "./TabState.tsx";
 
 export function KnowledgeGroup({ workspaceId, sector }: SectorTabProps) {
   const t = useMessages("sectors");
@@ -21,8 +21,14 @@ export function KnowledgeGroup({ workspaceId, sector }: SectorTabProps) {
         const held = (bases.data ?? [])
           .filter((base) => base.sectorId === sector.id || (base.page !== null && slugs.has(base.page.slug)))
           .sort((a, b) => a.title.localeCompare(b.title));
+        if (pages.length === 0 && bases.data === undefined) {
+          return (
+            <TabState query={bases} label={label} failed={t("knowledge.basesFailed")}>
+              {() => null}
+            </TabState>
+          );
+        }
         if (pages.length === 0 && held.length === 0) {
-          if (bases.data === undefined && !bases.isError) return <TabLoading label={label} />;
           return (
             <SheetNote label={label}>
               {t("knowledge.empty")}{" "}

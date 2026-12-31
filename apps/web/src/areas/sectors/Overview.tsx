@@ -21,7 +21,7 @@ import { type FormEvent, useCallback, useRef, useState } from "react";
 import { useErrorMessage } from "../../app/screens.tsx";
 import { useLocale, useMessages } from "../../i18n/react.tsx";
 import { useRelativeTime } from "../../i18n/relative-time.tsx";
-import { isForbidden, type SectorTabProps, sectorChanged } from "./access.ts";
+import { isForbidden, type SectorTabProps, sectorChanged, useMoney } from "./access.ts";
 import { isArchived, isPaused, REASON_MAX } from "./shared.ts";
 import { SectorLink, SectorTile, TabState } from "./TabState.tsx";
 
@@ -187,22 +187,6 @@ function PauseDialog({
   );
 }
 
-function useDollars(): (usd: number) => string {
-  const { locale } = useLocale();
-  return useCallback(
-    (usd: number) => {
-      const cents = Number.isInteger(usd) ? 0 : 2;
-      return new Intl.NumberFormat(locale, {
-        style: "currency",
-        currency: "USD",
-        minimumFractionDigits: cents,
-        maximumFractionDigits: cents,
-      }).format(usd);
-    },
-    [locale],
-  );
-}
-
 function useMonth(): (period: string) => string | undefined {
   const { locale } = useLocale();
   return useCallback(
@@ -229,7 +213,7 @@ function useBudgetTitle(): (budget: SectorBudgetStatus | undefined) => string {
 
 function BudgetFigure({ budget, label }: { budget: SectorBudgetStatus; label: string }) {
   const t = useMessages("sectors");
-  const money = useDollars();
+  const money = useMoney();
   if (budget.limitUsd === null)
     return (
       <>
@@ -306,7 +290,7 @@ function PeopleRow({ workspaceId, sector }: SectorTabProps) {
 export function BudgetView({ workspaceId, sector }: SectorTabProps) {
   const t = useMessages("sectors");
   const title = useBudgetTitle();
-  const money = useDollars();
+  const money = useMoney();
   const budget: UseQueryResult<SectorBudgetStatus, ApiError> = useApiQuery("getSectorBudget", {
     workspaceId,
     sectorId: sector.id,

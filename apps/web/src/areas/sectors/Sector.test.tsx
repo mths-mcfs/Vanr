@@ -351,6 +351,27 @@ describe("a sector's knowledge", () => {
     heldBases.release();
     expect(await screen.findByText(/No pages belong to this sector yet\./)).toBeDefined();
   });
+
+  test("shows a retryable error instead of empty when listBases fails on a sector with no wiki pages", async () => {
+    const { server, sectors } = setup();
+    const baseStock = sectors.bases[0];
+    if (baseStock === undefined) throw new Error("missing base_stock");
+    sectors.bases.push({
+      ...baseStock,
+      id: "base_shipping_retry",
+      page: null,
+      sectorId: "sec_shipping",
+      tableId: "tbl_shipping_retry",
+      title: "Shipping ledger",
+    });
+    server.force("listBases", { kind: "error", status: 500, code: "internal" }, 4);
+    const app = await renderApp({ path: `${LIST}/sec_shipping`, signedInAs: "usr_ana", server });
+    expect(await screen.findByText("The sector's bases could not be loaded")).toBeDefined();
+    expect(screen.queryByText(/No pages belong to this sector yet\./)).toBeNull();
+    const knowledge = within(screen.getByRole("main"));
+    await app.user.click(knowledge.getByRole("button", { name: "Retry" }));
+    expect(await (await group("Knowledge")).findByRole("link", { name: /Shipping ledger/ })).toBeDefined();
+  });
 });
 
 describe("a sector's settings", () => {

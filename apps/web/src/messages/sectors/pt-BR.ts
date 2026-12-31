@@ -149,6 +149,7 @@ export default {
   "knowledge.wiki": "Abrir a wiki",
   "knowledge.title": "Conhecimento",
   "knowledge.failed": "Não foi possível carregar as páginas do setor",
+  "knowledge.basesFailed": "Não foi possível carregar as bases do setor",
   "knowledge.empty":
     "Nenhuma página pertence a este setor ainda. Escreva as políticas dele na wiki e marque este setor em cada página.",
   "knowledge.updated": "revista {when}",

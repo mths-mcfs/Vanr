@@ -460,6 +460,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
         k("getProcessRun", { processId, runId }),
         k("listProcessRunSteps", { processId, runId }),
         k("listDecisions"),
+        k("listSectorSummaries"),
         k("getSectorBudget", { sectorId: p.sectorId }),
       ];
     },
@@ -467,6 +468,7 @@ export const INVALIDATION: { [E in BrowserEventName]: InvalidationRule<E> } = {
   "decision.updated": {
     keys: (p, ctx) => [
       ws(ctx)("listDecisions"),
+      ws(ctx)("listSectorSummaries"),
       ws(ctx)("getDecision", { decisionId: p.decisionId }),
       ws(ctx)("getDecisionCoverage"),
     ],

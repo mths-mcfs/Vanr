@@ -147,6 +147,7 @@ export default {
   "knowledge.wiki": "Open the wiki",
   "knowledge.title": "Knowledge",
   "knowledge.failed": "The sector's pages could not be loaded",
+  "knowledge.basesFailed": "The sector's bases could not be loaded",
   "knowledge.empty":
     "No pages belong to this sector yet. Write its policies in the wiki and set this sector on each page.",
   "knowledge.updated": "revised {when}",

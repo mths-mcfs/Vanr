@@ -153,7 +153,7 @@ function sectorSignals(
         tone: "decision",
       });
     }
-    if (summary.spendUsd !== undefined && summary.spendUsd > 0) {
+    if (summary.spendUsd !== undefined && summary.spendUsd >= 0.005) {
       const cap = summary.capUsd;
       const hasCap = cap !== undefined && cap !== null;
       signals.push({
