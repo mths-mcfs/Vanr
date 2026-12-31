@@ -415,19 +415,11 @@ async function resolveExistingDispositionInTx(
     if (decision.status !== "pending") {
       return { kind: "handoff_settled", decisionId: decision.id, recordedEventId: existing.id };
     }
-    const [conv] = await tx
-      .select({
-        id: convs.id,
-        bridgeId: convs.bridgeId,
-        contactName: convs.contactName,
-        contactHandle: convs.contactHandle,
-      })
-      .from(convs)
-      .where(and(eq(convs.workspaceId, intent.workspaceId), eq(convs.id, intent.conversationId)))
-      .limit(1);
-    if (!conv) {
+    const target = await loadHandoffTargetInTx(tx, intent);
+    if (!target.ok) {
       return { kind: "handoff_settled", decisionId: decision.id, recordedEventId: existing.id };
     }
+    const { conv } = target;
     const contactLabel = conv.contactName?.trim() || conv.contactHandle;
     const reason = cleanText(payload.reason) ?? (parsed.kind === "handoff" ? parsed.reason : "handoff");
     const summary = Object.hasOwn(payload, "summary")

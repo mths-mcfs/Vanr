@@ -9,6 +9,7 @@ import type { AppDeps } from "../context";
 import { resolveDecision } from "../decisions/service";
 import type { BusEvent } from "../events/bus";
 import { bindDeskRuntime, resetDeskRuntimeForTest } from "../integrations/desk-compiler";
+import { listNotifications } from "../notify/notifications";
 import type { RunningServer } from "../server";
 import { wikiTxWriter } from "../wiki/official";
 import {
@@ -711,8 +712,112 @@ describe("desk process customer return", () => {
       const adminNotices = await noticesOf(world, adminRun.cid);
       expect(adminNotices).toHaveLength(1);
       expect(adminNotices[0]?.userId).toBe(world.admin.user.id);
-      expect(adminNotices[0]?.latest.text).toContain(secretSummary);
+      expect(adminNotices[0]?.latest.text).toBe(
+        "A linked workflow requested human handoff for this conversation. Review the conversation to follow up.",
+      );
       expect(adminNotices[0]?.source.decisionId).toBe(adminRes.decisionId ?? undefined);
+      expect(JSON.stringify(adminNotices[0])).not.toContain(secretReason);
+      expect(JSON.stringify(adminNotices[0])).not.toContain(secretSummary);
+      const adminDecisions = await decisionsOf(world, adminRun.cid);
+      expect(adminDecisions[0]?.summary).toBe(secretSummary);
+
+      const memberWorld = await deskWorld(server, model);
+      const revokedUserId = memberWorld.member.user.id;
+      await db.insert(members).values({
+        workspaceId: world.workspaceId,
+        userId: revokedUserId,
+        role: "member",
+        handle: `revoked-${newId("h").toLowerCase().slice(-8)}`,
+      });
+      await db.insert(sectorMembers).values({
+        workspaceId: world.workspaceId,
+        sectorId: world.sectorId,
+        userId: revokedUserId,
+        role: "member",
+      });
+      const revokedRun = await completedRun(
+        world,
+        { customerReturn: { kind: "handoff", reason: secretReason, summary: secretSummary } },
+        [{ stepId: "read_private", kind: "query_base" }],
+      );
+      await db
+        .update(externalConversations)
+        .set({ assignedUserId: revokedUserId })
+        .where(eq(externalConversations.id, revokedRun.cid));
+      const revokedRes = expectHandoff(await revokedRun.execute());
+      expect(revokedRes.notifiedUserIds).toEqual([revokedUserId]);
+      await db
+        .delete(sectorMembers)
+        .where(
+          and(
+            eq(sectorMembers.workspaceId, world.workspaceId),
+            eq(sectorMembers.sectorId, world.sectorId),
+            eq(sectorMembers.userId, revokedUserId),
+          ),
+        );
+      const listed = await listNotifications(db, {
+        workspaceId: world.workspaceId,
+        userId: revokedUserId,
+        filter: "all",
+        limit: 20,
+        now: server.deps.now(),
+      });
+      const match = listed.items.find((item) => item.source.conversationId === revokedRun.cid);
+      expect(match).toBeDefined();
+      expect(match?.source.decisionId).toBeUndefined();
+      expect(match?.latest.text).toBe(
+        "A linked workflow requested human handoff for this conversation. Review the conversation to follow up.",
+      );
+      expect(JSON.stringify(match)).not.toContain(secretReason);
+      expect(JSON.stringify(match)).not.toContain(secretSummary);
+    },
+    SERVER_TEST_MS,
+  );
+
+  test(
+    "pending handoff replay validates destination epoch and suppresses notification after drift",
+    async () => {
+      const db = server.deps.db;
+      const world = await intakeWorld();
+      const reassignedWorld = await deskWorld(server, model);
+      const newAssigneeId = reassignedWorld.member.user.id;
+      await db.insert(members).values({
+        workspaceId: world.workspaceId,
+        userId: newAssigneeId,
+        role: "member",
+        handle: `reassigned-${newId("h").toLowerCase().slice(-8)}`,
+      });
+      await db.insert(sectorMembers).values({
+        workspaceId: world.workspaceId,
+        sectorId: world.sectorId,
+        userId: newAssigneeId,
+        role: "member",
+      });
+      const run = await completedRun(world, {
+        customerReturn: { kind: "handoff", reason: "vip_drift", summary: "Original epoch summary" },
+      });
+      const initial = expectHandoff(await run.execute());
+      expect(initial.queued).toBe(true);
+      expect(initial.decisionId).toBeTruthy();
+
+      await db
+        .update(externalBridges)
+        .set({ destinationEpoch: run.intent.destinationEpoch + 1 })
+        .where(eq(externalBridges.id, world.bridgeId));
+      await db
+        .update(externalConversations)
+        .set({ assignedUserId: newAssigneeId })
+        .where(eq(externalConversations.id, run.cid));
+
+      const replayed = expectHandoff(await run.execute());
+      expect(replayed).toMatchObject({
+        decisionId: initial.decisionId,
+        queued: false,
+        notifiedUserIds: [],
+      });
+      expect(await decisionsOf(world, run.cid)).toHaveLength(1);
+      const allNotices = await noticesOf(world, run.cid);
+      expect(allNotices.some((n) => n.userId === newAssigneeId)).toBe(false);
     },
     SERVER_TEST_MS,
   );

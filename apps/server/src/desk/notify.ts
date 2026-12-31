@@ -259,7 +259,7 @@ export function notifyDeskHandoff(
   });
 }
 
-export async function notifyDeskProcessHandoff(
+export function notifyDeskProcessHandoff(
   deps: AppDeps,
   input: {
     workspaceId: string;
@@ -274,15 +274,7 @@ export async function notifyDeskProcessHandoff(
     urgent?: boolean;
   },
 ): Promise<string[]> {
-  const target = await resolveDeskNotificationRecipients(deps.db, input.workspaceId, input.conversationId);
-  if (!target || target.userIds.length === 0) return [];
-  if (input.sectorId !== undefined && target.sectorId !== input.sectorId) return [];
-  const visSectorId = input.sectorId === undefined ? target.sectorId : input.sectorId;
-  const visible = await decisionVisibleRecipients(deps.db, input.workspaceId, visSectorId, target.userIds);
   const urgent = input.urgent ?? URGENT_HANDOFF_REASONS.has(input.reason);
-  const text = input.summary?.trim() || input.reason;
-  const redactedText =
-    "A linked workflow requested human handoff for this conversation. Review the conversation to follow up.";
   return emitDeskNotification(deps, {
     workspaceId: input.workspaceId,
     conversationId: input.conversationId,
@@ -293,9 +285,7 @@ export async function notifyDeskProcessHandoff(
     sectorId: input.sectorId,
     decisionId: input.decisionId,
     contactLabel: input.contactLabel,
-    text,
-    target,
-    contentFor: (userId) => (visible.has(userId) ? { text } : { text: redactedText }),
+    text: "A linked workflow requested human handoff for this conversation. Review the conversation to follow up.",
   });
 }
 
