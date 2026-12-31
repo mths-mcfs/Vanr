@@ -21,6 +21,7 @@ import { useErrorMessage } from "../../app/screens.tsx";
 import { useMessages } from "../../i18n/react.tsx";
 import { type SectorTabProps, sectorChanged } from "./access.ts";
 import { useResources } from "./resources.ts";
+import { SectorBrowserPolicySection } from "./SectorBrowserPolicySection.tsx";
 import { SectorPolicyForm } from "./SectorPolicyForm.tsx";
 import { DESCRIPTION_MAX, isArchived, NAME_MAX, parseBudget } from "./shared.ts";
 import { SectorLink } from "./TabState.tsx";
@@ -59,7 +60,15 @@ export function SettingsView({ browserPolicy, ...props }: SectorTabProps & { bro
       {props.access.admin && (
         <>
           <SectorPolicyForm {...props} />
-          {browserPolicy}
+          {browserPolicy === undefined ? (
+            <SectorBrowserPolicySection
+              workspaceId={props.workspaceId}
+              sector={props.sector}
+              canEdit={props.access.admin}
+            />
+          ) : (
+            browserPolicy
+          )}
           <DangerZone {...props} />
         </>
       )}
