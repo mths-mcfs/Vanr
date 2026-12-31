@@ -1,0 +1,1097 @@
+{
+  "tables": ["ai_execution_accounts", "ai_execution_grants", "inference_attempts", "inference_requests"],
+  "columns": [
+    {
+      "table": "ai_execution_accounts",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "credential_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "executor",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "label",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "max_concurrency",
+      "type": "integer",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "model",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "owner_consent_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "owner_revoked_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "owner_user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "runner_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "sharing",
+      "type": "text",
+      "notNull": true,
+      "default": "'personal'::text",
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'active'::text",
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "account_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "granted_by_user_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "max_concurrency",
+      "type": "integer",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "max_daily_runs",
+      "type": "integer",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "max_monthly_usd",
+      "type": "double precision",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "purposes",
+      "type": "jsonb",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "revoked_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "revoked_by_user_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "account_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "attempt_number",
+      "type": "integer",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "error_code",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "error_message",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "executor",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "failure_class",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "finished_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "lane_kind",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "model",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "request_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "runner_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "started_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'pending'::text",
+      "collation": null
+    },
+    {
+      "table": "inference_attempts",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "actor_user_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "agent_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "error_code",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "error_message",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "failure_class",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "finished_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "mode",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "process_run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "purpose",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "run_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "sector_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "selected_account_id",
+      "type": "text",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "started_at",
+      "type": "timestamp with time zone",
+      "notNull": false,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "status",
+      "type": "text",
+      "notNull": true,
+      "default": "'queued'::text",
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "notNull": true,
+      "default": "now()",
+      "collation": null
+    },
+    {
+      "table": "inference_requests",
+      "name": "workspace_id",
+      "type": "text",
+      "notNull": true,
+      "default": null,
+      "collation": null
+    },
+    {
+      "table": "runners",
+      "name": "max_concurrent_harnesses",
+      "type": "integer",
+      "notNull": true,
+      "default": "4",
+      "collation": null
+    },
+    {
+      "table": "runners",
+      "name": "roles",
+      "type": "jsonb",
+      "notNull": true,
+      "default": "'[]'::jsonb",
+      "collation": null
+    },
+    {
+      "table": "runners",
+      "name": "scope",
+      "type": "text",
+      "notNull": true,
+      "default": "'personal'::text",
+      "collation": null
+    }
+  ],
+  "constraints": [
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_binding_chk",
+      "type": "c",
+      "definition": "CHECK ((((kind = 'api_credential'::text) AND (credential_id IS NOT NULL) AND (runner_id IS NULL) AND (executor IS NULL)) OR ((kind = 'runner_harness'::text) AND (runner_id IS NOT NULL) AND (executor IS NOT NULL) AND (credential_id IS NULL))))"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_credential_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, credential_id) REFERENCES credentials(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_executor_chk",
+      "type": "c",
+      "definition": "CHECK (((executor IS NULL) OR (executor = ANY (ARRAY['claude_code'::text, 'codex'::text, 'antigravity'::text, 'acp'::text, 'opencode'::text, 'cursor'::text, 'cline'::text, 'copilot'::text, 'hermes'::text]))))"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((kind = ANY (ARRAY['api_credential'::text, 'runner_harness'::text])))"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL kind"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_label_nonempty_chk",
+      "type": "c",
+      "definition": "CHECK ((length(btrim(label)) > 0))"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_label_not_null",
+      "type": "n",
+      "definition": "NOT NULL label"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_max_concurrency_chk",
+      "type": "c",
+      "definition": "CHECK (((max_concurrency IS NULL) OR (max_concurrency > 0)))"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_owner_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL owner_user_id"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_owner_user_id_users_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_runner_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, runner_id) REFERENCES runners(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_sharing_chk",
+      "type": "c",
+      "definition": "CHECK ((sharing = ANY (ARRAY['personal'::text, 'workspace'::text])))"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_sharing_not_null",
+      "type": "n",
+      "definition": "NOT NULL sharing"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['active'::text, 'paused'::text, 'revoked'::text])))"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_account_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL account_id"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_account_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, account_id) REFERENCES ai_execution_accounts(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_granted_by_user_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL granted_by_user_id"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_max_concurrency_chk",
+      "type": "c",
+      "definition": "CHECK (((max_concurrency IS NULL) OR (max_concurrency > 0)))"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_max_daily_runs_chk",
+      "type": "c",
+      "definition": "CHECK (((max_daily_runs IS NULL) OR (max_daily_runs > 0)))"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_max_monthly_usd_chk",
+      "type": "c",
+      "definition": "CHECK (((max_monthly_usd IS NULL) OR (max_monthly_usd > (0)::double precision)))"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_purposes_chk",
+      "type": "c",
+      "definition": "CHECK (((jsonb_typeof(purposes) = 'array'::text) AND (jsonb_array_length(purposes) > 0)))"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_purposes_not_null",
+      "type": "n",
+      "definition": "NOT NULL purposes"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_revoked_chk",
+      "type": "c",
+      "definition": "CHECK ((((revoked_at IS NULL) AND (revoked_by_user_id IS NULL)) OR ((revoked_at IS NOT NULL) AND (revoked_by_user_id IS NOT NULL))))"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "credentials",
+      "name": "credentials_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_account_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, account_id) REFERENCES ai_execution_accounts(workspace_id, id) ON DELETE SET NULL (account_id)"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_attempt_number_chk",
+      "type": "c",
+      "definition": "CHECK ((attempt_number >= 1))"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_attempt_number_not_null",
+      "type": "n",
+      "definition": "NOT NULL attempt_number"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_executor_chk",
+      "type": "c",
+      "definition": "CHECK (((executor IS NULL) OR (executor = ANY (ARRAY['claude_code'::text, 'codex'::text, 'antigravity'::text, 'acp'::text, 'opencode'::text, 'cursor'::text, 'cline'::text, 'copilot'::text, 'hermes'::text]))))"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_failure_class_chk",
+      "type": "c",
+      "definition": "CHECK (((failure_class IS NULL) OR (failure_class = ANY (ARRAY['not_started'::text, 'refused'::text, 'unknown'::text]))))"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_lane_kind_chk",
+      "type": "c",
+      "definition": "CHECK ((lane_kind = ANY (ARRAY['api'::text, 'harness'::text])))"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_lane_kind_not_null",
+      "type": "n",
+      "definition": "NOT NULL lane_kind"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_request_attempt_uq",
+      "type": "u",
+      "definition": "UNIQUE (request_id, attempt_number)"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_request_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL request_id"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_request_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, request_id) REFERENCES inference_requests(workspace_id, id) ON DELETE CASCADE"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_runner_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, runner_id) REFERENCES runners(workspace_id, id) ON DELETE SET NULL (runner_id)"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'running'::text, 'completed'::text, 'failed'::text, 'canceled'::text])))"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_created_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL created_at"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_failure_class_chk",
+      "type": "c",
+      "definition": "CHECK (((failure_class IS NULL) OR (failure_class = ANY (ARRAY['not_started'::text, 'refused'::text, 'unknown'::text]))))"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL id"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_mode_chk",
+      "type": "c",
+      "definition": "CHECK ((mode = ANY (ARRAY['completion'::text, 'server_managed_loop'::text, 'harness_managed_loop'::text])))"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_mode_not_null",
+      "type": "n",
+      "definition": "NOT NULL mode"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_pkey",
+      "type": "p",
+      "definition": "PRIMARY KEY (id)"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_purpose_chk",
+      "type": "c",
+      "definition": "CHECK ((purpose = ANY (ARRAY['principal'::text, 'sector'::text, 'process'::text, 'debate'::text, 'desk'::text, 'utility'::text])))"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_purpose_not_null",
+      "type": "n",
+      "definition": "NOT NULL purpose"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_sector_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, sector_id) REFERENCES sectors(workspace_id, id) ON DELETE SET NULL (sector_id)"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_selected_account_tenant_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id, selected_account_id) REFERENCES ai_execution_accounts(workspace_id, id) ON DELETE SET NULL (selected_account_id)"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_status_chk",
+      "type": "c",
+      "definition": "CHECK ((status = ANY (ARRAY['queued'::text, 'running'::text, 'completed'::text, 'failed'::text, 'canceled'::text])))"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_status_not_null",
+      "type": "n",
+      "definition": "NOT NULL status"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_updated_at_not_null",
+      "type": "n",
+      "definition": "NOT NULL updated_at"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_workspace_id_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_workspace_id_not_null",
+      "type": "n",
+      "definition": "NOT NULL workspace_id"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_workspace_id_workspaces_id_fk",
+      "type": "f",
+      "definition": "FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE"
+    },
+    {
+      "table": "runners",
+      "name": "runners_max_concurrent_harnesses_chk",
+      "type": "c",
+      "definition": "CHECK ((max_concurrent_harnesses > 0))"
+    },
+    {
+      "table": "runners",
+      "name": "runners_max_concurrent_harnesses_not_null",
+      "type": "n",
+      "definition": "NOT NULL max_concurrent_harnesses"
+    },
+    {
+      "table": "runners",
+      "name": "runners_roles_chk",
+      "type": "c",
+      "definition": "CHECK ((jsonb_typeof(roles) = 'array'::text))"
+    },
+    {
+      "table": "runners",
+      "name": "runners_roles_not_null",
+      "type": "n",
+      "definition": "NOT NULL roles"
+    },
+    {
+      "table": "runners",
+      "name": "runners_scope_chk",
+      "type": "c",
+      "definition": "CHECK ((scope = ANY (ARRAY['personal'::text, 'workspace'::text])))"
+    },
+    {
+      "table": "runners",
+      "name": "runners_scope_not_null",
+      "type": "n",
+      "definition": "NOT NULL scope"
+    },
+    {
+      "table": "runners",
+      "name": "runners_ws_id_uq",
+      "type": "u",
+      "definition": "UNIQUE (workspace_id, id)"
+    }
+  ],
+  "indexes": [
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_owner_idx",
+      "definition": "CREATE INDEX ai_execution_accounts_owner_idx ON public.ai_execution_accounts USING btree (workspace_id, owner_user_id)"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_pkey",
+      "definition": "CREATE UNIQUE INDEX ai_execution_accounts_pkey ON public.ai_execution_accounts USING btree (id)"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX ai_execution_accounts_workspace_id_id_uq ON public.ai_execution_accounts USING btree (workspace_id, id)"
+    },
+    {
+      "table": "ai_execution_accounts",
+      "name": "ai_execution_accounts_workspace_idx",
+      "definition": "CREATE INDEX ai_execution_accounts_workspace_idx ON public.ai_execution_accounts USING btree (workspace_id, status, sharing)"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_account_idx",
+      "definition": "CREATE INDEX ai_execution_grants_account_idx ON public.ai_execution_grants USING btree (workspace_id, account_id)"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_active_idx",
+      "definition": "CREATE INDEX ai_execution_grants_active_idx ON public.ai_execution_grants USING btree (workspace_id, account_id, sector_id) WHERE (revoked_at IS NULL)"
+    },
+    {
+      "table": "ai_execution_grants",
+      "name": "ai_execution_grants_pkey",
+      "definition": "CREATE UNIQUE INDEX ai_execution_grants_pkey ON public.ai_execution_grants USING btree (id)"
+    },
+    {
+      "table": "credentials",
+      "name": "credentials_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX credentials_workspace_id_id_uq ON public.credentials USING btree (workspace_id, id)"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_pkey",
+      "definition": "CREATE UNIQUE INDEX inference_attempts_pkey ON public.inference_attempts USING btree (id)"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_request_attempt_uq",
+      "definition": "CREATE UNIQUE INDEX inference_attempts_request_attempt_uq ON public.inference_attempts USING btree (request_id, attempt_number)"
+    },
+    {
+      "table": "inference_attempts",
+      "name": "inference_attempts_workspace_request_idx",
+      "definition": "CREATE INDEX inference_attempts_workspace_request_idx ON public.inference_attempts USING btree (workspace_id, request_id)"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_pkey",
+      "definition": "CREATE UNIQUE INDEX inference_requests_pkey ON public.inference_requests USING btree (id)"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_workspace_id_id_uq",
+      "definition": "CREATE UNIQUE INDEX inference_requests_workspace_id_id_uq ON public.inference_requests USING btree (workspace_id, id)"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_workspace_run_idx",
+      "definition": "CREATE INDEX inference_requests_workspace_run_idx ON public.inference_requests USING btree (workspace_id, run_id) WHERE (run_id IS NOT NULL)"
+    },
+    {
+      "table": "inference_requests",
+      "name": "inference_requests_workspace_status_idx",
+      "definition": "CREATE INDEX inference_requests_workspace_status_idx ON public.inference_requests USING btree (workspace_id, status, created_at)"
+    },
+    {
+      "table": "runners",
+      "name": "runners_ws_id_uq",
+      "definition": "CREATE UNIQUE INDEX runners_ws_id_uq ON public.runners USING btree (workspace_id, id)"
+    }
+  ]
+}

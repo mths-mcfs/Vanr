@@ -10,6 +10,7 @@ import postgres from "postgres";
 import { compactSnapshots, compactSnapshotText, isSnapshotFile } from "../../scripts/compact-snapshots.ts";
 import { type Catalog, type CatalogQuery, readCatalog } from "./catalog";
 import expected from "./fixtures/catalog.json";
+import aiExecutionAccountsAndInference from "./fixtures/catalog-ai-execution-accounts-and-inference.json";
 import atendimentoBridges from "./fixtures/catalog-atendimento-bridges.json";
 import basesRelations from "./fixtures/catalog-bases-relations.json";
 import calendarAgents from "./fixtures/catalog-calendar-agents-feeds-and-google.json";
@@ -1956,6 +1957,7 @@ const additions: MigrationDelta[] = [
   deskIntents,
   deskFacts,
   untrustedProvenanceAndArtifacts,
+  aiExecutionAccountsAndInference,
 ];
 
 const sections = [

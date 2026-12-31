@@ -1,4 +1,5 @@
 export * from "./agents";
+export * from "./ai-accounts";
 export * from "./assignments";
 export * from "./auth";
 export * from "./bases";

@@ -14,6 +14,7 @@ import type { NetworkPolicyFrame } from "@vanr/core/runner-protocol";
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  check,
   foreignKey,
   index,
   integer,
@@ -71,6 +72,11 @@ export const runners = pgTable(
     cli: jsonb("cli").$type<Partial<Record<HarnessExecutor, RunnerCli>>>().notNull().default({}),
     browser: boolean("browser").notNull().default(false),
     paused: boolean("paused").notNull().default(false),
+    scope: text("scope", { enum: ["personal", "workspace"] })
+      .notNull()
+      .default("personal"),
+    roles: jsonb("roles").$type<string[]>().notNull().default([]),
+    maxConcurrentHarnesses: integer("max_concurrent_harnesses").notNull().default(4),
     lastOnlineAt: ts("last_online_at"),
     disconnectedAt: ts("disconnected_at"),
     removedAt: ts("removed_at"),
@@ -78,10 +84,14 @@ export const runners = pgTable(
     updatedAt: updatedAt(),
   },
   (t) => [
+    unique("runners_ws_id_uq").on(t.workspaceId, t.id),
     uniqueIndex("runners_token_uq").on(t.tokenHash),
     index("runners_token_pending_idx").on(t.tokenPendingHash),
     index("runners_token_prev_idx").on(t.tokenPrevHash),
     index("runners_workspace_idx").on(t.workspaceId),
+    check("runners_scope_chk", sql`${t.scope} in ('personal', 'workspace')`),
+    check("runners_roles_chk", sql`jsonb_typeof(${t.roles}) = 'array'`),
+    check("runners_max_concurrent_harnesses_chk", sql`${t.maxConcurrentHarnesses} > 0`),
   ],
 );
 

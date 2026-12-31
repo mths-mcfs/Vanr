@@ -101,7 +101,10 @@ export const credentials = pgTable(
     revokedAt: ts("revoked_at"),
     createdAt: createdAt(),
   },
-  (t) => [index("credentials_workspace_idx").on(t.workspaceId)],
+  (t) => [
+    unique("credentials_workspace_id_id_uq").on(t.workspaceId, t.id),
+    index("credentials_workspace_idx").on(t.workspaceId),
+  ],
 );
 
 export const runs = pgTable(
